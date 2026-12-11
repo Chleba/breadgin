@@ -232,6 +232,52 @@ extern "C" {
         state_committed_f32: *mut f32, out_bf16: *mut c_void, h: i32, d: i32,
     ) -> i32;
 
+    // -----------------------------------------------------------------------
+    // Qwen4 Gated DeltaNet (GDN) — linear attention of Qwen4-35B-A3B.
+    // Math: notes/qwen4/GDN_MATH.md. Layouts: q/k [B,S,HK,128] bf16,
+    // v/out [B,S,HV,128] bf16, g/beta [B,S,HV] f32, state [B,HV,128,128] f32.
+    // -----------------------------------------------------------------------
+
+    pub fn glm5_qgdn_conv1d_silu(
+        x_in_bf16: *const c_void, w_bf16: *const c_void,
+        st_in_bf16: *const c_void, st_out_bf16: *mut c_void,
+        y_out_bf16: *mut c_void, s: i32, c: i32, k: i32, b: i32,
+    ) -> i32;
+
+    pub fn glm5_qgdn_gating(
+        a_bf16: *const c_void, b_bf16: *const c_void,
+        a_log_f32: *const f32, dt_bias_f32: *const f32,
+        g_out_f32: *mut f32, beta_out_f32: *mut f32, n: i32, hv: i32,
+    ) -> i32;
+
+    pub fn glm5_qgdn_recurrent(
+        q_bf16: *const c_void, k_bf16: *const c_void, v_bf16: *const c_void,
+        g_f32: *const f32, beta_f32: *const f32,
+        state_f32: *mut f32, out_bf16: *mut c_void,
+        s: i32, b: i32, hk: i32, hv: i32,
+    ) -> i32;
+
+    pub fn glm5_qgdn_recurrent_spec(
+        prev_q_bf16: *const c_void, prev_k_bf16: *const c_void, prev_v_bf16: *const c_void,
+        prev_g_f32: *const f32, prev_beta_f32: *const f32, prev_accept: i32,
+        q_bf16: *const c_void, k_bf16: *const c_void, v_bf16: *const c_void,
+        g_f32: *const f32, beta_f32: *const f32, s: i32,
+        state_committed_f32: *mut f32, out_bf16: *mut c_void,
+        b: i32, hk: i32, hv: i32,
+    ) -> i32;
+
+    pub fn glm5_qgdn_prefill(
+        q_bf16: *const c_void, k_bf16: *const c_void, v_bf16: *const c_void,
+        g_f32: *const f32, beta_f32: *const f32,
+        state_f32: *mut f32, out_bf16: *mut c_void,
+        s: i32, b: i32, hk: i32, hv: i32,
+    ) -> i32;
+
+    pub fn glm5_qgdn_norm_gate(
+        x_bf16: *const c_void, z_bf16: *const c_void, w_bf16: *const c_void,
+        out_bf16: *mut c_void, n: i32, hv: i32, d: i32,
+    ) -> i32;
+
     pub fn glm5_dsa_append_caches_d(
         kv_cache_bf16: *mut c_void, idx_k_cache_bf16: *mut c_void, idx_gate_cache_bf16: *mut c_void,
         kv_a_norm_bf16: *const c_void, idx_k_bf16: *const c_void, idx_gate_bf16: *const c_void,

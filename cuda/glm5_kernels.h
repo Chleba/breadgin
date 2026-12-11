@@ -281,6 +281,56 @@ int glm5_kda_recurrent_spec_d(
     void* out_bf16,
     int H, int D);
 
+// ---------------------------------------------------------------------------
+// Qwen4 Gated DeltaNet (GDN) — linear attention of Qwen4-35B-A3B.
+// Math: notes/qwen4/GDN_MATH.md. Layouts: q/k [B,S,HK,128] bf16,
+// v/out [B,S,HV,128] bf16, g/beta [B,S,HV] f32, state [B,HV,128,128] f32.
+// ---------------------------------------------------------------------------
+
+// Fused 8192-ch depthwise short conv k=4 + silu. st_in may be NULL (zeros);
+// st_out updated in place on the decode path (S < 64) or rewritten on prefill.
+int glm5_qgdn_conv1d_silu(
+    const void* x_in_bf16, const void* w_bf16,
+    const void* st_in_bf16, void* st_out_bf16,
+    void* y_out_bf16, int S, int C, int K, int B);
+
+// g = -exp(A_log)*softplus(a + dt_bias); beta = sigmoid(b). a,b [N,HV] bf16
+// -> g,beta [N,HV] f32 (N = B*S).
+int glm5_qgdn_gating(
+    const void* a_bf16, const void* b_bf16,
+    const float* A_log_f32, const float* dt_bias_f32,
+    float* g_out_f32, float* beta_out_f32, int N, int HV);
+
+// Recurrent multi-token step; state updated in place.
+int glm5_qgdn_recurrent(
+    const void* q_bf16, const void* k_bf16, const void* v_bf16,
+    const float* g_f32, const float* beta_f32,
+    float* state_f32, void* out_bf16,
+    int S, int B, int HK, int HV);
+
+// Speculative variant: replays prev_accept pending tokens into the committed
+// state, then steps S candidates writing out_bf16 WITHOUT mutating state.
+int glm5_qgdn_recurrent_spec(
+    const void* prev_q_bf16, const void* prev_k_bf16, const void* prev_v_bf16,
+    const float* prev_g_f32, const float* prev_beta_f32, int prev_accept,
+    const void* q_bf16, const void* k_bf16, const void* v_bf16,
+    const float* g_f32, const float* beta_f32, int S,
+    float* state_committed_f32, void* out_bf16,
+    int B, int HK, int HV);
+
+// Chunkwise C=32 tensor-core prefill (mma.sync bf16); handles S % 32 != 0 via
+// the recurrent kernel for the tail. State committed in place.
+int glm5_qgdn_prefill(
+    const void* q_bf16, const void* k_bf16, const void* v_bf16,
+    const float* g_f32, const float* beta_f32,
+    float* state_f32, void* out_bf16,
+    int S, int B, int HK, int HV);
+
+// RMSNormGated(128, eps=1e-6, sigmoid gate): out = bf16(rmsnorm(x)) * w * sigmoid(z).
+int glm5_qgdn_norm_gate(
+    const void* x_bf16, const void* z_bf16, const void* w_bf16,
+    void* out_bf16, int N, int HV, int D);
+
 // DeepSeek Sparse Attention (DSA + Absorbed MLA + Indexer)
 int glm5_dsa_append_caches_d(
     void* kv_cache_bf16,
