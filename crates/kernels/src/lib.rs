@@ -278,6 +278,35 @@ extern "C" {
         out_bf16: *mut c_void, n: i32, hv: i32, d: i32,
     ) -> i32;
 
+    // -----------------------------------------------------------------------
+    // Qwen4 QSA (Qwen-Sparse-Attention) — math: notes/qwen4/QSA_MATH.md.
+    // -----------------------------------------------------------------------
+
+    pub fn glm5_qsa_rope(
+        q_bf16: *mut c_void, k_bf16: *mut c_void,
+        cos_f32: *const f32, sin_f32: *const f32,
+        s: i32, b: i32, hq: i32, hkv: i32, d: i32,
+    ) -> i32;
+
+    pub fn glm5_qsa_pool_append(
+        k_raw_bf16: *const c_void, cos_f32: *const f32, sin_f32: *const f32,
+        tail_k_bf16: *mut c_void, tail_cs_f32: *mut f32,
+        d_past: *const i32, pool_bf16: *mut c_void, w_bf16: *const c_void,
+        s: i32, b: i32, max_blocks: i32,
+    ) -> i32;
+
+    pub fn glm5_qsa_indexer_topk(
+        q_idx_bf16: *const c_void, pool_bf16: *const c_void,
+        d_past: *const i32, indices_out: *mut i32,
+        s: i32, b: i32, max_blocks: i32,
+    ) -> i32;
+
+    pub fn glm5_qsa_attn(
+        q_bf16: *const c_void, k_cache_bf16: *const c_void, v_cache_bf16: *const c_void,
+        indices_i32: *const i32, out_bf16: *mut c_void,
+        s: i32, b: i32, max_seq: i32, hq: i32, hkv: i32,
+    ) -> i32;
+
     pub fn glm5_dsa_append_caches_d(
         kv_cache_bf16: *mut c_void, idx_k_cache_bf16: *mut c_void, idx_gate_cache_bf16: *mut c_void,
         kv_a_norm_bf16: *const c_void, idx_k_bf16: *const c_void, idx_gate_bf16: *const c_void,

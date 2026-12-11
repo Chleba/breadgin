@@ -514,6 +514,46 @@ int glm5_dflash2_select_tokens(
     int32_t* d_out_ids,      // [num_steps]
     int32_t* out_draft_ids_host);
 
+// -------------------------------------------------------------------------
+// Qwen4 QSA (Qwen-Sparse-Attention) — math: notes/qwen4/QSA_MATH.md.
+// Partial half-split RoPE (64 of D dims), indexer blocks of 4 tokens pooled
+// by mean -> RMSNorm -> group-start RoPE, per-query top-512 blocks + 3 tail
+// tokens (2051 indices), sparse attention over the full KV cache.
+// -------------------------------------------------------------------------
+
+// Partial RoPE on first 64 dims of q [B,S,HQ,D] and k [B,S,HKV,D] (bf16, in
+// place); cos/sin [S,64] f32 (duplicated halves). k nullable (HKV=0).
+int glm5_qsa_rope(
+    void* q_bf16, void* k_bf16,
+    const float* cos_f32, const float* sin_f32,
+    int S, int B, int HQ, int HKV, int D);
+
+// Append chunk's raw indexer keys k_raw [B,S,128] bf16; emit pooled keys for
+// newly complete 4-token blocks into pool [B,max_blocks,128] bf16 (mean ->
+// RMSNorm(128, w) -> group-start RoPE); rotate tail_k [B,3,128] bf16 and
+// tail_cs [B,3,128] f32 (cos||sin). d_past: [B] device i32 (past tokens).
+int glm5_qsa_pool_append(
+    const void* k_raw_bf16, const float* cos_f32, const float* sin_f32,
+    void* tail_k_bf16, float* tail_cs_f32,
+    const int* d_past, void* pool_bf16, const void* w_bf16,
+    int S, int B, int max_blocks);
+
+// Indexer: scores = relu(sum_h q_h.k_pool[g]) / sqrt(128) over visible
+// blocks; stable top-512; out indices [B,S,2051] i32 (-1 = unselected).
+// q_idx: [B,S,4,128] bf16 (normed+roped); pool: [B,max_blocks,128] bf16.
+int glm5_qsa_indexer_topk(
+    const void* q_idx_bf16, const void* pool_bf16,
+    const int* d_past, int* indices_out,
+    int S, int B, int max_blocks);
+
+// Sparse attention over 2051 selected indices per query; q [B,S,HQ,256] bf16
+// (normed+roped), k/v caches [B,2,max_seq,256] bf16, out [B,S,HQ,256] bf16.
+// Works for prefill (S>1) and decode (S=1); graph-safe.
+int glm5_qsa_attn(
+    const void* q_bf16, const void* k_cache_bf16, const void* v_cache_bf16,
+    const int* indices_i32, void* out_bf16,
+    int S, int B, int max_seq, int HQ, int HKV);
+
 #ifdef __cplusplus
 }
 #endif

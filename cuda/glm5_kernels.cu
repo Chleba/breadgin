@@ -12533,3 +12533,470 @@ extern "C" int glm5_qgdn_norm_gate(
     CHECK_RET(cudaGetLastError());
     return 0;
 }
+
+// ===========================================================================
+// Qwen4 QSA (Qwen-Sparse-Attention) — math: notes/qwen4/QSA_MATH.md.
+// Attention: 16 Q heads / 2 KV heads x 256, partial half-split RoPE (64 of
+// 256 dims, theta 1e7). Indexer: 4+1 heads x 128, blocks of 4 tokens pooled
+// by mean -> RMSNorm(128) -> group-start RoPE; per-query top-512 blocks
+// (budget 2048 tokens) + up to 3 tail tokens = 2051 selected indices.
+// ===========================================================================
+
+#define QSA_ROTARY_DIM 64
+#define QSA_IDX_DIM 128
+#define QSA_IDX_HEADS 4
+#define QSA_GROUP 4
+#define QSA_GROUP_BUDGET 512
+#define QSA_TAIL 3
+#define QSA_MAX_BLOCKS 4096
+#define QSA_NUM_INDICES (QSA_GROUP_BUDGET * QSA_GROUP + QSA_TAIL) // 2051
+
+// ---------------------------------------------------------------------------
+// glm5_qsa_rope: partial half-split RoPE on the first 64 dims of every head.
+// q: [B,S,HQ,D] bf16 (in/out), k: [B,S,HKV,D] bf16 (in/out, nullable),
+// cos/sin: [S,64] f32 (duplicated halves, transformers layout).
+// ---------------------------------------------------------------------------
+__global__ void qsa_rope_kernel(
+    __nv_bfloat16* q, __nv_bfloat16* k,
+    const float* cos, const float* sin,
+    int S, int HQ, int HKV, int D)
+{
+    const int R = QSA_ROTARY_DIM;
+    int head_idx = blockIdx.x;           // over S*(HQ+HKV) per batch
+    int b = blockIdx.y;
+    int d = threadIdx.x;
+    if (d >= D) return;
+
+    int t = head_idx / (HQ + HKV);
+    int h = head_idx % (HQ + HKV);
+    bool is_k = h >= HQ;
+    h = is_k ? h - HQ : h;
+
+    const __nv_bfloat16* src = is_k ?
+        (k + ((long)(b * S + t) * HKV + h) * D) :
+        (q + ((long)(b * S + t) * HQ + h) * D);
+    __nv_bfloat16* dst = is_k ?
+        (k + ((long)(b * S + t) * HKV + h) * D) :
+        (q + ((long)(b * S + t) * HQ + h) * D);
+
+    // Stage the head in shared memory: rope reads a partner dim, so in-place
+    // update would race across threads.
+    __shared__ float s_x[256];
+    if (d < D) s_x[d] = __bfloat162float(src[d]);
+    __syncthreads();
+    if (d >= D) return;
+    if (d >= R) {
+        dst[d] = src[d];
+        return;
+    }
+    float c = cos[t * R + d];
+    float s = sin[t * R + d];
+    // rotate_half: for i < R/2 partner = x[i + R/2] (negated); else x[i - R/2]
+    int partner = (d < R / 2) ? (d + R / 2) : (d - R / 2);
+    float rot = (d < R / 2) ? -s_x[partner] : s_x[partner];
+    dst[d] = __float2bfloat16(fmaf(s_x[d], c, rot * s));
+}
+
+extern "C" int glm5_qsa_rope(
+    void* q_bf16, void* k_bf16,
+    const float* cos_f32, const float* sin_f32,
+    int S, int B, int HQ, int HKV, int D)
+{
+    if (S <= 0 || B <= 0) return 0;
+    int heads = HQ + HKV;
+    dim3 grid(S * heads, B);
+    int threads = 256;
+    qsa_rope_kernel<<<grid, threads, 0, g_glm5_stream>>>(
+        reinterpret_cast<__nv_bfloat16*>(q_bf16),
+        reinterpret_cast<__nv_bfloat16*>(k_bf16),
+        cos_f32, sin_f32, S, HQ, HKV, D);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// glm5_qsa_pool_append: append new tokens' raw indexer keys, emit pooled keys
+// for newly complete blocks (mean over 4 -> RMSNorm(128) -> group-start RoPE).
+// k_raw: [B,S,128] bf16 in; cos/sin: [S,64] f32;
+// pool: [B,max_blocks,128] bf16 in/out (appended);
+// tail_k: [B,3,128] bf16 in/out; tail_cs: [B,3,128] f32 in/out (cos||sin);
+// d_past: [B] i32 device (valid token count before this chunk);
+// w: [128] bf16 (k_layernorm weight).
+// ---------------------------------------------------------------------------
+__global__ void qsa_pool_append_kernel(
+    const __nv_bfloat16* k_raw, const float* cos, const float* sin,
+    const __nv_bfloat16* tail_k, const float* tail_cs,
+    const int* d_past,
+    __nv_bfloat16* pool, const __nv_bfloat16* w,
+    int S, int max_blocks)
+{
+    const int DI = QSA_IDX_DIM;
+    const int R = QSA_ROTARY_DIM;
+    int b = blockIdx.y;
+    int g_new = blockIdx.x;              // new-group ordinal: 0..n_new-1
+    int d = threadIdx.x;
+    int past = d_past[b];
+    int n_new = (past + S) / QSA_GROUP - past / QSA_GROUP;
+    if (g_new >= n_new) return;
+    int g_abs = past / QSA_GROUP + g_new; // absolute group index
+    int base_rank = g_abs * QSA_GROUP;
+
+    // Gather the 4 raw keys of this group from tail (ranks < past) or k_raw.
+    float acc = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < QSA_GROUP; ++j) {
+        int rank = base_rank + j;
+        const __nv_bfloat16* kv;
+        if (rank < past) {
+            int tail_slot = rank - (past / QSA_GROUP) * QSA_GROUP;
+            kv = tail_k + ((long)b * QSA_TAIL + tail_slot) * DI;
+        } else {
+            kv = k_raw + ((long)b * S + (rank - past)) * DI;
+        }
+        acc += __bfloat162float(kv[d]);
+    }
+    float mean = acc / (float)QSA_GROUP;
+
+    // Block-wide RMSNorm(128): mean of squares over dims (warp-reduce).
+    __shared__ float s_red[4];
+    float sq = mean * mean;
+    for (int off = 16; off > 0; off >>= 1)
+        sq += __shfl_down_sync(0xffffffff, sq, off);
+    if ((d & 31) == 0) s_red[d >> 5] = sq;
+    __syncthreads();
+    if (d == 0) {
+        float total = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+        s_red[0] = 1.0f / sqrtf(total / (float)DI + 1e-6f);
+    }
+    __syncthreads();
+    float inv = s_red[0];
+    float wv = __bfloat162float(w[d]);
+    float normed = mean * inv * wv;      // fp32 math, rounded below
+
+    // Group-start cos/sin: rank base_rank (< past -> tail, else this chunk).
+    // Only dims < R are roped; guard the reads to stay in bounds.
+    float c = 0.0f, s = 0.0f;
+    if (d < R) {
+        if (base_rank < past) {
+            int tail_slot = base_rank - (past / QSA_GROUP) * QSA_GROUP;
+            const float* tcs = tail_cs + ((long)b * QSA_TAIL + tail_slot) * (2 * R);
+            c = tcs[d];
+            s = tcs[R + d];
+        } else {
+            int t = base_rank - past;
+            c = cos[t * R + d];
+            s = sin[t * R + d];
+        }
+    }
+
+    // Half-split RoPE on first 64 dims; partner value from the normed vector.
+    __shared__ float s_normed[QSA_IDX_DIM];
+    s_normed[d] = normed;
+    __syncthreads();
+    float out_v;
+    if (d < R) {
+        int partner = (d < R / 2) ? (d + R / 2) : (d - R / 2);
+        float rot = (d < R / 2) ? -s_normed[partner] : s_normed[partner];
+        out_v = fmaf(normed, c, rot * s);
+    } else {
+        out_v = normed;
+    }
+    pool[((long)b * max_blocks + g_abs) * DI + d] = __float2bfloat16(out_v);
+}
+
+// Tail update: new tail = raw (k, cos, sin) of ranks total/4*4 .. total-1.
+__global__ void qsa_tail_update_kernel(
+    const __nv_bfloat16* k_raw, const float* cos, const float* sin,
+    const int* d_past,
+    __nv_bfloat16* tail_k, float* tail_cs,
+    int S)
+{
+    const int DI = QSA_IDX_DIM;
+    const int R = QSA_ROTARY_DIM;
+    int b = blockIdx.x;
+    int slot = blockIdx.y;               // 0..2
+    int d = threadIdx.x;                 // 0..255
+    int past = d_past[b];
+    int total = past + S;
+    int rank = (total / QSA_GROUP) * QSA_GROUP + slot;
+    bool valid = rank < total;
+
+    if (d < DI) {
+        __nv_bfloat16 kv;
+        if (rank < past) {
+            // rank persists from the old tail at the same slot (identity)
+            kv = tail_k[((long)b * QSA_TAIL + slot) * DI + d];
+        } else if (valid) {
+            kv = k_raw[((long)b * S + (rank - past)) * DI + d];
+        } else {
+            kv = __float2bfloat16(0.0f);
+        }
+        tail_k[((long)b * QSA_TAIL + slot) * DI + d] = kv;
+    } else {
+        int t = valid ? (rank - past) : 0;
+        float v;
+        if (rank < past) {
+            v = tail_cs[((long)b * QSA_TAIL + slot) * (2 * R) + (d - DI)];
+        } else if (valid) {
+            v = (d < DI + R) ? cos[t * R + (d - DI)]
+                             : sin[t * R + (d - DI - R)];
+        } else {
+            v = 0.0f;
+        }
+        tail_cs[((long)b * QSA_TAIL + slot) * (2 * R) + (d - DI)] = v;
+    }
+}
+
+extern "C" int glm5_qsa_pool_append(
+    const void* k_raw_bf16, const float* cos_f32, const float* sin_f32,
+    void* tail_k_bf16, float* tail_cs_f32,
+    const int* d_past, void* pool_bf16, const void* w_bf16,
+    int S, int B, int max_blocks)
+{
+    if (S <= 0 || B <= 0) return 0;
+    dim3 grid(max_blocks, B);
+    qsa_pool_append_kernel<<<grid, QSA_IDX_DIM, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(k_raw_bf16),
+        cos_f32, sin_f32,
+        reinterpret_cast<__nv_bfloat16*>(tail_k_bf16),
+        tail_cs_f32, d_past,
+        reinterpret_cast<__nv_bfloat16*>(pool_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(w_bf16), S, max_blocks);
+    CHECK_RET(cudaGetLastError());
+    dim3 grid2(B, QSA_TAIL);
+    qsa_tail_update_kernel<<<grid2, 2 * QSA_IDX_DIM, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(k_raw_bf16),
+        cos_f32, sin_f32, d_past,
+        reinterpret_cast<__nv_bfloat16*>(tail_k_bf16), tail_cs_f32, S);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// glm5_qsa_indexer_topk: scores = relu(sum_h q_h . k_pool[g]) / sqrt(128) per
+// (query, visible block); stable top-512 blocks; expand to 2048 token ranks +
+// up to 3 tail ranks. out: [B,S,2051] i32 (-1 = unselected).
+// q_idx: [B,S,4,128] bf16 (normed+roped); pool: [B,max_blocks,128] bf16;
+// d_past: [B] i32 device.
+// ---------------------------------------------------------------------------
+__global__ void qsa_indexer_topk_kernel(
+    const __nv_bfloat16* q_idx, const __nv_bfloat16* pool,
+    const int* d_past, int* out,
+    int S, int max_blocks)
+{
+    const int DI = QSA_IDX_DIM;
+    const int H = QSA_IDX_HEADS;
+    const int GB = QSA_GROUP_BUDGET;
+    int b = blockIdx.y;
+    int t = blockIdx.x;
+    int past = d_past[b];
+    int c = past + t + 1;                // valid count for this query
+    int n_vis = c / QSA_GROUP;           // visible complete blocks
+
+    __shared__ float s_score[QSA_MAX_BLOCKS];
+    __shared__ int s_used[QSA_MAX_BLOCKS];
+    __shared__ float s_q[H * DI];
+
+    // Load the 4 indexer query heads into shared (fp32).
+    for (int i = threadIdx.x; i < H * DI; i += blockDim.x) {
+        s_q[i] = __bfloat162float(q_idx[((long)(b * S + t) * H + i / DI) * DI + i % DI]);
+    }
+    __syncthreads();
+
+    // Scores over visible blocks; -inf beyond (bounded by pool capacity).
+    for (int g = threadIdx.x; g < max_blocks; g += blockDim.x) {
+        float sc = -INFINITY;
+        if (g < n_vis) {
+            const __nv_bfloat16* kp = pool + ((long)b * max_blocks + g) * DI;
+            float sum = 0.0f;
+            #pragma unroll
+            for (int hh = 0; hh < H; ++hh) {
+                float dot = 0.0f;
+                const float* qp = s_q + hh * DI;
+                #pragma unroll 4
+                for (int d = 0; d < DI; ++d) {
+                    dot += qp[d] * __bfloat162float(kp[d]);
+                }
+                sum += fmaxf(dot, 0.0f); // relu per head
+            }
+            sc = sum / sqrtf((float)DI);
+        }
+        s_score[g] = sc;
+        s_used[g] = 0;
+    }
+    __syncthreads();
+
+    // Stable top-GB selection: iterative argmax, ties -> lowest block index.
+    __shared__ float s_best;
+    __shared__ int s_best_g;
+    int out_base = (b * S + t) * QSA_NUM_INDICES;
+    for (int j = 0; j < GB; ++j) {
+        float local_best = -INFINITY;
+        int local_g = -1;
+        for (int g = threadIdx.x; g < n_vis; g += blockDim.x) {
+            if (!s_used[g] && s_score[g] > local_best) {
+                local_best = s_score[g];
+                local_g = g;
+            }
+        }
+        // block argmax with lowest-index tie-break
+        __shared__ float s_lb[8];
+        __shared__ int s_lg[8];
+        int warp = threadIdx.x >> 5;
+        int lane = threadIdx.x & 31;
+        for (int off = 16; off > 0; off >>= 1) {
+            float ob = __shfl_down_sync(0xffffffff, local_best, off);
+            int og = __shfl_down_sync(0xffffffff, local_g, off);
+            // lexicographic: higher score wins; tie -> lower block index
+            if (og >= 0 && (local_g < 0 || ob > local_best || (ob == local_best && og < local_g))) {
+                local_best = ob; local_g = og;
+            }
+        }
+        if (lane == 0) { s_lb[warp] = local_best; s_lg[warp] = local_g; }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float bb = -INFINITY; int bg = -1;
+            for (int w = 0; w < (blockDim.x >> 5); ++w) {
+                if (s_lg[w] >= 0 && (bg < 0 || s_lb[w] > bb || (s_lb[w] == bb && s_lg[w] < bg))) {
+                    bb = s_lb[w]; bg = s_lg[w];
+                }
+            }
+            s_best = bb; s_best_g = bg;
+        }
+        __syncthreads();
+        int sel = s_best_g;
+        if (threadIdx.x == 0) {
+            if (sel >= 0) {
+                s_used[sel] = 1;
+                for (int jj = 0; jj < QSA_GROUP; ++jj)
+                    out[out_base + j * QSA_GROUP + jj] = sel * QSA_GROUP + jj;
+            } else {
+                for (int jj = 0; jj < QSA_GROUP; ++jj)
+                    out[out_base + j * QSA_GROUP + jj] = -1;
+            }
+        }
+        __syncthreads();
+    }
+    // Tail: up to 3 ranks of the query's own partial block.
+    if (threadIdx.x < QSA_TAIL) {
+        int cg = c / QSA_GROUP;
+        int rank = cg * QSA_GROUP + threadIdx.x;
+        out[out_base + GB * QSA_GROUP + threadIdx.x] = (rank < c) ? rank : -1;
+    }
+}
+
+extern "C" int glm5_qsa_indexer_topk(
+    const void* q_idx_bf16, const void* pool_bf16,
+    const int* d_past, int* indices_out,
+    int S, int B, int max_blocks)
+{
+    if (S <= 0 || B <= 0) return 0;
+    if (max_blocks > QSA_MAX_BLOCKS) return -1;
+    dim3 grid(S, B);
+    qsa_indexer_topk_kernel<<<grid, 128, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(q_idx_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(pool_bf16),
+        d_past, indices_out, S, max_blocks);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// glm5_qsa_attn: sparse attention over selected indices (prefill S>1 and
+// decode S=1; fixed shapes, no allocs -> graph-safe).
+// q: [B,S,16,256] bf16; k_cache/v_cache: [B,2,max_seq,256] bf16;
+// indices: [B,S,2051] i32; out: [B,S,16,256] bf16; scale = 1/sqrt(256).
+// ---------------------------------------------------------------------------
+__global__ void qsa_attn_kernel(
+    const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+    const int* indices, __nv_bfloat16* out,
+    int S, int max_seq, int HQ, int HKV, float scale)
+{
+    const int D = 256;
+    const int NI = QSA_NUM_INDICES;
+    int b = blockIdx.y;
+    int t = blockIdx.z;
+    int h = blockIdx.x;
+    int d = threadIdx.x;
+    int kv = h / (HQ / HKV);
+
+    const __nv_bfloat16* qp = q + ((long)(b * S + t) * HQ + h) * D + d;
+    float qv = __bfloat162float(*qp);
+    const int* idx = indices + (long)(b * S + t) * NI;
+
+    __shared__ float s_score[NI];
+    __shared__ float s_w[NI];
+    __shared__ float s_red[8];
+
+    // Pass 1: scores over selected indices.
+    float m = -INFINITY;
+    for (int j = 0; j < NI; ++j) {
+        int g = idx[j];
+        float sc = -INFINITY;
+        if (g >= 0) {
+            const __nv_bfloat16* kp = k_cache + (((long)b * 2 + kv) * max_seq + g) * D;
+            float dot = 0.0f;
+            dot += qv * __bfloat162float(kp[d]);
+            // cross-thread reduction over D dims
+            for (int off = 16; off > 0; off >>= 1)
+                dot += __shfl_down_sync(0xffffffff, dot, off);
+            if ((d & 31) == 0) s_red[d >> 5] = dot;
+            __syncthreads();
+            dot = s_red[0] + s_red[1] + s_red[2] + s_red[3] + s_red[4] + s_red[5] + s_red[6] + s_red[7];
+            sc = dot * scale;
+        }
+        s_score[j] = sc;
+        m = fmaxf(m, sc);
+        __syncthreads();
+    }
+    // softmax (fp32): exp(s - m), sum, then normalize and round the weight
+    // to bf16 (transformers casts attn_weights to query dtype before @V).
+    // Weights go to a SEPARATE buffer s_w: writing them back into s_score
+    // would race across warps (a warp can overwrite s_score[j] before another
+    // warp has read the score).
+    float part = 0.0f;
+    for (int j = threadIdx.x; j < NI; j += blockDim.x) {
+        float sc = s_score[j];
+        float w = (sc == -INFINITY) ? 0.0f : __expf(sc - m);
+        s_w[j] = w;
+        part += w;
+    }
+    for (int off = 16; off > 0; off >>= 1)
+        part += __shfl_down_sync(0xffffffff, part, off);
+    if ((d & 31) == 0) s_red[d >> 5] = part;
+    __syncthreads();
+    float sum = s_red[0] + s_red[1] + s_red[2] + s_red[3] + s_red[4] + s_red[5] + s_red[6] + s_red[7];
+    float inv_sum = 1.0f / sum;
+
+    // Pass 2: weighted sum of V (s_w is read-only here; the __syncthreads()
+    // above guarantees all s_w writes are visible).
+    float acc = 0.0f;
+    for (int j = 0; j < NI; ++j) {
+        float w = s_w[j];
+        if (w > 0.0f) {
+            int g = idx[j];
+            w = __bfloat162float(__float2bfloat16(w * inv_sum));
+            const __nv_bfloat16* vp = v_cache + (((long)b * 2 + kv) * max_seq + g) * D;
+            acc = fmaf(w, __bfloat162float(vp[d]), acc);
+        }
+    }
+    out[((long)(b * S + t) * HQ + h) * D + d] = __float2bfloat16(acc);
+}
+
+extern "C" int glm5_qsa_attn(
+    const void* q_bf16, const void* k_cache_bf16, const void* v_cache_bf16,
+    const int* indices_i32, void* out_bf16,
+    int S, int B, int max_seq, int HQ, int HKV)
+{
+    if (S <= 0 || B <= 0) return 0;
+    float scale = 1.0f / sqrtf((float)256);
+    dim3 grid(HQ, B, S);
+    qsa_attn_kernel<<<grid, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(q_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(k_cache_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(v_cache_bf16),
+        indices_i32, reinterpret_cast<__nv_bfloat16*>(out_bf16),
+        S, max_seq, HQ, HKV, scale);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
