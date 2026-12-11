@@ -96,8 +96,19 @@ pub trait ModelFamily: Send + Sync {
 
     /// Embedding tensor name.
     fn embed_tokens_name(&self) -> &'static str;
-    /// Final norm tensor name.
-    fn final_norm_name(&self) -> &'static str;
+    /// Final norm tensor name, or `None` if the family has no dedicated final
+    /// norm tensor (qwen4: the final-norm role is played by the top-level
+    /// `hyper_connection_mixer.hc_norm` [hc_count*hidden], which is loaded via
+    /// `load_top_level_extras` instead).
+    fn final_norm_name(&self) -> Option<&'static str>;
+
+    /// Router score function of this family. The WS-D2 MoE router kernel
+    /// dispatch MUST branch on this: GLM uses FP32 sigmoid `noaux_tc` with
+    /// `e_score_correction_bias` + optional `routed_scaling_factor`; qwen4 uses
+    /// FP32 softmax -> top-8 ON PROBABILITIES -> renorm, with NO bias and NO
+    /// scaling factor. Feeding qwen4 router logits through the GLM kernel path
+    /// would produce silently wrong expert weights.
+    fn router_kind(&self) -> RouterKind;
     /// LM head tensor name.
     fn lm_head_name(&self) -> &'static str;
     /// Prefix for layer-`layer_idx` tensors (e.g. `model.language_model.layers.3`).
@@ -132,6 +143,17 @@ pub trait ModelFamily: Send + Sync {
         let _ = (shards, dev);
         Ok(Vec::new())
     }
+}
+
+/// Router score function, per family. See `ModelFamily::router_kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouterKind {
+    /// GLM-5.3-Flash: FP32 sigmoid `noaux_tc` routing with
+    /// `e_score_correction_bias`, `norm_topk_prob` and `routed_scaling_factor`.
+    GlmSigmoidNoauxTc,
+    /// Qwen4: FP32 softmax -> top-k ON PROBABILITIES -> renorm. No
+    /// `e_score_correction_bias`, no `routed_scaling_factor`.
+    Qwen4SoftmaxTopKRenorm,
 }
 
 /// All registered model families.

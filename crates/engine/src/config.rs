@@ -50,6 +50,9 @@ fn default_img_tok_id() -> i32 { 154854 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RootConfig {
     pub architectures: Vec<String>,
+    /// Family discriminator. `#[serde(default)]` so configs that omit it (the
+    /// registry fallback matches them via `architectures`) still parse.
+    #[serde(default)]
     pub model_type: String,
     pub text_config: TextConfig,
     /// Raw `text_config` JSON as it appeared in config.json. Family adapters with

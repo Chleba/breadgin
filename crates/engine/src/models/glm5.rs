@@ -30,11 +30,18 @@ impl ModelFamily for Glm5Family {
     }
 
     fn matches(&self, config: &RootConfig) -> bool {
-        // `model_type` is the authoritative family identifier (present in both
-        // the real GLM config and the synthetic one). Architectures alone must
-        // NOT match, otherwise a config with a foreign model_type but a stale
-        // architectures field would silently load as GLM.
-        config.model_type == "glm5"
+        // `model_type` is the authoritative family identifier when present.
+        // Fallback for configs that OMIT model_type entirely: accept when
+        // `architectures` names Glm5 (the real GLM-5.3-Flash checkpoint layout).
+        // A config with a FOREIGN non-empty model_type must NOT match even if a
+        // stale architectures field says Glm5 — strict rejection otherwise.
+        if config.model_type == "glm5" {
+            return true;
+        }
+        if config.model_type.is_empty() {
+            return config.architectures.iter().any(|a| a == "Glm5");
+        }
+        false
     }
 
     fn validate_config(&self, config: &RootConfig) -> Result<(), String> {
@@ -115,8 +122,12 @@ impl ModelFamily for Glm5Family {
         "model.language_model.embed_tokens.weight"
     }
 
-    fn final_norm_name(&self) -> &'static str {
-        "model.language_model.norm.weight"
+    fn final_norm_name(&self) -> Option<&'static str> {
+        Some("model.language_model.norm.weight")
+    }
+
+    fn router_kind(&self) -> super::RouterKind {
+        super::RouterKind::GlmSigmoidNoauxTc
     }
 
     fn lm_head_name(&self) -> &'static str {

@@ -1,7 +1,14 @@
 //! Qwen4 family registration gate: the synthetic qwen4 model must LOAD
 //! completely (weights on GPU, Marlin-repacked experts, KV + GDN state +
 //! scratch allocated) and then fail with a CLEAN "forward not implemented"
-//! error. GLM behavior is covered by the separate golden gate.
+//! error on BOTH the engine forward path and the serve chat path
+//! (PipelineEngine::prefill_only_multimodal). GLM behavior is covered by the
+//! separate golden gate.
+//!
+//! Also asserts the synth model's TOP-LEVEL tensor name set EXACTLY equals the
+//! real checkpoint's (non-layer, non-visual, non-mtp tensors from
+//! models/Qwen4-35B-A3B-GPTQ-Int4/model.safetensors.index.json; hardcoded
+//! fallback if the real index is not present locally).
 //!
 //! If ./synth-qwen4 does not exist it is regenerated with `--moe-inter 128`
 //! (shrunk experts for disk speed; same loader path — validation does not pin
@@ -9,13 +16,55 @@
 //! Generate the real-dim variant manually with:
 //!   cargo run --release --bin gen_synth_qwen4 -- --out ./synth-qwen4
 use glm5_engine::model::{AttnWeights, Glm5Engine, LayerState, MlpWeights};
+use glm5_engine::pipeline::PipelineEngine;
 use glm5_kernels::device_count;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 
-fn synth_dir() -> std::path::PathBuf {
+fn repo_root() -> std::path::PathBuf {
     // Repo root (crate is crates/engine).
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../synth-qwen4")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn synth_dir() -> std::path::PathBuf {
+    repo_root().join("synth-qwen4")
+}
+
+/// Top-level (non-layer, non-visual, non-mtp) tensor names of the REAL
+/// Qwen4-35B-A3B-GPTQ-Int4 checkpoint. Verified against
+/// model.safetensors.index.json — note there is NO
+/// `model.language_model.norm.weight`; the final-norm role is played by
+/// hyper_connection_mixer.hc_norm.
+fn real_top_level_tensors() -> BTreeSet<String> {
+    let real_index = repo_root()
+        .join("models/Qwen4-35B-A3B-GPTQ-Int4/model.safetensors.index.json");
+    if real_index.exists() {
+        let idx: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&real_index).unwrap()).unwrap();
+        return idx["weight_map"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|k| {
+                !k.contains(".layers.")
+                    && !k.starts_with("model.visual.")
+                    && !k.starts_with("mtp.")
+            })
+            .cloned()
+            .collect();
+    }
+    // Hardcoded fallback (captured from the real index on 2026-12-11).
+    [
+        "lm_head.weight",
+        "model.language_model.embed_tokens.weight",
+        "model.language_model.hyper_connection_mixer.hc_norm.weight",
+        "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight",
+        "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
 }
 
 #[test]
@@ -35,6 +84,34 @@ fn qwen4_synth_loads_and_forward_is_rejected_cleanly() {
         assert!(status.success(), "synth generation failed");
     }
 
+    // TOP-LEVEL TENSOR SET EQUALITY: the synth model must emit exactly the real
+    // checkpoint's top-level tensor name set (no fabricated norm.weight, no
+    // missing hyper_connection_mixer tensors).
+    let synth_idx: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("model.safetensors.index.json")).unwrap(),
+    )
+    .unwrap();
+    let synth_top: BTreeSet<String> = synth_idx["weight_map"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|k| {
+            !k.contains(".layers.")
+                && !k.starts_with("model.visual.")
+                && !k.starts_with("mtp.")
+        })
+        .cloned()
+        .collect();
+    let real_top = real_top_level_tensors();
+    assert!(
+        !real_top.is_empty(),
+        "real top-level tensor set must be non-empty"
+    );
+    assert_eq!(
+        synth_top, real_top,
+        "synth top-level tensor set must EXACTLY equal the real checkpoint's"
+    );
+
     let engine = Glm5Engine::load_1gpu_with_options(&dir, None, false, 2048, 4096)
         .expect("qwen4 synth model must load completely");
 
@@ -48,6 +125,10 @@ fn qwen4_synth_loads_and_forward_is_rejected_cleanly() {
     assert_eq!(engine.config.text_config.gdn_value_heads, 32);
     assert_eq!(engine.config.text_config.index_kpool, 512);
     assert_eq!(engine.config.text_config.index_compress_ratio, 4);
+    // Router kind must be explicit (WS-D2 dispatch branches on it).
+    assert_eq!(engine.family.router_kind(), glm5_engine::models::RouterKind::Qwen4SoftmaxTopKRenorm);
+    // No dedicated final-norm tensor in qwen4 (hc_norm plays that role).
+    assert_eq!(engine.family.final_norm_name(), None);
 
     // 40 layers, all MoE with 256 Marlin-repacked experts + 256-entry hist each.
     let st = &engine.stages[0];
@@ -71,13 +152,24 @@ fn qwen4_synth_loads_and_forward_is_rejected_cleanly() {
     }
     assert_eq!(n_gdn, 30, "30 GDN layers");
     assert_eq!(n_qsa, 10, "10 QSA layers");
-    // PLE n-gram block on layer index 1 only.
+    // PLE n-gram block on layer index 1 only, with the REAL physical geometry:
+    // shards [rows, head_dim_per_ngram=128] concatenated -> [total_rows, 128].
     assert!(st.layers[1].qwen4_ple.is_some(), "layer 1 must carry the PLE block");
     assert!(st.layers[0].qwen4_ple.is_none());
     let ple = st.layers[1].qwen4_ple.as_ref().unwrap();
     assert_eq!(ple.ngram_rows, 65536);
-    // Qwen4 top-level extras (hyper_connection_mixer) loaded on stage 0.
+    assert_eq!(ple.row_dim, 128, "head_dim_per_ngram = 2048/16");
+    assert_eq!(ple.weight_scale.bytes, 2, "weight_scale BF16 [1]");
+    // Qwen4 top-level extras (hyper_connection_mixer) loaded on stage 0; the
+    // hc_norm extra IS the final-norm-role tensor.
     assert_eq!(st.top_level_extras.len(), 3);
+    assert!(st
+        .top_level_extras
+        .iter()
+        .any(|(n, b)| n.ends_with("hyper_connection_mixer.hc_norm.weight") && b.bytes == 4 * 2048 * 2));
+    // Head stage must NOT have loaded a (nonexistent) final norm tensor.
+    assert!(st.final_norm.is_none(), "qwen4 has no model.language_model.norm.weight");
+    assert!(st.lm_head.is_some());
 
     // KV + GDN state allocation for 4096 tokens.
     let max_seq = 4096usize;
@@ -109,7 +201,7 @@ fn qwen4_synth_loads_and_forward_is_rejected_cleanly() {
     assert_eq!(gdn_states, 30);
     assert_eq!(qsa_states, 10);
 
-    // Forward must fail CLEANLY (no kernel panic, no UB).
+    // Engine forward must fail CLEANLY (no kernel panic, no UB).
     let mut cache = cache;
     let err = engine
         .forward_tokens(&[1, 2, 3], &mut cache, 0, glm5_profiler::Phase::Prefill, None)
@@ -117,6 +209,22 @@ fn qwen4_synth_loads_and_forward_is_rejected_cleanly() {
     assert!(
         err.contains("forward not implemented") && err.contains("qwen4"),
         "expected clean forward rejection, got: {}",
+        err
+    );
+
+    // SERVE-PATH rejection: PipelineEngine::prefill_only_multimodal is the chat
+    // entry point (main.rs / backend_adapter.rs). It must reject cleanly BEFORE
+    // touching layer weights (the old code panicked on attn_hc.unwrap()).
+    let pipeline = PipelineEngine::from_engine(engine, 1, 2048).expect("pipeline engine");
+    let prompt_ids: Vec<i32> = (1..100).collect();
+    let mut lease = pipeline.acquire_slot_for_prompt(&prompt_ids, false);
+    let err = match pipeline.prefill_only_multimodal(&mut lease, &prompt_ids, Vec::new(), false, false) {
+        Ok(_) => panic!("serve chat path must reject qwen4 cleanly, not prefill"),
+        Err(e) => e,
+    };
+    assert!(
+        err.contains("forward not implemented") && err.contains("qwen4"),
+        "expected clean serve-path rejection, got: {}",
         err
     );
 }

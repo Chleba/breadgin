@@ -3,7 +3,10 @@
 //! Mirrors the REAL tensor layout/names/dtypes of
 //! asf0/Qwen4-35B-A3B-GPTQ-Int4 (see notes/qwen4/) but shrunk where safe:
 //! - vocab 8192 (real 248320) + WordLevel tokenizer.json
-//! - ngram table 65536 x 2048 FP8 E4M3 in 128 shards (real 10M x 2048)
+//! - ngram table 65536 total rows x 128 (head_dim_per_ngram, real) FP8 E4M3 in
+//!   128 shards of [512, 128] — REAL shard geometry ([rows, 128], NOT [rows, 2048];
+//!   see notes/qwen4/PLE_LAYOUT.md), plus weight_scale BF16 [1] and the
+//!   [16]-entry ngram_heads_offsets / ngram_heads_vocab_sizes buffers
 //! - hidden 2048, 40 layers, 3+1 linear/full pattern, hc_count 4, hc_lowrank 256,
 //!   conv kernel 4: REAL
 //! - attention dims REAL: GDN 16 qk / 32 v heads x 128, QSA 16 Q / 2 KV heads x 256,
@@ -45,9 +48,9 @@ const IDX_KV_H: usize = 1; // indexer_kv_heads (shared key head)
 const IDX_HD: usize = 128; // indexer_head_dim
 const IDX_QK: usize = (IDX_H + IDX_KV_H) * IDX_HD; // 640
 const KSZ: usize = 4; // conv kernel
-const NGRAM_ROWS: usize = 65536; // synth ngram table rows (real 10_000_000)
+const NGRAM_ROWS: usize = 65536; // synth ngram table rows (real padded 160,003,584)
 const NGRAM_SHARDS: usize = 128; // split_ngram_parts (real)
-const PLE_DIM: usize = 2048; // ple_embed_dim (real)
+const PLE_HEAD_DIM: usize = 128; // head_dim_per_ngram = ple_embed_dim/ngram_heads = 2048/16 (real)
 
 fn gdn_layer(i: usize) -> bool {
     // 10x [linear_attention x3, full_attention x1]
@@ -116,10 +119,12 @@ fn f8(name: &str, shape: &[usize]) -> Spec {
 
 fn build_specs(moe_inter: usize) -> Vec<Spec> {
     let mut v = Vec::new();
+    // Top-level tensor set EXACTLY as in the real checkpoint (non-layer,
+    // non-visual, non-mtp): embed_tokens, lm_head, hyper_connection_mixer.{
+    // hc_norm, input_mix_weight_down, input_mix_weight_up }. There is NO
+    // model.language_model.norm.weight in the real checkpoint.
     v.push(bf16("model.language_model.embed_tokens.weight", &[VOCAB, D]));
-    v.push(bf16("model.language_model.norm.weight", &[D]));
     v.push(bf16("lm_head.weight", &[VOCAB, D]));
-    // Top-level hyper_connection_mixer (no block_inject on the mixer).
     v.push(bf16("model.language_model.hyper_connection_mixer.hc_norm.weight", &[HC_DIM]));
     v.push(bf16("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", &[HC_LOW, HC_DIM]));
     v.push(bf16("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", &[HC_DIM, HC_LOW]));
@@ -167,15 +172,19 @@ fn build_specs(moe_inter: usize) -> Vec<Spec> {
             v.push(bf16(&format!("{}.norm_key.weight", pp), &[HC_DIM]));
             v.push(bf16(&format!("{}.norm_conv.weight", pp), &[HC_DIM]));
             v.push(i64t(&format!("{}.ple_embedding.layer_multipliers", pp), &[3]));
-            v.push(i64t(&format!("{}.ple_embedding.ngram_heads_offsets", pp), &[8]));
-            v.push(i64t(&format!("{}.ple_embedding.ngram_heads_vocab_sizes", pp), &[8]));
+            v.push(i64t(&format!("{}.ple_embedding.ngram_heads_offsets", pp), &[16]));
+            v.push(i64t(&format!("{}.ple_embedding.ngram_heads_vocab_sizes", pp), &[16]));
+            // REAL shard geometry: [rows_per_shard, head_dim_per_ngram=128] FP8
+            // E4M3; shards concatenate along dim0 into the flat embedding
+            // [total_rows, 128] (see notes/qwen4/PLE_LAYOUT.md).
             let rows_per_shard = NGRAM_ROWS / NGRAM_SHARDS;
             for s in 0..NGRAM_SHARDS {
                 v.push(f8(
                     &format!("{}.ple_embedding.ngram_embedding.shard_{}.weight", pp, s),
-                    &[rows_per_shard, PLE_DIM],
+                    &[rows_per_shard, PLE_HEAD_DIM],
                 ));
             }
+            v.push(bf16(&format!("{}.ple_embedding.ngram_embedding.weight_scale", pp), &[1]));
         }
         // MoE: router (no bias), shared expert + shared_expert_gate, per-expert W4.
         let mp = format!("{}.mlp", lp);
@@ -388,7 +397,9 @@ fn main() {
             "rope_theta": 10000000.0,
             "rms_norm_eps": 1e-6,
             "ple_layer_ids": [2],
-            "ple_embed_dim": PLE_DIM,
+            "ngram_size": 3,
+            "make_ngram_vocab_size_divisible_by": 512,
+            "ple_embed_dim": PLE_HEAD_DIM * 16,
             "ple_conv_kernel_size": KSZ,
             "heads_per_ngram": 8,
             "ngram_vocab_size_base": NGRAM_ROWS,

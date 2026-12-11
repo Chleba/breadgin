@@ -120,12 +120,18 @@ pub struct Qwen4PleWeights {
     pub norm_query: DeviceBuf,  // [hc_count*hidden] BF16
     pub norm_key: DeviceBuf,    // [hc_count*hidden] BF16
     pub norm_conv: DeviceBuf,   // [hc_count*hidden] BF16
-    /// Concatenated ngram_embedding shards, FP8 E4M3 bytes as-is [rows, ple_embed_dim].
+    /// Concatenated ngram_embedding shards, FP8 E4M3 bytes as-is
+    /// [total_padded_rows, head_dim_per_ngram] (real: [160,003,584, 128];
+    /// shards concatenate along dim0 directly — see notes/qwen4/PLE_LAYOUT.md).
     pub ngram_table: DeviceBuf,
     pub ngram_rows: usize,
-    pub layer_multipliers: DeviceBuf,       // [3] I64
-    pub ngram_heads_offsets: DeviceBuf,     // [heads_per_ngram] I64
-    pub ngram_heads_vocab_sizes: DeviceBuf, // [heads_per_ngram] I64
+    /// Per-head embedding dim (ple_embed_dim / ngram_heads; real: 128).
+    pub row_dim: usize,
+    /// ngram_embedding.weight_scale BF16 [1] (FP8 table dequant scale).
+    pub weight_scale: DeviceBuf,
+    pub layer_multipliers: DeviceBuf,       // [ngram_size] I64
+    pub ngram_heads_offsets: DeviceBuf,     // [ngram_heads] I64
+    pub ngram_heads_vocab_sizes: DeviceBuf, // [ngram_heads] I64
 }
 
 pub struct DenseMlpWeights {
@@ -564,11 +570,15 @@ impl LayerWeights {
         // PLE n-gram block: layer index 1 only (ple_layer_ids [2] is one-indexed).
         let qwen4_ple = if layer_idx == crate::models::qwen4::PLE_LAYER_IDX {
             let pp = format!("{}.ple", lp);
+            // Real physical geometry (verified vs transformers qwen4_moe — see
+            // notes/qwen4/PLE_LAYOUT.md): each shard is [rows, head_dim_per_ngram]
+            // FP8 E4M3; the 128 shards concatenate along dim0 directly into
+            // nn.Embedding(padded_vocab_size, head_dim_per_ngram).
+            let head_dim = qc.ple_head_dim();
             let shard_names: Vec<String> = (0..qc.split_ngram_parts)
                 .map(|s| format!("{}.ple_embedding.ngram_embedding.shard_{}.weight", pp, s))
                 .collect();
             let mut total_rows = 0usize;
-            let mut row_dim = 0usize;
             let mut raw_parts: Vec<(&[u8], usize)> = Vec::new();
             for name in &shard_names {
                 let (raw, meta) = shards.get_bytes(name)?;
@@ -577,14 +587,27 @@ impl LayerWeights {
                 }
                 let rows = meta.shape.first().copied().unwrap_or(0);
                 let dim = meta.shape.get(1).copied().unwrap_or(0);
-                if row_dim == 0 { row_dim = dim; }
-                if dim != row_dim {
-                    return Err(format!("qwen4: {} dim {} != {}", name, dim, row_dim));
+                if dim != head_dim {
+                    return Err(format!(
+                        "qwen4: {} dim {} != head_dim_per_ngram {} (ple_embed_dim {}/ngram_heads {})",
+                        name,
+                        dim,
+                        head_dim,
+                        qc.ple_embed_dim,
+                        qc.ngram_heads()
+                    ));
                 }
                 total_rows += rows;
                 raw_parts.push((raw, raw.len()));
             }
-            let ngram_bytes = total_rows * row_dim;
+            if total_rows % qc.ngram_vocab_divisor() != 0 {
+                return Err(format!(
+                    "qwen4: ngram rows {} not divisible by make_ngram_vocab_size_divisible_by {}",
+                    total_rows,
+                    qc.ngram_vocab_divisor()
+                ));
+            }
+            let ngram_bytes = total_rows * head_dim;
             let ngram_table = DeviceBuf::alloc(dev, ngram_bytes)?;
             let mut off = 0usize;
             for (raw, len) in &raw_parts {
@@ -594,6 +617,7 @@ impl LayerWeights {
                 }
                 off += *len;
             }
+            let weight_scale = load_bf16_buf(shards, dev, &format!("{}.ple_embedding.ngram_embedding.weight_scale", pp))?;
             let ple = Qwen4PleWeights {
                 conv1d: load_bf16_buf(shards, dev, &format!("{}.conv1d.weight", pp))?,
                 key_proj: load_bf16_buf(shards, dev, &format!("{}.key_proj.weight", pp))?,
@@ -603,13 +627,15 @@ impl LayerWeights {
                 norm_conv: load_bf16_buf(shards, dev, &format!("{}.norm_conv.weight", pp))?,
                 ngram_table,
                 ngram_rows: total_rows,
+                row_dim: head_dim,
+                weight_scale,
                 layer_multipliers: load_i64_buf(shards, dev, &format!("{}.ple_embedding.layer_multipliers", pp))?,
                 ngram_heads_offsets: load_i64_buf(shards, dev, &format!("{}.ple_embedding.ngram_heads_offsets", pp))?,
                 ngram_heads_vocab_sizes: load_i64_buf(shards, dev, &format!("{}.ple_embedding.ngram_heads_vocab_sizes", pp))?,
             };
             fixed_bytes += (ple.conv1d.bytes + ple.key_proj.bytes + ple.value_proj.bytes
                 + ple.norm_query.bytes + ple.norm_key.bytes + ple.norm_conv.bytes
-                + ple.ngram_table.bytes + ple.layer_multipliers.bytes
+                + ple.ngram_table.bytes + ple.weight_scale.bytes + ple.layer_multipliers.bytes
                 + ple.ngram_heads_offsets.bytes + ple.ngram_heads_vocab_sizes.bytes) as u64;
             Some(ple)
         } else {
@@ -1804,12 +1830,18 @@ impl Glm5Engine {
             }
 
             let (final_norm, lm_head, d_logits, d_argmax_ids) = if include_head {
-                let fn_b = load_bf16_buf(&shards, dev, family.final_norm_name())?;
+                // Families without a dedicated final-norm tensor (qwen4: the role
+                // is played by hyper_connection_mixer.hc_norm, loaded as a
+                // top-level extra) leave final_norm empty here.
+                let fn_b = match family.final_norm_name() {
+                    Some(name) => Some(load_bf16_buf(&shards, dev, name)?),
+                    None => None,
+                };
                 let lh_b = load_bf16_buf(&shards, dev, family.lm_head_name())?;
                 let dl = DeviceBuf::alloc(dev, MAX_SPEC_BLOCK * tc.vocab_size * 4)?;
                 let da = DeviceBuf::alloc(dev, MAX_SPEC_BLOCK * 4)?;
-                fixed_bytes += (fn_b.bytes + lh_b.bytes) as u64;
-                (Some(fn_b), Some(lh_b), Some(dl), Some(da))
+                fixed_bytes += (fn_b.as_ref().map(|b| b.bytes).unwrap_or(0) + lh_b.bytes) as u64;
+                (fn_b, Some(lh_b), Some(dl), Some(da))
             } else {
                 (None, None, None, None)
             };

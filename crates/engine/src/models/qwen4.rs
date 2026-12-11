@@ -28,10 +28,23 @@
 //! - hyper-connections: hc_count 4, hc_lowrank 256. Per layer: attn_hyper_connection +
 //!   mlp_hyper_connection (block_inject_weight [4, 4*hidden], hc_norm [4*hidden],
 //!   input_mix_weight_down [256, 4*hidden], input_mix_weight_up [4*hidden, 256]);
-//!   top-level hyper_connection_mixer (same minus block_inject).
-//! - PLE n-gram embeddings at layer index 1 (ple_layer_ids [2] is ONE-INDEXED):
-//!   ngram table 10,000,000 x 2048 FP8 E4M3 in 128 shards (split_ngram_parts 128),
-//!   conv kernel 4, heads_per_ngram 8, ple_embed_dim 2048.
+//!   top-level hyper_connection_mixer (same minus block_inject). There is NO
+//!   `model.language_model.norm.weight` in the real checkpoint — the final-norm
+//!   role is played by `hyper_connection_mixer.hc_norm` [8192] (branch-wise norm
+//!   over the 4 hyper-connection streams).
+//! - PLE n-gram embeddings at layer index 1 (ple_layer_ids [2] is ONE-INDEXED).
+//!   REAL physical layout (verified against the checkpoint shards AND the
+//!   transformers qwen4_moe implementation — see notes/qwen4/PLE_LAYOUT.md):
+//!   ngram_heads = (ngram_size - 1) * heads_per_ngram = (3-1) * 8 = 16;
+//!   head_dim_per_ngram = ple_embed_dim / ngram_heads = 2048 / 16 = 128;
+//!   the embedding is nn.Embedding(padded_vocab_size, 128) with
+//!   padded_vocab_size = ceil(total_vocab_size / 512) * 512 = 160,003,584
+//!   (sum of 16 per-head prime vocab sizes ~10M each), stored as 128 FP8 E4M3
+//!   shards [1,250,028, 128] that CONCATENATE along dim0 directly into the
+//!   embedding (NO reshape to [10M, 2048] — that element count is a coincidence).
+//!   A single `ngram_embedding.weight_scale` BF16 [1] accompanies the FP8 table.
+//!   Buffers: layer_multipliers I64 [3] (one per n-gram position),
+//!   ngram_heads_offsets / ngram_heads_vocab_sizes I64 [16].
 //! - MTP: 1 layer (mtp.* tensors) — SKIPPED by the loader for now.
 //! - Quant (asf0 checkpoint): compressed-tensors pack-quantized W4 group-128 symmetric;
 //!   ONLY routed experts are 4-bit, as PER-EXPERT tensors (NOT fused gate_up):
@@ -113,6 +126,10 @@ pub struct Qwen4Config {
     #[serde(default)]
     pub ple_layer_ids: Vec<usize>,
     #[serde(default)]
+    pub ngram_size: usize,
+    #[serde(default)]
+    pub make_ngram_vocab_size_divisible_by: usize,
+    #[serde(default)]
     pub ple_embed_dim: usize,
     #[serde(default)]
     pub ple_conv_kernel_size: usize,
@@ -179,6 +196,28 @@ impl Qwen4Config {
     /// QSA per-token KV-cache bytes: kv_heads x head_dim x (K+V) x BF16.
     pub fn qsa_kv_bytes_per_tok(&self) -> usize {
         self.num_key_value_heads * self.head_dim * 2 * 2
+    }
+
+    /// Number of PLE n-gram hash heads: (ngram_size - 1) * heads_per_ngram.
+    /// Real config: (3 - 1) * 8 = 16 (matches the [16] ngram_heads_* buffers).
+    pub fn ngram_heads(&self) -> usize {
+        (self.ngram_size.max(2) - 1) * self.heads_per_ngram.max(1)
+    }
+
+    /// Per-head embedding dim of the PLE n-gram table: ple_embed_dim / ngram_heads.
+    /// Real config: 2048 / 16 = 128 (matches the shard shape [rows, 128]).
+    pub fn ple_head_dim(&self) -> usize {
+        self.ple_embed_dim / self.ngram_heads().max(1)
+    }
+
+    /// PLE n-gram vocab padding divisor (make_ngram_vocab_size_divisible_by,
+    /// real config: 512).
+    pub fn ngram_vocab_divisor(&self) -> usize {
+        if self.make_ngram_vocab_size_divisible_by == 0 {
+            512
+        } else {
+            self.make_ngram_vocab_size_divisible_by
+        }
     }
 }
 
@@ -272,6 +311,18 @@ impl ModelFamily for Qwen4Family {
         if qc.output_gate_type != "sigmoid" {
             return Err(format!("qwen4: unsupported output_gate_type {} (want sigmoid)", qc.output_gate_type));
         }
+        // PLE n-gram geometry: ngram_heads must divide ple_embed_dim evenly
+        // (head_dim_per_ngram = ple_embed_dim / ngram_heads, real: 2048/16 = 128).
+        if qc.ngram_size < 2 {
+            return Err(format!("qwen4: ngram_size {} < 2 (real config: 3)", qc.ngram_size));
+        }
+        if qc.ple_embed_dim == 0 || qc.ple_embed_dim % qc.ngram_heads() != 0 {
+            return Err(format!(
+                "qwen4: ple_embed_dim {} not divisible by ngram_heads {}",
+                qc.ple_embed_dim,
+                qc.ngram_heads()
+            ));
+        }
         Ok(())
     }
 
@@ -336,6 +387,12 @@ impl ModelFamily for Qwen4Family {
             index_n_heads: qc.indexer_n_heads,
             index_head_dim: qc.indexer_head_dim,
             // indexer_budget 2048 tokens selected from 512-token blocks (compress ratio 4).
+            // ASSUMPTION to validate against transformers semantics during the
+            // forward workstream: index_kpool = indexer_budget / indexer_compress_ratio
+            // = 2048 / 4 = 512 (i.e. the budget is expressed in COMPRESSED keys per
+            // block selection). If transformers instead selects 2048 raw tokens from
+            // 512-token blocks, this must become budget/block_tokens = 4 blocks and
+            // the pool geometry changes accordingly.
             index_topk: qc.indexer_budget,
             index_kpool: qc
                 .indexer_budget
@@ -367,8 +424,18 @@ impl ModelFamily for Qwen4Family {
         "model.language_model.embed_tokens.weight"
     }
 
-    fn final_norm_name(&self) -> &'static str {
-        "model.language_model.norm.weight"
+    fn final_norm_name(&self) -> Option<&'static str> {
+        // The real checkpoint has NO `model.language_model.norm.weight`. The
+        // final-norm role is played by the top-level
+        // `hyper_connection_mixer.hc_norm` [hc_count*hidden] (branch-wise norm
+        // over the 4 hyper-connection streams), loaded via
+        // `load_top_level_extras`. Forward math deferred to the qwen4 forward
+        // workstream; the loader must simply not look for a nonexistent tensor.
+        None
+    }
+
+    fn router_kind(&self) -> super::RouterKind {
+        super::RouterKind::Qwen4SoftmaxTopKRenorm
     }
 
     fn lm_head_name(&self) -> &'static str {

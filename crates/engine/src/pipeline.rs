@@ -1535,6 +1535,8 @@ impl PipelineEngine {
         tok: i32,
         greedy: bool,
     ) -> Result<ForwardReply, String> {
+        // Gate BEFORE any slot mutation / KDA flush / FFI: qwen4 loads but has
+        // no forward pass; the chat path reaches here via generate_slot*.
         self.ensure_forward_supported()?;
         if slot.pending_accept > 0 {
             self.flush_pending_kda(slot)?;
@@ -1679,6 +1681,11 @@ impl PipelineEngine {
         populate_dflash: bool,
         return_full_logits: bool,
     ) -> Result<PrefillReady, String> {
+        // Gate FIRST: qwen4 loads but has no forward pass. This is the serve
+        // chat entry point (main.rs / backend_adapter.rs) and the prefill half
+        // of generate_slot_with_params — without this gate a qwen4 chat request
+        // panics on layer.attn_hc.unwrap() inside run_layer_forward_d.
+        self.ensure_forward_supported()?;
         let use_dflash = populate_dflash && self.has_dflash2;
         let has_images = !images.is_empty() || prompt_ids.contains(&self.image_token_id);
 
