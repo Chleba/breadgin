@@ -296,6 +296,15 @@ impl ModelFamily for Qwen4Family {
         if qc.num_attention_heads == 0 || qc.num_key_value_heads == 0 || qc.head_dim == 0 {
             return Err("qwen4: QSA head dims must be non-zero".to_string());
         }
+        // The QSA kernels bake QSA_ROTARY_DIM = 64 (head_dim * partial_rotary_factor);
+        // refuse configs that would silently mismatch the baked constant.
+        let rotary_dim = (qc.head_dim as f32 * qc.partial_rotary_factor).round() as usize;
+        if rotary_dim != 64 {
+            return Err(format!(
+                "qwen4: rotary dim {} (head_dim {} x partial {}) != baked QSA_ROTARY_DIM 64",
+                rotary_dim, qc.head_dim, qc.partial_rotary_factor
+            ));
+        }
         if qc.indexer_n_heads == 0 || qc.indexer_head_dim == 0 || qc.indexer_budget == 0 {
             return Err("qwen4: QSA indexer dims must be non-zero".to_string());
         }

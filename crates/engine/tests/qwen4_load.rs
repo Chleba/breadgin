@@ -189,11 +189,15 @@ fn qwen4_synth_loads_and_forward_is_rejected_cleanly() {
             }
             LayerState::Qsa(q) => {
                 qsa_states += 1;
-                // KV per token: 2 heads x 256 x (K+V) x BF16 = 2048 B
-                assert_eq!(q.kv_cache.bytes, max_seq * 2048, "QSA KV cache bytes");
-                assert_eq!(q.idx_k_cache.bytes, max_seq * 128 * 2);
-                // 512-token blocks, compress ratio 4 -> 128 keys/block x 128 dim
-                assert_eq!(q.pool_keys_cache.bytes, (max_seq / 512) * 128 * 128 * 2);
+                // Transformers geometry (QSA_MATH.md §4): head-major KV
+                // [2, max_seq, 256] BF16 each, pool ceil(max_seq/4) x 128 BF16,
+                // tail 3x128 BF16 + 3x128 F32 (cos||sin), d_past [1] I32.
+                assert_eq!(q.k_cache.bytes, 2 * max_seq * 256 * 2, "QSA K cache bytes");
+                assert_eq!(q.v_cache.bytes, 2 * max_seq * 256 * 2, "QSA V cache bytes");
+                assert_eq!(q.pool.bytes, max_seq.div_ceil(4) * 128 * 2, "QSA pool bytes");
+                assert_eq!(q.tail_k.bytes, 3 * 128 * 2, "QSA tail_k bytes");
+                assert_eq!(q.tail_cs.bytes, 3 * 128 * 4, "QSA tail_cs bytes");
+                assert_eq!(q.d_past.bytes, 4, "QSA d_past bytes");
             }
             _ => panic!("unexpected state kind"),
         }

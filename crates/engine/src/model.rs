@@ -1144,38 +1144,61 @@ impl GdnLayerState {
 }
 
 /// Qwen4 QSA per-sequence KV + sparse-indexer state.
+///
+/// Geometry per notes/qwen4/QSA_MATH.md §4 (transformers `Qwen4MoeTextQSAIndexer`):
+/// full K/V for every token (head-major [kv_heads, max_seq, head_dim], the layout
+/// `glm5_qsa_attn` gathers from), ONE pooled+normed+roped indexer key per
+/// COMPLETE 4-token block (ceil(max_seq/4) entries x 128 dims), and the raw
+/// state of the incomplete block as a 3-slot tail (k 128 BF16 + cos||sin 128 F32
+/// per slot). `d_past` is the device-side absolute token count consumed by the
+/// graph-safe QSA kernels.
 pub struct QsaLayerState {
     pub max_seq: usize,
-    /// [max_seq, kv_heads * head_dim * 2] BF16 — K and V rows per token.
-    pub kv_cache: DeviceBuf,
-    /// [max_seq, indexer_head_dim] BF16 indexer key per token.
-    pub idx_k_cache: DeviceBuf,
-    /// [max_seq, indexer_head_dim] BF16 indexer gate per token.
-    pub idx_gate_cache: DeviceBuf,
-    /// [n_blocks, block_tokens/compress_ratio, indexer_head_dim] BF16 compressed
-    /// block keys (512-token blocks, compress ratio 4 on the real config).
-    pub pool_keys_cache: DeviceBuf,
+    /// [kv_heads, max_seq, head_dim] BF16 — K rows per token, head-major.
+    pub k_cache: DeviceBuf,
+    /// [kv_heads, max_seq, head_dim] BF16 — V rows per token, head-major.
+    pub v_cache: DeviceBuf,
+    /// [ceil(max_seq/4), indexer_head_dim] BF16 compressed block keys.
+    pub pool: DeviceBuf,
+    /// [3, indexer_head_dim] BF16 raw (un-normed, un-roped) tail keys.
+    pub tail_k: DeviceBuf,
+    /// [3, 2*rotary_dim] F32 tail cos||sin (rotary_dim = head_dim*partial_rotary_factor = 64).
+    pub tail_cs: DeviceBuf,
+    /// [1] I32 device past-token count (graph-safe kernel input).
+    pub d_past: DeviceBuf,
     pub bytes: u64,
 }
 
 impl QsaLayerState {
     pub fn new(dev: i32, max_seq: usize, tc: &TextConfig) -> Result<Self, String> {
-        let kv_row = tc.num_key_value_heads * tc.qk_head_dim * 2; // K+V, BF16
-        let kv_cache = DeviceBuf::alloc_zeroed(dev, max_seq * kv_row * 2)?;
-        let idx_k_cache = DeviceBuf::alloc_zeroed(dev, max_seq * tc.index_head_dim * 2)?;
-        let idx_gate_cache = DeviceBuf::alloc_zeroed(dev, max_seq * tc.index_head_dim * 2)?;
-        let block_tokens = tc.index_kpool.max(1);
-        let compress = tc.index_compress_ratio.max(1);
-        let n_blocks = (max_seq / block_tokens).max(1);
-        let keys_per_block = (block_tokens / compress).max(1);
-        let pool_keys_cache =
-            DeviceBuf::alloc_zeroed(dev, n_blocks * keys_per_block * tc.index_head_dim * 2)?;
-        let bytes = (kv_cache.bytes + idx_k_cache.bytes + idx_gate_cache.bytes + pool_keys_cache.bytes) as u64;
-        Ok(Self { max_seq, kv_cache, idx_k_cache, idx_gate_cache, pool_keys_cache, bytes })
+        let hd = tc.qk_head_dim; // 256
+        let hkv = tc.num_key_value_heads; // 2
+        let id = tc.index_head_dim; // 128
+        // Rotary dim is BAKED into the QSA kernels (QSA_ROTARY_DIM 64 =
+        // head_dim 256 * partial_rotary_factor 0.25; validated in the family
+        // adapter). tail_cs row = cos||sin duplicated halves = 2*64 f32.
+        const QSA_ROTARY_DIM: usize = 64;
+        let tail_cs_row = 2 * QSA_ROTARY_DIM;
+        let k_cache = DeviceBuf::alloc_zeroed(dev, hkv * max_seq * hd * 2)?;
+        let v_cache = DeviceBuf::alloc_zeroed(dev, hkv * max_seq * hd * 2)?;
+        let pool_entries = max_seq.div_ceil(tc.index_compress_ratio.max(1));
+        let pool = DeviceBuf::alloc_zeroed(dev, pool_entries * id * 2)?;
+        let tail_k = DeviceBuf::alloc_zeroed(dev, 3 * id * 2)?;
+        let tail_cs = DeviceBuf::alloc_zeroed(dev, 3 * tail_cs_row * 4)?;
+        let d_past = DeviceBuf::alloc_zeroed(dev, 4)?;
+        let bytes = (k_cache.bytes + v_cache.bytes + pool.bytes + tail_k.bytes + tail_cs.bytes + d_past.bytes) as u64;
+        Ok(Self { max_seq, k_cache, v_cache, pool, tail_k, tail_cs, d_past, bytes })
     }
 
     pub fn reset(&self) -> Result<(), String> {
-        // Sequential-write caches masked to < past_len, mirroring DsaLayerState.
+        // Full zeroing (not just < past_len masking): QSA pool/tail state is
+        // block-boundary sensitive, so a reused slot must start from a clean slate.
+        self.k_cache.zero()?;
+        self.v_cache.zero()?;
+        self.pool.zero()?;
+        self.tail_k.zero()?;
+        self.tail_cs.zero()?;
+        self.d_past.zero()?;
         Ok(())
     }
 }
@@ -1958,11 +1981,15 @@ impl Glm5Engine {
             // [v_heads, head_dim, head_dim] FP32.
             let gdn_layer_bytes = tc.linear_num_heads * tc.linear_head_dim * tc.linear_conv_kernel_dim * 2
                 + tc.gdn_value_heads * tc.linear_head_dim * tc.linear_head_dim * 4;
-            // Qwen4 QSA per-token bytes: KV (kv_heads x head_dim x K+V, BF16)
-            // + indexer k/gate (index_head_dim x 2, BF16).
+            // Qwen4 QSA per-token bytes: KV (kv_heads x head_dim x K+V, BF16,
+            // head-major) + pooled indexer keys (1 per compress_ratio tokens,
+            // indexer_head_dim BF16). Fixed per-layer tail: 3 raw keys BF16 +
+            // 3 cos||sin F32 rows + d_past (QSA_MATH.md §4 geometry).
             let qsa_bytes_per_tok = tc.num_key_value_heads * tc.qk_head_dim * 2 * 2
-                + tc.index_head_dim * 2 * 2;
+                + tc.index_head_dim * 2 / tc.index_compress_ratio.max(1);
+            let qsa_fixed_bytes = 3 * tc.index_head_dim * 2 + 3 * tc.qk_head_dim * 2 * 4 + 4;
             let fixed_slots_b = slots * (n_kda * kda_layer_bytes + n_gdn * gdn_layer_bytes
+                + n_qsa * qsa_fixed_bytes
                 + if stage_idx + 1 == self.stages.len() { dflash_cache_bytes } else { 0 });
             let kv_budget_b = usable_b.saturating_sub(fixed_slots_b);
             let mut max_toks_dev = usize::MAX;

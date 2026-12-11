@@ -2591,26 +2591,60 @@ fn stage_worker_loop(
                                 (LayerState::Qsa(sq), LayerState::Qsa(dq)) => {
                                     let n = seq_len.min(sq.max_seq).min(dq.max_seq);
                                     if n > 0 {
-                                        let kv_b = n * tc.num_key_value_heads * tc.qk_head_dim * 2 * 2;
-                                        let ik_b = n * tc.index_head_dim * 2;
+                                        // Head-major [hkv, max_seq, head_dim] K/V: copy the
+                                        // first n token rows per head. Pool: n/4 complete
+                                        // blocks. Tail + d_past copied whole (tail slots only
+                                        // hold tokens < n by construction).
+                                        let hd = tc.qk_head_dim;
+                                        let hkv = tc.num_key_value_heads;
+                                        let row_b = hd * 2;
+                                        let id = tc.index_head_dim;
                                         unsafe {
+                                            for h in 0..hkv {
+                                                let off = h * sq.max_seq * row_b;
+                                                check(
+                                                    glm5_kernels::glm5_memcpy_d2d_async(
+                                                        (dq.k_cache.as_mut_ptr() as *mut u8).add(off) as *mut c_void,
+                                                        (sq.k_cache.as_ptr() as *const u8).add(off) as *const c_void,
+                                                        n * row_b,
+                                                    ),
+                                                    "qsa_copy_k",
+                                                )?;
+                                                check(
+                                                    glm5_kernels::glm5_memcpy_d2d_async(
+                                                        (dq.v_cache.as_mut_ptr() as *mut u8).add(off) as *mut c_void,
+                                                        (sq.v_cache.as_ptr() as *const u8).add(off) as *const c_void,
+                                                        n * row_b,
+                                                    ),
+                                                    "qsa_copy_v",
+                                                )?;
+                                            }
+                                            let pool_b = (n / tc.index_compress_ratio.max(1)) * id * 2;
+                                            if pool_b > 0 {
+                                                check(
+                                                    glm5_kernels::glm5_memcpy_d2d_async(
+                                                        dq.pool.as_mut_ptr(), sq.pool.as_ptr(), pool_b,
+                                                    ),
+                                                    "qsa_copy_pool",
+                                                )?;
+                                            }
                                             check(
                                                 glm5_kernels::glm5_memcpy_d2d_async(
-                                                    dq.kv_cache.as_mut_ptr(), sq.kv_cache.as_ptr(), kv_b,
+                                                    dq.tail_k.as_mut_ptr(), sq.tail_k.as_ptr(), sq.tail_k.bytes,
                                                 ),
-                                                "qsa_copy_kv",
+                                                "qsa_copy_tail_k",
                                             )?;
                                             check(
                                                 glm5_kernels::glm5_memcpy_d2d_async(
-                                                    dq.idx_k_cache.as_mut_ptr(), sq.idx_k_cache.as_ptr(), ik_b,
+                                                    dq.tail_cs.as_mut_ptr(), sq.tail_cs.as_ptr(), sq.tail_cs.bytes,
                                                 ),
-                                                "qsa_copy_ik",
+                                                "qsa_copy_tail_cs",
                                             )?;
                                             check(
                                                 glm5_kernels::glm5_memcpy_d2d_async(
-                                                    dq.idx_gate_cache.as_mut_ptr(), sq.idx_gate_cache.as_ptr(), ik_b,
+                                                    dq.d_past.as_mut_ptr(), sq.d_past.as_ptr(), 4,
                                                 ),
-                                                "qsa_copy_ig",
+                                                "qsa_copy_d_past",
                                             )?;
                                         }
                                     }
