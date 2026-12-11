@@ -14,8 +14,11 @@
 //! CUDA-graph logic. Forward dispatch stays as-is.
 
 pub mod glm5;
+pub mod qwen4;
 
-use crate::config::RootConfig;
+use crate::config::{RootConfig, TextConfig};
+use crate::model::LayerWeights;
+use crate::safetensors::ModelShards;
 use glm5_profiler::ProfilerDims;
 use std::path::Path;
 
@@ -26,6 +29,10 @@ pub enum AttnKind {
     Kda,
     /// DeepSeek sparse attention (MLA + sparse indexer).
     Dsa,
+    /// Qwen4 gated-delta-net linear attention (causal-conv + GDN recurrent state).
+    Gdn,
+    /// Qwen4 sparse full attention (standard MHA + sparse indexer, no MLA).
+    Qsa,
 }
 
 /// MLP kind of a layer.
@@ -95,11 +102,41 @@ pub trait ModelFamily: Send + Sync {
     fn lm_head_name(&self) -> &'static str;
     /// Prefix for layer-`layer_idx` tensors (e.g. `model.language_model.layers.3`).
     fn layer_prefix(&self, layer_idx: usize) -> String;
+
+    /// Family view of the engine-facing text config. GLM returns its own
+    /// `TextConfig` unchanged; families with a different schema (qwen4) map
+    /// their config onto a GLM-shaped `TextConfig` so the generic allocation
+    /// and loading plumbing (DeviceScratch, KV sizing, expert counts) works
+    /// unchanged. Callers assign the result over `config.text_config`.
+    fn engine_text_config(&self, config: &RootConfig) -> Result<TextConfig, String>;
+
+    /// Load one layer's weights onto `dev`. GLM implements the original
+    /// `LayerWeights::load` body; qwen4 implements its own tensor layout.
+    fn load_layer_weights(
+        &self,
+        shards: &ModelShards,
+        dev: i32,
+        config: &RootConfig,
+        tc: &TextConfig,
+        plan: LayerPlan,
+        layer_idx: usize,
+    ) -> Result<LayerWeights, String>;
+
+    /// Family-specific top-level tensors loaded alongside embed/head on the
+    /// first/last stage (qwen4: hyper_connection_mixer). GLM: none.
+    fn load_top_level_extras(
+        &self,
+        shards: &ModelShards,
+        dev: i32,
+    ) -> Result<Vec<(String, glm5_kernels::DeviceBuf)>, String> {
+        let _ = (shards, dev);
+        Ok(Vec::new())
+    }
 }
 
 /// All registered model families.
 pub fn registered_families() -> Vec<FamilyFactory> {
-    vec![glm5::Glm5Family::factory]
+    vec![glm5::Glm5Family::factory, qwen4::Qwen4Family::factory]
 }
 
 /// Detect the model family from a model dir's config.json (generic parse, no

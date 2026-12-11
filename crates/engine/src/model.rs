@@ -67,6 +67,65 @@ pub struct DsaWeights {
 pub enum AttnWeights {
     Kda(KdaWeights),
     Dsa(DsaWeights),
+    Gdn(GdnWeights),
+    Qsa(QsaWeights),
+}
+
+/// Qwen4 GDN (linear_attention) weights. All BF16. Names/shapes from the real
+/// Qwen4-35B-A3B safetensors index (notes/qwen4/).
+pub struct GdnWeights {
+    pub in_proj_qkv: DeviceBuf, // [q+k+v channels, hidden] BF16 (q 16x128 + k 16x128 + v 32x128 = 8192)
+    pub in_proj_a: DeviceBuf,   // [v_heads, hidden] BF16
+    pub in_proj_b: DeviceBuf,   // [v_heads, hidden] BF16
+    pub in_proj_z: DeviceBuf,   // [v_heads*head_dim, hidden] BF16 (sigmoid output gate)
+    pub conv1d: DeviceBuf,      // [qkv_channels, 1, kernel] BF16 (fused over all channels)
+    pub norm: DeviceBuf,        // [key_head_dim] BF16 (gated norm)
+    pub out_proj: DeviceBuf,   // [hidden, v_heads*head_dim] BF16
+    pub a_log: DeviceBuf,       // [v_heads] BF16
+    pub dt_bias: DeviceBuf,     // [v_heads] BF16
+}
+
+/// Qwen4 QSA (full_attention) weights. All BF16. q_proj is [8192, hidden] in the
+/// real checkpoint (2x the 16x256 attention dim) — exact semantics deferred to
+/// the forward pass; loaded verbatim.
+pub struct QsaWeights {
+    pub q_proj: DeviceBuf,       // [8192, hidden] BF16
+    pub k_proj: DeviceBuf,       // [kv_heads*head_dim, hidden] BF16
+    pub v_proj: DeviceBuf,       // [kv_heads*head_dim, hidden] BF16
+    pub o_proj: DeviceBuf,       // [hidden, heads*head_dim] BF16
+    pub q_norm: DeviceBuf,       // [head_dim] BF16
+    pub k_norm: DeviceBuf,       // [head_dim] BF16
+    pub idx_qk_proj: DeviceBuf,  // [(indexer_n_heads + 1) * indexer_head_dim, hidden] BF16
+    pub idx_q_norm: DeviceBuf,   // [indexer_head_dim] BF16
+    pub idx_k_norm: DeviceBuf,   // [indexer_head_dim] BF16
+}
+
+/// Qwen4 hyper-connection block (attn_hyper_connection / mlp_hyper_connection /
+/// top-level hyper_connection_mixer). All BF16.
+pub struct Qwen4HcWeights {
+    /// [hc_count, hc_count*hidden] BF16 — present on per-layer blocks, absent on
+    /// the top-level mixer.
+    pub block_inject: Option<DeviceBuf>,
+    pub hc_norm: DeviceBuf,  // [hc_count*hidden] BF16
+    pub mix_down: DeviceBuf, // [hc_lowrank, hc_count*hidden] BF16
+    pub mix_up: DeviceBuf,   // [hc_count*hidden, hc_lowrank] BF16
+}
+
+/// Qwen4 PLE n-gram block (layer index 1 only). ngram table is FP8 E4M3 loaded
+/// as raw bytes.
+pub struct Qwen4PleWeights {
+    pub conv1d: DeviceBuf,      // [hc_count*hidden, 1, ple_conv_kernel] BF16
+    pub key_proj: DeviceBuf,    // [hc_count*hidden, hidden] BF16
+    pub value_proj: DeviceBuf,  // [hidden, hidden] BF16
+    pub norm_query: DeviceBuf,  // [hc_count*hidden] BF16
+    pub norm_key: DeviceBuf,    // [hc_count*hidden] BF16
+    pub norm_conv: DeviceBuf,   // [hc_count*hidden] BF16
+    /// Concatenated ngram_embedding shards, FP8 E4M3 bytes as-is [rows, ple_embed_dim].
+    pub ngram_table: DeviceBuf,
+    pub ngram_rows: usize,
+    pub layer_multipliers: DeviceBuf,       // [3] I64
+    pub ngram_heads_offsets: DeviceBuf,     // [heads_per_ngram] I64
+    pub ngram_heads_vocab_sizes: DeviceBuf, // [heads_per_ngram] I64
 }
 
 pub struct DenseMlpWeights {
@@ -96,7 +155,9 @@ impl W4ExpertWeights {
 
 pub struct MoeWeights {
     pub router_weight: DeviceBuf,
-    pub router_bias: DeviceBuf,
+    /// GLM: e_score_correction_bias F32. Qwen4 routers have NO bias -> None
+    /// (kernel call sites pass a null pointer; forward is rejected for qwen4).
+    pub router_bias: Option<DeviceBuf>,
     pub shared: DenseMlpWeights,
     pub experts: Vec<W4ExpertWeights>,
     // Device pointer tables [288] for ZERO-SYNC GPU-driven all-8-experts W4A16 dispatch!
@@ -119,10 +180,16 @@ pub enum MlpWeights {
 pub struct LayerWeights {
     pub layer_idx: usize,
     pub dev: i32,
-    pub attn_hc: MhcWeights,
-    pub ffn_hc: MhcWeights,
-    pub input_layernorm: DeviceBuf,
-    pub post_attention_layernorm: DeviceBuf,
+    /// GLM mHC sublayer streams (qwen4: None — uses qwen4_hc_* instead).
+    pub attn_hc: Option<MhcWeights>,
+    pub ffn_hc: Option<MhcWeights>,
+    pub input_layernorm: Option<DeviceBuf>,
+    pub post_attention_layernorm: Option<DeviceBuf>,
+    /// Qwen4 per-layer hyper-connection blocks (GLM: None).
+    pub qwen4_hc_attn: Option<Qwen4HcWeights>,
+    pub qwen4_hc_ffn: Option<Qwen4HcWeights>,
+    /// Qwen4 PLE n-gram block (layer index 1 only, qwen4: else None).
+    pub qwen4_ple: Option<Qwen4PleWeights>,
     pub attn: AttnWeights,
     pub mlp: MlpWeights,
     pub fixed_bytes: u64,
@@ -217,16 +284,16 @@ fn load_marlin_w4(
 }
 
 impl LayerWeights {
-    pub fn load(
+    /// GLM-5.3-Flash layer loading (family adapter delegates here).
+    pub(crate) fn glm_load(
         shards: &ModelShards,
-        family: &dyn ModelFamily,
         tc: &TextConfig,
         plan: LayerPlan,
         layer_idx: usize,
         dev: i32,
     ) -> Result<Self, String> {
         set_device(dev)?;
-        let lp = family.layer_prefix(layer_idx);
+        let lp = format!("model.language_model.layers.{}", layer_idx);
 
         let attn_hc = MhcWeights {
             fn_w: load_bf16_buf(shards, dev, &format!("{}.hc_attn_fn", lp))?,
@@ -250,6 +317,10 @@ impl LayerWeights {
             + ffn_hc.scale.bytes
             + input_layernorm.bytes
             + post_attention_layernorm.bytes) as u64;
+        let attn_hc = Some(attn_hc);
+        let ffn_hc = Some(ffn_hc);
+        let input_layernorm = Some(input_layernorm);
+        let post_attention_layernorm = Some(post_attention_layernorm);
 
         let ap = format!("{}.self_attn", lp);
         let attn = if plan.attn == AttnKind::Kda {
@@ -320,7 +391,7 @@ impl LayerWeights {
             MlpWeights::Dense(d)
         } else {
             let router_weight = load_bf16_buf(shards, dev, &format!("{}.gate.weight", mp))?;
-            let router_bias = load_f32_buf(shards, dev, &format!("{}.gate.e_score_correction_bias", mp))?;
+            let router_bias = Some(load_f32_buf(shards, dev, &format!("{}.gate.e_score_correction_bias", mp))?);
             let sp = format!("{}.shared_experts", mp);
             let shared = DenseMlpWeights {
                 gate_up_proj: load_bf16_concat(shards, dev, &[
@@ -329,7 +400,7 @@ impl LayerWeights {
                 ])?,
                 down_proj: load_bf16_buf(shards, dev, &format!("{}.down_proj.weight", sp))?,
             };
-            fixed_bytes += (router_weight.bytes + router_bias.bytes
+            fixed_bytes += (router_weight.bytes + router_bias.as_ref().map(|b| b.bytes).unwrap_or(0)
                 + shared.gate_up_proj.bytes + shared.down_proj.bytes) as u64;
 
             let mut experts = Vec::with_capacity(tc.n_routed_experts);
@@ -410,12 +481,273 @@ impl LayerWeights {
             ffn_hc,
             input_layernorm,
             post_attention_layernorm,
+            qwen4_hc_attn: None,
+            qwen4_hc_ffn: None,
+            qwen4_ple: None,
             attn,
             mlp,
             fixed_bytes,
             expert_bytes,
         })
     }
+
+    /// Qwen4-35B-A3B layer loading. Tensor names/shapes mirror the real
+    /// asf0/Qwen4-35B-A3B-GPTQ-Int4 checkpoint exactly (see notes/qwen4/):
+    /// per-expert W4 packed tensors repacked via the existing Marlin path,
+    /// everything else BF16, PLE n-gram table FP8 E4M3 loaded as raw bytes.
+    pub(crate) fn qwen4_load(
+        shards: &ModelShards,
+        qc: &crate::models::qwen4::Qwen4Config,
+        tc: &TextConfig,
+        plan: LayerPlan,
+        layer_idx: usize,
+        dev: i32,
+    ) -> Result<Self, String> {
+        set_device(dev)?;
+        let lp = format!("model.language_model.layers.{}", layer_idx);
+        let hc_w = qc.hc_count * qc.hidden_size; // 4*2048 = 8192 working dim
+
+        let load_hc = |prefix: String| -> Result<(Qwen4HcWeights, u64), String> {
+            let hc = Qwen4HcWeights {
+                block_inject: Some(load_bf16_buf(shards, dev, &format!("{}.block_inject_weight.weight", prefix))?),
+                hc_norm: load_bf16_buf(shards, dev, &format!("{}.hc_norm.weight", prefix))?,
+                mix_down: load_bf16_buf(shards, dev, &format!("{}.input_mix_weight_down.weight", prefix))?,
+                mix_up: load_bf16_buf(shards, dev, &format!("{}.input_mix_weight_up.weight", prefix))?,
+            };
+            let b = hc.block_inject.as_ref().unwrap().bytes
+                + hc.hc_norm.bytes + hc.mix_down.bytes + hc.mix_up.bytes;
+            Ok((hc, b as u64))
+        };
+        let (qwen4_hc_attn, hc_attn_b) = load_hc(format!("{}.attn_hyper_connection", lp))?;
+        let (qwen4_hc_ffn, hc_ffn_b) = load_hc(format!("{}.mlp_hyper_connection", lp))?;
+        let mut fixed_bytes = hc_attn_b + hc_ffn_b;
+
+        let ap = format!("{}.self_attn", lp);
+        let attn = match plan.attn {
+            AttnKind::Gdn => {
+                let gdn = GdnWeights {
+                    in_proj_qkv: load_bf16_buf(shards, dev, &format!("{}.linear_attn.in_proj_qkv.weight", lp))?,
+                    in_proj_a: load_bf16_buf(shards, dev, &format!("{}.linear_attn.in_proj_a.weight", lp))?,
+                    in_proj_b: load_bf16_buf(shards, dev, &format!("{}.linear_attn.in_proj_b.weight", lp))?,
+                    in_proj_z: load_bf16_buf(shards, dev, &format!("{}.linear_attn.in_proj_z.weight", lp))?,
+                    conv1d: load_bf16_buf(shards, dev, &format!("{}.linear_attn.conv1d.weight", lp))?,
+                    norm: load_bf16_buf(shards, dev, &format!("{}.linear_attn.norm.weight", lp))?,
+                    out_proj: load_bf16_buf(shards, dev, &format!("{}.linear_attn.out_proj.weight", lp))?,
+                    a_log: load_bf16_buf(shards, dev, &format!("{}.linear_attn.A_log", lp))?,
+                    dt_bias: load_bf16_buf(shards, dev, &format!("{}.linear_attn.dt_bias", lp))?,
+                };
+                fixed_bytes += (gdn.in_proj_qkv.bytes + gdn.in_proj_a.bytes + gdn.in_proj_b.bytes
+                    + gdn.in_proj_z.bytes + gdn.conv1d.bytes + gdn.norm.bytes
+                    + gdn.out_proj.bytes + gdn.a_log.bytes + gdn.dt_bias.bytes) as u64;
+                AttnWeights::Gdn(gdn)
+            }
+            AttnKind::Qsa => {
+                let qsa = QsaWeights {
+                    q_proj: load_bf16_buf(shards, dev, &format!("{}.q_proj.weight", ap))?,
+                    k_proj: load_bf16_buf(shards, dev, &format!("{}.k_proj.weight", ap))?,
+                    v_proj: load_bf16_buf(shards, dev, &format!("{}.v_proj.weight", ap))?,
+                    o_proj: load_bf16_buf(shards, dev, &format!("{}.o_proj.weight", ap))?,
+                    q_norm: load_bf16_buf(shards, dev, &format!("{}.q_norm.weight", ap))?,
+                    k_norm: load_bf16_buf(shards, dev, &format!("{}.k_norm.weight", ap))?,
+                    idx_qk_proj: load_bf16_buf(shards, dev, &format!("{}.indexer.index_qk_proj.weight", ap))?,
+                    idx_q_norm: load_bf16_buf(shards, dev, &format!("{}.indexer.q_layernorm.weight", ap))?,
+                    idx_k_norm: load_bf16_buf(shards, dev, &format!("{}.indexer.k_layernorm.weight", ap))?,
+                };
+                fixed_bytes += (qsa.q_proj.bytes + qsa.k_proj.bytes + qsa.v_proj.bytes
+                    + qsa.o_proj.bytes + qsa.q_norm.bytes + qsa.k_norm.bytes
+                    + qsa.idx_qk_proj.bytes + qsa.idx_q_norm.bytes + qsa.idx_k_norm.bytes) as u64;
+                AttnWeights::Qsa(qsa)
+            }
+            other => return Err(format!("qwen4: unexpected attn kind {:?} at layer {}", other, layer_idx)),
+        };
+
+        // PLE n-gram block: layer index 1 only (ple_layer_ids [2] is one-indexed).
+        let qwen4_ple = if layer_idx == crate::models::qwen4::PLE_LAYER_IDX {
+            let pp = format!("{}.ple", lp);
+            let shard_names: Vec<String> = (0..qc.split_ngram_parts)
+                .map(|s| format!("{}.ple_embedding.ngram_embedding.shard_{}.weight", pp, s))
+                .collect();
+            let mut total_rows = 0usize;
+            let mut row_dim = 0usize;
+            let mut raw_parts: Vec<(&[u8], usize)> = Vec::new();
+            for name in &shard_names {
+                let (raw, meta) = shards.get_bytes(name)?;
+                if meta.dtype != "F8_E4M3" {
+                    return Err(format!("qwen4: {} dtype {} != F8_E4M3", name, meta.dtype));
+                }
+                let rows = meta.shape.first().copied().unwrap_or(0);
+                let dim = meta.shape.get(1).copied().unwrap_or(0);
+                if row_dim == 0 { row_dim = dim; }
+                if dim != row_dim {
+                    return Err(format!("qwen4: {} dim {} != {}", name, dim, row_dim));
+                }
+                total_rows += rows;
+                raw_parts.push((raw, raw.len()));
+            }
+            let ngram_bytes = total_rows * row_dim;
+            let ngram_table = DeviceBuf::alloc(dev, ngram_bytes)?;
+            let mut off = 0usize;
+            for (raw, len) in &raw_parts {
+                unsafe {
+                    let dst = (ngram_table.as_mut_ptr() as *mut u8).add(off) as *mut c_void;
+                    check(glm5_kernels::glm5_memcpy_h2d(dst, raw.as_ptr() as *const c_void, *len), "ple_ngram_h2d")?;
+                }
+                off += *len;
+            }
+            let ple = Qwen4PleWeights {
+                conv1d: load_bf16_buf(shards, dev, &format!("{}.conv1d.weight", pp))?,
+                key_proj: load_bf16_buf(shards, dev, &format!("{}.key_proj.weight", pp))?,
+                value_proj: load_bf16_buf(shards, dev, &format!("{}.value_proj.weight", pp))?,
+                norm_query: load_bf16_buf(shards, dev, &format!("{}.norm_query.weight", pp))?,
+                norm_key: load_bf16_buf(shards, dev, &format!("{}.norm_key.weight", pp))?,
+                norm_conv: load_bf16_buf(shards, dev, &format!("{}.norm_conv.weight", pp))?,
+                ngram_table,
+                ngram_rows: total_rows,
+                layer_multipliers: load_i64_buf(shards, dev, &format!("{}.ple_embedding.layer_multipliers", pp))?,
+                ngram_heads_offsets: load_i64_buf(shards, dev, &format!("{}.ple_embedding.ngram_heads_offsets", pp))?,
+                ngram_heads_vocab_sizes: load_i64_buf(shards, dev, &format!("{}.ple_embedding.ngram_heads_vocab_sizes", pp))?,
+            };
+            fixed_bytes += (ple.conv1d.bytes + ple.key_proj.bytes + ple.value_proj.bytes
+                + ple.norm_query.bytes + ple.norm_key.bytes + ple.norm_conv.bytes
+                + ple.ngram_table.bytes + ple.layer_multipliers.bytes
+                + ple.ngram_heads_offsets.bytes + ple.ngram_heads_vocab_sizes.bytes) as u64;
+            Some(ple)
+        } else {
+            None
+        };
+
+        // MoE: router (NO bias), shared expert (gate+up fused), shared_expert_gate,
+        // 256 per-expert W4 packed tensors repacked via the existing Marlin path.
+        let mp = format!("{}.mlp", lp);
+        let mut expert_bytes = 0u64;
+        let router_weight = load_bf16_buf(shards, dev, &format!("{}.gate.weight", mp))?;
+        let sp = format!("{}.shared_expert", mp);
+        let shared = DenseMlpWeights {
+            gate_up_proj: load_bf16_concat(shards, dev, &[
+                format!("{}.gate_proj.weight", sp),
+                format!("{}.up_proj.weight", sp),
+            ])?,
+            down_proj: load_bf16_buf(shards, dev, &format!("{}.down_proj.weight", sp))?,
+        };
+        let shared_gate = load_bf16_buf(shards, dev, &format!("{}.shared_expert_gate.weight", mp))?;
+        fixed_bytes += (router_weight.bytes + shared.gate_up_proj.bytes
+            + shared.down_proj.bytes + shared_gate.bytes) as u64;
+
+        let mut experts = Vec::with_capacity(qc.num_experts);
+        let mut gp_ptrs = Vec::with_capacity(qc.num_experts);
+        let mut gs_ptrs = Vec::with_capacity(qc.num_experts);
+        let mut up_ptrs = Vec::with_capacity(qc.num_experts);
+        let mut us_ptrs = Vec::with_capacity(qc.num_experts);
+        let mut dp_ptrs = Vec::with_capacity(qc.num_experts);
+        let mut ds_ptrs = Vec::with_capacity(qc.num_experts);
+
+        let max_p_bytes = (qc.hidden_size * qc.moe_intermediate_size) / 2;
+        let max_s_bytes = (qc.hidden_size.max(qc.moe_intermediate_size))
+            * (qc.hidden_size.max(qc.moe_intermediate_size) / 128) * 2;
+        let tmp_p = DeviceBuf::alloc(dev, max_p_bytes)?;
+        let tmp_s = DeviceBuf::alloc(dev, max_s_bytes)?;
+
+        for e in 0..qc.num_experts {
+            let ep = format!("{}.experts.{}", mp, e);
+            // Real checkpoint layout: per-expert gate/up/down, packed I32 [N, K/8],
+            // scale BF16 [N, K/128], shape I64 [2]. Marlin constraints N%16==0,
+            // K%128==0 hold for N,K in {512, 2048}.
+            let (gate_packed, gate_scale) = load_marlin_w4(
+                shards, dev,
+                &format!("{}.gate_proj.weight_packed", ep),
+                &format!("{}.gate_proj.weight_scale", ep),
+                qc.moe_intermediate_size, qc.hidden_size, &tmp_p, &tmp_s,
+            )?;
+            let (up_packed, up_scale) = load_marlin_w4(
+                shards, dev,
+                &format!("{}.up_proj.weight_packed", ep),
+                &format!("{}.up_proj.weight_scale", ep),
+                qc.moe_intermediate_size, qc.hidden_size, &tmp_p, &tmp_s,
+            )?;
+            let (down_packed, down_scale) = load_marlin_w4(
+                shards, dev,
+                &format!("{}.down_proj.weight_packed", ep),
+                &format!("{}.down_proj.weight_scale", ep),
+                qc.hidden_size, qc.moe_intermediate_size, &tmp_p, &tmp_s,
+            )?;
+            let ew = W4ExpertWeights {
+                gate_packed, gate_scale, up_packed, up_scale, down_packed, down_scale,
+            };
+            gp_ptrs.push(ew.gate_packed.as_ptr());
+            gs_ptrs.push(ew.gate_scale.as_ptr());
+            up_ptrs.push(ew.up_packed.as_ptr());
+            us_ptrs.push(ew.up_scale.as_ptr());
+            dp_ptrs.push(ew.down_packed.as_ptr());
+            ds_ptrs.push(ew.down_scale.as_ptr());
+            expert_bytes += ew.byte_size();
+            experts.push(ew);
+        }
+        sync_device()?;
+        let single_expert_bytes = experts.first().map(|e| e.byte_size()).unwrap_or(0);
+        let d_gate_p_ptrs = DeviceBuf::from_ptrs(dev, &gp_ptrs)?;
+        let d_gate_s_ptrs = DeviceBuf::from_ptrs(dev, &gs_ptrs)?;
+        let d_up_p_ptrs = DeviceBuf::from_ptrs(dev, &up_ptrs)?;
+        let d_up_s_ptrs = DeviceBuf::from_ptrs(dev, &us_ptrs)?;
+        let d_down_p_ptrs = DeviceBuf::from_ptrs(dev, &dp_ptrs)?;
+        let d_down_s_ptrs = DeviceBuf::from_ptrs(dev, &ds_ptrs)?;
+        let d_expert_hist = DeviceBuf::alloc_zeroed(dev, qc.num_experts * 4)?;
+
+        let mlp = MlpWeights::Moe(MoeWeights {
+            router_weight,
+            router_bias: None, // qwen4 router has no e_score_correction_bias
+            shared,
+            experts,
+            d_gate_p_ptrs,
+            d_gate_s_ptrs,
+            d_up_p_ptrs,
+            d_up_s_ptrs,
+            d_down_p_ptrs,
+            d_down_s_ptrs,
+            d_expert_hist,
+            single_expert_bytes,
+        });
+        let _ = tc;
+        let _ = hc_w;
+
+        Ok(Self {
+            layer_idx,
+            dev,
+            attn_hc: None,
+            ffn_hc: None,
+            input_layernorm: None,
+            post_attention_layernorm: None,
+            qwen4_hc_attn: Some(qwen4_hc_attn),
+            qwen4_hc_ffn: Some(qwen4_hc_ffn),
+            qwen4_ple,
+            attn,
+            mlp,
+            fixed_bytes,
+            expert_bytes,
+        })
+    }
+}
+
+/// Load an I64 tensor (small metadata vectors) to GPU as raw bytes.
+fn load_i64_buf(shards: &ModelShards, dev: i32, name: &str) -> Result<DeviceBuf, String> {
+    let (raw, meta) = shards.get_bytes(name)?;
+    if meta.dtype != "I64" {
+        return Err(format!("tensor '{}' dtype {} != I64", name, meta.dtype));
+    }
+    DeviceBuf::from_bytes(dev, raw)
+}
+
+/// Qwen4 top-level extras: the hyper_connection_mixer block (loaded alongside
+/// embed/head on the first/last stage). GLM: empty.
+pub(crate) fn qwen4_load_top_level_extras(
+    shards: &ModelShards,
+    dev: i32,
+) -> Result<Vec<(String, DeviceBuf)>, String> {
+    let base = "model.language_model.hyper_connection_mixer";
+    Ok(vec![
+        (format!("{}.hc_norm.weight", base), load_bf16_buf(shards, dev, &format!("{}.hc_norm.weight", base))?),
+        (format!("{}.input_mix_weight_down.weight", base), load_bf16_buf(shards, dev, &format!("{}.input_mix_weight_down.weight", base))?),
+        (format!("{}.input_mix_weight_up.weight", base), load_bf16_buf(shards, dev, &format!("{}.input_mix_weight_up.weight", base))?),
+    ])
 }
 
 pub struct DeviceScratch {
@@ -754,9 +1086,79 @@ impl DsaLayerState {
     }
 }
 
+/// Qwen4 GDN per-sequence recurrent state (mirrors KdaLayerState minus the
+/// speculative rollback buffers, which are forward-pass machinery deferred to
+/// the qwen4 forward workstream).
+pub struct GdnLayerState {
+    /// [qkv_channels, kernel] BF16 causal-conv state (fused over q+k+v channels).
+    pub conv: DeviceBuf,
+    /// [v_heads, head_dim, head_dim] FP32 GDN recurrent state.
+    pub recurrent: DeviceBuf,
+    pub bytes: u64,
+}
+
+impl GdnLayerState {
+    pub fn new(dev: i32, tc: &TextConfig) -> Result<Self, String> {
+        let qkv = tc.linear_num_heads * tc.linear_head_dim; // total fused q+k+v channels
+        let ksz = tc.linear_conv_kernel_dim;
+        let v_heads = tc.gdn_value_heads;
+        let hd = tc.linear_head_dim;
+        let conv = DeviceBuf::alloc_zeroed(dev, qkv * ksz * 2)?;
+        let recurrent = DeviceBuf::alloc_zeroed(dev, v_heads * hd * hd * 4)?;
+        let bytes = (conv.bytes + recurrent.bytes) as u64;
+        Ok(Self { conv, recurrent, bytes })
+    }
+
+    pub fn reset(&mut self) -> Result<(), String> {
+        set_device(self.conv.dev)?;
+        self.conv.zero()?;
+        self.recurrent.zero()?;
+        Ok(())
+    }
+}
+
+/// Qwen4 QSA per-sequence KV + sparse-indexer state.
+pub struct QsaLayerState {
+    pub max_seq: usize,
+    /// [max_seq, kv_heads * head_dim * 2] BF16 — K and V rows per token.
+    pub kv_cache: DeviceBuf,
+    /// [max_seq, indexer_head_dim] BF16 indexer key per token.
+    pub idx_k_cache: DeviceBuf,
+    /// [max_seq, indexer_head_dim] BF16 indexer gate per token.
+    pub idx_gate_cache: DeviceBuf,
+    /// [n_blocks, block_tokens/compress_ratio, indexer_head_dim] BF16 compressed
+    /// block keys (512-token blocks, compress ratio 4 on the real config).
+    pub pool_keys_cache: DeviceBuf,
+    pub bytes: u64,
+}
+
+impl QsaLayerState {
+    pub fn new(dev: i32, max_seq: usize, tc: &TextConfig) -> Result<Self, String> {
+        let kv_row = tc.num_key_value_heads * tc.qk_head_dim * 2; // K+V, BF16
+        let kv_cache = DeviceBuf::alloc_zeroed(dev, max_seq * kv_row * 2)?;
+        let idx_k_cache = DeviceBuf::alloc_zeroed(dev, max_seq * tc.index_head_dim * 2)?;
+        let idx_gate_cache = DeviceBuf::alloc_zeroed(dev, max_seq * tc.index_head_dim * 2)?;
+        let block_tokens = tc.index_kpool.max(1);
+        let compress = tc.index_compress_ratio.max(1);
+        let n_blocks = (max_seq / block_tokens).max(1);
+        let keys_per_block = (block_tokens / compress).max(1);
+        let pool_keys_cache =
+            DeviceBuf::alloc_zeroed(dev, n_blocks * keys_per_block * tc.index_head_dim * 2)?;
+        let bytes = (kv_cache.bytes + idx_k_cache.bytes + idx_gate_cache.bytes + pool_keys_cache.bytes) as u64;
+        Ok(Self { max_seq, kv_cache, idx_k_cache, idx_gate_cache, pool_keys_cache, bytes })
+    }
+
+    pub fn reset(&self) -> Result<(), String> {
+        // Sequential-write caches masked to < past_len, mirroring DsaLayerState.
+        Ok(())
+    }
+}
+
 pub enum LayerState {
     Kda(KdaLayerState),
     Dsa(DsaLayerState),
+    Gdn(GdnLayerState),
+    Qsa(QsaLayerState),
 }
 
 /// Graph-captureable layer forward: reads `past_len` from `sc.d_step_params[0]` and `pending_accept` from `sc.d_step_params[1]`.
@@ -786,9 +1188,9 @@ pub fn run_layer_forward_d(
         unsafe {
             glm5_kernels::glm5_mhc_pre_norm(
                 cublas.raw,
-                in_streams.as_ptr(), layer.attn_hc.fn_w.as_ptr(),
-                layer.attn_hc.base.as_f32_ptr(), layer.attn_hc.scale.as_f32_ptr(),
-                layer.input_layernorm.as_ptr(),
+                in_streams.as_ptr(), layer.attn_hc.as_ref().unwrap().fn_w.as_ptr(),
+                layer.attn_hc.as_ref().unwrap().base.as_f32_ptr(), layer.attn_hc.as_ref().unwrap().scale.as_f32_ptr(),
+                layer.input_layernorm.as_ref().unwrap().as_ptr(),
                 sc.mhc_flat_f32.as_f32_mut_ptr(), sc.mhc_mix_f32.as_f32_mut_ptr(),
                 sc.mhc_post_f32.as_f32_mut_ptr(), sc.mhc_comb_f32.as_f32_mut_ptr(),
                 sc.collapsed.as_mut_ptr(), sc.normed.as_mut_ptr(),
@@ -823,9 +1225,9 @@ pub fn run_layer_forward_d(
         unsafe {
             glm5_kernels::glm5_mhc_pre_norm(
                 cublas.raw,
-                out_streams.as_ptr(), layer.ffn_hc.fn_w.as_ptr(),
-                layer.ffn_hc.base.as_f32_ptr(), layer.ffn_hc.scale.as_f32_ptr(),
-                layer.post_attention_layernorm.as_ptr(),
+                out_streams.as_ptr(), layer.ffn_hc.as_ref().unwrap().fn_w.as_ptr(),
+                layer.ffn_hc.as_ref().unwrap().base.as_f32_ptr(), layer.ffn_hc.as_ref().unwrap().scale.as_f32_ptr(),
+                layer.post_attention_layernorm.as_ref().unwrap().as_ptr(),
                 sc.mhc_flat_f32.as_f32_mut_ptr(), sc.mhc_mix_f32.as_f32_mut_ptr(),
                 sc.mhc_post_f32.as_f32_mut_ptr(), sc.mhc_comb_f32.as_f32_mut_ptr(),
                 sc.collapsed.as_mut_ptr(), sc.normed.as_mut_ptr(),
@@ -1079,7 +1481,8 @@ pub fn run_moe_forward_ov(
     check(unsafe { glm5_kernels::glm5_linear_bf16_to_f32(cublas.raw, x.as_ptr(), moe.router_weight.as_ptr(), sc.router_logits.as_f32_mut_ptr(), s_i, e_i, d_i) }, "moe_router_logits")?;
     check(unsafe {
         glm5_kernels::glm5_moe_router_topk_hist(
-            sc.router_logits.as_f32_ptr(), moe.router_bias.as_f32_ptr(),
+            sc.router_logits.as_f32_ptr(),
+            moe.router_bias.as_ref().map(|b| b.as_f32_ptr()).unwrap_or(std::ptr::null()),
             sc.moe_topk_idx.as_i32_mut_ptr(), sc.moe_topk_w.as_f32_mut_ptr(),
             moe.d_expert_hist.as_mut_ptr() as *mut u32,
             s_i, e_i, k_i, if tc.norm_topk_prob { 1 } else { 0 }, tc.routed_scaling_factor,
@@ -1152,6 +1555,9 @@ pub struct StageRunner {
     pub ev_join: CudaEvent,
     pub scratch: DeviceScratch,
     pub layers: Vec<LayerWeights>,
+    /// Family-specific top-level tensors (qwen4: hyper_connection_mixer),
+    /// loaded on the stage that owns embed/head.
+    pub top_level_extras: Vec<(String, DeviceBuf)>,
     pub embed_tokens: Option<DeviceBuf>,
     pub final_norm: Option<DeviceBuf>,
     pub lm_head: Option<DeviceBuf>,
@@ -1187,6 +1593,8 @@ impl SeqCache {
                 match ls {
                     LayerState::Kda(k) => k.reset()?,
                     LayerState::Dsa(d) => d.reset()?,
+                    LayerState::Gdn(g) => g.reset()?,
+                    LayerState::Qsa(q) => q.reset()?,
                 }
             }
         }
@@ -1206,6 +1614,19 @@ pub struct Glm5Engine {
 }
 
 impl Glm5Engine {
+    /// Clean rejection for families whose forward pass is not implemented yet
+    /// (qwen4 loads fully but cannot run). Called at every forward entry point.
+    fn ensure_forward_supported(&self) -> Result<(), String> {
+        if self.family.id() != "glm5" {
+            return Err(format!(
+                "forward not implemented for family '{}' ({}) — model loads but cannot generate yet",
+                self.family.id(),
+                self.family.display_name()
+            ));
+        }
+        Ok(())
+    }
+
     /// EOS token ids from the loaded family config (server-facing accessor so
     /// the server crate never touches family config internals directly).
     pub fn eos_token_ids(&self) -> Vec<i32> {
@@ -1302,6 +1723,10 @@ impl Glm5Engine {
             return Err(format!("expected {}, found {}", min_devices_desc, n_dev));
         }
         let (config, family) = crate::models::load_family_config(model_dir)?;
+        // Family view of the engine-facing text config: GLM = identity, qwen4 =
+        // its own schema mapped onto the GLM-shaped TextConfig.
+        let mut config = config;
+        config.text_config = family.engine_text_config(&config)?;
 
         let t0 = Instant::now();
         eprintln!(
@@ -1372,7 +1797,7 @@ impl Glm5Engine {
 
             let mut layers = Vec::with_capacity(hi - lo);
             for li in lo..hi {
-                let lw = LayerWeights::load(&shards, &*family, tc, layer_plans[li], li, dev)?;
+                let lw = family.load_layer_weights(&shards, dev, &config, tc, layer_plans[li], li)?;
                 fixed_bytes += lw.fixed_bytes;
                 expert_bytes += lw.expert_bytes;
                 layers.push(lw);
@@ -1389,6 +1814,16 @@ impl Glm5Engine {
                 (None, None, None, None)
             };
 
+            // Family-specific top-level tensors (qwen4: hyper_connection_mixer)
+            // ride along with the embed/head stage.
+            let top_level_extras = if include_embed {
+                let extras = family.load_top_level_extras(&shards, dev)?;
+                fixed_bytes += extras.iter().map(|(_, b)| b.bytes as u64).sum::<u64>();
+                extras
+            } else {
+                Vec::new()
+            };
+
             sync_device()?;
             let (free_after, _) = mem_get_info(dev)?;
             eprintln!(
@@ -1401,6 +1836,7 @@ impl Glm5Engine {
 
             stages.push(StageRunner {
                 dev, layer_start: lo, layer_end: hi, stream, cublas, side_stream, side_cublas, ev_fork, ev_join, scratch, layers,
+                top_level_extras,
                 embed_tokens, final_norm, lm_head, d_tokens, d_logits, d_argmax_ids,
                 fixed_bytes, expert_bytes, total_hbm_bytes: total_hbm as u64,
             });
@@ -1484,12 +1920,30 @@ impl Glm5Engine {
             let usable_b = free_b.saturating_sub(reserve_b);
             let n_kda = st.layers.iter().filter(|l| matches!(l.attn, AttnWeights::Kda(_))).count();
             let n_dsa = st.layers.iter().filter(|l| matches!(l.attn, AttnWeights::Dsa(_))).count();
-            let fixed_slots_b = slots * (n_kda * kda_layer_bytes + if stage_idx + 1 == self.stages.len() { dflash_cache_bytes } else { 0 });
+            let n_gdn = st.layers.iter().filter(|l| matches!(l.attn, AttnWeights::Gdn(_))).count();
+            let n_qsa = st.layers.iter().filter(|l| matches!(l.attn, AttnWeights::Qsa(_))).count();
+            // Qwen4 GDN fixed per-slot state: fused conv [qkv, ksz] BF16 + recurrent
+            // [v_heads, head_dim, head_dim] FP32.
+            let gdn_layer_bytes = tc.linear_num_heads * tc.linear_head_dim * tc.linear_conv_kernel_dim * 2
+                + tc.gdn_value_heads * tc.linear_head_dim * tc.linear_head_dim * 4;
+            // Qwen4 QSA per-token bytes: KV (kv_heads x head_dim x K+V, BF16)
+            // + indexer k/gate (index_head_dim x 2, BF16).
+            let qsa_bytes_per_tok = tc.num_key_value_heads * tc.qk_head_dim * 2 * 2
+                + tc.index_head_dim * 2 * 2;
+            let fixed_slots_b = slots * (n_kda * kda_layer_bytes + n_gdn * gdn_layer_bytes
+                + if stage_idx + 1 == self.stages.len() { dflash_cache_bytes } else { 0 });
             let kv_budget_b = usable_b.saturating_sub(fixed_slots_b);
+            let mut max_toks_dev = usize::MAX;
             if n_dsa > 0 {
-                let max_toks_dev = kv_budget_b / (n_dsa * bytes_per_tok_per_dsa * slots);
-                min_slot_max_seq = min_slot_max_seq.min(max_toks_dev);
+                max_toks_dev = max_toks_dev.min(kv_budget_b / (n_dsa * bytes_per_tok_per_dsa * slots));
             }
+            if n_qsa > 0 {
+                max_toks_dev = max_toks_dev.min(kv_budget_b / (n_qsa * qsa_bytes_per_tok * slots));
+            }
+            if n_dsa == 0 && n_qsa == 0 {
+                continue;
+            }
+            min_slot_max_seq = min_slot_max_seq.min(max_toks_dev);
         }
         // Align down to 4096 tokens cleanly
         let max_vram_seq_per_slot = (min_slot_max_seq / 4096) * 4096;
@@ -1530,6 +1984,16 @@ impl Glm5Engine {
                         let ds = DsaLayerState::new(st.dev, eff_max, tc)?;
                         dsa_b += ds.bytes;
                         local.push(LayerState::Dsa(ds));
+                    }
+                    AttnWeights::Gdn(_) => {
+                        let gs = GdnLayerState::new(st.dev, tc)?;
+                        kda_b += gs.bytes; // recurrent-state ledger bucket
+                        local.push(LayerState::Gdn(gs));
+                    }
+                    AttnWeights::Qsa(_) => {
+                        let qs = QsaLayerState::new(st.dev, eff_max, tc)?;
+                        dsa_b += qs.bytes; // KV+indexer ledger bucket
+                        local.push(LayerState::Qsa(qs));
                     }
                 }
             }
@@ -1796,17 +2260,23 @@ impl Glm5Engine {
             // 1. Batched mHC pre + input layernorm
             check(unsafe {
                 glm5_kernels::glm5_mhc_pre(
-                    sc.streams_a.as_ptr(), lw.attn_hc.fn_w.as_ptr(),
-                    lw.attn_hc.base.as_f32_ptr(), lw.attn_hc.scale.as_f32_ptr(),
+                    sc.streams_a.as_ptr(), lw.attn_hc.as_ref().unwrap().fn_w.as_ptr(),
+                    lw.attn_hc.as_ref().unwrap().base.as_f32_ptr(), lw.attn_hc.as_ref().unwrap().scale.as_f32_ptr(),
                     sc.mhc_flat_f32.as_f32_mut_ptr(), sc.mhc_mix_f32.as_f32_mut_ptr(),
                     sc.mhc_post_f32.as_f32_mut_ptr(), sc.mhc_comb_f32.as_f32_mut_ptr(),
                     sc.collapsed.as_mut_ptr(), s_i, h_i, d_i, tc.rms_norm_eps, tc.hc_eps, tc.hc_sinkhorn_iters as i32,
                 )
             }, "b_mhc_pre_a")?;
-            check(unsafe { glm5_kernels::glm5_rmsnorm_bf16(sc.collapsed.as_ptr(), lw.input_layernorm.as_ptr(), sc.normed.as_mut_ptr(), s_i, d_i, tc.rms_norm_eps) }, "b_in_ln")?;
+            check(unsafe { glm5_kernels::glm5_rmsnorm_bf16(sc.collapsed.as_ptr(), lw.input_layernorm.as_ref().unwrap().as_ptr(), sc.normed.as_mut_ptr(), s_i, d_i, tc.rms_norm_eps) }, "b_in_ln")?;
 
             // 2. Attention: batched projections + per-slot stateful recurrence / sparse MLA
             match &lw.attn {
+                AttnWeights::Gdn(_) | AttnWeights::Qsa(_) => {
+                    return Err(format!(
+                        "forward not implemented for family 'qwen4' (layer {} Gdn/Qsa)",
+                        lw.layer_idx
+                    ));
+                }
                 AttnWeights::Kda(kda) => {
                     check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.normed.as_ptr(), kda.qkv_proj.as_ptr(), sc.qkv_fused.as_mut_ptr(), s_i, 3 * qkv_i, d_i) }, "b_kda_qkv")?;
                     check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.normed.as_ptr(), kda.fgb_proj.as_ptr(), sc.fgb_fused.as_mut_ptr(), s_i, fgb_i, d_i) }, "b_kda_fgb")?;
@@ -1912,14 +2382,14 @@ impl Glm5Engine {
             check(unsafe { glm5_kernels::glm5_mhc_combine(sc.streams_a.as_ptr(), sc.sublayer_out.as_ptr(), sc.mhc_post_f32.as_f32_ptr(), sc.mhc_comb_f32.as_f32_ptr(), sc.streams_b.as_mut_ptr(), s_i, h_i, d_i) }, "b_mhc_ca")?;
             check(unsafe {
                 glm5_kernels::glm5_mhc_pre(
-                    sc.streams_b.as_ptr(), lw.ffn_hc.fn_w.as_ptr(),
-                    lw.ffn_hc.base.as_f32_ptr(), lw.ffn_hc.scale.as_f32_ptr(),
+                    sc.streams_b.as_ptr(), lw.ffn_hc.as_ref().unwrap().fn_w.as_ptr(),
+                    lw.ffn_hc.as_ref().unwrap().base.as_f32_ptr(), lw.ffn_hc.as_ref().unwrap().scale.as_f32_ptr(),
                     sc.mhc_flat_f32.as_f32_mut_ptr(), sc.mhc_mix_f32.as_f32_mut_ptr(),
                     sc.mhc_post_f32.as_f32_mut_ptr(), sc.mhc_comb_f32.as_f32_mut_ptr(),
                     sc.collapsed.as_mut_ptr(), s_i, h_i, d_i, tc.rms_norm_eps, tc.hc_eps, tc.hc_sinkhorn_iters as i32,
                 )
             }, "b_mhc_pre_f")?;
-            check(unsafe { glm5_kernels::glm5_rmsnorm_bf16(sc.collapsed.as_ptr(), lw.post_attention_layernorm.as_ptr(), sc.normed.as_mut_ptr(), s_i, d_i, tc.rms_norm_eps) }, "b_post_ln")?;
+            check(unsafe { glm5_kernels::glm5_rmsnorm_bf16(sc.collapsed.as_ptr(), lw.post_attention_layernorm.as_ref().unwrap().as_ptr(), sc.normed.as_mut_ptr(), s_i, d_i, tc.rms_norm_eps) }, "b_post_ln")?;
 
             // 4. Batched Dense MLP or Routed+Overlapped-Shared MoE (100% shared weights across users!)
             match &lw.mlp {
@@ -2156,6 +2626,7 @@ impl Glm5Engine {
         mut profiler: Option<&mut Profiler>,
     ) -> Result<Vec<f32>, String> {
         if tokens.is_empty() { return Err("empty tokens".to_string()); }
+        self.ensure_forward_supported()?;
         let tc = &self.config.text_config;
         let mut last_logits = Vec::new();
 
@@ -2194,6 +2665,7 @@ impl Glm5Engine {
         mut profiler: Option<&mut Profiler>,
     ) -> Result<i32, String> {
         if tokens.is_empty() { return Err("empty tokens".to_string()); }
+        self.ensure_forward_supported()?;
         let capture_aux = dflash_cache.is_some() && self.dflash2.is_some();
         let mut next_tok = 0i32;
 

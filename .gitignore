@@ -21,3 +21,5 @@ cuda/*.o
 synth-model/
 .pi/
 synth-dflash2/
+/models/
+synth-qwen4/

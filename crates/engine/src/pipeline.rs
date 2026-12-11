@@ -13,8 +13,9 @@
 use crate::config::{TextConfig, VisionConfig};
 use crate::dflash2::{DFlash2Cache, DFlash2Model, DFlash2Snapshot};
 use crate::model::{
-    sample_token_with_params, AttnWeights, BatchSlice, DsaLayerState, Glm5Engine, KdaLayerState,
-    KdaStateSnapshot, LayerState, MlpWeights, SamplingParams, StageRunner,
+    sample_token_with_params, AttnWeights, BatchSlice, DsaLayerState, GdnLayerState, Glm5Engine,
+    KdaLayerState, KdaStateSnapshot, LayerState, MlpWeights, QsaLayerState, SamplingParams,
+    StageRunner,
 };
 use crate::vision::{PreparedImage, VisionEncoder};
 use glm5_kernels::{
@@ -642,6 +643,9 @@ pub struct PrefillReady {
 
 pub struct PipelineEngine {
     pub tc: TextConfig,
+    /// Family id of the loaded model ("glm5" / "qwen4"); forward entry points
+    /// reject non-GLM families with a clean error.
+    pub family_id: String,
     pub vision_cfg: Option<VisionConfig>,
     pub image_token_id: i32,
     pub max_chunk_tokens: usize,
@@ -669,6 +673,7 @@ impl PipelineEngine {
         let num_stages = engine.stages.len();
         assert!(num_stages >= 1, "PipelineEngine expects at least 1 stage");
         let tc = engine.config.text_config.clone();
+        let engine_family_id = engine.family.id().to_string();
         let vision_cfg = if engine.vision.is_some() {
             engine.config.vision_config.clone()
         } else {
@@ -699,6 +704,8 @@ impl PipelineEngine {
                 let attn_type = match lw.attn {
                     AttnWeights::Kda(_) => "KDA",
                     AttnWeights::Dsa(_) => "DSA",
+                    AttnWeights::Gdn(_) => "GDN",
+                    AttnWeights::Qsa(_) => "QSA",
                 };
                 let (mlp_type, n_experts) = match &lw.mlp {
                     MlpWeights::Dense(_) => ("Dense", 0),
@@ -791,6 +798,16 @@ impl PipelineEngine {
                         }
                         AttnWeights::Dsa(_) => {
                             local.push(LayerState::Dsa(DsaLayerState::new(st.dev, max_seq_per_slot, &tc)?));
+                            snap0.push(None);
+                            snap1.push(None);
+                        }
+                        AttnWeights::Gdn(_) => {
+                            local.push(LayerState::Gdn(GdnLayerState::new(st.dev, &tc)?));
+                            snap0.push(None);
+                            snap1.push(None);
+                        }
+                        AttnWeights::Qsa(_) => {
+                            local.push(LayerState::Qsa(QsaLayerState::new(st.dev, max_seq_per_slot, &tc)?));
                             snap0.push(None);
                             snap1.push(None);
                         }
@@ -1141,6 +1158,7 @@ impl PipelineEngine {
 
         Ok(Self {
             tc,
+            family_id: engine_family_id,
             vision_cfg,
             image_token_id,
             max_chunk_tokens,
@@ -1161,6 +1179,17 @@ impl PipelineEngine {
 
     pub fn active_requests(&self) -> usize {
         self.active_requests.load(Ordering::Relaxed)
+    }
+
+    /// Clean rejection for families whose forward pass is not implemented yet.
+    fn ensure_forward_supported(&self) -> Result<(), String> {
+        if self.family_id != "glm5" {
+            return Err(format!(
+                "forward not implemented for family '{}' — model loads but cannot generate yet",
+                self.family_id
+            ));
+        }
+        Ok(())
     }
 
     pub fn slot_cache_lengths(&self) -> Vec<(usize, usize, usize)> {
@@ -1353,6 +1382,7 @@ impl PipelineEngine {
         use_dflash: bool,
         greedy: bool,
     ) -> Result<ForwardReply, String> {
+        self.ensure_forward_supported()?;
         self.forward_prefill_pipelined_multimodal(slot, prompt_ids, None, use_dflash, greedy)
     }
 
@@ -1505,6 +1535,7 @@ impl PipelineEngine {
         tok: i32,
         greedy: bool,
     ) -> Result<ForwardReply, String> {
+        self.ensure_forward_supported()?;
         if slot.pending_accept > 0 {
             self.flush_pending_kda(slot)?;
         }
@@ -2415,6 +2446,8 @@ fn stage_worker_loop(
                         let r = match ls {
                             LayerState::Kda(k) => k.reset(),
                             LayerState::Dsa(d) => d.reset(),
+                            LayerState::Gdn(g) => g.reset(),
+                            LayerState::Qsa(q) => q.reset(),
                         };
                         if let Err(e) = r {
                             res = Err(e);
@@ -2530,6 +2563,50 @@ fn stage_worker_loop(
                                 (LayerState::Kda(sk), LayerState::Kda(dk)) => sk.copy_to(dk)?,
                                 (LayerState::Dsa(sd), LayerState::Dsa(dd)) => {
                                     sd.copy_prefix_to(dd, seq_len, &tc)?
+                                }
+                                (LayerState::Gdn(sg), LayerState::Gdn(dg)) => {
+                                    // GDN state copy: conv + recurrent D2D.
+                                    unsafe {
+                                        check(
+                                            glm5_kernels::glm5_memcpy_d2d_async(
+                                                dg.conv.as_mut_ptr(), sg.conv.as_ptr(), sg.conv.bytes,
+                                            ),
+                                            "gdn_copy_conv",
+                                        )?;
+                                        check(
+                                            glm5_kernels::glm5_memcpy_d2d_async(
+                                                dg.recurrent.as_mut_ptr(), sg.recurrent.as_ptr(), sg.recurrent.bytes,
+                                            ),
+                                            "gdn_copy_rec",
+                                        )?;
+                                    }
+                                }
+                                (LayerState::Qsa(sq), LayerState::Qsa(dq)) => {
+                                    let n = seq_len.min(sq.max_seq).min(dq.max_seq);
+                                    if n > 0 {
+                                        let kv_b = n * tc.num_key_value_heads * tc.qk_head_dim * 2 * 2;
+                                        let ik_b = n * tc.index_head_dim * 2;
+                                        unsafe {
+                                            check(
+                                                glm5_kernels::glm5_memcpy_d2d_async(
+                                                    dq.kv_cache.as_mut_ptr(), sq.kv_cache.as_ptr(), kv_b,
+                                                ),
+                                                "qsa_copy_kv",
+                                            )?;
+                                            check(
+                                                glm5_kernels::glm5_memcpy_d2d_async(
+                                                    dq.idx_k_cache.as_mut_ptr(), sq.idx_k_cache.as_ptr(), ik_b,
+                                                ),
+                                                "qsa_copy_ik",
+                                            )?;
+                                            check(
+                                                glm5_kernels::glm5_memcpy_d2d_async(
+                                                    dq.idx_gate_cache.as_mut_ptr(), sq.idx_gate_cache.as_ptr(), ik_b,
+                                                ),
+                                                "qsa_copy_ig",
+                                            )?;
+                                        }
+                                    }
                                 }
                                 _ => {}
                             }

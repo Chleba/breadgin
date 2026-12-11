@@ -3,7 +3,9 @@
 //! `RootConfig::validate` moved here verbatim (zero behavior change).
 
 use super::{AttnKind, LayerPlan, ModelFamily, MlpKind};
-use crate::config::RootConfig;
+use crate::config::{RootConfig, TextConfig};
+use crate::model::LayerWeights;
+use crate::safetensors::ModelShards;
 
 /// Tile headroom the sm_80 MoE kernels rely on: dedup/router scratch is sized
 /// with `n_routed_experts.max(288)` so the static-grid kernels always have
@@ -123,5 +125,22 @@ impl ModelFamily for Glm5Family {
 
     fn layer_prefix(&self, layer_idx: usize) -> String {
         format!("model.language_model.layers.{}", layer_idx)
+    }
+
+    fn engine_text_config(&self, config: &RootConfig) -> Result<TextConfig, String> {
+        // GLM config IS the engine config — identity.
+        Ok(config.text_config.clone())
+    }
+
+    fn load_layer_weights(
+        &self,
+        shards: &ModelShards,
+        _dev: i32,
+        _config: &RootConfig,
+        tc: &TextConfig,
+        plan: LayerPlan,
+        layer_idx: usize,
+    ) -> Result<LayerWeights, String> {
+        crate::model::LayerWeights::glm_load(shards, tc, plan, layer_idx, _dev)
     }
 }

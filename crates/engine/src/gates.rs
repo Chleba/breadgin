@@ -6,7 +6,7 @@ use crate::cpu_oracle::{
 };
 use crate::model::{
     run_dense_mlp_forward, run_dsa_forward, run_kda_forward, run_moe_forward, AttnWeights, DeviceScratch,
-    DsaLayerState, KdaLayerState, LayerWeights, MlpWeights,
+    DsaLayerState, KdaLayerState, MlpWeights,
 };
 use crate::safetensors::{bf16_bytes_to_f32_vec, f32_slice_to_bf16_bytes, round_bf16, ModelShards};
 use glm5_kernels::{check, set_device, sync_device, CublasHandle, DeviceBuf};
@@ -83,10 +83,10 @@ pub fn run_all_kernel_gates(model_dir: &Path, dev: i32) -> Result<serde_json::Va
     let cublas = CublasHandle::new(dev)?;
     let sc = DeviceScratch::new(dev, 16, tc, family.expert_headroom(&cfg), 0)?; // no DFlash2 aux taps in kernel gates
 
+    let l0 = family.load_layer_weights(&shards, dev, &cfg, tc, family.layer_plan(&cfg)?[0], 0)?;
     eprintln!("[gates] Loading Layer 0 (KDA + Dense MLP + mHC) onto GPU {}...", dev);
-    let l0 = LayerWeights::load(&shards, &*family, tc, family.layer_plan(&cfg)?[0], 0, dev)?;
     eprintln!("[gates] Loading Layer 3 (DSA + W4A16 MoE + mHC) onto GPU {}...", dev);
-    let l3 = LayerWeights::load(&shards, &*family, tc, family.layer_plan(&cfg)?[3], 3, dev)?;
+    let l3 = family.load_layer_weights(&shards, dev, &cfg, tc, family.layer_plan(&cfg)?[3], 3)?;
 
     let mut results: Vec<GateResult> = Vec::new();
     let d = tc.hidden_size;
@@ -115,9 +115,9 @@ pub fn run_all_kernel_gates(model_dir: &Path, dev: i32) -> Result<serde_json::Va
             unsafe {
                 glm5_kernels::glm5_mhc_pre(
                     d_streams.as_ptr(),
-                    l0.attn_hc.fn_w.as_ptr(),
-                    l0.attn_hc.base.as_f32_ptr(),
-                    l0.attn_hc.scale.as_f32_ptr(),
+                    l0.attn_hc.as_ref().unwrap().fn_w.as_ptr(),
+                    l0.attn_hc.as_ref().unwrap().base.as_f32_ptr(),
+                    l0.attn_hc.as_ref().unwrap().scale.as_f32_ptr(),
                     sc.mhc_flat_f32.as_f32_mut_ptr(),
                     sc.mhc_mix_f32.as_f32_mut_ptr(),
                     sc.mhc_post_f32.as_f32_mut_ptr(),
