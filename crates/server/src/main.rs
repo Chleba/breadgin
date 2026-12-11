@@ -1542,7 +1542,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             let df_opt = df_path.as_deref();
             let enable_vision = !no_vision && !images.is_empty();
             let engine = load_engine_auto(&model_dir, df_opt, enable_vision, 2048, max_seq_len)?;
-            let tok = Glm5Tokenizer::load(&model_dir, engine.config.text_config.eos_token_id.clone())?;
+            let tok = Glm5Tokenizer::load(&model_dir, engine.eos_token_ids())?;
             if !images.is_empty() {
                 let mut parts: Vec<serde_json::Value> = images
                     .iter()
@@ -1560,7 +1560,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                     }],
                     Some("low"),
                     thinking,
-                    engine.config.vision_config.as_ref(),
+                    engine.vision_config(),
                 )?;
                 let prompt_ids = tok.encode(&input_text)?;
                 let pipeline = PipelineEngine::from_engine(engine, 1, max_seq_len)?;
@@ -1590,7 +1590,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             }
             let mut cache = engine.alloc_seq_cache(max_seq_len)?;
             let mut df_cache = engine.alloc_dflash2_cache(max_seq_len)?;
-            let mut prof = Profiler::new(level, model_dir.display().to_string(), 65536);
+            let mut prof = Profiler::new(level, model_dir.display().to_string(), 65536, engine.profiler_dims()?);
             engine.populate_profiler_ledgers(&mut prof, &cache);
 
             let input_text = if chat {
@@ -1631,7 +1631,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             let df_path = resolve_dflash2_dir(&model_dir, &dflash2_dir, no_dflash2);
             let df_opt = df_path.as_deref();
             let engine = load_engine_auto(&model_dir, df_opt, true, 64, max_seq_len)?;
-            let tok = Glm5Tokenizer::load(&model_dir, engine.config.text_config.eos_token_id.clone())?;
+            let tok = Glm5Tokenizer::load(&model_dir, engine.eos_token_ids())?;
             let mut cache = engine.alloc_seq_cache(max_seq_len)?;
             let mut df_cache = engine.alloc_dflash2_cache(max_seq_len)?;
 
@@ -1675,7 +1675,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             // Warmup spec-off AND dflash2 CUDA graphs before timed runs
             eprintln!("[bench] Warmup pass (capturing S=1 and S=8 CUDA Graphs)...");
             {
-                let mut p0 = Profiler::new(ProfilerLevel::Off, "warmup", 64);
+                let mut p0 = Profiler::new(ProfilerLevel::Off, "warmup", 64, engine.profiler_dims()?);
                 let _ = generate_tokens_sync(&engine, &tok, &mut cache, None, &mut p0, &prose_ids, 8, 0.0, 1.0, |_| true)?;
                 if engine.dflash2.is_some() {
                     let _ = generate_tokens_sync(&engine, &tok, &mut cache, df_cache.as_mut(), &mut p0, &prose_ids, 16, 0.0, 1.0, |_| true)?;
@@ -1687,7 +1687,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             eprintln!("[bench] 1/4 Running Spec-Off (Profiler=Off, {} toks)...", spec_off_len);
             let (ids_off, pre_off, dec_off_ms, mut step_ms_off) = {
                 cache.reset()?;
-                let mut p = Profiler::new(ProfilerLevel::Off, model_dir.display().to_string(), 64);
+                let mut p = Profiler::new(ProfilerLevel::Off, model_dir.display().to_string(), 64, engine.profiler_dims()?);
                 let t0 = Instant::now();
                 let mut nxt = engine.forward_tokens_greedy(&prose_ids, &mut cache, None, 0, Phase::Prefill, Some(&mut p))?;
                 let pre_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1708,7 +1708,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             eprintln!("[bench] 2/4 Running Spec-Off (Profiler=Counters, {} toks)...", spec_off_len);
             let (ids_cnt, _pre_cnt, dec_cnt_ms, prof_cnt) = {
                 cache.reset()?;
-                let mut p = Profiler::new(ProfilerLevel::Counters, model_dir.display().to_string(), 65536);
+                let mut p = Profiler::new(ProfilerLevel::Counters, model_dir.display().to_string(), 65536, engine.profiler_dims()?);
                 p.set_workload_id(format!("bench_spec_off_{}tok", spec_off_len));
                 engine.populate_profiler_ledgers(&mut p, &cache);
                 let mut nxt = engine.forward_tokens_greedy(&prose_ids, &mut cache, None, 0, Phase::Prefill, Some(&mut p))?;
@@ -1735,7 +1735,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
 
             if engine.dflash2.is_some() {
                 eprintln!("[bench] 3/5 Running DFlash2 K=7 on PROSE ({} toks)...", decode_tokens);
-                let mut p = Profiler::new(ProfilerLevel::Off, "dflash2-prose", 64);
+                let mut p = Profiler::new(ProfilerLevel::Off, "dflash2-prose", 64, engine.profiler_dims()?);
                 let t0 = Instant::now();
                 let (ids_df_p, _, pre_df_p, steps_p, acc_p) = generate_tokens_sync(
                     &engine, &tok, &mut cache, df_cache.as_mut(), &mut p,
@@ -1857,7 +1857,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             let df_path = resolve_dflash2_dir(&model_dir, &dflash2_dir, no_dflash2);
             let df_opt = df_path.as_deref();
             let engine = load_engine_auto(&model_dir, df_opt, !no_vision, max_chunk_tokens, max_seq_len)?;
-            let tokenizer = Arc::new(Glm5Tokenizer::load(&model_dir, engine.config.text_config.eos_token_id.clone())?);
+            let tokenizer = Arc::new(Glm5Tokenizer::load(&model_dir, engine.eos_token_ids())?);
             let num_slots = max_num_seqs.max(1);
             let (eff_max_seq, total_kv_tokens) =
                 engine.compute_auto_kv_capacity(gpu_memory_utilization, num_slots, max_seq_len)?;
@@ -1865,7 +1865,8 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 "[glm53f-sm80] Auto VRAM KV sizing (util={:.2}): max_seq_len={} per slot x {} concurrent slots = {} total KV tokens!",
                 gpu_memory_utilization, eff_max_seq, num_slots, total_kv_tokens
             );
-            let prof = Profiler::new(level, model_dir.display().to_string(), 65536);
+            let prof_dims = engine.profiler_dims()?;
+            let prof = Profiler::new(level, model_dir.display().to_string(), 65536, prof_dims);
             let pipeline = Arc::new(PipelineEngine::from_engine(engine, num_slots, eff_max_seq)?);
             let dashboard = DashboardHub::start(pipeline.clone(), served_model_name.clone(), eff_max_seq, sandbox_mode);
 

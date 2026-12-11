@@ -1,5 +1,6 @@
-use crate::config::{RootConfig, TextConfig};
+use crate::config::{RootConfig, TextConfig, VisionConfig};
 use crate::dflash2::{DFlash2Cache, DFlash2Config, DFlash2Model};
+use crate::models::{AttnKind, LayerPlan, MlpKind, ModelFamily};
 use crate::safetensors::ModelShards;
 use crate::vision::VisionEncoder;
 use glm5_kernels::{
@@ -216,9 +217,16 @@ fn load_marlin_w4(
 }
 
 impl LayerWeights {
-    pub fn load(shards: &ModelShards, tc: &TextConfig, layer_idx: usize, dev: i32) -> Result<Self, String> {
+    pub fn load(
+        shards: &ModelShards,
+        family: &dyn ModelFamily,
+        tc: &TextConfig,
+        plan: LayerPlan,
+        layer_idx: usize,
+        dev: i32,
+    ) -> Result<Self, String> {
         set_device(dev)?;
-        let lp = format!("model.language_model.layers.{}", layer_idx);
+        let lp = family.layer_prefix(layer_idx);
 
         let attn_hc = MhcWeights {
             fn_w: load_bf16_buf(shards, dev, &format!("{}.hc_attn_fn", lp))?,
@@ -244,7 +252,7 @@ impl LayerWeights {
             + post_attention_layernorm.bytes) as u64;
 
         let ap = format!("{}.self_attn", lp);
-        let attn = if tc.layer_types[layer_idx] == "linear_attention" {
+        let attn = if plan.attn == AttnKind::Kda {
             let kda = KdaWeights {
                 qkv_proj: load_bf16_concat(shards, dev, &[
                     format!("{}.q_proj.weight", ap),
@@ -300,7 +308,7 @@ impl LayerWeights {
 
         let mp = format!("{}.mlp", lp);
         let mut expert_bytes = 0u64;
-        let mlp = if tc.mlp_layer_types[layer_idx] == "dense" {
+        let mlp = if plan.mlp == MlpKind::Dense {
             let d = DenseMlpWeights {
                 gate_up_proj: load_bf16_concat(shards, dev, &[
                     format!("{}.gate_proj.weight", mp),
@@ -467,7 +475,13 @@ pub struct DeviceScratch {
 }
 
 impl DeviceScratch {
-    pub fn new(dev: i32, max_tokens: usize, tc: &TextConfig, aux_taps_in_stage: usize) -> Result<Self, String> {
+    pub fn new(
+        dev: i32,
+        max_tokens: usize,
+        tc: &TextConfig,
+        expert_headroom: usize,
+        aux_taps_in_stage: usize,
+    ) -> Result<Self, String> {
         set_device(dev)?;
         let t = max_tokens;
         let d = tc.hidden_size;
@@ -526,9 +540,9 @@ impl DeviceScratch {
 
         let mlp_gate_up = DeviceBuf::alloc(dev, t * 2 * tc.intermediate_size * 2)?;
         let mlp_inter = DeviceBuf::alloc(dev, t * tc.intermediate_size * 2)?;
-        let max_tiles16 = (t.min(64) * tc.num_experts_per_tok) / 16 + tc.n_routed_experts.max(288);
-        let max_tiles32 = (t * tc.num_experts_per_tok) / 32 + tc.n_routed_experts.max(288);
-        let max_tiles64 = (t * tc.num_experts_per_tok) / 64 + tc.n_routed_experts.max(288);
+        let max_tiles16 = (t.min(64) * tc.num_experts_per_tok) / 16 + expert_headroom;
+        let max_tiles32 = (t * tc.num_experts_per_tok) / 32 + expert_headroom;
+        let max_tiles64 = (t * tc.num_experts_per_tok) / 64 + expert_headroom;
         let dedup_i32_len = (1 + 34 * max_tiles16)
             .max(1 + 66 * max_tiles32)
             .max(1 + 130 * max_tiles64)
@@ -1182,6 +1196,8 @@ impl SeqCache {
 
 pub struct Glm5Engine {
     pub config: RootConfig,
+    /// Model-family adapter (config + loading knowledge for the loaded family).
+    pub family: Box<dyn ModelFamily>,
     pub stages: Vec<StageRunner>,
     pub dflash2: Option<DFlash2Model>,
     pub vision: Option<VisionEncoder>,
@@ -1190,6 +1206,21 @@ pub struct Glm5Engine {
 }
 
 impl Glm5Engine {
+    /// EOS token ids from the loaded family config (server-facing accessor so
+    /// the server crate never touches family config internals directly).
+    pub fn eos_token_ids(&self) -> Vec<i32> {
+        self.config.text_config.eos_token_id.clone()
+    }
+
+    /// Vision config if the model ships one (server-facing accessor).
+    pub fn vision_config(&self) -> Option<&VisionConfig> {
+        self.config.vision_config.as_ref()
+    }
+
+    /// Runtime profiler dims for the loaded family (feeds the op profiler).
+    pub fn profiler_dims(&self) -> Result<glm5_profiler::ProfilerDims, String> {
+        self.family.profiler_dims(&self.config)
+    }
     pub fn load_4gpu(
         model_dir: &Path,
         dflash2_dir: Option<&Path>,
@@ -1237,7 +1268,7 @@ impl Glm5Engine {
         max_chunk_tokens: usize,
         max_seq_len: usize,
     ) -> Result<Self, String> {
-        let n_layers = RootConfig::load(model_dir)?.text_config.num_hidden_layers;
+        let n_layers = crate::models::load_family_config(model_dir)?.0.text_config.num_hidden_layers;
         let splits = [(0usize, n_layers)];
         Self::load_with_splits(
             model_dir,
@@ -1270,17 +1301,20 @@ impl Glm5Engine {
         if (n_dev as usize) < min_devices {
             return Err(format!("expected {}, found {}", min_devices_desc, n_dev));
         }
-        let config = RootConfig::load(model_dir)?;
+        let (config, family) = crate::models::load_family_config(model_dir)?;
 
         let t0 = Instant::now();
         eprintln!(
-            "[glm5-engine] Loading GLM-5.3-Flash W4A16 (Marlin-repacked sm_80, vision={}) across {} (splits={:?})...",
+            "[glm5-engine] Loading {} W4A16 (Marlin-repacked sm_80, vision={}) across {} (splits={:?})...",
+            family.display_name(),
             enable_vision && config.vision_config.is_some(),
             topology_desc,
             splits
         );
 
         let tc = &config.text_config;
+        let layer_plans = family.layer_plan(&config)?;
+        let expert_headroom = family.expert_headroom(&config);
         let mut stages = Vec::with_capacity(splits.len());
         // Load stages sequentially so single SATA SSD reads sequentially without 4-way seek thrashing
         for (stage_idx, &(lo, hi)) in splits.iter().enumerate() {
@@ -1318,13 +1352,13 @@ impl Glm5Engine {
                 })
                 .transpose()?
                 .unwrap_or(0);
-            let scratch = DeviceScratch::new(dev, max_chunk_tokens, tc, aux_taps_in_stage)?;
+            let scratch = DeviceScratch::new(dev, max_chunk_tokens, tc, expert_headroom, aux_taps_in_stage)?;
 
             let mut fixed_bytes = 0u64;
             let mut expert_bytes = 0u64;
 
             let embed_tokens = if include_embed {
-                let b = load_bf16_buf(&shards, dev, "model.language_model.embed_tokens.weight")?;
+                let b = load_bf16_buf(&shards, dev, family.embed_tokens_name())?;
                 fixed_bytes += b.bytes as u64;
                 Some(b)
             } else {
@@ -1338,15 +1372,15 @@ impl Glm5Engine {
 
             let mut layers = Vec::with_capacity(hi - lo);
             for li in lo..hi {
-                let lw = LayerWeights::load(&shards, tc, li, dev)?;
+                let lw = LayerWeights::load(&shards, &*family, tc, layer_plans[li], li, dev)?;
                 fixed_bytes += lw.fixed_bytes;
                 expert_bytes += lw.expert_bytes;
                 layers.push(lw);
             }
 
             let (final_norm, lm_head, d_logits, d_argmax_ids) = if include_head {
-                let fn_b = load_bf16_buf(&shards, dev, "model.language_model.norm.weight")?;
-                let lh_b = load_bf16_buf(&shards, dev, "lm_head.weight")?;
+                let fn_b = load_bf16_buf(&shards, dev, family.final_norm_name())?;
+                let lh_b = load_bf16_buf(&shards, dev, family.lm_head_name())?;
                 let dl = DeviceBuf::alloc(dev, MAX_SPEC_BLOCK * tc.vocab_size * 4)?;
                 let da = DeviceBuf::alloc(dev, MAX_SPEC_BLOCK * 4)?;
                 fixed_bytes += (fn_b.bytes + lh_b.bytes) as u64;
@@ -1400,7 +1434,7 @@ impl Glm5Engine {
         };
 
         eprintln!("[glm5-engine] All {} loaded in {:.2}s!", done_desc, t0.elapsed().as_secs_f64());
-        Ok(Self { config, stages, dflash2, vision, max_chunk_tokens, max_seq_len })
+        Ok(Self { config, family, stages, dflash2, vision, max_chunk_tokens, max_seq_len })
     }
 
     /// Compute exact max context length per slot and total KV pool capacity from actual free VRAM across all 4 GPUs.

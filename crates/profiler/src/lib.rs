@@ -4,9 +4,19 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-pub const NUM_ROUTED_LAYERS: usize = 42; // layers 3..44
-pub const FIRST_ROUTED_LAYER: usize = 3;
-pub const NUM_EXPERTS: usize = 288;
+/// Runtime model dims for the expert profiler. Replaces the former
+/// compile-time `NUM_ROUTED_LAYERS=42` / `NUM_EXPERTS=288` constants so the
+/// profiler works for any model family (dims flow from the loaded config via
+/// `ModelFamily::profiler_dims`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfilerDims {
+    /// Absolute layer index of the first routed-MoE layer (GLM: 3).
+    pub first_routed_layer: usize,
+    /// Number of routed-MoE layers (GLM: 42).
+    pub n_routed_layers: usize,
+    /// Routed experts per MoE layer (GLM: 288).
+    pub n_experts: usize,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -151,10 +161,11 @@ pub struct Profiler {
     workload_id: String,
     sample_stride: u64,
     max_trace_per_device: usize,
+    dims: ProfilerDims,
 
     pub device_ledgers: HashMap<usize, DeviceMemoryLedger>,
-    /// 42 routed layers (layers 3..44) x 288 experts activation counts
-    pub heatmap: Vec<[u64; NUM_EXPERTS]>,
+    /// `n_routed_layers` x `n_experts` activation counts (runtime dims)
+    pub heatmap: Vec<Vec<u64>>,
     pub step_records: Vec<LayerStepStats>,
     pub trace_events: HashMap<usize, Vec<TraceEvent>>,
     pub dropped_events: HashMap<usize, u64>,
@@ -164,7 +175,12 @@ pub struct Profiler {
 }
 
 impl Profiler {
-    pub fn new(level: ProfilerLevel, model_id: impl Into<String>, max_trace_per_device: usize) -> Self {
+    pub fn new(
+        level: ProfilerLevel,
+        model_id: impl Into<String>,
+        max_trace_per_device: usize,
+        dims: ProfilerDims,
+    ) -> Self {
         Self {
             level,
             model_id: model_id.into(),
@@ -173,13 +189,20 @@ impl Profiler {
             sample_stride: 4,
             max_trace_per_device: max_trace_per_device.max(64),
             device_ledgers: HashMap::new(),
-            heatmap: vec![[0u64; NUM_EXPERTS]; NUM_ROUTED_LAYERS],
+            heatmap: vec![vec![0u64; dims.n_experts]; dims.n_routed_layers],
             step_records: Vec::new(),
             trace_events: HashMap::new(),
             dropped_events: HashMap::new(),
             resident_experts: HashMap::new(),
             evicted_experts: HashMap::new(),
+            dims,
         }
+    }
+
+    /// Runtime model dims this profiler was constructed with.
+    #[inline]
+    pub fn dims(&self) -> ProfilerDims {
+        self.dims
     }
 
     #[inline]
@@ -249,8 +272,11 @@ impl Profiler {
         let mut unique_set: HashSet<usize> = HashSet::with_capacity(routed_assignments.len());
         for &e in routed_assignments {
             unique_set.insert(e);
-            if layer >= FIRST_ROUTED_LAYER && layer < FIRST_ROUTED_LAYER + NUM_ROUTED_LAYERS && e < NUM_EXPERTS {
-                self.heatmap[layer - FIRST_ROUTED_LAYER][e] += 1;
+            if layer >= self.dims.first_routed_layer
+                && layer < self.dims.first_routed_layer + self.dims.n_routed_layers
+                && e < self.dims.n_experts
+            {
+                self.heatmap[layer - self.dims.first_routed_layer][e] += 1;
             }
         }
 
@@ -584,7 +610,9 @@ impl Profiler {
             }
         }
 
-        // Build inline SVG 42x288 heatmap (3px x 6px cells => 864 x 252 SVG)
+        // Build inline SVG heatmap (3px x 6px cells, runtime dims)
+        let svg_w = self.dims.n_experts * 3;
+        let svg_h = self.dims.n_routed_layers * 6;
         let mut svg_rects = String::new();
         for (li, row) in self.heatmap.iter().enumerate() {
             for (ei, &cnt) in row.iter().enumerate() {
@@ -602,7 +630,7 @@ impl Profiler {
                     r,
                     g,
                     b,
-                    li + FIRST_ROUTED_LAYER,
+                    li + self.dims.first_routed_layer,
                     ei,
                     cnt
                 ));
@@ -686,8 +714,8 @@ r#"<!DOCTYPE html>
 </div>
 
 <div class="card">
-  <h2>42 &times; 288 Routed Layer &times; Expert Activation Heatmap (Layers 3..44; Dense 0..2 &amp; Shared Excluded)</h2>
-  <svg width="864" height="252" style="background:#0d1117; border:1px solid #30363d;">{svg_rects}</svg>
+  <h2>{heat_layers} &times; {heat_experts} Routed Layer &times; Expert Activation Heatmap (Layers {heat_first}..{heat_last}; Dense &amp; Shared Excluded)</h2>
+  <svg width="{svg_w}" height="{svg_h}" style="background:#0d1117; border:1px solid #30363d;">{svg_rects}</svg>
 </div>
 
 <div class="card">
@@ -724,9 +752,14 @@ r#"<!DOCTYPE html>
             h2d = summary.total_h2d_completed_bytes as f64 / 1048576.0,
             p2p = summary.total_p2p_completed_bytes as f64 / 1048576.0,
             phys = summary.physical_link_counters_status,
+            heat_layers = self.dims.n_routed_layers,
+            heat_experts = self.dims.n_experts,
+            heat_first = self.dims.first_routed_layer,
+            heat_last = self.dims.first_routed_layer + self.dims.n_routed_layers.saturating_sub(1),
+            svg_w = svg_w,
+            svg_h = svg_h,
             ledger_rows = ledger_rows,
-            svg_rects = svg_rects,
-            issue_rows = issue_rows,
+            svg_rects = svg_rects,            issue_rows = issue_rows,
             layer_rows = layer_rows,
             summary_json = summary_json,
         );
@@ -743,7 +776,13 @@ r#"<!DOCTYPE html>
 ///   Cold pass: 4 assignments, 3 unique demands = 12 KiB, 8/12 KiB ready, exactly one 4 KiB H2D (e9).
 ///   Warm pass: 0 H2D, 12/12 KiB ready.
 pub fn run_synthetic_fixture_gate() -> Result<serde_json::Value, String> {
-    let mut prof = Profiler::new(ProfilerLevel::Trace, "synthetic-fixture", 1024);
+    // GLM dims: routed layers 3..44, 288 experts (fixture uses layer 3, experts 7/9/11)
+    let dims = ProfilerDims {
+        first_routed_layer: 3,
+        n_routed_layers: 42,
+        n_experts: 288,
+    };
+    let mut prof = Profiler::new(ProfilerLevel::Trace, "synthetic-fixture", 1024, dims);
     prof.set_resident_experts(0, 3, [7usize, 11usize]);
 
     let assignments = [7usize, 9, 7, 11];
@@ -815,5 +854,33 @@ mod tests {
     fn test_stage5_synthetic_fixture() {
         let res = run_synthetic_fixture_gate().expect("synthetic fixture gate must pass");
         assert_eq!(res["status"], "PASS");
+    }
+
+    /// Profiler dims are RUNTIME: construct with non-GLM dims (40 routed layers,
+    /// 256 experts, first routed layer 2) and verify heatmap shape + bounds.
+    #[test]
+    fn test_runtime_profiler_dims() {
+        let dims = ProfilerDims {
+            first_routed_layer: 2,
+            n_routed_layers: 40,
+            n_experts: 256,
+        };
+        let mut prof = Profiler::new(ProfilerLevel::Counters, "dims-test", 64, dims);
+        assert_eq!(prof.heatmap.len(), 40);
+        assert!(prof.heatmap.iter().all(|row| row.len() == 256));
+        assert_eq!(prof.dims(), dims);
+
+        // Layer 2 is routed here: expert 255 counts; expert 300 is out of bounds -> ignored.
+        prof.record_moe_step(0, 2, 0, Phase::Decode, &[255usize, 300, 255], 16, 0, 0, 0, 0);
+        assert_eq!(prof.heatmap[0][255], 2);
+        assert_eq!(prof.step_records[0].logical_assignments, 3);
+
+        // Layer below first_routed_layer -> no heatmap row touched.
+        prof.record_moe_step(1, 0, 0, Phase::Decode, &[255], 16, 0, 0, 0, 0);
+        assert_eq!(prof.heatmap[0][255], 2);
+
+        // Layer at/after first+n -> no heatmap row touched (no panic).
+        prof.record_moe_step(2, 42, 0, Phase::Decode, &[255], 16, 0, 0, 0, 0);
+        assert_eq!(prof.heatmap[0][255], 2);
     }
 }

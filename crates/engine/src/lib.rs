@@ -3,6 +3,7 @@ pub mod config;
 pub mod cpu_oracle;
 pub mod dflash2;
 pub mod gates;
+pub mod models;
 pub mod model;
 pub mod pipeline;
 pub mod safetensors;

@@ -1,6 +1,5 @@
 //! Stage 2 CPU Reference Oracle vs Stage 3 Native SM80 CUDA Kernel Gates on real GLM-5.3-Flash weights.
 
-use crate::config::RootConfig;
 use crate::cpu_oracle::{
     cpu_dense_mlp, cpu_dsa_attention, cpu_linear_attention, cpu_mhc_combine, cpu_mhc_pre, cpu_moe_block,
     CpuDsaState, CpuKdaState,
@@ -71,7 +70,7 @@ fn download_bf16_as_f32(buf: &DeviceBuf, n_elems: usize) -> Result<Vec<f32>, Str
 
 pub fn run_all_kernel_gates(model_dir: &Path, dev: i32) -> Result<serde_json::Value, String> {
     set_device(dev)?;
-    let cfg = RootConfig::load(model_dir)?;
+    let (cfg, family) = crate::models::load_family_config(model_dir)?;
     let tc = &cfg.text_config;
 
     // Stage 5 synthetic profiler fixture gate first
@@ -82,12 +81,12 @@ pub fn run_all_kernel_gates(model_dir: &Path, dev: i32) -> Result<serde_json::Va
     let shards = ModelShards::open_for_layers(model_dir, &[0, 3], false, false)?;
 
     let cublas = CublasHandle::new(dev)?;
-    let sc = DeviceScratch::new(dev, 16, tc, 0)?; // no DFlash2 aux taps in kernel gates
+    let sc = DeviceScratch::new(dev, 16, tc, family.expert_headroom(&cfg), 0)?; // no DFlash2 aux taps in kernel gates
 
     eprintln!("[gates] Loading Layer 0 (KDA + Dense MLP + mHC) onto GPU {}...", dev);
-    let l0 = LayerWeights::load(&shards, tc, 0, dev)?;
+    let l0 = LayerWeights::load(&shards, &*family, tc, family.layer_plan(&cfg)?[0], 0, dev)?;
     eprintln!("[gates] Loading Layer 3 (DSA + W4A16 MoE + mHC) onto GPU {}...", dev);
-    let l3 = LayerWeights::load(&shards, tc, 3, dev)?;
+    let l3 = LayerWeights::load(&shards, &*family, tc, family.layer_plan(&cfg)?[3], 3, dev)?;
 
     let mut results: Vec<GateResult> = Vec::new();
     let d = tc.hidden_size;

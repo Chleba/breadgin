@@ -112,52 +112,13 @@ pub struct SafetensorsIndex {
 }
 
 impl RootConfig {
+    /// Generic JSON plumbing shared by ALL model families: parse config.json.
+    /// Family-specific structural validation lives in `crate::models`
+    /// (`ModelFamily::validate_config`) and runs via the family registry.
     pub fn load(model_dir: &Path) -> Result<Self, String> {
         let p = model_dir.join("config.json");
         let txt = fs::read_to_string(&p).map_err(|e| format!("read {}: {}", p.display(), e))?;
-        let cfg: Self = serde_json::from_str(&txt).map_err(|e| format!("parse {}: {}", p.display(), e))?;
-        cfg.validate()?;
-        Ok(cfg)
-    }
-
-    pub fn validate(&self) -> Result<(), String> {
-        let tc = &self.text_config;
-        if tc.num_hidden_layers != 45 {
-            return Err(format!("expected 45 layers, got {}", tc.num_hidden_layers));
-        }
-        if tc.layer_types.len() != 45 {
-            return Err(format!("layer_types len {} != 45", tc.layer_types.len()));
-        }
-        if tc.mlp_layer_types.len() != 45 {
-            return Err(format!("mlp_layer_types len {} != 45", tc.mlp_layer_types.len()));
-        }
-        for i in 0..45 {
-            let expected_lt = if i >= 3 && (i - 3) % 4 == 0 && i <= 43 {
-                "deepseek_sparse_attention"
-            } else {
-                "linear_attention"
-            };
-            if tc.layer_types[i] != expected_lt {
-                return Err(format!(
-                    "layer {} type mismatch: got {}, expected {}",
-                    i, tc.layer_types[i], expected_lt
-                ));
-            }
-            let expected_mlp = if i < 3 { "dense" } else { "sparse" };
-            if tc.mlp_layer_types[i] != expected_mlp {
-                return Err(format!(
-                    "layer {} mlp mismatch: got {}, expected {}",
-                    i, tc.mlp_layer_types[i], expected_mlp
-                ));
-            }
-        }
-        if tc.qk_rope_head_dim != 0 {
-            return Err(format!("expected NoPE (qk_rope_head_dim=0), got {}", tc.qk_rope_head_dim));
-        }
-        if tc.hc_mult != 4 {
-            return Err(format!("expected hc_mult=4, got {}", tc.hc_mult));
-        }
-        Ok(())
+        serde_json::from_str(&txt).map_err(|e| format!("parse {}: {}", p.display(), e))
     }
 }
 
