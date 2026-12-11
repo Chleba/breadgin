@@ -16,3 +16,6 @@ evidence/*.log
 *.log
 *.tmp
 .DS_Store
+cuda/*.a
+cuda/*.o
+synth-model/

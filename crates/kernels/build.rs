@@ -62,6 +62,7 @@ fn main() {
     let cuda_dir = manifest_dir.join("../../cuda").canonicalize().unwrap();
     let cuda_home = detect_cuda_home();
     let cuda_arch = std::env::var("CUDA_ARCH").unwrap_or_else(|_| "sm_80".to_string());
+    let lib_name = format!("glm5_{}", cuda_arch.replace('_', ""));
 
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
@@ -69,7 +70,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", cuda_dir.join("glm5_kernels.cu").display());
     println!("cargo:rerun-if-changed={}", cuda_dir.join("glm5_kernels.h").display());
     println!("cargo:rerun-if-changed={}", cuda_dir.join("Makefile").display());
-    println!("cargo:rerun-if-changed={}", cuda_dir.join("libglm5_sm80.a").display());
+    println!("cargo:rerun-if-changed={}", cuda_dir.join(format!("libglm5_{}.a", cuda_arch)).display());
 
     let status = Command::new("make")
         .arg("-C")
@@ -90,7 +91,7 @@ fn main() {
     for lib_dir in find_cuda_lib_dirs(&cuda_home) {
         println!("cargo:rustc-link-search=native={}", lib_dir.display());
     }
-    println!("cargo:rustc-link-lib=static=glm5_sm80");
+    println!("cargo:rustc-link-lib=static={}", lib_name);
     println!("cargo:rustc-link-lib=dylib=cudart");
     println!("cargo:rustc-link-lib=dylib=cublas");
     println!("cargo:rustc-link-lib=dylib=stdc++");
