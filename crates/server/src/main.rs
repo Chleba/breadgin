@@ -164,6 +164,26 @@ fn resolve_dflash2_dir(model_dir: &std::path::Path, dflash2_dir: &std::path::Pat
     None
 }
 
+/// Load the engine on whatever topology is visible: exactly 1 CUDA device -> single-GPU path,
+/// exactly 4 -> the classic 4-GPU pipeline. Anything else is a clear error.
+fn load_engine_auto(
+    model_dir: &std::path::Path,
+    df_opt: Option<&std::path::Path>,
+    enable_vision: bool,
+    max_chunk_tokens: usize,
+    max_seq_len: usize,
+) -> Result<glm5_engine::model::Glm5Engine, String> {
+    let n_dev = glm5_kernels::device_count()?;
+    match n_dev {
+        1 => Glm5Engine::load_1gpu_with_options(model_dir, df_opt, enable_vision, max_chunk_tokens, max_seq_len),
+        4 => Glm5Engine::load_4gpu_with_options(model_dir, df_opt, enable_vision, max_chunk_tokens, max_seq_len),
+        n => Err(format!(
+            "expected 1 or 4 CUDA devices, found {} (supported topologies: single-GPU, 4-GPU pipeline)",
+            n
+        )),
+    }
+}
+
 fn unix_ts() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -1521,7 +1541,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             let df_path = resolve_dflash2_dir(&model_dir, &dflash2_dir, no_dflash2);
             let df_opt = df_path.as_deref();
             let enable_vision = !no_vision && !images.is_empty();
-            let engine = Glm5Engine::load_4gpu_with_options(&model_dir, df_opt, enable_vision, 2048, max_seq_len)?;
+            let engine = load_engine_auto(&model_dir, df_opt, enable_vision, 2048, max_seq_len)?;
             let tok = Glm5Tokenizer::load(&model_dir, engine.config.text_config.eos_token_id.clone())?;
             if !images.is_empty() {
                 let mut parts: Vec<serde_json::Value> = images
@@ -1610,7 +1630,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
         Cmd::Bench { model_dir, dflash2_dir, no_dflash2, decode_tokens, max_seq_len, out, html_out, jsonl_out } => {
             let df_path = resolve_dflash2_dir(&model_dir, &dflash2_dir, no_dflash2);
             let df_opt = df_path.as_deref();
-            let engine = Glm5Engine::load_4gpu(&model_dir, df_opt, 64, max_seq_len)?;
+            let engine = load_engine_auto(&model_dir, df_opt, true, 64, max_seq_len)?;
             let tok = Glm5Tokenizer::load(&model_dir, engine.config.text_config.eos_token_id.clone())?;
             let mut cache = engine.alloc_seq_cache(max_seq_len)?;
             let mut df_cache = engine.alloc_dflash2_cache(max_seq_len)?;
@@ -1836,7 +1856,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             );
             let df_path = resolve_dflash2_dir(&model_dir, &dflash2_dir, no_dflash2);
             let df_opt = df_path.as_deref();
-            let engine = Glm5Engine::load_4gpu_with_options(&model_dir, df_opt, !no_vision, max_chunk_tokens, max_seq_len)?;
+            let engine = load_engine_auto(&model_dir, df_opt, !no_vision, max_chunk_tokens, max_seq_len)?;
             let tokenizer = Arc::new(Glm5Tokenizer::load(&model_dir, engine.config.text_config.eos_token_id.clone())?);
             let num_slots = max_num_seqs.max(1);
             let (eff_max_seq, total_kv_tokens) =

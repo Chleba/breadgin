@@ -87,7 +87,7 @@ pub struct LiveTelemetry {
     pub started_epoch_ms: u64,
     pub layers_meta: Vec<LayerMeta>,
     pub stages_meta: Vec<StageStaticMeta>,
-    pub stages: [StageLiveAtomics; 4],
+    pub stages: Vec<StageLiveAtomics>,
     pub slots: Vec<SlotLiveAtomics>,
     pub total_requests: AtomicU64,
     pub total_prompt_tokens: AtomicU64,
@@ -122,13 +122,8 @@ impl LiveTelemetry {
         Self {
             started_epoch_ms: now_epoch_ms(),
             layers_meta,
+            stages: (0..stages_meta.len()).map(|_| StageLiveAtomics::default()).collect(),
             stages_meta,
-            stages: [
-                StageLiveAtomics::default(),
-                StageLiveAtomics::default(),
-                StageLiveAtomics::default(),
-                StageLiveAtomics::default(),
-            ],
             slots: (0..num_slots).map(|_| SlotLiveAtomics::default()).collect(),
             total_requests: AtomicU64::new(0),
             total_prompt_tokens: AtomicU64::new(0),
@@ -672,7 +667,7 @@ impl PipelineEngine {
         max_seq_per_slot: usize,
     ) -> Result<Self, String> {
         let num_stages = engine.stages.len();
-        assert_eq!(num_stages, 4, "PipelineEngine expects 4 stages");
+        assert!(num_stages >= 1, "PipelineEngine expects at least 1 stage");
         let tc = engine.config.text_config.clone();
         let vision_cfg = if engine.vision.is_some() {
             engine.config.vision_config.clone()
@@ -684,7 +679,7 @@ impl PipelineEngine {
         let has_dflash2 = engine.dflash2.is_some();
         let dflash2_sliding_window = engine.dflash2.as_ref().map(|d| d.cfg.sliding_window).unwrap_or(0);
         let tap_layers: Option<Vec<usize>> = engine.dflash2.as_ref().map(|d| d.tap_layers_0based.clone());
-        let dflash_dev = engine.dflash2.as_ref().map(|d| d.dev).unwrap_or(3);
+        let dflash_dev = engine.dflash2.as_ref().map(|d| d.dev).unwrap_or(0);
 
         // Snapshot static layer & GPU topology for live dashboard telemetry before moving stages into workers
         let mut layers_meta: Vec<LayerMeta> = Vec::with_capacity(tc.num_hidden_layers);
@@ -1140,8 +1135,8 @@ impl PipelineEngine {
 
         let total_kv_tokens = max_seq_per_slot * num_slots;
         eprintln!(
-            "[glm5-pipeline] 4-GPU worker pipeline ONLINE: {} concurrent slots x {} max_seq = {} total KV tokens (max_chunk={}, async PCIe xfer, multi-user batching)",
-            num_slots, max_seq_per_slot, total_kv_tokens, max_chunk_tokens
+            "[glm5-pipeline] {}-stage worker pipeline ONLINE: {} concurrent slots x {} max_seq = {} total KV tokens (max_chunk={}, async PCIe xfer, multi-user batching)",
+            num_stages, num_slots, max_seq_per_slot, total_kv_tokens, max_chunk_tokens
         );
 
         Ok(Self {

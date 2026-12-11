@@ -1199,30 +1199,91 @@ impl Glm5Engine {
         max_chunk_tokens: usize,
         max_seq_len: usize,
     ) -> Result<Self, String> {
+        Self::load_with_splits(
+            model_dir,
+            dflash2_dir,
+            enable_vision,
+            max_chunk_tokens,
+            max_seq_len,
+            &DEFAULT_SPLITS_4GPU,
+            4,
+            "4 SM80 GPUs",
+            "4x CMP 170HX",
+            "4 GPUs",
+        )
+    }
+
+    pub fn load_1gpu(
+        model_dir: &Path,
+        dflash2_dir: Option<&Path>,
+        max_chunk_tokens: usize,
+        max_seq_len: usize,
+    ) -> Result<Self, String> {
+        Self::load_1gpu_with_options(model_dir, dflash2_dir, true, max_chunk_tokens, max_seq_len)
+    }
+
+    /// Single-GPU load path: all layers on device 0 with embed + head included.
+    pub fn load_1gpu_with_options(
+        model_dir: &Path,
+        dflash2_dir: Option<&Path>,
+        enable_vision: bool,
+        max_chunk_tokens: usize,
+        max_seq_len: usize,
+    ) -> Result<Self, String> {
+        let n_layers = RootConfig::load(model_dir)?.text_config.num_hidden_layers;
+        let splits = [(0usize, n_layers)];
+        Self::load_with_splits(
+            model_dir,
+            dflash2_dir,
+            enable_vision,
+            max_chunk_tokens,
+            max_seq_len,
+            &splits,
+            1,
+            "1 CUDA GPU",
+            "1 GPU",
+            "1 GPU",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_with_splits(
+        model_dir: &Path,
+        dflash2_dir: Option<&Path>,
+        enable_vision: bool,
+        max_chunk_tokens: usize,
+        max_seq_len: usize,
+        splits: &[(usize, usize)],
+        min_devices: usize,
+        min_devices_desc: &str,
+        topology_desc: &str,
+        done_desc: &str,
+    ) -> Result<Self, String> {
         let config = RootConfig::load(model_dir)?;
         let n_dev = device_count()?;
-        if n_dev < 4 {
-            return Err(format!("expected 4 SM80 GPUs, found {}", n_dev));
+        if (n_dev as usize) < min_devices {
+            return Err(format!("expected {}, found {}", min_devices_desc, n_dev));
         }
 
         let t0 = Instant::now();
         eprintln!(
-            "[glm5-engine] Loading GLM-5.3-Flash W4A16 (Marlin-repacked sm_80, vision={}) across 4x CMP 170HX (splits={:?})...",
+            "[glm5-engine] Loading GLM-5.3-Flash W4A16 (Marlin-repacked sm_80, vision={}) across {} (splits={:?})...",
             enable_vision && config.vision_config.is_some(),
-            DEFAULT_SPLITS_4GPU
+            topology_desc,
+            splits
         );
 
         let tc = &config.text_config;
-        let mut stages = Vec::with_capacity(4);
+        let mut stages = Vec::with_capacity(splits.len());
         // Load stages sequentially so single SATA SSD reads sequentially without 4-way seek thrashing
-        for (stage_idx, &(lo, hi)) in DEFAULT_SPLITS_4GPU.iter().enumerate() {
+        for (stage_idx, &(lo, hi)) in splits.iter().enumerate() {
             let dev = stage_idx as i32;
             set_device(dev)?;
             set_stream(std::ptr::null_mut())?;
             let (_, total_hbm) = mem_get_info(dev)?;
             let layers_list: Vec<usize> = (lo..hi).collect();
             let include_embed = stage_idx == 0;
-            let include_head = stage_idx == 3;
+            let include_head = stage_idx + 1 == splits.len();
             let shards = ModelShards::open_for_layers(model_dir, &layers_list, include_embed, include_head)?;
 
             let stream = CudaStream::new(dev)?;
@@ -1314,7 +1375,7 @@ impl Glm5Engine {
             None
         };
 
-        eprintln!("[glm5-engine] All 4 GPUs loaded in {:.2}s!", t0.elapsed().as_secs_f64());
+        eprintln!("[glm5-engine] All {} loaded in {:.2}s!", done_desc, t0.elapsed().as_secs_f64());
         Ok(Self { config, stages, dflash2, vision, max_chunk_tokens, max_seq_len })
     }
 
