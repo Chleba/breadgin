@@ -19,3 +19,5 @@ evidence/*.log
 cuda/*.a
 cuda/*.o
 synth-model/
+.pi/
+synth-dflash2/

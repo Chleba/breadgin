@@ -82,7 +82,7 @@ pub fn run_all_kernel_gates(model_dir: &Path, dev: i32) -> Result<serde_json::Va
     let shards = ModelShards::open_for_layers(model_dir, &[0, 3], false, false)?;
 
     let cublas = CublasHandle::new(dev)?;
-    let sc = DeviceScratch::new(dev, 16, tc)?;
+    let sc = DeviceScratch::new(dev, 16, tc, 0)?; // no DFlash2 aux taps in kernel gates
 
     eprintln!("[gates] Loading Layer 0 (KDA + Dense MLP + mHC) onto GPU {}...", dev);
     let l0 = LayerWeights::load(&shards, tc, 0, dev)?;

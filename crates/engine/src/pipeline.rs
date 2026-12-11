@@ -250,7 +250,7 @@ enum StageMsg {
         pending_accept: usize,
         ack: Option<SyncSender<Result<(), String>>>,
     },
-    /// Sent directly to Stage 3 (GPU 3) for DFlash2 ingest + next-block draft in 1 GPU round-trip!
+    /// Sent directly to the last stage for DFlash2 ingest + next-block draft in 1 GPU round-trip!
     DFlash2IngestAndDraft {
         slot_id: usize,
         accept_len: usize,
@@ -660,7 +660,7 @@ pub struct PipelineEngine {
 }
 
 impl PipelineEngine {
-    /// Convert a loaded `Glm5Engine` into a 4-GPU pipelined worker engine with `num_slots` concurrent KV slots.
+    /// Convert a loaded `Glm5Engine` into a pipelined worker engine with `num_slots` concurrent KV slots.
     pub fn from_engine(
         engine: Glm5Engine,
         num_slots: usize,
@@ -715,7 +715,7 @@ impl PipelineEngine {
         }
         let telemetry = Arc::new(LiveTelemetry::new(num_slots, layers_meta, stages_meta));
 
-        // Allocate per-slot DFlash2Caches + 2 prefix-cache snapshots on GPU 3 first so upstream stages know exact tap destination pointers!
+        // Allocate per-slot DFlash2Caches + 2 prefix-cache snapshots on the DFlash2 device (last stage) first so upstream stages know exact tap destination pointers!
         let mut slot_df_caches: Vec<Option<DFlash2Cache>> = Vec::with_capacity(num_slots);
         let mut slot_df_snaps: Vec<[Option<DFlash2Snapshot>; 2]> = Vec::with_capacity(num_slots);
         if let Some(ref df) = engine.dflash2 {
@@ -1541,7 +1541,7 @@ impl PipelineEngine {
         Ok(rep)
     }
 
-    /// Direct GPU-3 DFlash2 context ingest (optional `accept_len > 0`) + draft next 7 candidate tokens in 1 round-trip!
+    /// Direct DFlash2 context ingest (on the DFlash2 device) + draft next 7 candidate tokens in 1 round-trip!
     pub fn dflash2_ingest_and_draft(
         &self,
         slot_id: usize,
@@ -2783,7 +2783,10 @@ fn stage_worker_loop(
                         && job.visual_buf.is_none()
                         && include_head_argmax == Some(job.s)
                     {
-                        if (4..=8).contains(&job.s) {
+                        // Slot arrays are [..; 3] and forward_chunk_pipeline only captures graphs for
+                        // s in {4, 6, 8} — a drafter emitting 5/7-token verify batches must not map to
+                        // an out-of-range slot index.
+                        if matches!(job.s, 4 | 6 | 8) {
                             Some(job.s - 4)
                         } else {
                             None

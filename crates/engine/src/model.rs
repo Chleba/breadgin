@@ -1,5 +1,5 @@
 use crate::config::{RootConfig, TextConfig};
-use crate::dflash2::{DFlash2Cache, DFlash2Model};
+use crate::dflash2::{DFlash2Cache, DFlash2Config, DFlash2Model};
 use crate::safetensors::ModelShards;
 use crate::vision::VisionEncoder;
 use glm5_kernels::{
@@ -415,7 +415,9 @@ pub struct DeviceScratch {
     pub max_tokens: usize,
     pub streams_a: DeviceBuf,
     pub streams_b: DeviceBuf,
-    pub aux_slots: Vec<DeviceBuf>, // [2][T, 4096] BF16 for on-device DFlash2 aux taps inside CUDA Graphs
+    pub aux_slots: Vec<DeviceBuf>, // [n_aux][T, hidden] BF16 for on-device DFlash2 aux taps inside CUDA Graphs
+                                   // (n_aux = max(2, DFlash2 tap layers in this stage): 4-GPU splits hold <= 2 taps
+                                   // per stage, a 1-GPU stage holds all 5)
     pub d_step_params: DeviceBuf,  // [2] I32: [past_len, pending_accept]
     pub mhc_flat_f32: DeviceBuf,
     pub mhc_mix_f32: DeviceBuf,
@@ -465,7 +467,7 @@ pub struct DeviceScratch {
 }
 
 impl DeviceScratch {
-    pub fn new(dev: i32, max_tokens: usize, tc: &TextConfig) -> Result<Self, String> {
+    pub fn new(dev: i32, max_tokens: usize, tc: &TextConfig, aux_taps_in_stage: usize) -> Result<Self, String> {
         set_device(dev)?;
         let t = max_tokens;
         let d = tc.hidden_size;
@@ -477,7 +479,12 @@ impl DeviceScratch {
 
         let streams_a = DeviceBuf::alloc(dev, t * h * d * 2)?;
         let streams_b = DeviceBuf::alloc(dev, t * h * d * 2)?;
-        let aux_slots = vec![DeviceBuf::alloc(dev, t * d * 2)?, DeviceBuf::alloc(dev, t * d * 2)?];
+        // One aux slot per DFlash2 tap layer captured in this stage (floor of 2 keeps the
+        // historical 4-GPU topology byte-identical; a 1-GPU stage needs all 5 tap slots).
+        let n_aux = aux_taps_in_stage.max(2);
+        let aux_slots = (0..n_aux)
+            .map(|_| DeviceBuf::alloc(dev, t * d * 2))
+            .collect::<Result<Vec<_>, _>>()?;
         let d_step_params = DeviceBuf::alloc_zeroed(dev, 16 * 4)?;
         let mhc_flat_f32 = DeviceBuf::alloc(dev, t * h * d * 4)?;
         let mhc_mix_f32 = DeviceBuf::alloc(dev, t * (2 + h) * h * 4)?;
@@ -1259,11 +1266,11 @@ impl Glm5Engine {
         topology_desc: &str,
         done_desc: &str,
     ) -> Result<Self, String> {
-        let config = RootConfig::load(model_dir)?;
         let n_dev = device_count()?;
         if (n_dev as usize) < min_devices {
             return Err(format!("expected {}, found {}", min_devices_desc, n_dev));
         }
+        let config = RootConfig::load(model_dir)?;
 
         let t0 = Instant::now();
         eprintln!(
@@ -1294,7 +1301,24 @@ impl Glm5Engine {
             side_cublas.set_stream(&side_stream)?;
             let ev_fork = CudaEvent::new(dev)?;
             let ev_join = CudaEvent::new(dev)?;
-            let scratch = DeviceScratch::new(dev, max_chunk_tokens, tc)?;
+            // Count DFlash2 tap layers landing in this stage's [lo, hi) range so aux_slots is
+            // sized correctly (4-GPU splits hold <= 2 taps per stage; 1 GPU holds all 5).
+            let aux_taps_in_stage = dflash2_dir
+                .map(|dir| -> Result<usize, String> {
+                    let cfg_txt = std::fs::read_to_string(dir.join("config.json"))
+                        .map_err(|e| format!("read dflash2 config: {}", e))?;
+                    let df_cfg: DFlash2Config = serde_json::from_str(&cfg_txt)
+                        .map_err(|e| format!("parse dflash2 config: {}", e))?;
+                    Ok(df_cfg
+                        .dflash_config
+                        .target_layer_ids
+                        .iter()
+                        .filter(|&&t| t >= lo && t < hi)
+                        .count())
+                })
+                .transpose()?
+                .unwrap_or(0);
+            let scratch = DeviceScratch::new(dev, max_chunk_tokens, tc, aux_taps_in_stage)?;
 
             let mut fixed_bytes = 0u64;
             let mut expert_bytes = 0u64;

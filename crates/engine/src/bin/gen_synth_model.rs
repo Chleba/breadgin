@@ -37,8 +37,8 @@ const HD_LIN: usize = 128; // linear_head_dim (K==128 fast path)
 const KSZ: usize = 4; // linear_conv_kernel_dim
 const IH: usize = 32; // index_n_heads (hardcoded 32)
 const ID: usize = 128; // index_head_dim (hardcoded 128)
-const TOPK: usize = 512; // index_topk
-const KPOOL: usize = 64; // index_kpool (topk/kpool = 8 <= 512)
+const TOPK: usize = 128; // index_topk (must be <= index_kpool for the DSA indexer)
+const KPOOL: usize = 256; // index_kpool (both <= 512 kernel constraint; synth model is smoke-only)
 const EXPERTS: usize = 288;
 const HC_MIX: usize = 24; // (2 + hc_mult) * hc_mult = 24 for hc_mult=4
 
