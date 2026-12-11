@@ -307,6 +307,52 @@ extern "C" {
         s: i32, b: i32, max_seq: i32, hq: i32, hkv: i32,
     ) -> i32;
 
+    // -----------------------------------------------------------------------
+    // Qwen4: router (softmax top-k renorm), hyper-connections (qhc), PLE
+    // (qple). Math: notes/qwen4/HC_PLE_ROUTER_MATH.md. Separate kernels from
+    // the GLM sigmoid router / mHC (RouterKind dispatch); GLM kernels untouched.
+    // -----------------------------------------------------------------------
+
+    pub fn glm5_qwen4_router_topk(
+        logits_f32: *const f32, topk_idx_out: *mut i32, topk_weights_out: *mut f32,
+        s: i32, e: i32, k: i32,
+    ) -> i32;
+    pub fn glm5_qwen4_router_topk_hist(
+        logits_f32: *const f32, topk_idx_out: *mut i32, topk_weights_out: *mut f32,
+        expert_hist_u32: *mut u32, s: i32, e: i32, k: i32,
+    ) -> i32;
+    pub fn glm5_qhc_norm(
+        x_bf16: *const c_void, w_bf16: *const c_void, out_bf16: *mut c_void,
+        s: i32, c: i32, g: i32, eps: f32,
+    ) -> i32;
+    pub fn glm5_qhc_silu_div(x_bf16: *const c_void, y_bf16: *mut c_void, n: i64, div: f32) -> i32;
+    pub fn glm5_qhc_sigmoid2_div(x_bf16: *const c_void, y_bf16: *mut c_void, n: i64, div: f32) -> i32;
+    pub fn glm5_qhc_sigmoid(x_bf16: *const c_void, y_bf16: *mut c_void, n: i64) -> i32;
+    pub fn glm5_qhc_mix_mean(
+        mix_w_bf16: *const c_void, normed_bf16: *const c_void, out_bf16: *mut c_void,
+        s: i32, hc: i32, h: i32,
+    ) -> i32;
+    pub fn glm5_qhc_inject_apply(
+        hyper_bf16: *const c_void, layer_out_bf16: *const c_void, inj_w_bf16: *const c_void,
+        out_bf16: *mut c_void, s: i32, hc: i32, h: i32, inj_stride: i32,
+    ) -> i32;
+    pub fn glm5_qple_hash_gather(
+        tok_cur: *const i32, tok_prev1: *const i32, tok_prev2: *const i32,
+        multipliers: *const u64, head_sizes: *const u64, head_offsets: *const u64,
+        table_fp8: *const c_void, weight_scale_bf16: *const c_void,
+        out_bf16: *mut c_void, s: i32, heads: i32, heads_per_block: i32, row_dim: i32,
+    ) -> i32;
+    pub fn glm5_qple_gate_value(
+        key_normed_bf16: *const c_void, query_normed_bf16: *const c_void,
+        value_bf16: *const c_void, gated_bf16: *mut c_void,
+        s: i32, hc: i32, h: i32,
+    ) -> i32;
+    pub fn glm5_qple_conv1d_silu(
+        x_bf16: *const c_void, w_bf16: *const c_void, state_bf16: *mut c_void,
+        residual_bf16: *const c_void, y_bf16: *mut c_void,
+        s: i32, c: i32, k: i32, dil: i32,
+    ) -> i32;
+
     pub fn glm5_dsa_append_caches_d(
         kv_cache_bf16: *mut c_void, idx_k_cache_bf16: *mut c_void, idx_gate_cache_bf16: *mut c_void,
         kv_a_norm_bf16: *const c_void, idx_k_bf16: *const c_void, idx_gate_bf16: *const c_void,

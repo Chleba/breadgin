@@ -554,6 +554,74 @@ int glm5_qsa_attn(
     const int* indices_i32, void* out_bf16,
     int S, int B, int max_seq, int HQ, int HKV);
 
+// ---------------------------------------------------------------------------
+// Qwen4: router (softmax top-k renorm), hyper-connections (qhc), PLE (qple).
+// Math: notes/qwen4/HC_PLE_ROUTER_MATH.md. The GLM sigmoid router and GLM mHC
+// kernels are separate families (RouterKind dispatch) and are NOT modified.
+// ---------------------------------------------------------------------------
+
+// FP32 softmax over E logits -> top-K ON PROBABILITIES -> renorm (sum of top-K,
+// +1e-20 guard). NO bias, NO scaling factor. Tie-break: lowest index wins.
+// logits [S,E] f32; out idx [S,K] i32, weights [S,K] f32; optional expert_hist
+// [E] u32 telemetry (atomicAdd, mirrors the GLM router kernel behavior).
+int glm5_qwen4_router_topk(
+    const float* router_logits_f32, int32_t* topk_idx_out, float* topk_weights_out,
+    int S, int E, int K);
+int glm5_qwen4_router_topk_hist(
+    const float* router_logits_f32, int32_t* topk_idx_out, float* topk_weights_out,
+    uint32_t* expert_hist_u32, int S, int E, int K);
+
+// Grouped RMSNorm with (1 + w) weight semantics: out = bf16(f32(x) *
+// rsqrt(mean(sq(group)) + eps) * (1 + f32(w))). x/out [S,C] bf16, w [C] bf16,
+// C % G == 0. Used for hc_norm / norm_key / norm_query / norm_conv.
+int glm5_qhc_norm(const void* x_bf16, const void* w_bf16, void* out_bf16,
+                  int S, int C, int G, float eps);
+
+// y = silu(x / div) elementwise (down-proj path); y = 2*sigmoid(x / div)
+// (block_inject path). BF16 in/out, f32 math.
+int glm5_qhc_silu_div(const void* x_bf16, void* y_bf16, long n, float div);
+int glm5_qhc_sigmoid2_div(const void* x_bf16, void* y_bf16, long n, float div);
+// y = sigmoid(x) elementwise (up-proj output path). BF16 in/out, f32 math.
+int glm5_qhc_sigmoid(const void* x_bf16, void* y_bf16, long n);
+
+// mixed[s,d] = (1/HC) * sum_h mix_w[s,h,d] * normed[s,h,d]; f32 accum.
+// mix_w/normed [S,HC*H] bf16 (mix_w post-sigmoid), out [S,H] bf16.
+int glm5_qhc_mix_mean(const void* mix_w_bf16, const void* normed_bf16,
+                      void* out_bf16, int S, int HC, int H);
+
+// out[s,h,d] = hyper[s,h,d] + layer_out[s,d] * inj_w[s,h]; f32 math.
+// hyper/out [S,HC*H], layer_out [S,H], inj_w [S,HC].
+int glm5_qhc_inject_apply(const void* hyper_bf16, const void* layer_out_bf16,
+                          const void* inj_w_bf16, void* out_bf16,
+                          int S, int HC, int H, int inj_stride);
+
+// PLE hash + gather: per token, mixed_block = XOR_p (tok[p] * multipliers[p])
+// (tok NEWEST first: tok_cur uses multipliers[0]); bigram block -> heads
+// [0, hpb), trigram -> [hpb, heads); row[h] = (mixed % head_sizes[h]) +
+// head_offsets[h]; gather FP8 E4M3 rows from table [rows, RD], dequant x
+// weight_scale[1] (BF16), out [S, heads*RD] bf16. Table is a raw device
+// pointer (placement-agnostic). Graph-safe.
+int glm5_qple_hash_gather(
+    const int* tok_cur, const int* tok_prev1, const int* tok_prev2,
+    const unsigned long long* multipliers,
+    const unsigned long long* head_sizes, const unsigned long long* head_offsets,
+    const void* table_fp8, const void* weight_scale_bf16,
+    void* out_bf16, int S, int heads, int heads_per_block, int row_dim);
+
+// PLE gate: gate[b] = sum_d key_n*query_n / sqrt(H); gate = sign*sqrt(max(|g|,1e-6));
+// gated[s,b,d] = sigmoid(gate[b]) * value[s,d]. key_n/query_n/gated [S,HC*H],
+// value [S,H].
+int glm5_qple_gate_value(const void* key_normed_bf16, const void* query_normed_bf16,
+                         const void* value_bf16, void* gated_bf16,
+                         int S, int HC, int H);
+
+// PLE short conv: depthwise causal conv1d kernel K dilation DIL + silu, then
+// optional residual add (out = conv + residual). x/y [S,C] bf16, w [C,K],
+// state [C,(K-1)*DIL] bf16 in/out (oldest first; new state = (old ++ x)[-ST:]).
+int glm5_qple_conv1d_silu(const void* x_bf16, const void* w_bf16,
+                          void* state_bf16, const void* residual_bf16,
+                          void* y_bf16, int S, int C, int K, int DIL);
+
 #ifdef __cplusplus
 }
 #endif

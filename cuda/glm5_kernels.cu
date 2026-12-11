@@ -13000,3 +13000,486 @@ extern "C" int glm5_qsa_attn(
     CHECK_RET(cudaGetLastError());
     return 0;
 }
+
+// ===========================================================================
+// Qwen4 kernels: router (softmax top-k renorm), hyper-connections (qhc),
+// PLE n-gram embeddings (qple). Math: notes/qwen4/HC_PLE_ROUTER_MATH.md.
+// Source of truth: notes/qwen4/modeling_qwen4_moe.py (transformers snapshot).
+//
+// NOTE: the GLM sigmoid router (moe_router_topk_kernel) and the GLM mHC
+// (Sinkhorn) kernels are SEPARATE families and are NOT modified. The qwen4
+// router is FP32 softmax -> top-8 ON PROBABILITIES -> renorm (no bias, no
+// scaling factor); dispatch is explicit on RouterKind
+// (RouterKind::Qwen4SoftmaxTopKRenorm vs RouterKind::GlmSigmoidBias).
+// ===========================================================================
+
+__global__ void qwen4_router_topk_kernel(
+    const float* logits, int32_t* topk_idx, float* topk_weights,
+    int S, int E, int K, uint32_t* expert_hist)
+{
+    int s = blockIdx.x;
+    if (s >= S) return;
+    int lane = threadIdx.x; // 0..31
+    const float* row = logits + (size_t)s * E;
+    __shared__ float s_prob[512];
+    __shared__ int32_t s_best_idx[16];
+    __shared__ float s_best_w[16];
+
+    // FP32 softmax over all E logits (max-subtracted, accurate expf).
+    float m = -FLT_MAX;
+    for (int e = lane; e < E; e += 32) m = fmaxf(m, row[e]);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xffffffffu, m, off);
+        m = fmaxf(m, ov);
+    }
+    m = __shfl_sync(0xffffffffu, m, 0);
+    float sum = 0.0f;
+    for (int e = lane; e < E; e += 32) {
+        float p = expf(row[e] - m);
+        s_prob[e] = p;
+        sum += p;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+    sum = __shfl_sync(0xffffffffu, sum, 0);
+    float inv = 1.0f / (sum + 1e-20f);
+    for (int e = lane; e < E; e += 32) s_prob[e] *= inv;
+    __syncwarp();
+
+    // Top-K ON PROBABILITIES; tie-break: lowest expert index wins (documented
+    // convention; CPU reference uses the same).
+    float w_sum = 0.0f;
+    for (int k = 0; k < K; ++k) {
+        float bv = -FLT_MAX;
+        int bi = E;
+        for (int e = lane; e < E; e += 32) {
+            float v = s_prob[e];
+            if (v > bv || (v == bv && e < bi)) { bv = v; bi = e; }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xffffffffu, bv, off);
+            int oi = __shfl_down_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) {
+            s_prob[bi] = -FLT_MAX;
+            s_best_idx[k] = bi;
+            s_best_w[k] = bv;
+            w_sum += bv;
+        }
+        __syncwarp();
+    }
+    if (lane < K) {
+        float tot = __shfl_sync(0xffffffffu, w_sum, 0);
+        int32_t chosen = s_best_idx[lane];
+        topk_idx[(size_t)s * K + lane] = chosen;
+        topk_weights[(size_t)s * K + lane] = s_best_w[lane] / (tot + 1e-20f);
+        if (expert_hist != nullptr && chosen >= 0 && chosen < E) {
+            atomicAdd(&expert_hist[chosen], 1u);
+        }
+    }
+}
+
+extern "C" int glm5_qwen4_router_topk(
+    const float* router_logits_f32, int32_t* topk_idx_out, float* topk_weights_out,
+    int S, int E, int K)
+{
+    if (S <= 0) return 0;
+    qwen4_router_topk_kernel<<<S, 32, 0, g_glm5_stream>>>(
+        router_logits_f32, topk_idx_out, topk_weights_out, S, E, K, nullptr);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+extern "C" int glm5_qwen4_router_topk_hist(
+    const float* router_logits_f32, int32_t* topk_idx_out, float* topk_weights_out,
+    uint32_t* expert_hist_u32, int S, int E, int K)
+{
+    if (S <= 0) return 0;
+    qwen4_router_topk_kernel<<<S, 32, 0, g_glm5_stream>>>(
+        router_logits_f32, topk_idx_out, topk_weights_out, S, E, K, expert_hist_u32);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// qhc: Qwen4 hyper-connections (GatedResidual). Branch-wise residual stream:
+// [S, hc_count * hidden]. hc_norm / norm_key / norm_query / norm_conv are all
+// the SAME grouped RMSNorm (group_size = hidden, weight semantics (1 + w),
+// f32 math, single BF16 rounding at the end).
+// ---------------------------------------------------------------------------
+
+__global__ void qhc_norm_kernel(
+    const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* out,
+    int C, int G, float eps)
+{
+    // grid: S * (C/G) blocks; each block normalizes one group of G elems.
+    int seg = blockIdx.x;
+    int nseg = C / G;
+    int s = seg / nseg;
+    int g = seg - s * nseg;
+    int tid = threadIdx.x;
+    const __nv_bfloat16* xp = x + (size_t)s * C + (size_t)g * G;
+    __shared__ float red[256];
+    float sq = 0.0f;
+    for (int i = tid; i < G; i += 256) {
+        float v = __bfloat162float(xp[i]);
+        sq += v * v;
+    }
+    red[tid] = sq;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) red[tid] += red[tid + off];
+        __syncthreads();
+    }
+    float inv = rsqrtf(red[0] / (float)G + eps);
+    const __nv_bfloat16* wp = w + (size_t)g * G;
+    __nv_bfloat16* op = out + (size_t)s * C + (size_t)g * G;
+    for (int i = tid; i < G; i += 256) {
+        float v = __bfloat162float(xp[i]) * inv * (1.0f + __bfloat162float(wp[i]));
+        op[i] = __float2bfloat16(v);
+    }
+}
+
+extern "C" int glm5_qhc_norm(
+    const void* x_bf16, const void* w_bf16, void* out_bf16,
+    int S, int C, int G, float eps)
+{
+    if (S <= 0 || C <= 0 || G <= 0 || C % G != 0) return -1;
+    int blocks = S * (C / G);
+    qhc_norm_kernel<<<blocks, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(w_bf16),
+        reinterpret_cast<__nv_bfloat16*>(out_bf16), C, G, eps);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// y = silu(x / div) elementwise (down-proj output path). BF16 in/out, f32 math.
+__global__ void qhc_silu_div_kernel(
+    const __nv_bfloat16* x, __nv_bfloat16* y, long n, float div)
+{
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long stride = (long)gridDim.x * blockDim.x;
+    for (; i < n; i += stride) {
+        float v = __bfloat162float(x[i]) / div;
+        y[i] = __float2bfloat16(v / (1.0f + expf(-v)));
+    }
+}
+
+extern "C" int glm5_qhc_silu_div(const void* x_bf16, void* y_bf16, long n, float div)
+{
+    if (n <= 0) return 0;
+    long blocks = (n + 255) / 256;
+    if (blocks > 65535) blocks = 65535;
+    qhc_silu_div_kernel<<<(int)blocks, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+        reinterpret_cast<__nv_bfloat16*>(y_bf16), n, div);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// y = sigmoid(x) elementwise (up-proj output path). BF16 in/out, f32 math.
+__global__ void qhc_sigmoid_kernel(const __nv_bfloat16* x, __nv_bfloat16* y, long n)
+{
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long stride = (long)gridDim.x * blockDim.x;
+    for (; i < n; i += stride) {
+        float v = __bfloat162float(x[i]);
+        y[i] = __float2bfloat16(1.0f / (1.0f + expf(-v)));
+    }
+}
+
+extern "C" int glm5_qhc_sigmoid(const void* x_bf16, void* y_bf16, long n)
+{
+    if (n <= 0) return 0;
+    long blocks = (n + 255) / 256;
+    if (blocks > 65535) blocks = 65535;
+    qhc_sigmoid_kernel<<<(int)blocks, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+        reinterpret_cast<__nv_bfloat16*>(y_bf16), n);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// y = 2 * sigmoid(x / div) elementwise (block_inject weights path).
+__global__ void qhc_sigmoid2_div_kernel(
+    const __nv_bfloat16* x, __nv_bfloat16* y, long n, float div)
+{
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long stride = (long)gridDim.x * blockDim.x;
+    for (; i < n; i += stride) {
+        float v = __bfloat162float(x[i]) / div;
+        y[i] = __float2bfloat16(2.0f / (1.0f + expf(-v)));
+    }
+}
+
+extern "C" int glm5_qhc_sigmoid2_div(const void* x_bf16, void* y_bf16, long n, float div)
+{
+    if (n <= 0) return 0;
+    long blocks = (n + 255) / 256;
+    if (blocks > 65535) blocks = 65535;
+    qhc_sigmoid2_div_kernel<<<(int)blocks, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+        reinterpret_cast<__nv_bfloat16*>(y_bf16), n, div);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// mixed[s,d] = (1/hc) * sum_h mix_w[s,h,d] * normed[s,h,d]
+// mix_w: [S, HC*H] (post-sigmoid), normed: [S, HC*H], out: [S, H]. f32 accum.
+__global__ void qhc_mix_mean_kernel(
+    const __nv_bfloat16* mix_w, const __nv_bfloat16* normed, __nv_bfloat16* out,
+    int S, int HC, int H)
+{
+    int s = blockIdx.x;
+    if (s >= S) return;
+    for (int d = threadIdx.x; d < H; d += 256) {
+        float acc = 0.0f;
+        for (int h = 0; h < HC; ++h) {
+            size_t idx = (size_t)s * HC * H + (size_t)h * H + d;
+            acc += __bfloat162float(mix_w[idx]) * __bfloat162float(normed[idx]);
+        }
+        out[(size_t)s * H + d] = __float2bfloat16(acc / (float)HC);
+    }
+}
+
+extern "C" int glm5_qhc_mix_mean(
+    const void* mix_w_bf16, const void* normed_bf16, void* out_bf16,
+    int S, int HC, int H)
+{
+    if (S <= 0) return 0;
+    qhc_mix_mean_kernel<<<S, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(mix_w_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(normed_bf16),
+        reinterpret_cast<__nv_bfloat16*>(out_bf16), S, HC, H);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// out[s,h,d] = hyper[s,h,d] + layer_out[s,d] * inj_w[s,h]
+// hyper/out: [S, HC*H], layer_out: [S, H], inj_w: [S, HC]. f32 math.
+// inj_w is [S, inj_stride] (inj_stride >= HC; columns [0,HC) are the branch
+// weights — allows a zero-padded [S,16] cuBLAS output for N<16 gemms).
+__global__ void qhc_inject_apply_kernel(
+    const __nv_bfloat16* hyper, const __nv_bfloat16* layer_out, const __nv_bfloat16* inj_w,
+    __nv_bfloat16* out, long total, int HC, int H, int inj_stride)
+{
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long stride = (long)gridDim.x * blockDim.x;
+    for (; i < total; i += stride) {
+        long s = i / ((long)HC * H);
+        long r = i - s * (long)HC * H;
+        int h = (int)(r / H);
+        int d = (int)(r - (long)h * H);
+        float v = __bfloat162float(hyper[i])
+                + __bfloat162float(layer_out[(size_t)s * H + d]) * __bfloat162float(inj_w[(size_t)s * inj_stride + h]);
+        out[i] = __float2bfloat16(v);
+    }
+}
+
+extern "C" int glm5_qhc_inject_apply(
+    const void* hyper_bf16, const void* layer_out_bf16, const void* inj_w_bf16,
+    void* out_bf16, int S, int HC, int H, int inj_stride)
+{
+    if (S <= 0) return 0;
+    long total = (long)S * HC * H;
+    long blocks = (total + 255) / 256;
+    if (blocks > 65535) blocks = 65535;
+    qhc_inject_apply_kernel<<<(int)blocks, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(hyper_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(layer_out_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(inj_w_bf16),
+        reinterpret_cast<__nv_bfloat16*>(out_bf16), total, HC, H, inj_stride);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// qple: PLE n-gram embeddings. Hash (splitmix64-derived multipliers, per-head
+// prime vocab sizes) -> row indices -> FP8 E4M3 gather -> BF16 dequant.
+// ---------------------------------------------------------------------------
+
+static __device__ __forceinline__ float qple_fp8_e4m3_to_f32(uint8_t b) {
+    // E4M3: bias 7, no infinities; 0xFF/0x7F = NaN. Exact in f32.
+    unsigned sign = (b >> 7) & 1u;
+    unsigned exp = (b >> 3) & 0xFu;
+    unsigned man = b & 0x7u;
+    float v;
+    if (exp == 0u) {
+        v = ldexpf((float)man, -3 - 6);          // subnormal: man/8 * 2^-6
+    } else if (exp == 0xFu && man == 0x7u) {
+        v = NAN;
+    } else {
+        v = ldexpf(1.0f + (float)man / 8.0f, (int)exp - 7);
+    }
+    return sign ? -v : v;
+}
+
+// Per token: mixed = XOR_p (tok[p] * multipliers[p]) over the n-gram window
+// (newest token first: tok_cur uses multipliers[0]); row[h] =
+// (mixed_block % head_sizes[h]) + head_offsets[h]; gather FP8 rows, dequant.
+// tok_cur/tok_prev1/tok_prev2: [S] i32; multipliers: [3] u64;
+// head_sizes/head_offsets: [heads] u64; table: [rows, RD] FP8 E4M3 bytes;
+// weight_scale: [1] BF16; out: [S, heads*RD] BF16.
+__global__ void qple_hash_gather_kernel(
+    const int* tok_cur, const int* tok_prev1, const int* tok_prev2,
+    const unsigned long long* multipliers,
+    const unsigned long long* head_sizes, const unsigned long long* head_offsets,
+    const uint8_t* table, const __nv_bfloat16* weight_scale,
+    __nv_bfloat16* out, int S, int heads, int hpb, int RD)
+{
+    int s = blockIdx.x;
+    if (s >= S) return;
+    unsigned long long m0 = multipliers[0], m1 = multipliers[1], m2 = multipliers[2];
+    unsigned long long tc = (unsigned long long)(unsigned)tok_cur[s];
+    unsigned long long t1 = (unsigned long long)(unsigned)tok_prev1[s];
+    unsigned long long t2 = (unsigned long long)(unsigned)tok_prev2[s];
+    unsigned long long mix_b = (tc * m0) ^ (t1 * m1);                    // bigram block
+    unsigned long long mix_t = mix_b ^ (t2 * m2);                        // trigram block
+    float scale = __bfloat162float(weight_scale[0]);
+    for (int i = threadIdx.x; i < heads * RD; i += 256) {
+        int h = i / RD;
+        int j = i - h * RD;
+        int b = h / hpb; // n-gram block index (0 = bigram, 1 = trigram for ngram_size 3)
+        unsigned long long mixed = (b == 0) ? mix_b : mix_t;
+        unsigned long long row = (mixed % head_sizes[h]) + head_offsets[h];
+        uint8_t v = table[row * (unsigned long long)RD + (unsigned long long)j];
+        out[(size_t)s * heads * RD + i] = __float2bfloat16(qple_fp8_e4m3_to_f32(v) * scale);
+    }
+}
+
+extern "C" int glm5_qple_hash_gather(
+    const int* tok_cur, const int* tok_prev1, const int* tok_prev2,
+    const unsigned long long* multipliers,
+    const unsigned long long* head_sizes, const unsigned long long* head_offsets,
+    const void* table_fp8, const void* weight_scale_bf16,
+    void* out_bf16, int S, int heads, int heads_per_block, int row_dim)
+{
+    if (S <= 0) return 0;
+    qple_hash_gather_kernel<<<S, 256, 0, g_glm5_stream>>>(
+        tok_cur, tok_prev1, tok_prev2, multipliers, head_sizes, head_offsets,
+        reinterpret_cast<const uint8_t*>(table_fp8),
+        reinterpret_cast<const __nv_bfloat16*>(weight_scale_bf16),
+        reinterpret_cast<__nv_bfloat16*>(out_bf16), S, heads, heads_per_block, row_dim);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// PLE gate: gate[b] = sum_d key_n[s,b,d]*query_n[s,b,d] / sqrt(H);
+// gate[b] = sign(gate)*sqrt(max(|gate|,1e-6)); gated[s,b,d] = sigmoid(gate)*value[s,d].
+// key_n/query_n: [S, HC*H], value: [S, H], gated: [S, HC*H].
+__global__ void qple_gate_value_kernel(
+    const __nv_bfloat16* key_n, const __nv_bfloat16* query_n, const __nv_bfloat16* value,
+    __nv_bfloat16* gated, int S, int HC, int H, float inv_sqrt_h)
+{
+    int s = blockIdx.x;
+    if (s >= S) return;
+    __shared__ float gate[8];
+    for (int h = 0; h < HC; ++h) {
+        float part = 0.0f;
+        for (int d = threadIdx.x; d < H; d += 256) {
+            size_t idx = (size_t)s * HC * H + (size_t)h * H + d;
+            part += __bfloat162float(key_n[idx]) * __bfloat162float(query_n[idx]);
+        }
+        // block reduce (256 threads)
+        __shared__ float red[256];
+        red[threadIdx.x] = part;
+        __syncthreads();
+        for (int off = 128; off > 0; off >>= 1) {
+            if (threadIdx.x < off) red[threadIdx.x] += red[threadIdx.x + off];
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) {
+            float g = red[0] * inv_sqrt_h;
+            float mag = fabsf(g);
+            if (mag < 1e-6f) mag = 1e-6f;
+            gate[h] = copysignf(sqrtf(mag), g);
+        }
+        __syncthreads();
+    }
+    for (int i = threadIdx.x; i < HC * H; i += 256) {
+        int h = i / H;
+        int d = i - h * H;
+        float sig = 1.0f / (1.0f + expf(-gate[h]));
+        gated[(size_t)s * HC * H + i] =
+            __float2bfloat16(sig * __bfloat162float(value[(size_t)s * H + d]));
+    }
+}
+
+extern "C" int glm5_qple_gate_value(
+    const void* key_normed_bf16, const void* query_normed_bf16, const void* value_bf16,
+    void* gated_bf16, int S, int HC, int H)
+{
+    if (S <= 0) return 0;
+    float inv_sqrt_h = 1.0f / sqrtf((float)H);
+    qple_gate_value_kernel<<<S, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(key_normed_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(query_normed_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(value_bf16),
+        reinterpret_cast<__nv_bfloat16*>(gated_bf16), S, HC, H, inv_sqrt_h);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// PLE short conv: depthwise causal conv1d, kernel K, dilation DIL, silu after
+// conv, per-channel state [C, (K-1)*DIL] BF16 (oldest first), optional residual
+// add (out = conv + residual). x/y: [S, C]; w: [C, K]; state in/out [C, ST]
+// where ST = (K-1)*DIL. Mirrors the qgdn conv kernel pattern with dilation.
+__global__ void qple_conv1d_silu_kernel(
+    const __nv_bfloat16* x, const __nv_bfloat16* w,
+    __nv_bfloat16* state, const __nv_bfloat16* residual,
+    __nv_bfloat16* y, int S, int C, int K, int DIL, int ST)
+{
+    int c = blockIdx.x;
+    if (c >= C) return;
+    // Load state window (oldest first) into registers.
+    float win[16]; // ST <= 16 for real config (K=4, DIL=3 -> 9)
+    const __nv_bfloat16* sp = state + (size_t)c * ST;
+    for (int i = 0; i < ST; ++i) win[i] = __bfloat162float(sp[i]);
+    const __nv_bfloat16* xp = x + (size_t)c;
+    const __nv_bfloat16* wp = w + (size_t)c * K;
+    __nv_bfloat16* yp = y + (size_t)c;
+    for (int t = 0; t < S; ++t) {
+        float acc = 0.0f;
+        for (int j = 0; j < K; ++j) {
+            // tap j (oldest first): source step t - (K-1-j)*DIL
+            int src = t - (K - 1 - j) * DIL;
+            float v;
+            if (src >= 0) v = __bfloat162float(xp[(size_t)src * C]);
+            else {
+                int idx = src + ST; // state window position
+                v = (idx >= 0) ? win[idx] : 0.0f;
+            }
+            acc += v * __bfloat162float(wp[j]);
+        }
+        float act = acc / (1.0f + expf(-acc));
+        float r = (residual != nullptr) ? __bfloat162float(residual[(size_t)t * C + c]) : 0.0f;
+        yp[(size_t)t * C] = __float2bfloat16(act + r);
+    }
+    // Update state: new = (old_state ++ x)[-ST:] (old entries survive when S < ST).
+    __nv_bfloat16* sp2 = state + (size_t)c * ST;
+    for (int i = 0; i < ST; ++i) {
+        int fi = S + i; // index into the virtual (old ++ x) concatenation
+        if (fi < ST) sp2[i] = __float2bfloat16(win[fi]);
+        else sp2[i] = xp[(size_t)(fi - ST) * C];
+    }
+}
+
+extern "C" int glm5_qple_conv1d_silu(
+    const void* x_bf16, const void* w_bf16, void* state_bf16,
+    const void* residual_bf16, void* y_bf16, int S, int C, int K, int DIL)
+{
+    if (S <= 0 || C <= 0) return 0;
+    int st = (K - 1) * DIL;
+    qple_conv1d_silu_kernel<<<C, 1, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(w_bf16),
+        reinterpret_cast<__nv_bfloat16*>(state_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(residual_bf16),
+        reinterpret_cast<__nv_bfloat16*>(y_bf16), S, C, K, DIL, st);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}

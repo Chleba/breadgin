@@ -1,0 +1,208 @@
+{
+  "provenance": "functions copied VERBATIM from notes/qwen4/modeling_qwen4_moe.py lines 746-791 (_splitmix64, _build_layer_multipliers, _is_prime, _find_nth_prime_after); executed with system python3 3.14.8 (pure integer arithmetic, no torch; only external dependency: stdlib math injected into the exec namespace). Config: notes/qwen4/config.json text_config (seed absent -> default 1234 per configuration_qwen4_moe.py:156), vocab_size 248320, ngram_size 3, heads_per_ngram 8, ngram_vocab_size_base 10000000, make_ngram_vocab_size_divisible_by 512, ple_layer_index 0. sample_hashes rows are per-ngram block: rows[0] = bigram heads 0..7, rows[1] = trigram heads 8..15; row = (mixed % head_vocab_sizes[h]) + head_offsets[h] where mixed = XOR over positions of (token * layer_multipliers[pos]) mod 2^64. sample_hashes token order: NEWEST FIRST [cur, prev1, prev2] matching transformers shifted_tokens[0]=current (multipliers[0] applies to the CURRENT token).",
+  "config": {
+    "seed": 1234,
+    "vocab_size": 248320,
+    "ngram_size": 3,
+    "ngram_heads": 16,
+    "ngram_vocab_size_base": 10000000,
+    "divisor": 512,
+    "ple_layer_index": 0,
+    "eos_token_id": 248044
+  },
+  "layer_multipliers": [
+    23703573157769,
+    20109073645365,
+    8052911324071
+  ],
+  "head_vocab_sizes": [
+    10000019,
+    10000079,
+    10000103,
+    10000121,
+    10000139,
+    10000141,
+    10000169,
+    10000189,
+    10000223,
+    10000229,
+    10000247,
+    10000253,
+    10000261,
+    10000271,
+    10000303,
+    10000339
+  ],
+  "head_offsets": [
+    0,
+    10000019,
+    20000098,
+    30000201,
+    40000322,
+    50000461,
+    60000602,
+    70000771,
+    80000960,
+    90001183,
+    100001412,
+    110001659,
+    120001912,
+    130002173,
+    140002444,
+    150002747
+  ],
+  "total_vocab_size": 160003086,
+  "padded_vocab_size": 160003584,
+  "sample_hashes": [
+    {
+      "tokens": [
+        11,
+        250000,
+        248044
+      ],
+      "rows": [
+        [
+          5837913,
+          18226492,
+          20530558,
+          35264108,
+          42573412,
+          57618825,
+          60479254,
+          79353975
+        ],
+        [
+          84586608,
+          94163593,
+          102305079,
+          111489372,
+          121360067,
+          138453050,
+          148649054,
+          151778020
+        ]
+      ],
+      "token_order": "newest first: [cur, prev1, prev2]"
+    },
+    {
+      "tokens": [
+        3,
+        2,
+        1
+      ],
+      "rows": [
+        [
+          1764879,
+          10601432,
+          26138404,
+          37791997,
+          49446328,
+          57408059,
+          68871835,
+          78489922
+        ],
+        [
+          86709308,
+          91127701,
+          104383366,
+          118802336,
+          121360669,
+          132058981,
+          142294433,
+          158812204
+        ]
+      ],
+      "token_order": "newest first: [cur, prev1, prev2]"
+    },
+    {
+      "tokens": [
+        123456,
+        0,
+        248319
+      ],
+      "rows": [
+        [
+          4271015,
+          16372342,
+          28206958,
+          39205488,
+          49166074,
+          55887822,
+          64571327,
+          77436937
+        ],
+        [
+          81999948,
+          92198944,
+          108782341,
+          119639166,
+          124926046,
+          138195896,
+          140394065,
+          154706747
+        ]
+      ],
+      "token_order": "newest first: [cur, prev1, prev2]"
+    },
+    {
+      "tokens": [
+        999,
+        999,
+        999
+      ],
+      "rows": [
+        [
+          8193366,
+          15999253,
+          27232311,
+          30698543,
+          44200464,
+          56814141,
+          63449338,
+          79670229
+        ],
+        [
+          83085321,
+          95086017,
+          101106786,
+          113120412,
+          129143612,
+          139180431,
+          143357717,
+          155667083
+        ]
+      ],
+      "token_order": "newest first: [cur, prev1, prev2]"
+    },
+    {
+      "tokens": [
+        0,
+        0,
+        248044
+      ],
+      "rows": [
+        [
+          0,
+          10000019,
+          20000098,
+          30000201,
+          40000322,
+          50000461,
+          60000602,
+          70000771
+        ],
+        [
+          88867905,
+          97235937,
+          100968042,
+          115088556,
+          126152727,
+          136078025,
+          148682340,
+          155505762
+        ]
+      ],
+      "token_order": "newest first: [cur, prev1, prev2]"
+    }
+  ]
+}
