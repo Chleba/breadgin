@@ -622,6 +622,36 @@ int glm5_qple_conv1d_silu(const void* x_bf16, const void* w_bf16,
                           void* state_bf16, const void* residual_bf16,
                           void* y_bf16, int S, int C, int K, int DIL);
 
+
+// ---------------------------------------------------------------------------
+// Qwen4 forward glue kernels (wiring helpers). All graph-safe.
+// ---------------------------------------------------------------------------
+
+// De-interleave fused q_proj output [S, H*2D] into q/gate halves [S, H, D]
+// (view(S,H,2D).chunk(2,-1): q = dims [0,D), gate = dims [D,2D) per block).
+int glm5_qsa_split_qgate(const void* src_bf16, void* q_out_bf16, void* gate_out_bf16,
+                         int S, int H, int D);
+
+// Per-head plain RMSNorm, WEIGHT-multiply semantics (Qwen4MoeTextRMSNorm):
+// out = bf16(f32(x) * rsqrt(mean(x^2)+eps) * f32(w)); single bf16 rounding.
+// x/out [S, H*D] bf16 (heads contiguous), w [D] bf16.
+int glm5_qsa_head_norm(const void* x_bf16, const void* w_bf16, void* out_bf16,
+                       int S, int H, int D, float eps);
+
+// Scatter chunk K/V [S, HKV, D] (token-major, post-RoPE) into head-major
+// caches [HKV, max_seq, D] at absolute positions d_past[0]..+S-1.
+int glm5_qsa_cache_append(const void* k_bf16, const void* v_bf16,
+                          void* k_cache_bf16, void* v_cache_bf16,
+                          const int* d_past, int S, int HKV, int D, int max_seq);
+
+// QSA output gating: out = bf16(f32(out) * sigmoid(f32(gate))), in-place.
+// out/gate [n] bf16 (gate de-interleaved, contiguous).
+int glm5_qsa_mul_sigmoid(void* out_bf16, const void* gate_bf16, long n);
+
+// Qwen4 MoE shared-expert gating: out = bf16(routed_f32 + sigmoid(gate[s]) * shared).
+// gate [S] bf16, shared [S,D] bf16, routed acc [S,D] f32, out [S,D] bf16.
+int glm5_qwen4_shared_gate(const void* gate_bf16, const void* shared_bf16,
+                           const float* routed_f32, void* out_bf16, int S, int D);
 #ifdef __cplusplus
 }
 #endif

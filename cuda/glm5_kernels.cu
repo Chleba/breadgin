@@ -13483,3 +13483,188 @@ extern "C" int glm5_qple_conv1d_silu(
     CHECK_RET(cudaGetLastError());
     return 0;
 }
+
+// ---------------------------------------------------------------------------
+// qwen4 forward glue kernels (wiring-only helpers; math per
+// notes/qwen4/QSA_MATH.md + HC_PLE_ROUTER_MATH.md). All graph-safe (no allocs,
+// no syncs, fixed grids).
+// ---------------------------------------------------------------------------
+
+// De-interleave the fused QSA q_proj output [S, H*2D] into per-head
+// query/gate halves: view(S, H, 2D).chunk(2, dim=-1) — q takes dims [0,D) of
+// each 2D block, gate dims [D,2D) (modeling_qwen4_moe.py:1445-1449).
+__global__ void qsa_split_qgate_kernel(
+    const __nv_bfloat16* src, __nv_bfloat16* q_out, __nv_bfloat16* gate_out,
+    long total, int H, int D)
+{
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long stride = (long)gridDim.x * blockDim.x;
+    for (; i < total; i += stride) {
+        // i = (s*H + h)*D + d over the OUTPUT layout
+        long p = i / ((long)H * D);
+        int hr = (int)(i - p * (long)H * D);
+        int h = hr / D;
+        int d = hr - h * D;
+        long src_base = p * (long)H * 2 * D + (long)h * 2 * D;
+        q_out[i] = src[src_base + d];
+        gate_out[i] = src[src_base + D + d];
+    }
+}
+
+extern "C" int glm5_qsa_split_qgate(
+    const void* src_bf16, void* q_out_bf16, void* gate_out_bf16,
+    int S, int H, int D)
+{
+    if (S <= 0) return 0;
+    long total = (long)S * H * D;
+    long blocks = (total + 255) / 256;
+    if (blocks > 65535) blocks = 65535;
+    qsa_split_qgate_kernel<<<(int)blocks, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(src_bf16),
+        reinterpret_cast<__nv_bfloat16*>(q_out_bf16),
+        reinterpret_cast<__nv_bfloat16*>(gate_out_bf16), total, H, D);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// Per-head plain RMSNorm with WEIGHT-MULTIPLY semantics (w, NOT 1+w —
+// Qwen4MoeTextRMSNorm, modeling:75-101): out = bf16(f32(x) * rsqrt(mean(x^2)+eps)
+// * f32(w)). Single bf16 rounding at the output (transformers op order).
+// x/out [S, H*D] bf16 (heads contiguous), w [D] bf16. One thread per head
+// (sequential f32 sum, matching the CPU reference reduction order).
+__global__ void qsa_head_norm_kernel(
+    const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* out,
+    long heads_total, int D, float eps)
+{
+    long h = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long stride = (long)gridDim.x * blockDim.x;
+    for (; h < heads_total; h += stride) {
+        const __nv_bfloat16* xp = x + h * (long)D;
+        float sq = 0.0f;
+        for (int d = 0; d < D; ++d) {
+            float v = __bfloat162float(xp[d]);
+            sq += v * v;
+        }
+        float inv = rsqrtf(sq / (float)D + eps);
+        __nv_bfloat16* op = out + h * (long)D;
+        for (int d = 0; d < D; ++d) {
+            float v = __bfloat162float(xp[d]) * inv * __bfloat162float(w[d]);
+            op[d] = __float2bfloat16(v);
+        }
+    }
+}
+
+extern "C" int glm5_qsa_head_norm(
+    const void* x_bf16, const void* w_bf16, void* out_bf16,
+    int S, int H, int D, float eps)
+{
+    if (S <= 0) return 0;
+    long heads_total = (long)S * H;
+    long blocks = (heads_total + 63) / 64;
+    if (blocks > 65535) blocks = 65535;
+    qsa_head_norm_kernel<<<(int)blocks, 64, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(w_bf16),
+        reinterpret_cast<__nv_bfloat16*>(out_bf16), heads_total, D, eps);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// Scatter chunk K/V rows [S, HKV, D] (token-major, post-RoPE) into the
+// head-major caches [HKV, max_seq, D] at absolute positions
+// d_past[0] .. d_past[0]+S-1. Graph-safe (past read from device memory).
+__global__ void qsa_cache_append_kernel(
+    const __nv_bfloat16* k, const __nv_bfloat16* v,
+    __nv_bfloat16* k_cache, __nv_bfloat16* v_cache,
+    const int* d_past, long total, int HKV, int D, int max_seq)
+{
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long stride = (long)gridDim.x * blockDim.x;
+    int past = d_past[0];
+    for (; i < total; i += stride) {
+        long p = i / ((long)HKV * D);
+        int hr = (int)(i - p * (long)HKV * D);
+        int h = hr / D;
+        long dst_off = ((long)h * max_seq + past + (int)p) * (long)D + (hr - h * D);
+        k_cache[dst_off] = k[i];
+        v_cache[dst_off] = v[i];
+    }
+}
+
+extern "C" int glm5_qsa_cache_append(
+    const void* k_bf16, const void* v_bf16,
+    void* k_cache_bf16, void* v_cache_bf16,
+    const int* d_past, int S, int HKV, int D, int max_seq)
+{
+    if (S <= 0) return 0;
+    long total = (long)S * HKV * D;
+    long blocks = (total + 255) / 256;
+    if (blocks > 65535) blocks = 65535;
+    qsa_cache_append_kernel<<<(int)blocks, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(k_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(v_bf16),
+        reinterpret_cast<__nv_bfloat16*>(k_cache_bf16),
+        reinterpret_cast<__nv_bfloat16*>(v_cache_bf16),
+        d_past, total, HKV, D, max_seq);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// QSA output gating (modeling:1485-1487): out = bf16(f32(out) * sigmoid(f32(gate)))
+// elementwise, in-place. out/gate [S, H*D] bf16 (gate de-interleaved, contiguous).
+__global__ void qsa_mul_sigmoid_kernel(
+    __nv_bfloat16* out, const __nv_bfloat16* gate, long total)
+{
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long stride = (long)gridDim.x * blockDim.x;
+    for (; i < total; i += stride) {
+        float g = 1.0f / (1.0f + __expf(-__bfloat162float(gate[i])));
+        out[i] = __float2bfloat16(__bfloat162float(out[i]) * g);
+    }
+}
+
+extern "C" int glm5_qsa_mul_sigmoid(void* out_bf16, const void* gate_bf16, long n)
+{
+    if (n <= 0) return 0;
+    long blocks = (n + 255) / 256;
+    if (blocks > 65535) blocks = 65535;
+    qsa_mul_sigmoid_kernel<<<(int)blocks, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<__nv_bfloat16*>(out_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(gate_bf16), n);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// Qwen4 MoE shared-expert gating (modeling:739-741):
+// out = bf16(routed_f32 + sigmoid(f32(gate[s])) * f32(shared)).
+// gate [S] bf16 (shared_expert_gate output, N=1 GEMM), shared [S,D] bf16,
+// routed acc [S,D] f32 (Marlin MoE accumulator), out [S,D] bf16.
+__global__ void qwen4_shared_gate_kernel(
+    const __nv_bfloat16* gate, const __nv_bfloat16* shared, const float* routed_f32,
+    __nv_bfloat16* out, long total, int D)
+{
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long stride = (long)gridDim.x * blockDim.x;
+    for (; i < total; i += stride) {
+        int s = (int)(i / D);
+        float g = 1.0f / (1.0f + __expf(-__bfloat162float(gate[s])));
+        float v = routed_f32[i] + g * __bfloat162float(shared[i]);
+        out[i] = __float2bfloat16(v);
+    }
+}
+
+extern "C" int glm5_qwen4_shared_gate(
+    const void* gate_bf16, const void* shared_bf16, const float* routed_f32,
+    void* out_bf16, int S, int D)
+{
+    if (S <= 0) return 0;
+    long total = (long)S * D;
+    long blocks = (total + 255) / 256;
+    if (blocks > 65535) blocks = 65535;
+    qwen4_shared_gate_kernel<<<(int)blocks, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(gate_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(shared_bf16),
+        routed_f32, reinterpret_cast<__nv_bfloat16*>(out_bf16), total, D);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}

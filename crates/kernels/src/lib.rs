@@ -353,6 +353,27 @@ extern "C" {
         s: i32, c: i32, k: i32, dil: i32,
     ) -> i32;
 
+    // Qwen4 forward glue kernels (wiring helpers; graph-safe). Math:
+    // notes/qwen4/QSA_MATH.md + HC_PLE_ROUTER_MATH.md.
+    pub fn glm5_qsa_split_qgate(
+        src_bf16: *const c_void, q_out_bf16: *mut c_void, gate_out_bf16: *mut c_void,
+        s: i32, h: i32, d: i32,
+    ) -> i32;
+    pub fn glm5_qsa_head_norm(
+        x_bf16: *const c_void, w_bf16: *const c_void, out_bf16: *mut c_void,
+        s: i32, h: i32, d: i32, eps: f32,
+    ) -> i32;
+    pub fn glm5_qsa_cache_append(
+        k_bf16: *const c_void, v_bf16: *const c_void,
+        k_cache_bf16: *mut c_void, v_cache_bf16: *mut c_void,
+        d_past: *const i32, s: i32, hkv: i32, d: i32, max_seq: i32,
+    ) -> i32;
+    pub fn glm5_qsa_mul_sigmoid(out_bf16: *mut c_void, gate_bf16: *const c_void, n: i64) -> i32;
+    pub fn glm5_qwen4_shared_gate(
+        gate_bf16: *const c_void, shared_bf16: *const c_void, routed_f32: *const f32,
+        out_bf16: *mut c_void, s: i32, d: i32,
+    ) -> i32;
+
     pub fn glm5_dsa_append_caches_d(
         kv_cache_bf16: *mut c_void, idx_k_cache_bf16: *mut c_void, idx_gate_cache_bf16: *mut c_void,
         kv_a_norm_bf16: *const c_void, idx_k_bf16: *const c_void, idx_gate_bf16: *const c_void,
