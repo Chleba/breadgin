@@ -12,7 +12,7 @@ use axum::{
     Json, Router,
 };
 use backend_adapter::{chat_to_backend_messages, Glm5Backend};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use dashboard::{DashboardHub, DASHBOARD_HTML};
 use glm5_engine::chat::{
     extract_tool_arg_types, format_chat_prompt, format_chat_prompt_full,
@@ -126,7 +126,8 @@ enum Cmd {
         host: String,
         #[arg(long, default_value_t = 8000)]
         port: u16,
-        #[arg(long, default_value = "glm-5.3-flash")]
+        /// Advertised model id (default: derived from the loaded family — "glm-5.3-flash" for GLM, "qwen4-35b-a3b" for qwen4)
+        #[arg(long, default_value = "")]
         served_model_name: String,
         /// Maximum context length per slot (0 = auto-size to fill VRAM via --gpu-memory-utilization, up to 1M+)
         #[arg(long, default_value_t = 0)]
@@ -1562,10 +1563,52 @@ async fn completions_handler(State(st): State<ServerState>, Json(req): Json<Comp
 
 #[tokio::main]
 async fn main() {
-    let cli = Cli::parse();
+    // Topology-aware help text: replace the hardcoded "4x CMP 170HX" subcommand
+    // about strings with the actually detected GPU topology (count + name from
+    // nvidia-smi). Cosmetic only — parsing behavior is unchanged.
+    let mut cmd = Cli::command();
+    let topo = detect_gpu_topology();
+    let abouts = [
+        (
+            "generate",
+            format!("Generate text on {} from CLI with optional DFlash2 speculation and profiler export", topo),
+        ),
+        (
+            "serve",
+            format!("Start OpenAI-compatible HTTP server on {} (with optional DFlash2 acceleration)", topo),
+        ),
+    ];
+    for (name, about) in abouts {
+        if let Some(sc) = cmd.find_subcommand_mut(name) {
+            *sc = sc.clone().about(about);
+        }
+    }
+    let matches = cmd.get_matches();
+    let cli = Cli::from_arg_matches(&matches).expect("valid CLI arguments");
     if let Err(e) = run_cli(cli).await {
         eprintln!("ERROR: {}", e);
         std::process::exit(1);
+    }
+}
+
+/// "<N>x <GPU name>" from nvidia-smi, e.g. "4x CMP 170HX" or
+/// "1x NVIDIA GeForce RTX 5090". Falls back to a generic label when
+/// nvidia-smi is unavailable.
+fn detect_gpu_topology() -> String {
+    let names: Vec<String> = match std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=name", "--format=csv,noheader"])
+        .output()
+    {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    };
+    match names.first() {
+        Some(n) => format!("{}x {}", names.len(), n),
+        None => "NVIDIA GPU(s)".to_string(),
     }
 }
 
@@ -1954,6 +1997,21 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             let prof_dims = engine.profiler_dims()?;
             let prof = Profiler::new(level, model_dir.display().to_string(), 65536, prof_dims);
             let pipeline = Arc::new(PipelineEngine::from_engine(engine, num_slots, eff_max_seq)?);
+            // Family-aware advertised id: honor an explicit --served-model-name,
+            // otherwise derive from the loaded family so a qwen4 checkpoint does
+            // not advertise GLM ids (GLM default unchanged: "glm-5.3-flash").
+            let served_model_name = if served_model_name.is_empty() {
+                match pipeline.family_id.as_str() {
+                    "qwen4" => "qwen4-35b-a3b".to_string(),
+                    _ => "glm-5.3-flash".to_string(),
+                }
+            } else {
+                served_model_name
+            };
+            eprintln!(
+                "[glm53f-sm80] Serving model id '{}' (family {})",
+                served_model_name, pipeline.family_id
+            );
             let dashboard = DashboardHub::start(pipeline.clone(), served_model_name.clone(), eff_max_seq, sandbox_mode);
 
             let state = ServerState {

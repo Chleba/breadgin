@@ -1133,7 +1133,7 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
   <section class="card">
     <div class="sec-head">
       <div>
-        <div class="sec-title">4-GPU Neural Pipeline &amp; Live Layer Activations (45 Layers)</div>
+        <div class="sec-title"><span id="dimsTopology">4-GPU</span> Neural Pipeline &amp; Live Layer Activations (<span id="dimsLayers">45 Layers</span>)</div>
         <div class="sec-sub">Real-time stage waves across KDA linear attention, DSA sparse MLA, 288-expert MoE, Vision ViT &amp; DFlash2</div>
       </div>
       <div class="legend">
@@ -1152,7 +1152,7 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
     <div class="card">
       <div class="sec-head">
         <div>
-          <div class="sec-title">MoE Routed Expert Matrix (42 Layers × 288 Experts)</div>
+          <div class="sec-title">MoE Routed Expert Matrix (<span id="dimsMoe">42 Layers × 288 Experts</span>)</div>
           <div class="sec-sub">GPU-native zero-sync atomic counters inside CUDA Graphs · Hover any cell to inspect</div>
         </div>
         <div class="controls">
@@ -1164,7 +1164,7 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
         <canvas id="expertCanvas"></canvas>
       </div>
       <div class="legend" style="margin-top:8px; justify-content:space-between;">
-        <span>X-axis: Experts E0 → E287 · Y-axis: Routed Layers L3 → L44</span>
+        <span id="dimsAxes">X-axis: Experts E0 → E287 · Y-axis: Routed Layers L3 → L44</span>
         <span id="heatMeta">Waiting for expert routing activity...</span>
       </div>
     </div>
@@ -1870,8 +1870,27 @@ function drawSpeedChart(d) {
   ctx.stroke();
 }
 
+// Config-driven dims text: replace the static GLM defaults (45 layers /
+// 42x288) with the loaded engine's actual topology. Works for any family.
+function updateDims(d) {
+  const topo = document.getElementById('dimsTopology');
+  if (topo && Array.isArray(d.gpus) && d.gpus.length) {
+    topo.textContent = `${d.gpus.length}-GPU (${d.gpus[0].name})`;
+  }
+  const ex = d.experts;
+  if (ex && ex.num_layers && ex.num_experts) {
+    const layers = document.getElementById('dimsLayers');
+    if (layers && Array.isArray(d.layers)) layers.textContent = `${d.layers.length} Layers`;
+    const moe = document.getElementById('dimsMoe');
+    if (moe) moe.textContent = `${ex.num_layers} Layers × ${ex.num_experts} Experts`;
+    const axes = document.getElementById('dimsAxes');
+    if (axes) axes.textContent = `X-axis: Experts E0 → E${ex.num_experts - 1} · Y-axis: Routed Layers L${ex.first_layer} → L${ex.first_layer + ex.num_layers - 1}`;
+  }
+}
+
 function updateUI(d) {
   lastData = d;
+  updateDims(d);
   document.getElementById('liveDot').classList.toggle('busy', d.active_requests > 0);
   document.getElementById('subTitle').textContent =
     `${d.model_name} · ${d.num_slots} slots × ${fmtNum(d.max_seq_len)} ctx (${fmtNum(d.total_kv_tokens)} KV) · Uptime ${fmtUptime(d.uptime_s)}`;
