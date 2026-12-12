@@ -602,3 +602,65 @@ fn qwen4_gemm_s_invariance() {
     }
     println!("GEMM S-INVARIANCE OK");
 }
+
+// ---- cuBLAS GEMM ROW-EXACTNESS microtest ----
+// Row 0 invariance is not enough: the block pass needs row m (m>0) of an
+// M=S GEMM to bitwise-match the SAME x row processed at M=1 (chain decode).
+#[test]
+fn qwen4_gemm_row_exactness() {
+    let dev = 0;
+    set_device(dev).unwrap();
+    let cublas = CublasHandle::new(dev).unwrap();
+    let shapes = [
+        ("hc_down", 256usize, 8192usize, false),
+        ("hc_up", 8192, 256, false),
+        ("hc_inj", 16, 8192, false),
+        ("shared_gate", 1, 2048, false),
+        ("router_sinv_f32", 256, 2048, true),
+        ("qproj", 8192, 2048, false),
+        ("kproj", 1024, 2048, false),
+        ("moe_shared_gu", 1024, 2048, false),
+    ];
+    for (name, n, k, to_f32) in shapes {
+        let x_host = bf16_vec(8 * k, 7);
+        let w_host = bf16_vec(n * k, 8);
+        let x8 = DeviceBuf::from_bytes(dev, &x_host).unwrap();
+        let w = DeviceBuf::from_bytes(dev, &w_host).unwrap();
+        let out = DeviceBuf::alloc(dev, 8 * n * if to_f32 { 4 } else { 2 }).unwrap();
+        let row_bytes = n * if to_f32 { 4 } else { 2 };
+        let mut baseline: Vec<Vec<u8>> = Vec::new();
+        for &m in &[1usize, 2, 4, 8] {
+            if to_f32 {
+                check(unsafe {
+                    glm5_kernels::glm5_linear_bf16_to_f32_sinv(
+                        cublas.raw, x8.as_ptr(), w.as_ptr(), out.as_f32_mut_ptr(),
+                        m as i32, n as i32, k as i32,
+                    )
+                }, "gemm_f32").unwrap();
+            } else {
+                check(unsafe {
+                    glm5_kernels::glm5_linear_bf16(
+                        cublas.raw, x8.as_ptr(), w.as_ptr(), out.as_mut_ptr(),
+                        m as i32, n as i32, k as i32,
+                    )
+                }, "gemm_bf16").unwrap();
+            }
+            glm5_kernels::sync_device().unwrap();
+            let mut full = vec![0u8; m * row_bytes];
+            out.copy_to_host(&mut full).unwrap();
+            for row in 0..m {
+                let r = full[row * row_bytes..(row + 1) * row_bytes].to_vec();
+                match baseline.get(row) {
+                    None => baseline.push(r),
+                    Some(b) => assert!(
+                        b[..] == r[..],
+                        "{}: GEMM ROW-EXACTNESS VIOLATED: row {} at M={} differs from M=1",
+                        name, row, m
+                    ),
+                }
+            }
+        }
+        println!("{} row-exact for M in {{1,2,4,8}}", name);
+    }
+    println!("GEMM ROW-EXACTNESS OK");
+}

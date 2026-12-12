@@ -1084,6 +1084,19 @@ impl KdaLayerState {
 }
 
 /// Compact GPU-resident KDA state snapshot (~4.19 MiB/layer) for exact multi-turn prefix caching.
+/// Qwen4-only layer-trace bisect tooling: GLM5_Q4_TRACE_LAYERS="0,1,2,..."
+/// turns on post-layer aux taps (HC-head mean) for the listed layers on the
+/// engine path, WITHOUT requiring the dflash2 drafter. Used by the
+/// chain-vs-block per-layer divergence test.
+fn qwen4_trace_layers() -> Option<Vec<usize>> {
+    let v = std::env::var("GLM5_Q4_TRACE_LAYERS").ok()?;
+    Some(
+        v.split(',')
+            .filter_map(|x| x.trim().parse::<usize>().ok())
+            .collect(),
+    )
+}
+
 pub struct KdaStateSnapshot {
     pub conv_q: DeviceBuf,
     pub conv_k: DeviceBuf,
@@ -1873,7 +1886,9 @@ impl Glm5Engine {
             let ev_join = CudaEvent::new(dev)?;
             // Count DFlash2 tap layers landing in this stage's [lo, hi) range so aux_slots is
             // sized correctly (4-GPU splits hold <= 2 taps per stage; 1 GPU holds all 5).
-            let aux_taps_in_stage = dflash2_dir
+            // GLM5_Q4_TRACE_LAYERS=0,1,... overrides: one aux slot per traced layer
+            // (qwen4-only layer-trace bisect tooling, no dflash2 required).
+            let df_taps_in_stage = dflash2_dir
                 .map(|dir| -> Result<usize, String> {
                     let cfg_txt = std::fs::read_to_string(dir.join("config.json"))
                         .map_err(|e| format!("read dflash2 config: {}", e))?;
@@ -1888,6 +1903,9 @@ impl Glm5Engine {
                 })
                 .transpose()?
                 .unwrap_or(0);
+            let aux_taps_in_stage = qwen4_trace_layers()
+                .map(|t| t.len())
+                .unwrap_or(df_taps_in_stage);
             let scratch = DeviceScratch::new(
                 dev,
                 max_chunk_tokens,
@@ -2640,7 +2658,11 @@ impl Glm5Engine {
         phase: Phase,
         profiler: Option<&mut Profiler>,
     ) -> Result<(), String> {
-        let taps = self.dflash2.as_ref().map(|d| d.tap_layers_0based.as_slice());
+        let q4_trace = qwen4_trace_layers();
+        let taps: Option<&[usize]> = match &q4_trace {
+            Some(t) => Some(t.as_slice()),
+            None => self.dflash2.as_ref().map(|d| d.tap_layers_0based.as_slice()),
+        };
         Self::run_stage_body_raw(
             &self.stages[stage_idx],
             stage_idx == 0,
@@ -2853,11 +2875,14 @@ impl Glm5Engine {
         self.ensure_forward_supported()?;
         let tc = &self.config.text_config;
         let mut last_logits = Vec::new();
+        // Qwen4 layer-trace bisect: capture post-layer aux taps on this path too
+        // (transfer_stage_aux_taps no-ops without a dflash2 cache).
+        let q4_trace_on = qwen4_trace_layers().is_some();
 
         for (ci, chunk) in tokens.chunks(self.max_chunk_tokens).enumerate() {
             let s = chunk.len();
             let is_last = (ci + 1) * self.max_chunk_tokens >= tokens.len();
-            self.forward_chunk_pipeline(chunk, cache, None, step_id, phase, false, false, None, profiler.as_deref_mut())?;
+            self.forward_chunk_pipeline(chunk, cache, None, step_id, phase, false, q4_trace_on, None, profiler.as_deref_mut())?;
             if is_last {
                 let last_st = self.stages.last().unwrap();
                 last_st.stream.activate()?;
@@ -2890,7 +2915,8 @@ impl Glm5Engine {
     ) -> Result<i32, String> {
         if tokens.is_empty() { return Err("empty tokens".to_string()); }
         self.ensure_forward_supported()?;
-        let capture_aux = dflash_cache.is_some() && self.dflash2.is_some();
+        let q4_trace_on = qwen4_trace_layers().is_some();
+        let capture_aux = (dflash_cache.is_some() && self.dflash2.is_some()) || q4_trace_on;
         let mut next_tok = 0i32;
 
         let total_len = tokens.len();
@@ -2900,10 +2926,12 @@ impl Glm5Engine {
             let is_last = chunk_end >= total_len;
             let head_opt = if is_last { Some(1) } else { None };
             // DFlash2 only attends to the last `sliding_window` (2048) tokens -> skip aux taps on earlier chunks!
-            let need_aux = capture_aux && match &self.dflash2 {
-                Some(df) => chunk_end + df.cfg.sliding_window >= total_len,
-                None => false,
-            };
+            let need_aux = capture_aux
+                && (q4_trace_on
+                    || match &self.dflash2 {
+                        Some(df) => chunk_end + df.cfg.sliding_window >= total_len,
+                        None => false,
+                    });
             self.forward_chunk_pipeline(chunk, cache, dflash_cache.as_deref(), step_id, phase, false, need_aux, head_opt, profiler.as_deref_mut())?;
             if let (Some(ref df), Some(df_c)) = (&self.dflash2, dflash_cache.as_deref_mut()) {
                 if need_aux {
