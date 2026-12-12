@@ -143,6 +143,10 @@ impl Qwen4Scratch {
 /// modeling_qwen4_moe.py:826-846 `_shift_right_ignore_eos`).
 pub struct Qwen4PleState {
     pub conv: DeviceBuf,       // [HC*D, 9] bf16 (K=4, DIL=3 -> (K-1)*DIL = 9)
+    /// [MAX_SPEC_BLOCK, HC*D, 9] bf16 per-row conv-window history for the
+    /// DFlash2 deferred commit (the next spec pass / flush rolls `conv` to
+    /// hist[pending_accept - 1]).
+    pub conv_hist: DeviceBuf,
     pub prev_host: [i32; 2],  // last 2 fed input ids (host mirror)
     pub toks_since_eos: usize, // consecutive non-eos tokens ending at the last fed id
     pub bytes: u64,
@@ -153,12 +157,14 @@ impl Qwen4PleState {
         let c = tc.hc_mult * tc.hidden_size;
         let st_len = 9usize; // (ple_conv_kernel_size 4 - 1) * dilation 3
         let conv = DeviceBuf::alloc_zeroed(dev, c * st_len * 2)?;
-        let bytes = conv.bytes as u64;
-        Ok(Self { conv, prev_host: [0; 2], toks_since_eos: 0, bytes })
+        let conv_hist = DeviceBuf::alloc_zeroed(dev, crate::model::MAX_SPEC_BLOCK * c * st_len * 2)?;
+        let bytes = (conv.bytes + conv_hist.bytes) as u64;
+        Ok(Self { conv, conv_hist, prev_host: [0; 2], toks_since_eos: 0, bytes })
     }
 
     pub fn reset(&mut self) -> Result<(), String> {
         self.conv.zero()?;
+        self.conv_hist.zero()?;
         self.prev_host = [0; 2];
         self.toks_since_eos = 0;
         Ok(())
@@ -320,9 +326,16 @@ fn hc_mix_chain(
 }
 
 /// GDN (linear_attention) layer forward on `x` -> `out` (both [S, D]).
+/// In speculative mode the state commit is DEFERRED (GLM KDA pending_accept
+/// machinery): the conv rolls its window from the per-row hist and writes new
+/// per-row hist entries; the recurrent kernel replays the previous chunk's
+/// pending rows into the committed state, steps the S candidate rows WITHOUT
+/// committing, and stashes this chunk's q/k/v/g/beta for the next replay.
+#[allow(clippy::too_many_arguments)]
 fn run_gdn_forward(
     st: &StageRunner, q4: &Qwen4Scratch, tc: &TextConfig, g: &GdnWeights,
     gst: &GdnLayerState, x: &DeviceBuf, out: &DeviceBuf, s: usize,
+    speculative: bool, d_prev_accept: *const i32,
 ) -> Result<(), String> {
     let cublas = &st.cublas;
     let d = tc.hidden_size;
@@ -338,17 +351,33 @@ fn run_gdn_forward(
     lin(cublas, x, &g.in_proj_b, &q4.gdn_b, s, hv, d, "q4_gdn_b")?;
     lin(cublas, x, &g.in_proj_z, &q4.gdn_z, s, val_dim, d, "q4_gdn_z")?;
 
-    // Depthwise causal conv + SiLU (state packed [C, K-1], updated in place).
-    check(
-        unsafe {
-            glm5_kernels::glm5_qgdn_conv1d_silu(
-                q4.gdn_qkv.as_ptr(), g.conv1d.as_ptr(),
-                gst.conv.as_ptr(), gst.conv.as_mut_ptr(),
-                q4.gdn_y.as_mut_ptr(), s as i32, qkv as i32, tc.linear_conv_kernel_dim as i32, 1,
-            )
-        },
-        "q4_gdn_conv",
-    )?;
+    // Depthwise causal conv + SiLU (state packed [C, K-1]). Eager: state
+    // updated in place. Speculative: per-row hist + deferred commit (the next
+    // pass's roll / a flush commits it); y math bitwise-identical.
+    if speculative {
+        check(
+            unsafe {
+                glm5_kernels::glm5_qgdn_conv1d_silu_spec_d(
+                    q4.gdn_qkv.as_ptr(), g.conv1d.as_ptr(),
+                    gst.conv.as_mut_ptr(), gst.conv_hist.as_mut_ptr(),
+                    d_prev_accept,
+                    q4.gdn_y.as_mut_ptr(), s as i32, qkv as i32, tc.linear_conv_kernel_dim as i32,
+                )
+            },
+            "q4_gdn_conv_spec",
+        )?;
+    } else {
+        check(
+            unsafe {
+                glm5_kernels::glm5_qgdn_conv1d_silu(
+                    q4.gdn_qkv.as_ptr(), g.conv1d.as_ptr(),
+                    gst.conv.as_ptr(), gst.conv.as_mut_ptr(),
+                    q4.gdn_y.as_mut_ptr(), s as i32, qkv as i32, tc.linear_conv_kernel_dim as i32, 1,
+                )
+            },
+            "q4_gdn_conv",
+        )?;
+    }
 
     // Split conv output into contiguous q/k/v (token-major [S, H, hd]).
     check(
@@ -372,7 +401,41 @@ fn run_gdn_forward(
         "q4_gdn_gating",
     )?;
 
-    if s == 1 {
+    if speculative {
+        if s > crate::model::MAX_SPEC_BLOCK {
+            return Err("qwen4 spec GDN block exceeds MAX_SPEC_BLOCK".to_string());
+        }
+        // Replay the previous chunk's pending rows into the committed state,
+        // step the S candidates WITHOUT committing, then stash this chunk's
+        // rows for the next replay.
+        check(
+            unsafe {
+                glm5_kernels::glm5_qgdn_recurrent_spec_d(
+                    gst.pend_q.as_ptr(), gst.pend_k.as_ptr(), gst.pend_v.as_ptr(),
+                    gst.pend_g.as_f32_ptr(), gst.pend_beta.as_f32_ptr(),
+                    d_prev_accept,
+                    q4.gdn_q.as_ptr(), q4.gdn_k.as_ptr(), q4.gdn_v.as_ptr(),
+                    q4.gdn_g.as_f32_ptr(), q4.gdn_beta.as_f32_ptr(),
+                    s as i32,
+                    gst.recurrent.as_f32_mut_ptr(), q4.gdn_rec.as_mut_ptr(),
+                    1, hk as i32, hv as i32,
+                )
+            },
+            "q4_gdn_recurrent_spec",
+        )?;
+        check(
+            unsafe {
+                glm5_kernels::glm5_qgdn_save_pending(
+                    q4.gdn_q.as_ptr(), q4.gdn_k.as_ptr(), q4.gdn_v.as_ptr(),
+                    q4.gdn_g.as_f32_ptr(), q4.gdn_beta.as_f32_ptr(),
+                    gst.pend_q.as_mut_ptr(), gst.pend_k.as_mut_ptr(), gst.pend_v.as_mut_ptr(),
+                    gst.pend_g.as_f32_mut_ptr(), gst.pend_beta.as_f32_mut_ptr(),
+                    s as i32, (hk * hd) as i32, (hv * hd) as i32, hv as i32,
+                )
+            },
+            "q4_gdn_save_pending",
+        )?;
+    } else if s == 1 {
         check(
             unsafe {
                 glm5_kernels::glm5_qgdn_recurrent(
@@ -414,11 +477,15 @@ fn run_gdn_forward(
 /// QSA (full_attention) layer forward on `x` -> `out` (both [S, D]).
 /// cos/sin are the host-staged per-chunk tables in `q4`; the indexer pool /
 /// tail / KV caches live in `qst`; the absolute past comes from
-/// `sc.d_step_params[0]` (device — graph-safe).
+/// `sc.d_step_params[0]` (device — graph-safe). In speculative mode the tail
+/// state commit is DEFERRED: the tail is rolled from the per-row hist, per-row
+/// hist entries are written, and the pool/KV appends stay position-indexed
+/// (abandoned rows are overwritten by later passes).
 #[allow(clippy::too_many_arguments)]
 fn run_qsa_forward(
     st: &StageRunner, q4: &Qwen4Scratch, tc: &TextConfig, q: &QsaWeights,
     qst: &QsaLayerState, x: &DeviceBuf, out: &DeviceBuf, s: usize,
+    speculative: bool, d_prev_accept: *const i32,
 ) -> Result<(), String> {
     let cublas = &st.cublas;
     let d = tc.hidden_size;
@@ -482,6 +549,37 @@ fn run_qsa_forward(
     )?;
 
     // Pool append (mean -> RMSNorm(idx_k_norm) -> group-start rope) + tail rotate.
+    // Speculative: roll the tail from the per-row hist FIRST (so the group-mean
+    // gather sees the committed-prefix tail), write per-row tail hist entries,
+    // then run the unchanged pool append (its eager tail update is discarded —
+    // the next roll overwrites it).
+    if speculative {
+        check(
+            unsafe {
+                glm5_kernels::glm5_qsa_tail_roll_d(
+                    qst.tail_hist_k.as_ptr(), qst.tail_hist_cs.as_f32_ptr(),
+                    d_prev_accept,
+                    qst.tail_k.as_mut_ptr(), qst.tail_cs.as_f32_mut_ptr(),
+                )
+            },
+            "q4_qsa_tail_roll",
+        )?;
+        if s > crate::model::MAX_SPEC_BLOCK {
+            return Err("qwen4 spec QSA block exceeds MAX_SPEC_BLOCK".to_string());
+        }
+        check(
+            unsafe {
+                glm5_kernels::glm5_qsa_tail_update_spec_d(
+                    q4.qsa_idx_kraw.as_ptr(), q4.qsa_cos.as_f32_ptr(), q4.qsa_sin.as_f32_ptr(),
+                    d_past,
+                    qst.tail_k.as_ptr(), qst.tail_cs.as_f32_ptr(),
+                    qst.tail_hist_k.as_mut_ptr(), qst.tail_hist_cs.as_f32_mut_ptr(),
+                    s as i32, 1,
+                )
+            },
+            "q4_qsa_tail_hist",
+        )?;
+    }
     check(
         unsafe {
             glm5_kernels::glm5_qsa_pool_append(
@@ -643,9 +741,13 @@ fn run_qwen4_moe_forward(
 /// PLE n-gram inject (layer 1): hash+gather -> key/value/query projections ->
 /// per-branch gate -> dilated conv + silu -> add into the hyper stream
 /// (modeling:941-989; history/eos semantics in `build_ple_token_staging`).
+/// In speculative mode the conv state commit is DEFERRED (per-row hist + roll,
+/// mirroring the GDN conv); the HOST mirror is rolled by the caller
+/// (step_dflash2_greedy / flush) since it is host state.
 fn run_ple_forward(
     st: &StageRunner, q4: &Qwen4Scratch, tc: &TextConfig, ple: &Qwen4PleWeights,
     ple_state: &Qwen4PleState, x: &DeviceBuf, s: usize,
+    speculative: bool, d_prev_accept: *const i32,
 ) -> Result<(), String> {
     let cublas = &st.cublas;
     let d = tc.hidden_size;
@@ -695,16 +797,30 @@ fn run_ple_forward(
         unsafe { glm5_kernels::glm5_qhc_norm(q4.ple_gated.as_ptr(), ple.norm_conv.as_ptr(), q4.hc_normed.as_mut_ptr(), s as i32, hcd as i32, d as i32, eps) },
         "q4_ple_convnorm",
     )?;
-    check(
-        unsafe {
-            glm5_kernels::glm5_qple_conv1d_silu(
-                q4.hc_normed.as_ptr(), ple.conv1d.as_ptr(), ple_state.conv.as_mut_ptr(),
-                q4.ple_gated.as_ptr(), q4.ple_key.as_mut_ptr(),
-                s as i32, hcd as i32, 4, 3,
-            )
-        },
-        "q4_ple_conv",
-    )?;
+    if speculative {
+        check(
+            unsafe {
+                glm5_kernels::glm5_qple_conv1d_silu_spec_d(
+                    q4.hc_normed.as_ptr(), ple.conv1d.as_ptr(), ple_state.conv.as_mut_ptr(),
+                    ple_state.conv_hist.as_mut_ptr(), d_prev_accept,
+                    q4.ple_gated.as_ptr(), q4.ple_key.as_mut_ptr(),
+                    s as i32, hcd as i32, 4, 3,
+                )
+            },
+            "q4_ple_conv_spec",
+        )?;
+    } else {
+        check(
+            unsafe {
+                glm5_kernels::glm5_qple_conv1d_silu(
+                    q4.hc_normed.as_ptr(), ple.conv1d.as_ptr(), ple_state.conv.as_mut_ptr(),
+                    q4.ple_gated.as_ptr(), q4.ple_key.as_mut_ptr(),
+                    s as i32, hcd as i32, 4, 3,
+                )
+            },
+            "q4_ple_conv",
+        )?;
+    }
     // hidden_states += ple_out (elementwise, in-place on the hyper stream).
     check(
         unsafe { glm5_kernels::glm5_add_bf16(x.as_ptr(), q4.ple_key.as_ptr(), x.as_mut_ptr(), (s * hcd) as i32) },
@@ -722,6 +838,7 @@ pub fn run_qwen4_stage_body_raw(
     stage_states: &mut [LayerState],
     tc: &TextConfig,
     s: usize,
+    speculative_mode: bool,
     include_head_argmax: Option<usize>,
     step_id: u64,
     phase: Phase,
@@ -736,6 +853,7 @@ pub fn run_qwen4_stage_body_raw(
     let d_i = d as i32;
     let hc_i = tc.hc_mult as i32;
     let n_layers = st.layers.len();
+    let d_prev_accept = unsafe { sc.d_step_params.as_i32_ptr().add(1) };
     let mut local_tap_slot = 0usize;
     // Intra-layer raw bisect taps (qwen4-only tooling): GLM5_Q4_TRACE_INTRA
     // swaps each tapped layer's single post-layer tap for 7 raw d2d copies
@@ -767,7 +885,7 @@ pub fn run_qwen4_stage_body_raw(
                 LayerState::Qwen4Ple(p) => p,
                 _ => return Err("qwen4: PLE state missing".to_string()),
             };
-            run_ple_forward(st, q4, tc, lw.qwen4_ple.as_ref().unwrap(), ple_state, &sc.streams_a, s)?;
+            run_ple_forward(st, q4, tc, lw.qwen4_ple.as_ref().unwrap(), ple_state, &sc.streams_a, s, speculative_mode, d_prev_accept)?;
         }
         if intra_trace && is_tapped {
             tap_raw(local_tap_slot, &sc.streams_a, s * tc.hc_mult * d * 2)?;
@@ -785,10 +903,10 @@ pub fn run_qwen4_stage_body_raw(
         // ---- attention ----
         match (&lw.attn, &stage_states[li]) {
             (AttnWeights::Gdn(g), LayerState::Gdn(gst)) => {
-                run_gdn_forward(st, q4, tc, g, gst, &q4.hc_mixed, &sc.sublayer_out, s)?;
+                run_gdn_forward(st, q4, tc, g, gst, &q4.hc_mixed, &sc.sublayer_out, s, speculative_mode, d_prev_accept)?;
             }
         (AttnWeights::Qsa(q), LayerState::Qsa(qst)) => {
-                run_qsa_forward(st, q4, tc, q, qst, &q4.hc_mixed, &sc.sublayer_out, s)?;
+                run_qsa_forward(st, q4, tc, q, qst, &q4.hc_mixed, &sc.sublayer_out, s, speculative_mode, d_prev_accept)?;
             }
             _ => return Err(format!("qwen4: layer {} state mismatch", lw.layer_idx)),
         }

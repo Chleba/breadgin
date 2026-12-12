@@ -1173,6 +1173,18 @@ pub struct GdnLayerState {
     pub conv: DeviceBuf,
     /// [v_heads, head_dim, head_dim] FP32 GDN recurrent state.
     pub recurrent: DeviceBuf,
+    // ---- DFlash2 spec-decode deferred commit (qwen4-only) ----
+    /// [MAX_SPEC_BLOCK, qkv, K-1] BF16 per-row conv-window history; the next
+    /// spec pass / flush rolls `conv` to hist[pending_accept - 1].
+    pub conv_hist: DeviceBuf,
+    /// Pending rows for the next pass's recurrent replay:
+    /// pend_q/pend_k [MAX_SPEC_BLOCK, HK*hd] BF16, pend_v [MAX_SPEC_BLOCK, HV*hd]
+    /// BF16, pend_g/pend_beta [MAX_SPEC_BLOCK, HV] F32.
+    pub pend_q: DeviceBuf,
+    pub pend_k: DeviceBuf,
+    pub pend_v: DeviceBuf,
+    pub pend_g: DeviceBuf,
+    pub pend_beta: DeviceBuf,
     pub bytes: u64,
 }
 
@@ -1182,18 +1194,32 @@ impl GdnLayerState {
         let ksz = tc.linear_conv_kernel_dim;
         let v_heads = tc.gdn_value_heads;
         let hd = tc.linear_head_dim;
+        let hk = (tc.linear_num_heads - v_heads) / 2;
         // Conv state is PACKED [C, K-1] (glm5_qgdn_conv1d_silu indexes
         // st[(b*C+c)*(K-1) + j]) — NOT [C, K].
         let conv = DeviceBuf::alloc_zeroed(dev, qkv * (ksz - 1) * 2)?;
         let recurrent = DeviceBuf::alloc_zeroed(dev, v_heads * hd * hd * 4)?;
-        let bytes = (conv.bytes + recurrent.bytes) as u64;
-        Ok(Self { conv, recurrent, bytes })
+        let conv_hist = DeviceBuf::alloc_zeroed(dev, MAX_SPEC_BLOCK * qkv * (ksz - 1) * 2)?;
+        let pend_q = DeviceBuf::alloc_zeroed(dev, MAX_SPEC_BLOCK * hk * hd * 2)?;
+        let pend_k = DeviceBuf::alloc_zeroed(dev, MAX_SPEC_BLOCK * hk * hd * 2)?;
+        let pend_v = DeviceBuf::alloc_zeroed(dev, MAX_SPEC_BLOCK * v_heads * hd * 2)?;
+        let pend_g = DeviceBuf::alloc_zeroed(dev, MAX_SPEC_BLOCK * v_heads * 4)?;
+        let pend_beta = DeviceBuf::alloc_zeroed(dev, MAX_SPEC_BLOCK * v_heads * 4)?;
+        let bytes = (conv.bytes + recurrent.bytes + conv_hist.bytes
+            + pend_q.bytes + pend_k.bytes + pend_v.bytes + pend_g.bytes + pend_beta.bytes) as u64;
+        Ok(Self { conv, recurrent, conv_hist, pend_q, pend_k, pend_v, pend_g, pend_beta, bytes })
     }
 
     pub fn reset(&mut self) -> Result<(), String> {
         set_device(self.conv.dev)?;
         self.conv.zero()?;
         self.recurrent.zero()?;
+        self.conv_hist.zero()?;
+        self.pend_q.zero()?;
+        self.pend_k.zero()?;
+        self.pend_v.zero()?;
+        self.pend_g.zero()?;
+        self.pend_beta.zero()?;
         Ok(())
     }
 }
@@ -1221,6 +1247,14 @@ pub struct QsaLayerState {
     pub tail_cs: DeviceBuf,
     /// [1] I32 device past-token count (graph-safe kernel input).
     pub d_past: DeviceBuf,
+    // ---- DFlash2 spec-decode deferred commit (qwen4-only) ----
+    /// [MAX_SPEC_BLOCK, indexer_head_dim] BF16 stash of this chunk's raw
+    /// indexer keys (idx_kraw is a shared scratch overwritten by later layers).
+    pub idx_kraw_stash: DeviceBuf,
+    /// [MAX_SPEC_BLOCK, 3, indexer_head_dim] BF16 per-row tail-key history.
+    pub tail_hist_k: DeviceBuf,
+    /// [MAX_SPEC_BLOCK, 3, 2*rotary_dim] F32 per-row tail cos||sin history.
+    pub tail_hist_cs: DeviceBuf,
     pub bytes: u64,
 }
 
@@ -1241,8 +1275,12 @@ impl QsaLayerState {
         let tail_k = DeviceBuf::alloc_zeroed(dev, 3 * id * 2)?;
         let tail_cs = DeviceBuf::alloc_zeroed(dev, 3 * tail_cs_row * 4)?;
         let d_past = DeviceBuf::alloc_zeroed(dev, 4)?;
-        let bytes = (k_cache.bytes + v_cache.bytes + pool.bytes + tail_k.bytes + tail_cs.bytes + d_past.bytes) as u64;
-        Ok(Self { max_seq, k_cache, v_cache, pool, tail_k, tail_cs, d_past, bytes })
+        let idx_kraw_stash = DeviceBuf::alloc_zeroed(dev, MAX_SPEC_BLOCK * id * 2)?;
+        let tail_hist_k = DeviceBuf::alloc_zeroed(dev, MAX_SPEC_BLOCK * 3 * id * 2)?;
+        let tail_hist_cs = DeviceBuf::alloc_zeroed(dev, MAX_SPEC_BLOCK * 3 * tail_cs_row * 4)?;
+        let bytes = (k_cache.bytes + v_cache.bytes + pool.bytes + tail_k.bytes + tail_cs.bytes + d_past.bytes
+            + idx_kraw_stash.bytes + tail_hist_k.bytes + tail_hist_cs.bytes) as u64;
+        Ok(Self { max_seq, k_cache, v_cache, pool, tail_k, tail_cs, d_past, idx_kraw_stash, tail_hist_k, tail_hist_cs, bytes })
     }
 
     pub fn reset(&self) -> Result<(), String> {
@@ -1254,6 +1292,9 @@ impl QsaLayerState {
         self.tail_k.zero()?;
         self.tail_cs.zero()?;
         self.d_past.zero()?;
+        self.idx_kraw_stash.zero()?;
+        self.tail_hist_k.zero()?;
+        self.tail_hist_cs.zero()?;
         Ok(())
     }
 }
@@ -2287,6 +2328,89 @@ impl Glm5Engine {
         Ok(())
     }
 
+    /// Flush any uncommitted speculative qwen4 state (deferred commit) before
+    /// running a non-speculative forward: rolls GDN conv/recurrent, QSA tails
+    /// and PLE conv from the per-row histories using d_step_params[1] =
+    /// pending_accept (the spec kernels with S=0 commit exactly the accepted
+    /// prefix — the same kernels the next verify pass would run). The PLE host
+    /// mirror is already at the committed prefix (step_dflash2_greedy folds it
+    /// in at commit time; spec passes never advance it).
+    fn flush_pending_qwen4(&self, cache: &mut SeqCache) -> Result<(), String> {
+        if cache.pending_accept == 0 {
+            return Ok(());
+        }
+        let tc = &self.config.text_config;
+        let qkv = (tc.linear_num_heads * tc.linear_head_dim) as i32;
+        let ksz = tc.linear_conv_kernel_dim as i32;
+        let v_heads = tc.gdn_value_heads as i32;
+        let hk = ((tc.linear_num_heads - tc.gdn_value_heads) / 2) as i32;
+        let hcd = (tc.hc_mult * tc.hidden_size) as i32;
+        let params: [i32; 2] = [cache.seq_len as i32, cache.pending_accept as i32];
+        let p_bytes = unsafe { std::slice::from_raw_parts(params.as_ptr() as *const u8, 8) };
+        for (stage_idx, st) in self.stages.iter().enumerate() {
+            if st.family_id != "qwen4" {
+                continue;
+            }
+            st.stream.activate()?;
+            st.scratch.d_step_params.copy_from_host_async(p_bytes)?;
+            let d_prev = unsafe { st.scratch.d_step_params.as_i32_ptr().add(1) };
+            let q4 = st.scratch.qwen4.as_ref().ok_or("qwen4: scratch not allocated")?;
+            for (li, lw) in st.layers.iter().enumerate() {
+                match (&lw.attn, &mut cache.stage_states[stage_idx][li]) {
+                    (AttnWeights::Gdn(g), LayerState::Gdn(gst)) => {
+                        check(unsafe {
+                            glm5_kernels::glm5_qgdn_conv1d_silu_spec_d(
+                                q4.gdn_qkv.as_ptr(), g.conv1d.as_ptr(),
+                                gst.conv.as_mut_ptr(), gst.conv_hist.as_mut_ptr(),
+                                d_prev, q4.gdn_y.as_mut_ptr(), 0, qkv, ksz,
+                            )
+                        }, "flush_q4_gdn_conv")?;
+                        check(unsafe {
+                            glm5_kernels::glm5_qgdn_recurrent_spec_d(
+                                gst.pend_q.as_ptr(), gst.pend_k.as_ptr(), gst.pend_v.as_ptr(),
+                                gst.pend_g.as_f32_ptr(), gst.pend_beta.as_f32_ptr(),
+                                d_prev,
+                                q4.gdn_q.as_ptr(), q4.gdn_k.as_ptr(), q4.gdn_v.as_ptr(),
+                                q4.gdn_g.as_f32_ptr(), q4.gdn_beta.as_f32_ptr(), 0,
+                                gst.recurrent.as_f32_mut_ptr(), q4.gdn_rec.as_mut_ptr(),
+                                1, hk, v_heads,
+                            )
+                        }, "flush_q4_gdn_rec")?;
+                    }
+                    (AttnWeights::Qsa(_), LayerState::Qsa(qst)) => {
+                        check(unsafe {
+                            glm5_kernels::glm5_qsa_tail_roll_d(
+                                qst.tail_hist_k.as_ptr(), qst.tail_hist_cs.as_f32_ptr(),
+                                d_prev,
+                                qst.tail_k.as_mut_ptr(), qst.tail_cs.as_f32_mut_ptr(),
+                            )
+                        }, "flush_q4_qsa_tail")?;
+                    }
+                    _ => {}
+                }
+            }
+            // PLE conv roll (S=0): layer index 1 owns the PLE state.
+            let n_layers = st.layers.len();
+            if let (Some(lw), Some(crate::model::LayerState::Qwen4Ple(p))) =
+                (st.layers.get(1), cache.stage_states[stage_idx].get_mut(n_layers))
+            {
+                if let Some(ple) = &lw.qwen4_ple {
+                    check(unsafe {
+                        glm5_kernels::glm5_qple_conv1d_silu_spec_d(
+                            q4.hc_normed.as_ptr(), ple.conv1d.as_ptr(), p.conv.as_mut_ptr(),
+                            p.conv_hist.as_mut_ptr(), d_prev,
+                            q4.ple_gated.as_ptr(), q4.ple_key.as_mut_ptr(),
+                            0, hcd, 4, 3,
+                        )
+                    }, "flush_q4_ple_conv")?;
+                }
+            }
+            st.stream.sync()?;
+        }
+        cache.pending_accept = 0;
+        Ok(())
+    }
+
     /// Execute one stage's entire GPU body on `st.stream` (100% CUDA-Graph captureable when `profiler` is None!).
     #[allow(clippy::too_many_arguments)]
     pub fn run_stage_body_raw(
@@ -2324,6 +2448,7 @@ impl Glm5Engine {
                 stage_states,
                 tc,
                 s,
+                speculative_mode,
                 include_head_argmax,
                 step_id,
                 phase,
@@ -2727,7 +2852,13 @@ impl Glm5Engine {
         let tc = &self.config.text_config;
         let s = tokens.len();
         if !speculative_mode && cache.pending_accept > 0 {
-            self.flush_pending_kda(cache)?;
+            // flush_pending_kda clears pending_accept unconditionally (correct
+            // for GLM), so only the matching family's flush may run.
+            if self.family.id() == "qwen4" {
+                self.flush_pending_qwen4(cache)?;
+            } else {
+                self.flush_pending_kda(cache)?;
+            }
         }
         let past_len = cache.seq_len;
         if past_len + s > cache.max_seq {
@@ -2815,7 +2946,13 @@ impl Glm5Engine {
                             std::slice::from_raw_parts(staging.as_ptr() as *const u8, staging.len() * 4)
                         };
                         q4.ple_toks.copy_from_host_async(sb)?;
-                        crate::qwen4_forward::update_ple_host(p, tokens, eos);
+                        // Speculative passes leave the host mirror at the
+                        // committed prefix (the verify block's tokens are only
+                        // folded in by step_dflash2_greedy after acceptance —
+                        // deferred commit, mirroring the device conv hist).
+                        if !speculative_mode {
+                            crate::qwen4_forward::update_ple_host(p, tokens, eos);
+                        }
                     }
                     let (cos, sin) =
                         crate::qwen4_forward::qsa_rope_tables(s, past_len, st.qwen4_rope_theta);
@@ -3073,12 +3210,20 @@ impl Glm5Engine {
         verify_block.push(anchor_token);
         verify_block.extend_from_slice(&drafts[..k_ver]);
 
-        // Qwen4: capture the pre-verify sequential states (GDN recurrent/conv,
-        // QSA pool tails, PLE conv + host mirror). A verify block advances them
-        // past the committed prefix; on partial acceptance they are restored and
-        // a repair body re-run rebuilds them for exactly the committed tokens.
+        // Qwen4 deferred state commit: the verify pass advances per-row
+        // histories (conv hist / recurrent pend / tail hist / PLE hist), NOT
+        // the committed state, so no pre-verify device snapshot is needed on
+        // the accepted path — the repair re-run is gone. The ROWTEST debug
+        // path still needs a true sequential snapshot: flush the deferred
+        // commit and capture before the verify pass.
         let is_q4 = self.family.id() == "qwen4";
-        if is_q4 {
+        let rowtest = is_q4
+            .then(|| std::env::var("GLM5_SPEC_ROWTEST").ok())
+            .flatten()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| (2..=8).contains(n));
+        if is_q4 && rowtest.is_some() {
+            self.flush_pending_qwen4(cache)?;
             if cache.qwen4_spec_snap.is_none() {
                 cache.qwen4_spec_snap = Some(crate::qwen4_forward::qwen4_build_spec_snap(last_st, &self.config.text_config)?);
             }
@@ -3124,18 +3269,6 @@ impl Glm5Engine {
                 }
             }
         }
-        // Debug experiment: force exactly one accepted draft and run the repair
-        // at s=2 on [anchor, target_preds[0]] (the verify's own row-0 argmax =
-        // the true continuation) with argmax readout. Comparing the repair's
-        // row-1 argmax against the no-spec baseline isolates M=2 body
-        // row-exactness from orchestration bugs.
-        let repair2_dbg = is_q4 && std::env::var("GLM5_SPEC_REPAIR2_DBG").is_ok();
-        if repair2_dbg && accepted_drafts != 1 && k_ver >= 2 {
-            accepted_drafts = 1;
-            emitted.clear();
-            emitted.extend_from_slice(&target_preds[..2]);
-        }
-
         // Update adaptive depth EMA (fast step-up when hitting full block acceptance!)
         let dbg = std::env::var("GLM5_SPEC_DEBUG").is_ok();
         if dbg { eprintln!("[specdbg] step={} k_ver={} acc={} accept_len={} repair={} drafts={:?} preds={:?} emitted={:?}", step_id, k_ver, accepted_drafts, accepted_drafts + 1, accepted_drafts < k_ver, &drafts[..k_ver], &target_preds, emitted); }
@@ -3147,7 +3280,6 @@ impl Glm5Engine {
 
         // 5. Commit exact state with ZERO KDA GPU copies! (KDA conv+recurrent commits lazily inside next step's CUDA Graph!)
         let accept_len = accepted_drafts + 1;
-        let reject_all_dbg = std::env::var("GLM5_SPEC_REJECT_ALL").is_ok();
         // Row-exactness measurement mode (GLM5_SPEC_ROWTEST=N, qwen4 only):
         // (1) restore the pre-verify snapshot, (2) collect N true continuation
         // tokens via proven-exact s=1 decode passes, (3) restore again, (4) run
@@ -3155,13 +3287,9 @@ impl Glm5Engine {
         // row's argmax against the sequential truth, (5) restore + re-run the
         // s=1 chain so the committed state and emitted stream stay baseline-
         // exact. Any row mismatch proves the s=N body is not row-invariant.
-        let rowtest = is_q4
-            .then(|| std::env::var("GLM5_SPEC_ROWTEST").ok())
-            .flatten()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|n| (2..=8).contains(n));
         if let Some(n) = rowtest {
             let p0 = cache.seq_len; // pre-verify past_len
+            cache.pending_accept = 0; // snapshot restore = eager sequential state
             // (1)+(2): sequential chain (no drafter interaction), collecting N
             // true tokens.
             crate::qwen4_forward::qwen4_restore_spec_snap(
@@ -3213,62 +3341,28 @@ impl Glm5Engine {
             accepted_drafts = n - 1;
             return Ok((emitted, accepted_drafts));
         }
-        let t_repair = std::time::Instant::now();
-        if is_q4 && accepted_drafts < k_ver {
-            // Qwen4 partial acceptance: restore the pre-verify snapshots and
-            // re-run the body for the committed prefix (spec mode: no seq_len
-            // advance; the re-run's aux taps feed the ingest below). KV/pool
-            // appends are position-indexed and idempotently overwritten.
-            let snap = cache.qwen4_spec_snap.as_ref().unwrap();
-            crate::qwen4_forward::qwen4_restore_spec_snap(last_st, &mut cache.stage_states[0], snap)?;
-            let repair_toks: Vec<i32> = if repair2_dbg {
-                vec![verify_block[0], target_preds[0]]
-            } else {
-                verify_block[..accept_len].to_vec()
-            };
-            self.forward_chunk_pipeline(
-                &repair_toks,
-                cache,
-                Some(df_cache),
-                step_id,
-                Phase::Decode,
-                true,
-                true,
-                if repair2_dbg {
-                    Some(2)
-                } else if reject_all_dbg {
-                    Some(1)
-                } else {
-                    None
-                },
-                profiler.as_deref_mut(),
-            )?;
-            if repair2_dbg {
-                let mut rp = vec![0i32; 2];
-                last_st.stream.activate()?;
-                let rb = unsafe { std::slice::from_raw_parts_mut(rp.as_mut_ptr() as *mut u8, 8) };
-                last_st.d_argmax_ids.as_ref().unwrap().copy_to_host_async(rb)?;
-                last_st.stream.sync()?;
-                if dbg { eprintln!("[specdbg] repair2 step={} repair_toks={:?} repair_preds={:?} verify_preds={:?}", step_id, &repair_toks, &rp, &target_preds[..3]); }
-            }
-            if reject_all_dbg {
-                // Experiment: emit the REPAIR pass's own argmax (s=1, same GEMM
-                // shapes as plain decode). If this matches the no-drafter run
-                // byte-for-byte, the snapshot/repair state machinery is exact
-                // and any divergence comes from the verify pass's logits.
-                let mut rp = [0i32; 1];
-                last_st.stream.activate()?;
-                let rb = unsafe { std::slice::from_raw_parts_mut(rp.as_mut_ptr() as *mut u8, 4) };
-                last_st.d_argmax_ids.as_ref().unwrap().copy_to_host_async(rb)?;
-                last_st.stream.sync()?;
-                if dbg { eprintln!("[specdbg] repair_argmax={} verify_pred={}", rp[0], target_preds[0]); }
-                emitted[0] = rp[0];
-            }
-        }
-        let repair_ms = t_repair.elapsed().as_secs_f64() * 1e3;
+        // Qwen4 deferred state commit: NO repair re-run. The verify pass
+        // already computed argmax at every row (d_logits is [MAX_SPEC_BLOCK,
+        // vocab]); the bonus token is target_preds[accepted_drafts] — the
+        // standard spec-decode bonus. The committed state is folded in lazily:
+        // the next spec pass's kernels roll GDN conv/recurrent, QSA tails and
+        // PLE conv from the per-row histories using d_step_params[1] =
+        // pending_accept; QSA KV/pool rows beyond the committed prefix are
+        // position-indexed and simply get overwritten. The PLE HOST mirror is
+        // folded here (host state, no device roll needed).
+        let repair_ms = 0.0f64;
         let t_commit = std::time::Instant::now();
         cache.seq_len += accept_len;
-        cache.pending_accept = if is_q4 { 0 } else { accept_len };
+        if is_q4 {
+            cache.pending_accept = accept_len;
+            let n_layers = last_st.layers.len();
+            if let Some(crate::model::LayerState::Qwen4Ple(p)) = cache.stage_states[0].get_mut(n_layers) {
+                let eos = self.config.text_config.eos_token_id.first().copied().unwrap_or(0);
+                crate::qwen4_forward::update_ple_host(p, &verify_block[..accept_len], eos);
+            }
+        } else {
+            cache.pending_accept = accept_len;
+        }
 
         // 6. Pack & ingest only the `accept_len` accepted target aux hidden states on GPU 3!
         df.pack_and_ingest_context_kv(&last_st.stream, &last_st.cublas, df_cache, accept_len)?;

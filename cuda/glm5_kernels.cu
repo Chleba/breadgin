@@ -12095,18 +12095,19 @@ extern "C" int glm5_qgdn_gating(
 // g/beta [B,S,HV] f32, out [B,S,HV,128] bf16.
 // ---------------------------------------------------------------------------
 
-template<bool WRITE_FINAL_STATE>
+template<bool WRITE_FINAL_STATE, bool USE_DPREV>
 __global__ void qgdn_recurrent_reg128_kernel(
     const __nv_bfloat16* __restrict__ pq, const __nv_bfloat16* __restrict__ pk,
     const __nv_bfloat16* __restrict__ pv, const float* __restrict__ pg, const float* __restrict__ pbeta,
-    int prev_accept,
+    int prev_accept, const int* __restrict__ d_prev_accept,
     const __nv_bfloat16* __restrict__ q_all, const __nv_bfloat16* __restrict__ k_all,
     const __nv_bfloat16* __restrict__ v_all, const float* __restrict__ g_all, const float* __restrict__ beta_all,
     int S,
     float* __restrict__ state_committed, __nv_bfloat16* __restrict__ out_all,
     int HK, int HV)
 {
-    if (S <= 0 && prev_accept <= 0) return;
+    int prev_accept_eff = USE_DPREV ? (d_prev_accept ? d_prev_accept[0] : 0) : prev_accept;
+    if (S <= 0 && prev_accept_eff <= 0) return;
     // grid dim3(HV, 4, B): x = v-head, y = 32-wide v-dim column block, z = batch
     int h = blockIdx.x;
     int col_block = blockIdx.y;
@@ -12202,8 +12203,8 @@ __global__ void qgdn_recurrent_reg128_kernel(
         cur ^= 1;
     };
 
-    if (prev_accept > 0) {
-        for (int t = 0; t < prev_accept; ++t) step_one(pq, pk, pv, pg, pbeta, t, nullptr);
+    if (prev_accept_eff > 0) {
+        for (int t = 0; t < prev_accept_eff; ++t) step_one(pq, pk, pv, pg, pbeta, t, nullptr);
         #pragma unroll
         for (int r = 0; r < 16; ++r) h_state[(row_base + r) * 128 + jj] = r_s[r];
     }
@@ -12222,8 +12223,8 @@ extern "C" int glm5_qgdn_recurrent(
 {
     if (S <= 0 || B <= 0) return 0;
     dim3 grid(HV, 4, B);
-    qgdn_recurrent_reg128_kernel<true><<<grid, 256, 0, g_glm5_stream>>>(
-        nullptr, nullptr, nullptr, nullptr, nullptr, 0,
+    qgdn_recurrent_reg128_kernel<true, false><<<grid, 256, 0, g_glm5_stream>>>(
+        nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr,
         reinterpret_cast<const __nv_bfloat16*>(q_bf16),
         reinterpret_cast<const __nv_bfloat16*>(k_bf16),
         reinterpret_cast<const __nv_bfloat16*>(v_bf16),
@@ -12243,11 +12244,39 @@ extern "C" int glm5_qgdn_recurrent_spec(
 {
     if (S <= 0 && prev_accept <= 0) return 0;
     dim3 grid(HV, 4, B);
-    qgdn_recurrent_reg128_kernel<false><<<grid, 256, 0, g_glm5_stream>>>(
+    qgdn_recurrent_reg128_kernel<false, false><<<grid, 256, 0, g_glm5_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(prev_q_bf16),
         reinterpret_cast<const __nv_bfloat16*>(prev_k_bf16),
         reinterpret_cast<const __nv_bfloat16*>(prev_v_bf16),
-        prev_g_f32, prev_beta_f32, prev_accept,
+        prev_g_f32, prev_beta_f32, prev_accept, nullptr,
+        reinterpret_cast<const __nv_bfloat16*>(q_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(k_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(v_bf16),
+        g_f32, beta_f32, S, state_committed_f32,
+        reinterpret_cast<__nv_bfloat16*>(out_bf16), HK, HV);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// Graph-safe speculative variant: prev_accept is read from DEVICE memory
+// (d_prev_accept[0], the shared d_step_params[1] scratch) so CUDA-graph
+// captures see the per-step value. Replays prev_accept pending rows into the
+// committed state, then steps S candidates WITHOUT mutating state.
+extern "C" int glm5_qgdn_recurrent_spec_d(
+    const void* prev_q_bf16, const void* prev_k_bf16, const void* prev_v_bf16,
+    const float* prev_g_f32, const float* prev_beta_f32,
+    const int* d_prev_accept,
+    const void* q_bf16, const void* k_bf16, const void* v_bf16,
+    const float* g_f32, const float* beta_f32, int S,
+    float* state_committed_f32, void* out_bf16,
+    int B, int HK, int HV)
+{
+    dim3 grid(HV, 4, B);
+    qgdn_recurrent_reg128_kernel<false, true><<<grid, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(prev_q_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(prev_k_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(prev_v_bf16),
+        prev_g_f32, prev_beta_f32, 0, d_prev_accept,
         reinterpret_cast<const __nv_bfloat16*>(q_bf16),
         reinterpret_cast<const __nv_bfloat16*>(k_bf16),
         reinterpret_cast<const __nv_bfloat16*>(v_bf16),
@@ -12695,8 +12724,8 @@ extern "C" int glm5_qgdn_prefill(
         size_t off_v = (size_t)S_full * HV * 128;
         size_t off_h = (size_t)S_full * HV;
         dim3 grid(HV, 4, B);
-        qgdn_recurrent_reg128_kernel<true><<<grid, 256, 0, g_glm5_stream>>>(
-            nullptr, nullptr, nullptr, nullptr, nullptr, 0,
+        qgdn_recurrent_reg128_kernel<true, false><<<grid, 256, 0, g_glm5_stream>>>(
+            nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr,
             reinterpret_cast<const __nv_bfloat16*>(q_bf16) + off_k,
             reinterpret_cast<const __nv_bfloat16*>(k_bf16) + off_k,
             reinterpret_cast<const __nv_bfloat16*>(v_bf16) + off_v,
@@ -12704,6 +12733,137 @@ extern "C" int glm5_qgdn_prefill(
             reinterpret_cast<__nv_bfloat16*>(out_bf16) + off_v, HK, HV);
         CHECK_RET(cudaGetLastError());
     }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Qwen4 DFlash2 spec-decode deferred state commit (mirrors the GLM KDA
+// pending_accept machinery; GLM paths untouched).
+//
+// conv1d_silu_spec_d: speculative conv with per-row state history. If
+// d_prev_accept[0] = pa > 0, the persistent window `st` is rolled to
+// hist[(pa-1)] (the window as of after row pa-1 of the PREVIOUS chunk)
+// before the S new rows are processed. Per row s the post-row window is
+// written to hist[s] ([S,C,K-1] bf16). `st` is NOT advanced past the roll
+// (the next pass's roll / a flush with S=0 commits it). The y math is
+// IDENTICAL to qgdn_conv1d_silu_decode_kernel (same fmaf chain + fast_silu),
+// so outputs are bitwise equal to the eager decode path given the same
+// effective window.
+// ---------------------------------------------------------------------------
+static __global__ void qgdn_conv1d_silu_spec_d_kernel(
+    const __nv_bfloat16* __restrict__ x_in,
+    const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ st,
+    __nv_bfloat16* __restrict__ hist,
+    const int* __restrict__ d_prev_accept,
+    __nv_bfloat16* __restrict__ y_out,
+    int S, int C, int K)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    int pa = d_prev_accept[0];
+    __nv_bfloat16* stp = st + (size_t)c * (K - 1);
+    float s0, s1, s2;
+    if (pa > 0) {
+        const __nv_bfloat16* hp = hist + ((size_t)(pa - 1) * C + c) * (K - 1);
+        __nv_bfloat16 h0 = hp[0], h1 = hp[1], h2 = hp[2];
+        stp[0] = h0; stp[1] = h1; stp[2] = h2;
+        s0 = __bfloat162float(h0); s1 = __bfloat162float(h1); s2 = __bfloat162float(h2);
+    } else {
+        s0 = __bfloat162float(stp[0]);
+        s1 = __bfloat162float(stp[1]);
+        s2 = __bfloat162float(stp[2]);
+    }
+    float w0 = __bfloat162float(w[(size_t)c * K + 0]);
+    float w1 = __bfloat162float(w[(size_t)c * K + 1]);
+    float w2 = __bfloat162float(w[(size_t)c * K + 2]);
+    float w3 = __bfloat162float(w[(size_t)c * K + 3]);
+    const __nv_bfloat16* xp = x_in + c;
+    __nv_bfloat16* yp = y_out + c;
+    for (int s = 0; s < S; ++s) {
+        float x0 = __bfloat162float(xp[(size_t)s * C]);
+        float acc = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, x0 * w3)));
+        yp[(size_t)s * C] = __float2bfloat16(fast_silu(acc));
+        s0 = s1; s1 = s2; s2 = x0;
+        __nv_bfloat16* hp = hist + ((size_t)s * C + c) * (K - 1);
+        hp[0] = __float2bfloat16(s0);
+        hp[1] = __float2bfloat16(s1);
+        hp[2] = __float2bfloat16(s2);
+    }
+}
+
+extern "C" int glm5_qgdn_conv1d_silu_spec_d(
+    const void* x_in_bf16, const void* w_bf16,
+    void* st_bf16, void* hist_bf16,
+    const int* d_prev_accept,
+    void* y_out_bf16, int S, int C, int K)
+{
+    if (C <= 0) return 0;
+    if (K != 4) return -1;
+    qgdn_conv1d_silu_spec_d_kernel<<<(C + 255) / 256, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x_in_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(w_bf16),
+        reinterpret_cast<__nv_bfloat16*>(st_bf16),
+        reinterpret_cast<__nv_bfloat16*>(hist_bf16),
+        d_prev_accept,
+        reinterpret_cast<__nv_bfloat16*>(y_out_bf16), S, C, K);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// Stash the current chunk's post-conv q/k/v/g/beta rows into the per-layer
+// pend buffers for the NEXT pass's recurrent replay (widths: q/k = QK_DIM,
+// v = V_DIM bf16; g/beta = HV f32).
+static __global__ void qgdn_save_pending_kernel(
+    const __nv_bfloat16* __restrict__ q_in, const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    const float* __restrict__ g_in, const float* __restrict__ beta_in,
+    __nv_bfloat16* __restrict__ pq_out, __nv_bfloat16* __restrict__ pk_out,
+    __nv_bfloat16* __restrict__ pv_out,
+    float* __restrict__ pg_out, float* __restrict__ pbeta_out,
+    int S, int QK_DIM, int V_DIM, int HV)
+{
+    int total_qk = S * QK_DIM;
+    int total_v = S * V_DIM;
+    int total_hv = S * HV;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < total_qk) {
+        pq_out[idx] = q_in[idx];
+        pk_out[idx] = k_in[idx];
+    }
+    if (idx < total_v) {
+        pv_out[idx] = v_in[idx];
+    }
+    if (idx < total_hv) {
+        pg_out[idx] = g_in[idx];
+        pbeta_out[idx] = beta_in[idx];
+    }
+}
+
+extern "C" int glm5_qgdn_save_pending(
+    const void* q_bf16, const void* k_bf16, const void* v_bf16,
+    const float* g_f32, const float* beta_f32,
+    void* pq_bf16, void* pk_bf16, void* pv_bf16,
+    float* pg_f32, float* pbeta_f32,
+    int S, int QK_DIM, int V_DIM, int HV)
+{
+    if (S <= 0) return 0;
+    int total_qk = S * QK_DIM;
+    int total_v = S * V_DIM;
+    int total_hv = S * HV;
+    int max_n = total_qk;
+    if (total_v > max_n) max_n = total_v;
+    if (total_hv > max_n) max_n = total_hv;
+    qgdn_save_pending_kernel<<<(max_n + 255) / 256, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(q_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(k_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(v_bf16),
+        g_f32, beta_f32,
+        reinterpret_cast<__nv_bfloat16*>(pq_bf16),
+        reinterpret_cast<__nv_bfloat16*>(pk_bf16),
+        reinterpret_cast<__nv_bfloat16*>(pv_bf16),
+        pg_f32, pbeta_f32, S, QK_DIM, V_DIM, HV);
+    CHECK_RET(cudaGetLastError());
     return 0;
 }
 
@@ -12996,6 +13156,116 @@ extern "C" int glm5_qsa_pool_append(
         reinterpret_cast<const __nv_bfloat16*>(k_raw_bf16),
         cos_f32, sin_f32, d_past,
         reinterpret_cast<__nv_bfloat16*>(tail_k_bf16), tail_cs_f32, S);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Qwen4 DFlash2 spec-decode deferred QSA tail commit.
+//
+// tail_roll_d: if d_prev_accept[0] = pa > 0, roll the persistent tail
+// (tail_k/tail_cs) to hist[pa-1] — the tail state as of after row pa-1 of the
+// PREVIOUS chunk (i.e. exactly the state at absolute position `past`). Must be
+// launched BEFORE glm5_qsa_pool_append so the group-mean gather sees the
+// rolled tail. Flush path (S=0 elsewhere) uses this alone to commit.
+// ---------------------------------------------------------------------------
+static __global__ void qsa_tail_roll_d_kernel(
+    const __nv_bfloat16* __restrict__ hist_k, const float* __restrict__ hist_cs,
+    const int* __restrict__ d_prev_accept,
+    __nv_bfloat16* __restrict__ tail_k, float* __restrict__ tail_cs)
+{
+    int pa = d_prev_accept[0];
+    int slot = blockIdx.x;   // 0..2
+    int d = threadIdx.x;     // 0..255
+    if (pa <= 0) return;
+    if (d < QSA_IDX_DIM) {
+        tail_k[slot * QSA_IDX_DIM + d] = hist_k[((size_t)(pa - 1) * QSA_TAIL + slot) * QSA_IDX_DIM + d];
+    } else {
+        tail_cs[slot * (2 * QSA_ROTARY_DIM) + (d - QSA_IDX_DIM)] =
+            hist_cs[((size_t)(pa - 1) * QSA_TAIL + slot) * (2 * QSA_ROTARY_DIM) + (d - QSA_IDX_DIM)];
+    }
+}
+
+extern "C" int glm5_qsa_tail_roll_d(
+    const void* hist_k_bf16, const float* hist_cs_f32,
+    const int* d_prev_accept,
+    void* tail_k_bf16, float* tail_cs_f32)
+{
+    qsa_tail_roll_d_kernel<<<QSA_TAIL, 2 * QSA_IDX_DIM, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(hist_k_bf16),
+        hist_cs_f32, d_prev_accept,
+        reinterpret_cast<__nv_bfloat16*>(tail_k_bf16), tail_cs_f32);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// Speculative tail update: per-row tail-state history, deferred commit.
+// For each row s (total = past + s + 1), hist[s] = the 3-slot raw (k, cos||sin)
+// tail state after that row — same rank math as qsa_tail_update_kernel, with
+// ranks < past served from the (already rolled) persistent tail and ranks >=
+// past from this chunk's k_raw/cos/sin. The persistent tail is NOT advanced.
+static __global__ void qsa_tail_update_spec_d_kernel(
+    const __nv_bfloat16* __restrict__ k_raw, const float* __restrict__ cos,
+    const float* __restrict__ sin, const int* __restrict__ d_past,
+    const __nv_bfloat16* __restrict__ tail_k, const float* __restrict__ tail_cs,
+    __nv_bfloat16* __restrict__ hist_k, float* __restrict__ hist_cs,
+    int S)
+{
+    const int DI = QSA_IDX_DIM;
+    const int R = QSA_ROTARY_DIM;
+    int b = blockIdx.x;
+    int slot = blockIdx.y;               // 0..2
+    int d = threadIdx.x;                 // 0..255
+    int past = d_past[b];
+    if (d < DI) {
+        const __nv_bfloat16* tk = tail_k + ((size_t)b * QSA_TAIL + slot) * DI + d;
+        for (int s = 0; s < S; ++s) {
+            int total = past + s + 1;
+            int rank = (total / QSA_GROUP) * QSA_GROUP + slot;
+            __nv_bfloat16 kv;
+            if (rank < past) {
+                kv = *tk;   // identity: rank < past implies base == (past/4)*4
+            } else if (rank < total) {
+                kv = k_raw[((size_t)b * S + (rank - past)) * DI + d];
+            } else {
+                kv = __float2bfloat16(0.0f);
+            }
+            hist_k[((size_t)(b * S + s) * QSA_TAIL + slot) * DI + d] = kv;
+        }
+    } else {
+        int dd = d - DI;
+        const float* tcs = tail_cs + ((size_t)b * QSA_TAIL + slot) * (2 * R) + dd;
+        for (int s = 0; s < S; ++s) {
+            int total = past + s + 1;
+            int rank = (total / QSA_GROUP) * QSA_GROUP + slot;
+            float v;
+            if (rank < past) {
+                v = *tcs;
+            } else if (rank < total) {
+                int t = rank - past;
+                v = (dd < R) ? cos[t * R + dd] : sin[t * R + (dd - R)];
+            } else {
+                v = 0.0f;
+            }
+            hist_cs[((size_t)(b * S + s) * QSA_TAIL + slot) * (2 * R) + dd] = v;
+        }
+    }
+}
+
+extern "C" int glm5_qsa_tail_update_spec_d(
+    const void* k_raw_bf16, const float* cos_f32, const float* sin_f32,
+    const int* d_past,
+    const void* tail_k_bf16, const float* tail_cs_f32,
+    void* hist_k_bf16, float* hist_cs_f32,
+    int S, int B)
+{
+    if (S <= 0 || B <= 0) return 0;
+    dim3 grid(B, QSA_TAIL);
+    qsa_tail_update_spec_d_kernel<<<grid, 2 * QSA_IDX_DIM, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(k_raw_bf16),
+        cos_f32, sin_f32, d_past,
+        reinterpret_cast<const __nv_bfloat16*>(tail_k_bf16), tail_cs_f32,
+        reinterpret_cast<__nv_bfloat16*>(hist_k_bf16), hist_cs_f32, S);
     CHECK_RET(cudaGetLastError());
     return 0;
 }
@@ -13710,6 +13980,76 @@ extern "C" int glm5_qple_conv1d_silu(
         reinterpret_cast<const __nv_bfloat16*>(x_bf16),
         reinterpret_cast<const __nv_bfloat16*>(w_bf16),
         reinterpret_cast<__nv_bfloat16*>(state_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(residual_bf16),
+        reinterpret_cast<__nv_bfloat16*>(y_bf16), S, C, K, DIL, st);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// Speculative variant with per-row state history + deferred commit (qwen4
+// DFlash2 verify; mirrors the GDN conv spec kernel). If d_prev_accept[0] = pa
+// > 0, the persistent window `state` is rolled to hist[(pa-1)] (the window as
+// of after row pa-1 of the PREVIOUS chunk) before the S new rows are processed.
+// Per row t, hist[t] = the post-row window ((old ++ x[0..t])[-ST:]). `state` is
+// NOT advanced past the roll. y math IDENTICAL to qple_conv1d_silu_kernel.
+__global__ void qple_conv1d_silu_spec_d_kernel(
+    const __nv_bfloat16* x, const __nv_bfloat16* w,
+    __nv_bfloat16* state, __nv_bfloat16* hist,
+    const int* d_prev_accept, const __nv_bfloat16* residual,
+    __nv_bfloat16* y, int S, int C, int K, int DIL, int ST)
+{
+    int c = blockIdx.x;
+    if (c >= C) return;
+    int pa = d_prev_accept[0];
+    __nv_bfloat16* sp = state + (size_t)c * ST;
+    if (pa > 0) {
+        const __nv_bfloat16* hp = hist + (size_t)(pa - 1) * C * ST + (size_t)c * ST;
+        for (int i = 0; i < ST; ++i) sp[i] = hp[i];
+    }
+    float win[16]; // ST <= 16 for real config (K=4, DIL=3 -> 9)
+    for (int i = 0; i < ST; ++i) win[i] = __bfloat162float(sp[i]);
+    const __nv_bfloat16* xp = x + (size_t)c;
+    const __nv_bfloat16* wp = w + (size_t)c * K;
+    __nv_bfloat16* yp = y + (size_t)c;
+    for (int t = 0; t < S; ++t) {
+        float acc = 0.0f;
+        for (int j = 0; j < K; ++j) {
+            // tap j (oldest first): source step t - (K-1-j)*DIL
+            int src = t - (K - 1 - j) * DIL;
+            float v;
+            if (src >= 0) v = __bfloat162float(xp[(size_t)src * C]);
+            else {
+                int idx = src + ST; // state window position
+                v = (idx >= 0) ? win[idx] : 0.0f;
+            }
+            acc += v * __bfloat162float(wp[j]);
+        }
+        float act = acc / (1.0f + expf(-acc));
+        float r = (residual != nullptr) ? __bfloat162float(residual[(size_t)t * C + c]) : 0.0f;
+        yp[(size_t)t * C] = __float2bfloat16(act + r);
+        // hist[t] = window after row t = ((old ++ x[0..t])[-ST:])
+        __nv_bfloat16* hp = hist + (size_t)t * C * ST + (size_t)c * ST;
+        for (int i = 0; i < ST; ++i) {
+            int fi = (t + 1) + i;
+            if (fi < ST) hp[i] = __float2bfloat16(win[fi]);
+            else hp[i] = xp[(size_t)(fi - ST) * C];
+        }
+    }
+}
+
+extern "C" int glm5_qple_conv1d_silu_spec_d(
+    const void* x_bf16, const void* w_bf16, void* state_bf16,
+    void* hist_bf16, const int* d_prev_accept,
+    const void* residual_bf16, void* y_bf16, int S, int C, int K, int DIL)
+{
+    if (C <= 0) return 0;
+    int st = (K - 1) * DIL;
+    qple_conv1d_silu_spec_d_kernel<<<C, 1, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(w_bf16),
+        reinterpret_cast<__nv_bfloat16*>(state_bf16),
+        reinterpret_cast<__nv_bfloat16*>(hist_bf16),
+        d_prev_accept,
         reinterpret_cast<const __nv_bfloat16*>(residual_bf16),
         reinterpret_cast<__nv_bfloat16*>(y_bf16), S, C, K, DIL, st);
     CHECK_RET(cudaGetLastError());

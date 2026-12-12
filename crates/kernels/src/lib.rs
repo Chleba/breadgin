@@ -303,6 +303,30 @@ extern "C" {
         s: i32, b: i32, hk: i32, hv: i32,
     ) -> i32;
 
+    // Qwen4 DFlash2 spec-decode deferred state commit (qwen4-only).
+    pub fn glm5_qgdn_conv1d_silu_spec_d(
+        x_in_bf16: *const c_void, w_bf16: *const c_void,
+        st_bf16: *mut c_void, hist_bf16: *mut c_void,
+        d_prev_accept: *const i32,
+        y_out_bf16: *mut c_void, s: i32, c: i32, k: i32,
+    ) -> i32;
+    pub fn glm5_qgdn_recurrent_spec_d(
+        prev_q_bf16: *const c_void, prev_k_bf16: *const c_void, prev_v_bf16: *const c_void,
+        prev_g_f32: *const f32, prev_beta_f32: *const f32,
+        d_prev_accept: *const i32,
+        q_bf16: *const c_void, k_bf16: *const c_void, v_bf16: *const c_void,
+        g_f32: *const f32, beta_f32: *const f32, s: i32,
+        state_committed_f32: *mut f32, out_bf16: *mut c_void,
+        b: i32, hk: i32, hv: i32,
+    ) -> i32;
+    pub fn glm5_qgdn_save_pending(
+        q_bf16: *const c_void, k_bf16: *const c_void, v_bf16: *const c_void,
+        g_f32: *const f32, beta_f32: *const f32,
+        pq_bf16: *mut c_void, pk_bf16: *mut c_void, pv_bf16: *mut c_void,
+        pg_f32: *mut f32, pbeta_f32: *mut f32,
+        s: i32, qk_dim: i32, v_dim: i32, hv: i32,
+    ) -> i32;
+
     pub fn glm5_qgdn_norm_gate(
         x_bf16: *const c_void, z_bf16: *const c_void, w_bf16: *const c_void,
         out_bf16: *mut c_void, n: i32, hv: i32, d: i32,
@@ -323,6 +347,20 @@ extern "C" {
         tail_k_bf16: *mut c_void, tail_cs_f32: *mut f32,
         d_past: *const i32, pool_bf16: *mut c_void, w_bf16: *const c_void,
         s: i32, b: i32, max_blocks: i32,
+    ) -> i32;
+
+    // Qwen4 DFlash2 spec-decode deferred QSA tail commit (qwen4-only).
+    pub fn glm5_qsa_tail_roll_d(
+        hist_k_bf16: *const c_void, hist_cs_f32: *const f32,
+        d_prev_accept: *const i32,
+        tail_k_bf16: *mut c_void, tail_cs_f32: *mut f32,
+    ) -> i32;
+    pub fn glm5_qsa_tail_update_spec_d(
+        k_raw_bf16: *const c_void, cos_f32: *const f32, sin_f32: *const f32,
+        d_past: *const i32,
+        tail_k_bf16: *const c_void, tail_cs_f32: *const f32,
+        hist_k_bf16: *mut c_void, hist_cs_f32: *mut f32,
+        s: i32, b: i32,
     ) -> i32;
 
     pub fn glm5_qsa_indexer_topk(
@@ -379,6 +417,12 @@ extern "C" {
     ) -> i32;
     pub fn glm5_qple_conv1d_silu(
         x_bf16: *const c_void, w_bf16: *const c_void, state_bf16: *mut c_void,
+        residual_bf16: *const c_void, y_bf16: *mut c_void,
+        s: i32, c: i32, k: i32, dil: i32,
+    ) -> i32;
+    pub fn glm5_qple_conv1d_silu_spec_d(
+        x_bf16: *const c_void, w_bf16: *const c_void, state_bf16: *mut c_void,
+        hist_bf16: *mut c_void, d_prev_accept: *const i32,
         residual_bf16: *const c_void, y_bf16: *mut c_void,
         s: i32, c: i32, k: i32, dil: i32,
     ) -> i32;

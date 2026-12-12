@@ -351,6 +351,35 @@ int glm5_qgdn_prefill(
     float* state_f32, void* out_bf16,
     int S, int B, int HK, int HV);
 
+// ---- Qwen4 DFlash2 spec-decode deferred state commit (qwen4-only) ----
+// Spec conv with per-row state history: rolls st from hist[d_prev_accept[0]-1]
+// when > 0, writes per-row post-row windows to hist, does NOT advance st.
+int glm5_qgdn_conv1d_silu_spec_d(
+    const void* x_in_bf16, const void* w_bf16,
+    void* st_bf16, void* hist_bf16,
+    const int* d_prev_accept,
+    void* y_out_bf16, int S, int C, int K);
+
+// Graph-safe speculative recurrent: replays prev_accept = d_prev_accept[0]
+// pending rows into the committed state, then steps S candidates WITHOUT
+// mutating state.
+int glm5_qgdn_recurrent_spec_d(
+    const void* prev_q_bf16, const void* prev_k_bf16, const void* prev_v_bf16,
+    const float* prev_g_f32, const float* prev_beta_f32,
+    const int* d_prev_accept,
+    const void* q_bf16, const void* k_bf16, const void* v_bf16,
+    const float* g_f32, const float* beta_f32, int S,
+    float* state_committed_f32, void* out_bf16,
+    int B, int HK, int HV);
+
+// Stash the chunk's q/k/v/g/beta rows into the pend buffers for the next replay.
+int glm5_qgdn_save_pending(
+    const void* q_bf16, const void* k_bf16, const void* v_bf16,
+    const float* g_f32, const float* beta_f32,
+    void* pq_bf16, void* pk_bf16, void* pv_bf16,
+    float* pg_f32, float* pbeta_f32,
+    int S, int QK_DIM, int V_DIM, int HV);
+
 // RMSNormGated(128, eps=1e-6, sigmoid gate): out = bf16(rmsnorm(x)) * w * sigmoid(z).
 int glm5_qgdn_norm_gate(
     const void* x_bf16, const void* z_bf16, const void* w_bf16,
@@ -563,6 +592,23 @@ int glm5_qsa_pool_append(
     const int* d_past, void* pool_bf16, const void* w_bf16,
     int S, int B, int max_blocks);
 
+// Qwen4 DFlash2 spec-decode deferred QSA tail commit (qwen4-only).
+// Roll the persistent tail to hist[d_prev_accept[0]-1] when > 0 (launch BEFORE
+// glm5_qsa_pool_append so the group-mean gather sees the rolled tail).
+int glm5_qsa_tail_roll_d(
+    const void* hist_k_bf16, const float* hist_cs_f32,
+    const int* d_prev_accept,
+    void* tail_k_bf16, float* tail_cs_f32);
+
+// Per-row tail-state history: hist[s] = tail state after row s (same rank math
+// as qsa_tail_update_kernel); the persistent tail is NOT advanced.
+int glm5_qsa_tail_update_spec_d(
+    const void* k_raw_bf16, const float* cos_f32, const float* sin_f32,
+    const int* d_past,
+    const void* tail_k_bf16, const float* tail_cs_f32,
+    void* hist_k_bf16, float* hist_cs_f32,
+    int S, int B);
+
 // Indexer: scores = relu(sum_h q_h.k_pool[g]) / sqrt(128) over visible
 // blocks; stable top-512; out indices [B,S,2051] i32 (-1 = unselected).
 // q_idx: [B,S,4,128] bf16 (normed+roped); pool: [B,max_blocks,128] bf16.
@@ -646,6 +692,15 @@ int glm5_qple_gate_value(const void* key_normed_bf16, const void* query_normed_b
 int glm5_qple_conv1d_silu(const void* x_bf16, const void* w_bf16,
                           void* state_bf16, const void* residual_bf16,
                           void* y_bf16, int S, int C, int K, int DIL);
+
+// Speculative PLE conv with per-row state history + deferred commit
+// (qwen4-only): rolls state from hist[d_prev_accept[0]-1] when > 0, writes
+// per-row post-row windows to hist, does NOT advance state.
+int glm5_qple_conv1d_silu_spec_d(const void* x_bf16, const void* w_bf16,
+                                 void* state_bf16, void* hist_bf16,
+                                 const int* d_prev_accept,
+                                 const void* residual_bf16,
+                                 void* y_bf16, int S, int C, int K, int DIL);
 
 
 // ---------------------------------------------------------------------------
