@@ -1,3 +1,4 @@
+use crate::qwen4_tokenizer::Qwen4Tokenizer;
 use crate::config::VisionConfig;
 use crate::vision::{load_image_source, prepare_image_bytes, PreparedImage};
 use serde::{Deserialize, Serialize};
@@ -88,6 +89,67 @@ impl Glm5Tokenizer {
 
     pub fn is_eos(&self, id: i32) -> bool {
         self.eos_ids.contains(&id)
+    }
+}
+
+/// Family-agnostic tokenizer handle: GLM (HF `tokenizers` crate) or qwen4
+/// (tiktoken-format byte-level BPE + chat encoding protocol).
+pub enum ModelTokenizer {
+    Glm(Glm5Tokenizer),
+    Qwen4(Qwen4Tokenizer),
+}
+
+impl ModelTokenizer {
+    /// Load by model-dir shape: `tiktoken.model` present -> qwen4, else the
+    /// GLM `tokenizer.json`.
+    pub fn load(model_dir: &Path, eos_ids: Vec<i32>) -> Result<Self, String> {
+        if model_dir.join("tiktoken.model").is_file() {
+            Ok(Self::Qwen4(Qwen4Tokenizer::load(model_dir, eos_ids)?))
+        } else {
+            Ok(Self::Glm(Glm5Tokenizer::load(model_dir, eos_ids)?))
+        }
+    }
+
+    pub fn encode(&self, text: &str) -> Result<Vec<i32>, String> {
+        match self {
+            Self::Glm(t) => t.encode(text),
+            Self::Qwen4(t) => t.encode(text, false),
+        }
+    }
+
+    pub fn decode(&self, ids: &[i32]) -> Result<String, String> {
+        match self {
+            Self::Glm(t) => t.decode(ids),
+            Self::Qwen4(t) => t.decode(ids),
+        }
+    }
+
+    pub fn is_eos(&self, id: i32) -> bool {
+        match self {
+            Self::Glm(t) => t.is_eos(id),
+            Self::Qwen4(t) => t.is_eos(id),
+        }
+    }
+
+    /// True when backed by the qwen4 tiktoken tokenizer (real qwen4
+    /// checkpoints). Synth qwen4 fixtures ship the GLM-style tokenizer.json
+    /// and keep the GLM prompt path.
+    pub fn is_qwen4(&self) -> bool {
+        matches!(self, Self::Qwen4(_))
+    }
+
+    /// Qwen4 chat protocol (segments with per-segment special-token handling).
+    /// GLM uses `format_chat_prompt_full` + `encode` instead.
+    pub fn encode_chat_qwen4(
+        &self,
+        messages: &[ChatMessage],
+        reasoning_effort: Option<&str>,
+        add_generation_prompt: bool,
+    ) -> Result<(Vec<i32>, String), String> {
+        match self {
+            Self::Qwen4(t) => t.encode_chat(messages, reasoning_effort, add_generation_prompt),
+            Self::Glm(_) => Err("qwen4 chat encoding requires the qwen4 tokenizer".to_string()),
+        }
     }
 }
 

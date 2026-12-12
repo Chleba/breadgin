@@ -17,7 +17,7 @@ use dashboard::{DashboardHub, DASHBOARD_HTML};
 use glm5_engine::chat::{
     extract_tool_arg_types, format_chat_prompt, format_chat_prompt_full,
     format_chat_prompt_multimodal, normalize_reasoning_effort, parse_tool_calls, split_reasoning,
-    ChatMessage, Glm5Tokenizer, StreamEvent, StreamToolParser, ToolArgTypes,
+    ChatMessage, ModelTokenizer, StreamEvent, StreamToolParser, ToolArgTypes,
 };
 use glm5_engine::dflash2::DFlash2Cache;
 use glm5_engine::gates::run_all_kernel_gates;
@@ -197,7 +197,7 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 #[derive(Clone)]
 struct ServerState {
     pipeline: Arc<PipelineEngine>,
-    tokenizer: Arc<Glm5Tokenizer>,
+    tokenizer: Arc<ModelTokenizer>,
     profiler: Arc<Mutex<Profiler>>,
     dashboard: Arc<DashboardHub>,
     admission: Arc<Semaphore>,
@@ -386,7 +386,7 @@ async fn profiler_dashboard_handler(State(st): State<ServerState>) -> Result<Htm
 /// GPU-argmax fast path when greedy without DFlash2, or full sampling when temperature > 0.
 fn generate_tokens_sync<F>(
     engine: &Glm5Engine,
-    tok: &Glm5Tokenizer,
+    tok: &ModelTokenizer,
     cache: &mut SeqCache,
     mut df_cache: Option<&mut DFlash2Cache>,
     prof: &mut Profiler,
@@ -553,20 +553,62 @@ async fn chat_completions_handler(State(st): State<ServerState>, Json(req): Json
     }
     let (norm_effort, effective_thinking) = normalize_reasoning_effort(raw_effort.as_deref(), req_thinking);
 
-    let (prompt_str, prepared_images) = match format_chat_prompt_full(
-        &req.messages,
-        req.tools.as_deref(),
-        req.tool_choice.as_ref(),
-        raw_effort.as_deref(),
-        effective_thinking,
-        st.pipeline.vision_cfg.as_ref(),
-    ) {
-        Ok(p) => p,
-        Err(e) => return err_response(StatusCode::BAD_REQUEST, e),
+    let is_qwen4 = st.pipeline.family_id == "qwen4" && st.tokenizer.is_qwen4();
+    if is_qwen4 {
+        if req.deep_mode.is_some() {
+            return err_response(
+                StatusCode::BAD_REQUEST,
+                "deep intelligence modes are GLM-only; qwen4 supports standard chat completions",
+            );
+        }
+        if has_tools {
+            return err_response(
+                StatusCode::BAD_REQUEST,
+                "tools are not yet supported for qwen4 models",
+            );
+        }
+    }
+    // qwen4 reasoning effort: enable_thinking=false -> "off" (empty think block
+    // prefilled, direct answer); otherwise the request effort or default "high"
+    // (generation prompt ends with an open think block).
+    let qwen4_effort: Option<&'static str> = if is_qwen4 {
+        Some(if !req_thinking {
+            "off"
+        } else {
+            match raw_effort.as_deref() {
+                Some("off") | Some("none") | Some("disabled") => "off",
+                Some("low") => "low",
+                Some("xhigh") => "xhigh",
+                _ => "high",
+            }
+        })
+    } else {
+        None
     };
-    let prompt_ids = match st.tokenizer.encode(&prompt_str) {
-        Ok(ids) => ids,
-        Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
+    let (prompt_ids, prepared_images, qwen4_started_think) = if is_qwen4 {
+        let (ids, _rendered) = match st.tokenizer.encode_chat_qwen4(&req.messages, qwen4_effort, true)
+        {
+            Ok(v) => v,
+            Err(e) => return err_response(StatusCode::BAD_REQUEST, e),
+        };
+        (ids, Vec::new(), qwen4_effort != Some("off"))
+    } else {
+        let (prompt_str, prepared_images) = match format_chat_prompt_full(
+            &req.messages,
+            req.tools.as_deref(),
+            req.tool_choice.as_ref(),
+            raw_effort.as_deref(),
+            effective_thinking,
+            st.pipeline.vision_cfg.as_ref(),
+        ) {
+            Ok(p) => p,
+            Err(e) => return err_response(StatusCode::BAD_REQUEST, e),
+        };
+        let prompt_ids = match st.tokenizer.encode(&prompt_str) {
+            Ok(ids) => ids,
+            Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+        (prompt_ids, prepared_images, effective_thinking)
     };
     let max_new = req.max_completion_tokens.unwrap_or(req.max_tokens).max(1);
     if prompt_ids.len() + max_new + 16 > st.max_seq_len {
@@ -587,7 +629,11 @@ async fn chat_completions_handler(State(st): State<ServerState>, Json(req): Json
     let n_choices = req.n.unwrap_or(1).clamp(1, st.pipeline.num_slots.max(1).min(4));
     let req_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
     let created = unix_ts();
-    let (temp, top_p, started_think) = (req.temperature, req.top_p, effective_thinking);
+    let (temp, top_p, started_think) = (
+        req.temperature,
+        req.top_p,
+        if is_qwen4 { qwen4_started_think } else { effective_thinking },
+    );
     // Adaptive Thinking-Budget Controller:
     // - Allows deep uninterrupted reasoning (up to 12K-20K tok on High/Max for coding & math)
     //   while ALWAYS reserving output tokens for code / hefty file-writing tool calls
@@ -1542,7 +1588,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             let df_opt = df_path.as_deref();
             let enable_vision = !no_vision && !images.is_empty();
             let engine = load_engine_auto(&model_dir, df_opt, enable_vision, 2048, max_seq_len)?;
-            let tok = Glm5Tokenizer::load(&model_dir, engine.eos_token_ids())?;
+            let tok = ModelTokenizer::load(&model_dir, engine.eos_token_ids())?;
             if !images.is_empty() {
                 let mut parts: Vec<serde_json::Value> = images
                     .iter()
@@ -1593,30 +1639,67 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             let mut prof = Profiler::new(level, model_dir.display().to_string(), 65536, engine.profiler_dims()?);
             engine.populate_profiler_ledgers(&mut prof, &cache);
 
-            let input_text = if chat {
-                format_chat_prompt(
+            let is_qwen4 = engine.family.id() == "qwen4" && tok.is_qwen4();
+            let prompt_ids = if is_qwen4 {
+                // qwen4: always render the chat protocol (raw completion prompts
+                // are not the trained format). --thinking selects reasoning
+                // effort: true -> "high" (open think block), default false ->
+                // "off" (empty think block prefilled, direct answer).
+                let effort = if thinking { "high" } else { "off" };
+                let (ids, _) = tok.encode_chat_qwen4(
                     &[ChatMessage {
                         role: "user".into(),
-                        content: serde_json::Value::String(prompt),
+                        content: serde_json::Value::String(prompt.clone()),
                         reasoning_content: None,
                         tool_calls: None,
                         tool_call_id: None,
                         name: None,
                     }],
-                    Some("low"),
-                    thinking,
-                )?
+                    Some(effort),
+                    true,
+                )?;
+                ids
             } else {
-                prompt
+                let input_text = if chat {
+                    format_chat_prompt(
+                        &[ChatMessage {
+                            role: "user".into(),
+                            content: serde_json::Value::String(prompt.clone()),
+                            reasoning_content: None,
+                            tool_calls: None,
+                            tool_call_id: None,
+                            name: None,
+                        }],
+                        Some("low"),
+                        thinking,
+                    )?
+                } else {
+                    prompt.clone()
+                };
+                tok.encode(&input_text)?
             };
-            let prompt_ids = tok.encode(&input_text)?;
             let t_all = Instant::now();
             let (gen_ids, _, prefill_ms, spec_steps, acc_drafts) = generate_tokens_sync(
                 &engine, &tok, &mut cache, df_cache.as_mut(), &mut prof,
                 &prompt_ids, max_tokens, temperature, top_p, |_| true,
             )?;
             let dec_s = (t_all.elapsed().as_secs_f64() - prefill_ms / 1000.0).max(1e-6);
-            println!("{}", tok.decode(&gen_ids)?);
+            let out_text = tok.decode(&gen_ids)?;
+            if is_qwen4 {
+                // Reasoning-effort "high" runs start inside the think block;
+                // print the post-think content, reasoning to stderr.
+                if let Some(pos) = out_text.find("\x3c/think\x3e") {
+                    let reasoning = out_text[..pos].trim();
+                    if !reasoning.is_empty() {
+                        eprintln!("[reasoning] {}", reasoning);
+                    }
+                    println!("{}", out_text[pos + "\x3c/think\x3e".len()..].trim());
+                } else {
+                    println!("{}", out_text);
+                }
+            } else {
+                println!("{}", out_text);
+            }
             let mean_acc = if spec_steps > 0 { (gen_ids.len().saturating_sub(1)) as f64 / spec_steps as f64 } else { 1.0 };
             eprintln!(
                 "[generate] prefill={:.1} ms | decode={} toks in {:.2}s ({:.2} tok/s) | dflash2={} steps={} mean_tok_per_step={:.2} (acc_drafts={})",
@@ -1631,7 +1714,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             let df_path = resolve_dflash2_dir(&model_dir, &dflash2_dir, no_dflash2);
             let df_opt = df_path.as_deref();
             let engine = load_engine_auto(&model_dir, df_opt, true, 64, max_seq_len)?;
-            let tok = Glm5Tokenizer::load(&model_dir, engine.eos_token_ids())?;
+            let tok = ModelTokenizer::load(&model_dir, engine.eos_token_ids())?;
             let mut cache = engine.alloc_seq_cache(max_seq_len)?;
             let mut df_cache = engine.alloc_dflash2_cache(max_seq_len)?;
 
@@ -1857,7 +1940,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             let df_path = resolve_dflash2_dir(&model_dir, &dflash2_dir, no_dflash2);
             let df_opt = df_path.as_deref();
             let engine = load_engine_auto(&model_dir, df_opt, !no_vision, max_chunk_tokens, max_seq_len)?;
-            let tokenizer = Arc::new(Glm5Tokenizer::load(&model_dir, engine.eos_token_ids())?);
+            let tokenizer = Arc::new(ModelTokenizer::load(&model_dir, engine.eos_token_ids())?);
             let num_slots = max_num_seqs.max(1);
             let (eff_max_seq, total_kv_tokens) =
                 engine.compute_auto_kv_capacity(gpu_memory_utilization, num_slots, max_seq_len)?;

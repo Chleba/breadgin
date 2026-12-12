@@ -6,7 +6,7 @@
 
 use glm5_engine::chat::{
     format_chat_prompt_full, normalize_reasoning_effort, parse_tool_calls, split_reasoning,
-    ChatMessage, Glm5Tokenizer, ToolArgTypes,
+    ChatMessage, ModelTokenizer, ToolArgTypes,
 };
 use glm5_engine::model::SamplingParams;
 use glm5_engine::pipeline::{PipelineEngine, PrefillReady, SlotLease};
@@ -65,7 +65,7 @@ pub struct PreparedGlm5Prompt {
 
 pub struct Glm5Backend<'a> {
     pub pipeline: &'a Arc<PipelineEngine>,
-    pub tokenizer: &'a Arc<Glm5Tokenizer>,
+    pub tokenizer: &'a Arc<ModelTokenizer>,
     pub tools: Option<&'a [serde_json::Value]>,
     pub tool_choice: Option<&'a serde_json::Value>,
     pub arg_types: &'a ToolArgTypes,
