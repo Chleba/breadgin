@@ -2007,7 +2007,17 @@ impl Glm5Engine {
             let last_dev = stages.last().unwrap().dev;
             set_device(last_dev)?;
             set_stream(std::ptr::null_mut())?;
-            let df = DFlash2Model::load(df_dir, emb0, last_dev, max_chunk_tokens)?;
+            // Qwen4-only drafter K override (GLM5_DFLASH2_K, 1..=7): GLM drafter
+            // path is untouched (force_k = None).
+            let force_k = if family.id() == "qwen4" {
+                std::env::var("GLM5_DFLASH2_K")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|k| (1..=7).contains(k))
+            } else {
+                None
+            };
+            let df = DFlash2Model::load(df_dir, emb0, last_dev, max_chunk_tokens, force_k)?;
             sync_device()?;
             Some(df)
         } else {
@@ -3029,11 +3039,28 @@ impl Glm5Engine {
         let df = self.dflash2.as_ref().ok_or("DFlash2 model not loaded")?;
         let last_st = self.stages.last().unwrap();
 
+        // GLM5_SPEC_PROFILE: per-phase wall-time instrumentation (drafter
+        // forward / verify pass / repair / commit+ingest). Env-gated; behavior
+        // is unchanged when unset.
+        let prof_on = std::env::var("GLM5_SPEC_PROFILE").is_ok();
+        let t_step = std::time::Instant::now();
         // 1. Draft 7 candidate tokens on GPU 3 (1 CUDA Graph launch!)
+        let t_draft = std::time::Instant::now();
         let mut drafts = df.draft_block(&last_st.stream, &last_st.cublas, last_st.lm_head.as_ref().unwrap(), df_cache, anchor_token)?;
+        let draft_ms = t_draft.elapsed().as_secs_f64() * 1e3;
         // Adaptive lossless verification depth S in {4, 6, 8} based on EMA acceptance!
         // Cuts unique active MoE experts in half on low-acceptance prose while staying at S=8 on code/structured!
-        let k_ver = if std::env::var("GLM5_SPEC_K1").is_ok() { 1usize } else if cache.ema_accept < 1.6 {
+        // GLM5_DFLASH2_K (qwen4 K sweep): fixed verify depth K, bypassing the
+        // EMA heuristic. Lossless: truncating K only changes how many drafts
+        // are proposed, never the emitted tokens (verify still checks every
+        // draft against the target argmax).
+        let forced_k = std::env::var("GLM5_DFLASH2_K")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|k| (1..=7).contains(k));
+        let k_ver = if let Some(k) = forced_k {
+            k.min(drafts.len())
+        } else if std::env::var("GLM5_SPEC_K1").is_ok() { 1usize } else if cache.ema_accept < 1.6 {
             3usize
         } else if cache.ema_accept < 3.0 {
             5usize
@@ -3060,6 +3087,7 @@ impl Glm5Engine {
         }
 
         // 2. Target parallel verification on B in {4, 6, 8} tokens (4 CUDA Graph launches incl. lm_head + argmax!)
+        let t_verify = std::time::Instant::now();
         self.forward_chunk_pipeline(&verify_block, cache, Some(df_cache), step_id, Phase::Decode, true, true, Some(b), profiler.as_deref_mut())?;
 
         // 3. Copy just 4*B bytes (4..8 greedy token IDs) from GPU 3 to host!
@@ -3068,8 +3096,7 @@ impl Glm5Engine {
         let pred_bytes = unsafe { std::slice::from_raw_parts_mut(target_preds.as_mut_ptr() as *mut u8, b * 4) };
         last_st.d_argmax_ids.as_ref().unwrap().copy_to_host_async(pred_bytes)?;
         last_st.stream.sync()?;
-
-        // 4. Lossless greedy verification
+        let verify_ms = t_verify.elapsed().as_secs_f64() * 1e3;
         let mut accepted_drafts = 0usize;
         let mut emitted = Vec::with_capacity(b);
         for i in 0..k_ver {
@@ -3186,6 +3213,7 @@ impl Glm5Engine {
             accepted_drafts = n - 1;
             return Ok((emitted, accepted_drafts));
         }
+        let t_repair = std::time::Instant::now();
         if is_q4 && accepted_drafts < k_ver {
             // Qwen4 partial acceptance: restore the pre-verify snapshots and
             // re-run the body for the committed prefix (spec mode: no seq_len
@@ -3237,12 +3265,22 @@ impl Glm5Engine {
                 emitted[0] = rp[0];
             }
         }
+        let repair_ms = t_repair.elapsed().as_secs_f64() * 1e3;
+        let t_commit = std::time::Instant::now();
         cache.seq_len += accept_len;
         cache.pending_accept = if is_q4 { 0 } else { accept_len };
 
         // 6. Pack & ingest only the `accept_len` accepted target aux hidden states on GPU 3!
         df.pack_and_ingest_context_kv(&last_st.stream, &last_st.cublas, df_cache, accept_len)?;
         last_st.stream.sync()?;
+        let commit_ms = t_commit.elapsed().as_secs_f64() * 1e3;
+        if prof_on {
+            eprintln!(
+                "[specprof] step={} k_ver={} acc={} draft_ms={:.2} verify_ms={:.2} repair_ms={:.2} commit_ms={:.2} step_ms={:.2}",
+                step_id, k_ver, accepted_drafts, draft_ms, verify_ms, repair_ms, commit_ms,
+                t_step.elapsed().as_secs_f64() * 1e3
+            );
+        }
 
         Ok((emitted, accepted_drafts))
     }

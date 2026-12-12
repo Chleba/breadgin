@@ -1952,6 +1952,15 @@ impl PipelineEngine {
         };
         let mut in_think = in_think_init;
         let mut forced_close_think = false;
+        // GLM5_SPEC_PROFILE: per-phase wall-time lines for the spec-decode step
+        // (drafter forward / verify pass / repair / total) and the plain greedy
+        // decode step. GLM5_DFLASH2_K: fixed verify depth K (1..=7), bypassing
+        // choose_adaptive_k (qwen4 drafter K override is applied at load).
+        let spec_prof = std::env::var("GLM5_SPEC_PROFILE").is_ok();
+        let forced_k: Option<usize> = std::env::var("GLM5_DFLASH2_K")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|k| (1..=7).contains(k));
 
         if use_dflash {
             let first_tok = pre.first_argmax.ok_or("missing first argmax")?;
@@ -1968,10 +1977,17 @@ impl PipelineEngine {
                     finish_reason = if gen_ids.len() >= max_new { "length" } else { "stop" };
                 } else {
                     let mut anchor = first_tok;
+                    let t_df0 = std::time::Instant::now();
                     let mut drafts = self.dflash2_ingest_and_draft(lease.meta.slot_id, 0, Some(anchor))?;
+                    let mut last_draft_ms = t_df0.elapsed().as_secs_f64() * 1e3;
 
                     while gen_ids.len() < max_new {
                         spec_steps += 1;
+                        let t_step = std::time::Instant::now();
+                        // Drafter cost that produced THIS step's drafts (separate
+                        // forward at the end of the previous step, or the initial
+                        // draft above; 0 when fused into the verify round-trip).
+                        let draft_ms = last_draft_ms;
                         // Debug hook (all draft sources): force every draft to be
                         // rejected so every step takes the repair path. Used to
                         // bisect losslessness (repair path vs acceptance path).
@@ -1982,7 +1998,10 @@ impl PipelineEngine {
                         }
                         let active = self.active_requests.load(Ordering::Relaxed);
                         let ema_p = lease.meta.ema_acc / (lease.meta.ema_acc + lease.meta.ema_rej).max(1e-4);
-                        let k_ver = choose_adaptive_k(ema_p, lease.meta.cur_k, active, drafts.len().min(7));
+                        let k_ver = match forced_k {
+                            Some(k) => k.min(drafts.len()),
+                            None => choose_adaptive_k(ema_p, lease.meta.cur_k, active, drafts.len().min(7)),
+                        };
                         lease.meta.cur_k = k_ver;
                         let b = k_ver + 1;
                         if lease.meta.seq_len + b > lease.meta.max_seq {
@@ -1996,6 +2015,7 @@ impl PipelineEngine {
                         let aux_seq = self.next_aux_seq.fetch_add(1, Ordering::Relaxed);
                         lease.meta.aux_seq = aux_seq;
                         let (tx, rx) = mpsc::sync_channel(1);
+                        let t_verify = std::time::Instant::now();
                         let job = ForwardJob {
                             slot_id: lease.meta.slot_id,
                             tokens: verify_block.clone(),
@@ -2022,6 +2042,7 @@ impl PipelineEngine {
                             ForwardReply::Argmax(v) => (v, None),
                             _ => return Err("unexpected verify reply".to_string()),
                         };
+                        let verify_ms = t_verify.elapsed().as_secs_f64() * 1e3;
 
                         let mut accepted_drafts = 0usize;
                         let mut emitted = Vec::with_capacity(b);
@@ -2104,6 +2125,9 @@ impl PipelineEngine {
                             }
                         }
                         anchor = *emitted.last().unwrap();
+                        let t_redraft = std::time::Instant::now();
+                        let mut repair_ms = 0.0f64;
+                        let mut fused = false;
                         drafts = if let Some(nd) = pre_drafted {
                             if nd.is_empty() {
                                 // Qwen4 partial acceptance: the worker skipped
@@ -2136,13 +2160,34 @@ impl PipelineEngine {
                                     .send(StageMsg::Forward { job: repair, in_ping: 0 })
                                     .map_err(|_| "pipeline closed".to_string())?;
                                 rx_r.recv().map_err(|_| "repair reply dropped".to_string())??;
-                                self.dflash2_ingest_and_draft(lease.meta.slot_id, 0, Some(anchor))?
+                                repair_ms = t_redraft.elapsed().as_secs_f64() * 1e3;
+                                let t_df = std::time::Instant::now();
+                                let d = self.dflash2_ingest_and_draft(lease.meta.slot_id, 0, Some(anchor))?;
+                                last_draft_ms = t_df.elapsed().as_secs_f64() * 1e3;
+                                d
                             } else {
+                                // Draft was fused into the verify round-trip on the
+                                // last stage (full acceptance): its cost is inside
+                                // verify_ms.
+                                fused = true;
+                                last_draft_ms = 0.0;
                                 nd
                             }
                         } else {
-                            self.dflash2_ingest_and_draft(lease.meta.slot_id, accept_len, Some(anchor))?
+                            let t_df = std::time::Instant::now();
+                            let d = self.dflash2_ingest_and_draft(lease.meta.slot_id, accept_len, Some(anchor))?;
+                            last_draft_ms = t_df.elapsed().as_secs_f64() * 1e3;
+                            d
                         };
+                        let redraft_ms = t_redraft.elapsed().as_secs_f64() * 1e3;
+                        if spec_prof {
+                            let step_ms = t_step.elapsed().as_secs_f64() * 1e3;
+                            eprintln!(
+                                "[specprof] step={} k_ver={} acc={} fused={} draft_ms={:.2} verify_ms={:.2} repair_ms={:.2} redraft_ms={:.2} step_ms={:.2}",
+                                spec_steps, k_ver, accepted_drafts, fused as u8,
+                                draft_ms, verify_ms, repair_ms, redraft_ms, step_ms
+                            );
+                        }
                     }
                 }
             }
@@ -2177,6 +2222,7 @@ impl PipelineEngine {
                     }
                 }
                 if step + 1 < max_new {
+                    let t_fwd = std::time::Instant::now();
                     next_tok = match self.forward_decode_single(&mut lease.meta, next_tok, true)? {
                         ForwardReply::Argmax(v) => {
                             if !has_images {
@@ -2186,6 +2232,13 @@ impl PipelineEngine {
                         }
                         _ => return Err("unexpected greedy decode reply".to_string()),
                     };
+                    if spec_prof {
+                        eprintln!(
+                            "[specprof] plain step={} fwd_ms={:.2}",
+                            step,
+                            t_fwd.elapsed().as_secs_f64() * 1e3
+                        );
+                    }
                 }
             }
         } else {

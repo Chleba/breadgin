@@ -472,7 +472,15 @@ where
                 break;
             }
             if step + 1 < max_new {
+                let t_fwd = std::time::Instant::now();
                 next_tok = engine.forward_tokens_greedy(&[next_tok], cache, None, (step + 1) as u64, Phase::Decode, Some(prof))?;
+                if std::env::var("GLM5_SPEC_PROFILE").is_ok() {
+                    eprintln!(
+                        "[specprof] plain step={} fwd_ms={:.2}",
+                        step,
+                        t_fwd.elapsed().as_secs_f64() * 1e3
+                    );
+                }
             }
         }
         Ok((gen_ids, finish_reason, prefill_ms, 0, 0))

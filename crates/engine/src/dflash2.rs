@@ -238,12 +238,27 @@ impl DFlash2Snapshot {
 }
 
 impl DFlash2Model {
-    pub fn load(dflash_dir: &Path, target_embed_on_gpu0: &DeviceBuf, dev: i32, max_ctx_chunk: usize) -> Result<Self, String> {
+    pub fn load(
+        dflash_dir: &Path,
+        target_embed_on_gpu0: &DeviceBuf,
+        dev: i32,
+        max_ctx_chunk: usize,
+        force_k: Option<usize>,
+    ) -> Result<Self, String> {
         set_device(dev)?;
         let cfg_txt = fs::read_to_string(dflash_dir.join("config.json"))
             .map_err(|e| format!("read dflash2 config: {}", e))?;
-        let cfg: DFlash2Config =
+        let mut cfg: DFlash2Config =
             serde_json::from_str(&cfg_txt).map_err(|e| format!("parse dflash2 config: {}", e))?;
+        // Qwen4-only K override (GLM5_DFLASH2_K, wired from model.rs for qwen4
+        // family only): shrink the drafter block to K+1 rows so the drafter
+        // proposes exactly K tokens per step. Lossless by construction: the
+        // verify pass still checks every draft against target argmax, so
+        // truncating K only changes how many candidates are proposed.
+        if let Some(k) = force_k {
+            let k = k.clamp(1, cfg.dflash_config.block_size.saturating_sub(1));
+            cfg.dflash_config.block_size = k + 1;
+        }
 
         let sf_path = dflash_dir.join("model.safetensors");
         let file = File::open(&sf_path).map_err(|e| format!("open {}: {}", sf_path.display(), e))?;
