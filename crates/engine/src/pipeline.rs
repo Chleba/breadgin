@@ -12,9 +12,6 @@
 
 use crate::config::{TextConfig, VisionConfig};
 use crate::dflash2::{DFlash2Cache, DFlash2Model, DFlash2Snapshot};
-use crate::qwen4_forward::{
-    qwen4_build_spec_snap, qwen4_capture_spec_snap, qwen4_restore_spec_snap, Qwen4SpecSnap,
-};
 use crate::model::{
     sample_token_with_params, AttnWeights, BatchSlice, DsaLayerState, GdnLayerState, Glm5Engine,
     KdaLayerState, KdaStateSnapshot, LayerState, MlpWeights, QsaLayerState, SamplingParams,
@@ -207,11 +204,6 @@ struct ForwardJob {
     advance_df_ctx_only: bool,
     aux_seq: u64,
     spec_verify_drafts: Option<Vec<i32>>,
-    /// Qwen4 spec repair: restore the per-slot pre-verify snapshots (GDN
-    /// recurrent/conv, QSA pool tails, PLE conv + host mirror) before staging
-    /// and running this job's body. Used after a partial draft acceptance to
-    /// rebuild the sequential states for the committed prefix (losslessness).
-    qwen4_repair: bool,
     visual_buf: Option<Arc<DeviceBuf>>,
     visual_splices: Vec<(usize, usize, usize)>,
     head_mode: HeadMode,
@@ -775,8 +767,6 @@ impl PipelineEngine {
         // Allocate per-stage per-slot LayerStates, 2x KDA prefix-cache snapshots, and ping-pong receive buffers
         let stream_buf_bytes = max_chunk_tokens * tc.hc_mult * tc.hidden_size * 2;
         let mut all_stage_slot_states: Vec<Vec<Vec<LayerState>>> = Vec::with_capacity(num_stages);
-        let mut all_stage_spec_snaps: Vec<Vec<Option<Qwen4SpecSnap>>> =
-            Vec::with_capacity(num_stages);
         let mut all_stage_slot_kda_snaps: Vec<Vec<[Vec<Option<KdaStateSnapshot>>; 2]>> =
             Vec::with_capacity(num_stages);
         let mut all_stage_recv_bufs: Vec<Option<[DeviceBuf; 2]>> = Vec::with_capacity(num_stages);
@@ -795,7 +785,6 @@ impl PipelineEngine {
             }
             let mut per_slot = Vec::with_capacity(num_slots);
             let mut per_slot_snaps = Vec::with_capacity(num_slots);
-            let mut per_slot_spec_snaps = Vec::with_capacity(num_slots);
             for _ in 0..num_slots {
                 let mut local = Vec::with_capacity(st.layers.len());
                 let mut snap0 = Vec::with_capacity(st.layers.len());
@@ -831,19 +820,11 @@ impl PipelineEngine {
                         crate::qwen4_forward::Qwen4PleState::new(st.dev, &tc)?,
                     ));
                 }
-                // Qwen4 speculative-decode state snapshots (drafter loaded only).
-                let spec_snap = if st.family_id == "qwen4" && engine.dflash2.is_some() {
-                    Some(qwen4_build_spec_snap(st, &tc)?)
-                } else {
-                    None
-                };
-                per_slot_spec_snaps.push(spec_snap);
                 per_slot.push(local);
                 per_slot_snaps.push([snap0, snap1]);
             }
             sync_device()?;
             all_stage_slot_states.push(per_slot);
-            all_stage_spec_snaps.push(per_slot_spec_snaps);
             all_stage_slot_kda_snaps.push(per_slot_snaps);
         }
 
@@ -892,7 +873,6 @@ impl PipelineEngine {
         // Spawn 4 dedicated per-GPU worker threads + 3 dedicated async PCIe transfer threads (100% compute/PCIe overlap!)
         let mut stages_iter = engine.stages.into_iter();
         let mut states_iter = all_stage_slot_states.into_iter();
-        let mut spec_snaps_iter = all_stage_spec_snaps.into_iter();
         let mut kda_snaps_iter = all_stage_slot_kda_snaps.into_iter();
         let mut recv_iter = all_stage_recv_bufs.into_iter();
         let mut aux_iter = stage_aux_targets.into_iter();
@@ -913,7 +893,6 @@ impl PipelineEngine {
         for stage_idx in 0..num_stages {
             let st = stages_iter.next().unwrap();
             let slot_states = states_iter.next().unwrap();
-            let slot_spec_snaps = spec_snaps_iter.next().unwrap();
             let slot_kda_snaps = kda_snaps_iter.next().unwrap();
             let recv_bufs = recv_iter.next().unwrap();
             let aux_targets = aux_iter.next().unwrap();
@@ -1157,7 +1136,6 @@ impl PipelineEngine {
                         taps_w,
                         recv_bufs,
                         slot_states,
-                        slot_spec_snaps,
                         slot_kda_snaps,
                         aux_targets,
                         rx,
@@ -1537,7 +1515,6 @@ impl PipelineEngine {
                 advance_df_ctx_only: use_dflash && self.has_dflash2 && !need_aux,
                 aux_seq: 0,
                 spec_verify_drafts: None,
-                qwen4_repair: false,
                 visual_buf: chunk_vis_buf,
                 visual_splices: chunk_splices,
                 head_mode,
@@ -1594,7 +1571,6 @@ impl PipelineEngine {
             advance_df_ctx_only: false,
             aux_seq: 0,
             spec_verify_drafts: None,
-            qwen4_repair: false,
             visual_buf: None,
             visual_splices: Vec::new(),
             head_mode: if greedy {
@@ -2028,7 +2004,6 @@ impl PipelineEngine {
                             advance_df_ctx_only: false,
                             aux_seq,
                             spec_verify_drafts: Some(drafts[..k_ver].to_vec()),
-                            qwen4_repair: false,
                             visual_buf: None,
                             visual_splices: Vec::new(),
                             head_mode: HeadMode::Argmax(b),
@@ -2073,10 +2048,17 @@ impl PipelineEngine {
 
                         let accept_len = accepted_drafts + 1;
                         lease.meta.seq_len += accept_len;
-                        // Qwen4 has no pending-state machinery: the repair path
-                        // (below) leaves all sequential states committed at the
-                        // accepted prefix, so pending_accept stays 0.
-                        lease.meta.pending_accept = if self.family_id == "qwen4" { 0 } else { accept_len };
+                        // Deferred spec commit (GLM and qwen4 alike): the verify
+                        // body left the accepted rows in per-row histories (KDA
+                        // conv/recurrent pend; qwen4 GDN conv/recurrent pend, QSA
+                        // tail hists, PLE conv hist) instead of committing them
+                        // eagerly. The NEXT spec pass rolls them into the
+                        // committed state via d_step_params[1] = pending_accept;
+                        // non-spec passes flush first (FlushPendingKda). The
+                        // qwen4 PLE host mirror is folded over the accepted
+                        // prefix at acceptance time in the worker (host state,
+                        // no device roll).
+                        lease.meta.pending_accept = accept_len;
                         if !has_images {
                             fed_tokens.extend_from_slice(&verify_block[..accept_len]);
                         }
@@ -2126,53 +2108,17 @@ impl PipelineEngine {
                         }
                         anchor = *emitted.last().unwrap();
                         let t_redraft = std::time::Instant::now();
-                        let mut repair_ms = 0.0f64;
                         let mut fused = false;
                         drafts = if let Some(nd) = pre_drafted {
-                            if nd.is_empty() {
-                                // Qwen4 partial acceptance: the worker skipped
-                                // ingest+draft. Restore the pre-verify snapshots and
-                                // re-run the body for the committed prefix (repair
-                                // job ingests its own aux taps), then re-draft from
-                                // the new anchor. Lossless: identical token stream
-                                // to the non-speculative path.
-                                let round_past = lease.meta.seq_len - accept_len;
-                                let (tx_r, rx_r) = mpsc::sync_channel(1);
-                                let repair = ForwardJob {
-                                    slot_id: lease.meta.slot_id,
-                                    tokens: verify_block[..accept_len].to_vec(),
-                                    s: accept_len,
-                                    past_len: round_past,
-                                    pending_accept: 0,
-                                    speculative_mode: false,
-                                    capture_aux: true,
-                                    ingest_aux_prefill: true,
-                                    advance_df_ctx_only: false,
-                                    aux_seq: 0,
-                                    spec_verify_drafts: None,
-                                    qwen4_repair: true,
-                                    visual_buf: None,
-                                    visual_splices: Vec::new(),
-                                    head_mode: HeadMode::None,
-                                    reply: Some(tx_r),
-                                };
-                                self.stage0_tx
-                                    .send(StageMsg::Forward { job: repair, in_ping: 0 })
-                                    .map_err(|_| "pipeline closed".to_string())?;
-                                rx_r.recv().map_err(|_| "repair reply dropped".to_string())??;
-                                repair_ms = t_redraft.elapsed().as_secs_f64() * 1e3;
-                                let t_df = std::time::Instant::now();
-                                let d = self.dflash2_ingest_and_draft(lease.meta.slot_id, 0, Some(anchor))?;
-                                last_draft_ms = t_df.elapsed().as_secs_f64() * 1e3;
-                                d
-                            } else {
-                                // Draft was fused into the verify round-trip on the
-                                // last stage (full acceptance): its cost is inside
-                                // verify_ms.
-                                fused = true;
-                                last_draft_ms = 0.0;
-                                nd
-                            }
+                            // Draft was fused into the verify round-trip on the
+                            // last stage — for full AND partial acceptance (the
+                            // deferred-commit protocol needs no repair re-run:
+                            // the next verify pass rolls the accepted rows from
+                            // the per-row histories). Its cost is inside
+                            // verify_ms.
+                            fused = true;
+                            last_draft_ms = 0.0;
+                            nd
                         } else {
                             let t_df = std::time::Instant::now();
                             let d = self.dflash2_ingest_and_draft(lease.meta.slot_id, accept_len, Some(anchor))?;
@@ -2183,9 +2129,9 @@ impl PipelineEngine {
                         if spec_prof {
                             let step_ms = t_step.elapsed().as_secs_f64() * 1e3;
                             eprintln!(
-                                "[specprof] step={} k_ver={} acc={} fused={} draft_ms={:.2} verify_ms={:.2} repair_ms={:.2} redraft_ms={:.2} step_ms={:.2}",
+                                "[specprof] step={} k_ver={} acc={} fused={} draft_ms={:.2} verify_ms={:.2} redraft_ms={:.2} step_ms={:.2}",
                                 spec_steps, k_ver, accepted_drafts, fused as u8,
-                                draft_ms, verify_ms, repair_ms, redraft_ms, step_ms
+                                draft_ms, verify_ms, redraft_ms, step_ms
                             );
                         }
                     }
@@ -2413,7 +2359,6 @@ fn stage_worker_loop(
     tap_layers: Option<Vec<usize>>,
     recv_bufs: Option<[DeviceBuf; 2]>,
     mut slot_states: Vec<Vec<LayerState>>,
-    mut slot_spec_snaps: Vec<Option<Qwen4SpecSnap>>,
     slot_kda_snaps: Vec<[Vec<Option<KdaStateSnapshot>>; 2]>,
     aux_targets: Vec<Vec<AuxDstTarget>>,
     rx: Receiver<StageMsg>,
@@ -2866,6 +2811,76 @@ fn stage_worker_loop(
             } => {
                 let res = (|| -> Result<(), String> {
                     st.stream.activate()?;
+                    if st.family_id == "qwen4" {
+                        // Qwen4 deferred-commit flush: run the spec kernels with
+                        // S=0 so they commit exactly the pending_accept rows
+                        // (GDN conv + recurrent, QSA tails, PLE conv). Mirrors
+                        // Glm5Engine::flush_pending_qwen4 (engine path). The PLE
+                        // host mirror is NOT touched here: it is folded at
+                        // acceptance time in the verify reply path, so it is
+                        // already at the committed prefix.
+                        let q4 = st.scratch.qwen4.as_ref().ok_or("qwen4: scratch not allocated")?;
+                        let qkv_q = (tc.linear_num_heads * tc.linear_head_dim) as i32;
+                        let ksz = tc.linear_conv_kernel_dim as i32;
+                        let v_heads = tc.gdn_value_heads as i32;
+                        let hk = ((tc.linear_num_heads - tc.gdn_value_heads) / 2) as i32;
+                        let hcd = (tc.hc_mult * tc.hidden_size) as i32;
+                        let params: [i32; 2] = [seq_len as i32, pending_accept as i32];
+                        let p_bytes = unsafe { std::slice::from_raw_parts(params.as_ptr() as *const u8, 8) };
+                        st.scratch.d_step_params.copy_from_host_async(p_bytes)?;
+                        let d_prev = unsafe { st.scratch.d_step_params.as_i32_ptr().add(1) };
+                        for (li, lw) in st.layers.iter().enumerate() {
+                            match (&lw.attn, &mut slot_states[slot_id][li]) {
+                                (AttnWeights::Gdn(g), LayerState::Gdn(gst)) => {
+                                    check(unsafe {
+                                        glm5_kernels::glm5_qgdn_conv1d_silu_spec_d(
+                                            q4.gdn_qkv.as_ptr(), g.conv1d.as_ptr(),
+                                            gst.conv.as_mut_ptr(), gst.conv_hist.as_mut_ptr(),
+                                            d_prev, q4.gdn_y.as_mut_ptr(), 0, qkv_q, ksz,
+                                        )
+                                    }, "flush_q4_gdn_conv")?;
+                                    check(unsafe {
+                                        glm5_kernels::glm5_qgdn_recurrent_spec_d(
+                                            gst.pend_q.as_ptr(), gst.pend_k.as_ptr(), gst.pend_v.as_ptr(),
+                                            gst.pend_g.as_f32_ptr(), gst.pend_beta.as_f32_ptr(),
+                                            d_prev,
+                                            q4.gdn_q.as_ptr(), q4.gdn_k.as_ptr(), q4.gdn_v.as_ptr(),
+                                            q4.gdn_g.as_f32_ptr(), q4.gdn_beta.as_f32_ptr(), 0,
+                                            gst.recurrent.as_f32_mut_ptr(), q4.gdn_rec.as_mut_ptr(),
+                                            1, hk, v_heads,
+                                        )
+                                    }, "flush_q4_gdn_rec")?;
+                                }
+                                (AttnWeights::Qsa(_), LayerState::Qsa(qst)) => {
+                                    check(unsafe {
+                                        glm5_kernels::glm5_qsa_tail_roll_d(
+                                            qst.tail_hist_k.as_ptr(), qst.tail_hist_cs.as_f32_ptr(),
+                                            d_prev,
+                                            qst.tail_k.as_mut_ptr(), qst.tail_cs.as_f32_mut_ptr(),
+                                        )
+                                    }, "flush_q4_qsa_tail")?;
+                                }
+                                _ => {}
+                            }
+                        }
+                        // PLE conv roll (S=0): layer index 1 owns the PLE state.
+                        let n_layers = st.layers.len();
+                        if let (Some(lw), Some(LayerState::Qwen4Ple(p))) =
+                            (st.layers.get(1), slot_states[slot_id].get_mut(n_layers))
+                        {
+                            if let Some(ple) = &lw.qwen4_ple {
+                                check(unsafe {
+                                    glm5_kernels::glm5_qple_conv1d_silu_spec_d(
+                                        q4.hc_normed.as_ptr(), ple.conv1d.as_ptr(), p.conv.as_mut_ptr(),
+                                        p.conv_hist.as_mut_ptr(), d_prev,
+                                        q4.ple_gated.as_ptr(), q4.ple_key.as_mut_ptr(),
+                                        0, hcd, 4, 3,
+                                    )
+                                }, "flush_q4_ple_conv")?;
+                            }
+                        }
+                        return st.stream.sync();
+                    }
                     let h_i = tc.linear_num_heads as i32;
                     let hd_i = tc.linear_head_dim as i32;
                     let qkv_i = h_i * hd_i;
@@ -3052,21 +3067,14 @@ fn stage_worker_loop(
                         "pipe_write_params",
                     )?;
 
-                    // Qwen4 per-job host staging + speculative-decode state
-                    // management (the engine-path equivalent lives in
-                    // forward_chunk_pipeline). Order matters: snapshots are
-                    // captured BEFORE staging mutates the PLE host mirror.
+                    // Qwen4 per-job host staging (the engine-path equivalent
+                    // lives in forward_chunk_pipeline). Speculative verify
+                    // passes leave the PLE host mirror at the committed prefix
+                    // (deferred commit): the accepted prefix is folded at
+                    // acceptance time in the Argmax reply path below; non-spec
+                    // jobs commit eagerly here.
                     if st.family_id == "qwen4" {
                         let sid0 = job.slot_id;
-                        if job.qwen4_repair {
-                            if let Some(snap) = slot_spec_snaps[sid0].as_mut() {
-                                qwen4_restore_spec_snap(&st, &mut slot_states[sid0], snap)?;
-                            }
-                        } else if job.speculative_mode && job.capture_aux {
-                            if let Some(snap) = slot_spec_snaps[sid0].as_mut() {
-                                qwen4_capture_spec_snap(&st, &mut slot_states[sid0], snap)?;
-                            }
-                        }
                         if let Some(q4) = st.scratch.qwen4.as_ref() {
                             let n_layers = st.layers.len();
                             if let LayerState::Qwen4Ple(p) = &mut slot_states[sid0][n_layers] {
@@ -3082,7 +3090,14 @@ fn stage_worker_loop(
                                     std::slice::from_raw_parts(staging.as_ptr() as *const u8, staging.len() * 4)
                                 };
                                 q4.ple_toks.copy_from_host_async(sb)?;
-                                crate::qwen4_forward::update_ple_host(p, &job.tokens, eos);
+                                // Speculative verify passes leave the host mirror
+                                // at the committed prefix (the verify block's
+                                // tokens are only folded in at acceptance time —
+                                // deferred commit, mirroring the device conv
+                                // hist).
+                                if !job.speculative_mode {
+                                    crate::qwen4_forward::update_ple_host(p, &job.tokens, eos);
+                                }
                             }
                             let (cos, sin) = crate::qwen4_forward::qsa_rope_tables(
                                 job.s,
@@ -3311,6 +3326,25 @@ fn stage_worker_loop(
                                         anchor = ids[k_ver];
                                     }
                                     let accept_len = acc + 1;
+                                    // Qwen4 deferred commit: fold the PLE host
+                                    // mirror over the accepted prefix only (host
+                                    // state; the device sequential states commit
+                                    // lazily via pending_accept on the next pass
+                                    // or a FlushPendingKda). Same discipline as
+                                    // step_dflash2_greedy's commit.
+                                    if st.family_id == "qwen4" {
+                                        if let Some(LayerState::Qwen4Ple(p)) =
+                                            slot_states[sid].get_mut(st.layers.len())
+                                        {
+                                            let eos =
+                                                tc.eos_token_id.first().copied().unwrap_or(0);
+                                            crate::qwen4_forward::update_ple_host(
+                                                p,
+                                                &job.tokens[..accept_len],
+                                                eos,
+                                            );
+                                        }
+                                    }
                                     if job.aux_seq > 0 {
                                         for st_i in 0..stage_idx.min(3) {
                                             while aux_ready_seq[sid][st_i].load(Ordering::Acquire) < job.aux_seq {
@@ -3318,32 +3352,21 @@ fn stage_worker_loop(
                                             }
                                         }
                                     }
-                                    if acc < k_ver && st.family_id == "qwen4" {
-                                        // Qwen4 partial acceptance: the verify body
-                                        // advanced the sequential states (GDN/QSA
-                                        // pool/PLE) past the committed prefix. Skip
-                                        // ingest+draft here — the decode loop sends a
-                                        // qwen4_repair job (snapshot restore + committed-
-                                        // prefix re-run + aux ingest) and then re-drafts
-                                        // via DFlash2IngestAndDraft. Losslessness: the
-                                        // drafter KV only ever ingests committed rows.
-                                        ForwardReply::SpecVerifyAndDraft {
-                                            target_preds: ids,
-                                            next_drafts: Vec::new(),
-                                        }
-                                    } else {
-                                        df.pack_and_ingest_context_kv(&st.stream, &st.cublas, dfc, accept_len)?;
-                                        let next_drafts = df.draft_block(
-                                            &st.stream,
-                                            &st.cublas,
-                                            st.lm_head.as_ref().unwrap(),
-                                            dfc,
-                                            anchor,
-                                        )?;
-                                        ForwardReply::SpecVerifyAndDraft {
-                                            target_preds: ids,
-                                            next_drafts,
-                                        }
+                                    // Both full and partial acceptance ingest the
+                                    // FIRST accept_len aux rows (row-exact: the
+                                    // verify pass captured rows 0..b-1) and re-draft
+                                    // from the new anchor — no repair re-run.
+                                    df.pack_and_ingest_context_kv(&st.stream, &st.cublas, dfc, accept_len)?;
+                                    let next_drafts = df.draft_block(
+                                        &st.stream,
+                                        &st.cublas,
+                                        st.lm_head.as_ref().unwrap(),
+                                        dfc,
+                                        anchor,
+                                    )?;
+                                    ForwardReply::SpecVerifyAndDraft {
+                                        target_preds: ids,
+                                        next_drafts,
                                     }
                                 } else {
                                     ForwardReply::Argmax(ids)

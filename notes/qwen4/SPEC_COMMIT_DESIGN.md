@@ -20,7 +20,7 @@ passes). We mirror it for qwen4's four stateful components. GLM paths are untouc
 |---|---|---|
 | GDN conv `[C,3]` bf16/layer | in-place advance; snapshot+repair | spec conv kernel writes per-row `hist[s]` (window after row s); next pass/flush rolls `st = hist[prev_accept-1]` |
 | GDN recurrent `[32,128,128]` f32/layer | in-place advance; snapshot+repair | spec recurrent kernel: replay `pend[0..prev_accept)` into committed state, process S rows WITHOUT committing, save q/k/v/g/beta rows to `pend` |
-| QSA tail_k/tail_cs `[3,128]` | in-place advance; snapshot+repair | stash per-layer `idx_kraw` rows (2 KB/layer); on commit, restore pre-verify tail snapshot + re-run existing tail_update math for rows 0..m via new `glm5_qsa_tail_advance` kernel |
+| QSA tail_k/tail_cs `[3,128]` | in-place advance; snapshot+repair | per-row tail histories `QsaLayerState.tail_hist_k`/`tail_hist_cs` ([S,3] each): the spec pass first rolls the tail from the hist via `glm5_qsa_tail_roll_d` (d_prev_accept), then `glm5_qsa_tail_update_spec_d` writes per-row hist entries (the eager pool-append tail update is discarded — the next roll overwrites it) |
 | QSA KV cache + pool | position-indexed, idempotent | UNCHANGED — abandoned rows overwritten; garbage pool groups are incomplete at the new past and are recomputed by pool_append before topk can read them |
 | PLE conv `[hcd,9]` bf16 | in-place advance; snapshot+repair | spec PLE conv kernel with per-row `hist` + d_prev_accept roll (same pattern as GLM conv) |
 | PLE host mirror | snapshot restore | host-side: save pre-verify (prev_host, toks_since_eos); after commit replay `update_ple_host` over the committed prefix |
@@ -36,16 +36,21 @@ passes). We mirror it for qwen4's four stateful components. GLM paths are untouc
    on `USE_DPREV` so graph-captured passes read prev_accept from `d_step_params[1]`.
 3. `glm5_qgdn_save_pending(q,k,v,g,beta, pq,pk,pv,pg,pbeta, S, qk_dim, v_dim, hv)` —
    stash the chunk's rows for the next replay (qwen4 widths: q/k=HK*128, v=HV*128).
-4. `glm5_qsa_tail_advance(old_tail_k, old_tail_cs, kraw, cos, sin, accept_len, d_past, tail_k, tail_cs)` —
-   rebuild the tail for total = past+accept_len from the pre-verify tail + stashed
-   indexer k rows (same rank math as `qsa_tail_update_kernel`).
+4. `glm5_qsa_tail_roll_d(hist_k, hist_cs, d_prev_accept, tail_k, tail_cs)` — roll the
+   committed tail from the per-row tail histories at index `pending_accept-1`
+   (no-op when pending_accept = 0). Paired with:
+   `glm5_qsa_tail_update_spec_d(kraw, cos, sin, d_past, tail_k, tail_cs, hist_k, hist_cs, S, B)` —
+   same rank math as `qsa_tail_update_kernel`, but writes per-row tail hist
+   entries instead of committing the tail (the next pass's roll / a flush
+   commits exactly the accepted prefix).
 5. `glm5_qple_conv1d_silu_spec_d(x, w, st, hist, d_prev_accept, residual, y, S, C, K, DIL)` —
    spec variant of the PLE conv with per-row hist + roll; y math identical to
    `qple_conv1d_silu_kernel`.
 
 ### Rust changes
 - `GdnLayerState`: add `pend_q/pend_k/pend_v/pend_g/pend_beta` + `conv_hist`.
-- `QsaLayerState`: add `idx_kraw_stash` ([8,128] bf16).
+- `QsaLayerState`: add `tail_hist_k`/`tail_hist_cs` (per-row tail histories, consumed by
+  `glm5_qsa_tail_roll_d` / written by `glm5_qsa_tail_update_spec_d`).
 - `Qwen4PleState`: add `conv_hist` ([8, hcd, 9] bf16) + host pre-verify mirror saved by the caller.
 - `Qwen4Scratch`: no change (hist/pend live in layer states; d_step_params[1] already carries pending_accept for spec passes).
 - `run_gdn_forward` / `run_qsa_forward` / `run_ple_forward`: take `speculative: bool`;
@@ -60,6 +65,29 @@ passes). We mirror it for qwen4's four stateful components. GLM paths are untouc
   with S=0 + tail roll + PLE conv roll with S=0 whenever a non-spec pass runs with
   pending_accept > 0 (plain decode, prefill, rowtest s=1 chain).
 - `forward_chunk_pipeline`: call the qwen4 flush next to the GLM one.
+
+### Server path (HTTP pipeline) — same deferred protocol
+The server decode loop (`pipeline.rs`) uses the SAME protocol as the engine path
+(no repair, no snapshots):
+- After each verify step the loop sets `lease.meta.pending_accept = accept_len`
+  for BOTH families (GLM and qwen4); the next verify job carries it and the
+  worker uploads it as `d_step_params[1]`, so the deferred kernels roll the
+  accepted rows at the start of the next pass.
+- The worker folds the qwen4 PLE host mirror over the accepted prefix
+  (`job.tokens[..accept_len]`) at acceptance time in the verify reply path —
+  spec staging never advances the mirror (mirrors `step_dflash2_greedy`).
+- `StageMsg::FlushPendingKda` handles qwen4 slots: it runs the spec kernels
+  with S=0 (GDN conv+recurrent, QSA tail roll, PLE conv roll) to commit the
+  pending rows before any non-spec pass (prefill, think-bridge, request end).
+- The qwen4 snapshot capture/restore and the `qwen4_repair` ForwardJob flag
+  are DELETED from the server path. The ROWTEST debug path in `model.rs`
+  legitimately keeps snapshots + forces pending_accept=0.
+
+### Server-path losslessness gate
+`tools/spec_losslessness_server.sh`: starts the HTTP server on a test port with
+the real qwen4 model + drafter, generates via `/v1/completions` (temp 0), then
+repeats with `--no-dflash2`, and requires byte-identical output. Run it for a
+fixed K (`GLM5_DFLASH2_K=3`) and for the adaptive heuristic.
 
 ### Losslessness argument
 - Verify-pass outputs (acceptance + emitted tokens): the spec kernels compute y/out
