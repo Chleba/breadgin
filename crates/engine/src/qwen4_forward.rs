@@ -1,0 +1,857 @@
+//! Qwen4 end-to-end forward pass (single-GPU stage).
+//!
+//! Wires the five parity-tested kernel families into the decoder loop:
+//! PLE n-gram inject (layer 1) -> per-layer hyper-connection residual stream
+//! (branch-major [S, 4, 2048]) -> GDN / QSA attention -> hyper-connection
+//! inject -> Qwen4 MoE (softmax-top8-renorm router + Marlin W4A16 experts +
+//! sigmoid-gated shared expert) -> hyper_connection_mixer head -> lm_head.
+//!
+//! Math source of truth: notes/qwen4/{GDN,QSA,HC_PLE_ROUTER}_MATH.md and the
+//! committed transformers snapshot notes/qwen4/modeling_qwen4_moe.py.
+//!
+//! GLM paths are NOT modified: dispatch happens in
+//! `Glm5Engine::run_stage_body_raw` on `StageRunner::family_id`.
+
+use crate::config::TextConfig;
+use crate::model::{
+    AttnWeights, GdnLayerState, GdnWeights, LayerState, MlpWeights, QsaLayerState, QsaWeights,
+    Qwen4HcWeights, Qwen4PleWeights, StageRunner,
+};
+use glm5_kernels::{check, CublasHandle, DeviceBuf};
+use glm5_profiler::{Phase, Profiler};
+use std::ffi::c_void;
+
+/// QSA indexer selection width: 2048 block slots + up to 3 tail ranks
+/// (QSA_MATH.md §3, `select_compression_indices`).
+pub const QSA_NI: usize = 2051;
+/// Rotary dim BAKED into the glm5_qsa_* kernels (head_dim 256 x partial 0.25;
+/// validated against the config in the family adapter).
+pub const QSA_ROTARY_DIM: usize = 64;
+
+/// Qwen4-only dims the generic TextConfig does not carry.
+pub struct Qwen4Dims {
+    pub hc_lowrank: usize,
+    pub ple_embed_dim: usize,
+}
+
+/// Extra device scratch for the qwen4 forward (allocated only for qwen4
+/// stages; GLM scratch is untouched). All buffers are static per stage —
+/// graph-safe decode reads them at fixed addresses.
+pub struct Qwen4Scratch {
+    // Hyper-connection chain (reused across attn/ffn/mixer blocks).
+    pub hc_normed: DeviceBuf, // [T, HC*D] bf16
+    pub hc_low: DeviceBuf,    // [T, hc_lowrank] bf16
+    pub hc_mixw: DeviceBuf,   // [T, HC*D] bf16
+    pub hc_mixed: DeviceBuf,  // [T, D] bf16
+    pub hc_inj: DeviceBuf,    // [T, 16] bf16 (block_inject GEMM, N=4 padded to 16)
+    // GDN
+    pub gdn_qkv: DeviceBuf,   // [T, qkv] bf16 (in_proj_qkv out)
+    pub gdn_y: DeviceBuf,     // [T, qkv] bf16 (conv out)
+    pub gdn_qk: DeviceBuf,    // [T, 2*key_dim] bf16 (q||k split stage)
+    pub gdn_q: DeviceBuf,     // [T, key_dim] bf16
+    pub gdn_k: DeviceBuf,     // [T, key_dim] bf16
+    pub gdn_v: DeviceBuf,     // [T, value_dim] bf16
+    pub gdn_z: DeviceBuf,     // [T, value_dim] bf16 (in_proj_z out)
+    pub gdn_a: DeviceBuf,     // [T, HV] bf16
+    pub gdn_b: DeviceBuf,     // [T, HV] bf16
+    pub gdn_g: DeviceBuf,     // [T, HV] f32
+    pub gdn_beta: DeviceBuf,  // [T, HV] f32
+    pub gdn_rec: DeviceBuf,   // [T, value_dim] bf16 (recurrent out)
+    pub gdn_ng: DeviceBuf,    // [T, value_dim] bf16 (norm_gate out)
+    // QSA
+    pub qsa_qg: DeviceBuf,    // [T, 2*H*hd] bf16 (q_proj out)
+    pub qsa_q: DeviceBuf,     // [T, H*hd] bf16 (de-interleaved, normed, roped)
+    pub qsa_gate: DeviceBuf,  // [T, H*hd] bf16
+    pub qsa_k: DeviceBuf,     // [T, HKV*hd] bf16
+    pub qsa_v: DeviceBuf,     // [T, HKV*hd] bf16
+    pub qsa_idxqk: DeviceBuf, // [T, (IH+1)*ID] bf16
+    pub qsa_idx_q: DeviceBuf, // [T, IH*ID] bf16
+    pub qsa_idx_kraw: DeviceBuf, // [T, ID] bf16
+    pub qsa_indices: DeviceBuf, // [T, QSA_NI] i32
+    pub qsa_attn: DeviceBuf,  // [T, H*hd] bf16
+    pub qsa_cos: DeviceBuf,   // [T, R] f32 (host-staged per chunk)
+    pub qsa_sin: DeviceBuf,   // [T, R] f32
+    // PLE
+    pub ple_emb: DeviceBuf,   // [T, ple_embed_dim] bf16
+    pub ple_key: DeviceBuf,   // [T, HC*D] bf16
+    pub ple_val: DeviceBuf,   // [T, D] bf16
+    pub ple_gated: DeviceBuf, // [T, HC*D] bf16
+    pub ple_toks: DeviceBuf,  // [3*T] i32 (cur, prev1, prev2 — host-staged)
+    // MoE
+    pub moe_shared: DeviceBuf, // [T, D] bf16 (shared expert down_proj out)
+    pub moe_sgate: DeviceBuf,  // [T, 16] bf16 (shared_expert_gate GEMM, N=1 padded)
+}
+
+impl Qwen4Scratch {
+    pub fn new(dev: i32, t: usize, tc: &TextConfig, dims: &Qwen4Dims) -> Result<Self, String> {
+        glm5_kernels::set_device(dev)?;
+        let d = tc.hidden_size;
+        let hcd = tc.hc_mult * d;
+        let low = dims.hc_lowrank;
+        let qkv = tc.linear_num_heads * tc.linear_head_dim;
+        let key_dim = (tc.linear_num_heads - tc.gdn_value_heads) / 2 * tc.linear_head_dim;
+        let val_dim = tc.gdn_value_heads * tc.linear_head_dim;
+        let hq = tc.num_attention_heads * tc.qk_head_dim;
+        let hkv = tc.num_key_value_heads * tc.qk_head_dim;
+        let idxq = tc.index_n_heads * tc.index_head_dim;
+        let idxk = tc.index_head_dim;
+        Ok(Self {
+            hc_normed: DeviceBuf::alloc(dev, t * hcd * 2)?,
+            hc_low: DeviceBuf::alloc(dev, t * low * 2)?,
+            hc_mixw: DeviceBuf::alloc(dev, t * hcd * 2)?,
+            hc_mixed: DeviceBuf::alloc(dev, t * d * 2)?,
+            hc_inj: DeviceBuf::alloc(dev, t * 16 * 2)?,
+            gdn_qkv: DeviceBuf::alloc(dev, t * qkv * 2)?,
+            gdn_y: DeviceBuf::alloc(dev, t * qkv * 2)?,
+            gdn_qk: DeviceBuf::alloc(dev, t * 2 * key_dim * 2)?,
+            gdn_q: DeviceBuf::alloc(dev, t * key_dim * 2)?,
+            gdn_k: DeviceBuf::alloc(dev, t * key_dim * 2)?,
+            gdn_v: DeviceBuf::alloc(dev, t * val_dim * 2)?,
+            gdn_z: DeviceBuf::alloc(dev, t * val_dim * 2)?,
+            gdn_a: DeviceBuf::alloc(dev, t * tc.gdn_value_heads * 2)?,
+            gdn_b: DeviceBuf::alloc(dev, t * tc.gdn_value_heads * 2)?,
+            gdn_g: DeviceBuf::alloc(dev, t * tc.gdn_value_heads * 4)?,
+            gdn_beta: DeviceBuf::alloc(dev, t * tc.gdn_value_heads * 4)?,
+            gdn_rec: DeviceBuf::alloc(dev, t * val_dim * 2)?,
+            gdn_ng: DeviceBuf::alloc(dev, t * val_dim * 2)?,
+            qsa_qg: DeviceBuf::alloc(dev, t * 2 * hq * 2)?,
+            qsa_q: DeviceBuf::alloc(dev, t * hq * 2)?,
+            qsa_gate: DeviceBuf::alloc(dev, t * hq * 2)?,
+            qsa_k: DeviceBuf::alloc(dev, t * hkv * 2)?,
+            qsa_v: DeviceBuf::alloc(dev, t * hkv * 2)?,
+            qsa_idxqk: DeviceBuf::alloc(dev, t * (idxq + idxk) * 2)?,
+            qsa_idx_q: DeviceBuf::alloc(dev, t * idxq * 2)?,
+            qsa_idx_kraw: DeviceBuf::alloc(dev, t * idxk * 2)?,
+            qsa_indices: DeviceBuf::alloc(dev, t * QSA_NI * 4)?,
+            qsa_attn: DeviceBuf::alloc(dev, t * hq * 2)?,
+            qsa_cos: DeviceBuf::alloc(dev, t * QSA_ROTARY_DIM * 4)?,
+            qsa_sin: DeviceBuf::alloc(dev, t * QSA_ROTARY_DIM * 4)?,
+            ple_emb: DeviceBuf::alloc(dev, t * dims.ple_embed_dim * 2)?,
+            ple_key: DeviceBuf::alloc(dev, t * hcd * 2)?,
+            ple_val: DeviceBuf::alloc(dev, t * d * 2)?,
+            ple_gated: DeviceBuf::alloc(dev, t * hcd * 2)?,
+            ple_toks: DeviceBuf::alloc(dev, 3 * t * 4)?,
+            moe_shared: DeviceBuf::alloc(dev, t * d * 2)?,
+            moe_sgate: DeviceBuf::alloc(dev, t * 16 * 2)?,
+        })
+    }
+}
+
+/// Per-slot PLE state: dilated conv state [HC*D, (K-1)*DIL] BF16 plus the
+/// host-side token-history mirror the hash staging needs (the CALLER owns the
+/// n-gram history — eos padding + eos-boundary shift semantics per
+/// modeling_qwen4_moe.py:826-846 `_shift_right_ignore_eos`).
+pub struct Qwen4PleState {
+    pub conv: DeviceBuf,       // [HC*D, 9] bf16 (K=4, DIL=3 -> (K-1)*DIL = 9)
+    pub prev_host: [i32; 2],  // last 2 fed input ids (host mirror)
+    pub toks_since_eos: usize, // consecutive non-eos tokens ending at the last fed id
+    pub bytes: u64,
+}
+
+impl Qwen4PleState {
+    pub fn new(dev: i32, tc: &TextConfig) -> Result<Self, String> {
+        let c = tc.hc_mult * tc.hidden_size;
+        let st_len = 9usize; // (ple_conv_kernel_size 4 - 1) * dilation 3
+        let conv = DeviceBuf::alloc_zeroed(dev, c * st_len * 2)?;
+        let bytes = conv.bytes as u64;
+        Ok(Self { conv, prev_host: [0; 2], toks_since_eos: 0, bytes })
+    }
+
+    pub fn reset(&mut self) -> Result<(), String> {
+        self.conv.zero()?;
+        self.prev_host = [0; 2];
+        self.toks_since_eos = 0;
+        Ok(())
+    }
+}
+
+/// cos/sin tables [S, 64] f32 for absolute positions past..past+S (duplicated
+/// halves; standard 1-D RoPE — M-RoPE grids identical for text, QSA_MATH §2).
+pub fn qsa_rope_tables(s: usize, past: usize, theta: f64) -> (Vec<f32>, Vec<f32>) {
+    let r = QSA_ROTARY_DIM;
+    let inv_freq: Vec<f32> = (0..r / 2)
+        .map(|i| (theta.powf(-((2 * i) as f64) / r as f64)) as f32)
+        .collect();
+    let mut cos = vec![0.0f32; s * r];
+    let mut sin = vec![0.0f32; s * r];
+    for t in 0..s {
+        let pos = (past + t) as f32;
+        for i in 0..r {
+            let a = pos * inv_freq[i % (r / 2)];
+            cos[t * r + i] = a.cos();
+            sin[t * r + i] = a.sin();
+        }
+    }
+    (cos, sin)
+}
+
+/// Build the PLE hash inputs (PLANAR layout: [cur | prev1 | prev2], each [S],
+/// NEWEST FIRST per position — the glm5_qple_hash_gather kernel takes three
+/// separate arrays) for a chunk of `tokens` at absolute positions
+/// past..past+S, given the slot's host history mirror. Implements
+/// `_shift_right_ignore_eos` (modeling:826-846): a shifted position is valid
+/// iff its source is inside the sequence AND no eos separates it from the
+/// current position; otherwise the value is eos. Returns (staging, updated
+/// toks_since_eos AFTER the chunk).
+pub fn build_ple_token_staging(
+    tokens: &[i32], past: usize, prev_host: &[i32; 2], toks_since_eos: usize, eos: i32,
+) -> (Vec<i32>, usize) {
+    let s = tokens.len();
+    let mut cur = Vec::with_capacity(s);
+    let mut prev1 = Vec::with_capacity(s);
+    let mut prev2 = Vec::with_capacity(s);
+    let mut since_eos = toks_since_eos;
+    for (t, &tok) in tokens.iter().enumerate() {
+        let abs = past + t;
+        let seg = since_eos; // non-eos run ending at abs (inclusive)
+        cur.push(tok);
+        let (p1, p2) = if abs >= 1 && seg >= 1 {
+            (if t >= 1 { tokens[t - 1] } else { prev_host[1] }, if t >= 2 { tokens[t - 2] } else { prev_host[0] })
+        } else {
+            (eos, eos)
+        };
+        let p2 = if abs >= 2 && seg >= 2 { p2 } else { eos };
+        prev1.push(p1);
+        prev2.push(p2);
+        if tok == eos {
+            since_eos = 0;
+        } else {
+            since_eos += 1;
+        }
+    }
+    cur.extend(prev1);
+    cur.extend(prev2);
+    (cur, since_eos)
+}
+
+/// Update the slot's PLE host mirror after feeding `tokens`.
+pub fn update_ple_host(state: &mut Qwen4PleState, tokens: &[i32], eos: i32) {
+    if tokens.len() >= 2 {
+        state.prev_host = [tokens[tokens.len() - 2], tokens[tokens.len() - 1]];
+    } else if tokens.len() == 1 {
+        state.prev_host = [state.prev_host[1], tokens[0]];
+    }
+    for &t in tokens {
+        if t == eos {
+            state.toks_since_eos = 0;
+        } else {
+            state.toks_since_eos += 1;
+        }
+    }
+}
+
+/// Borrowed hyper-connection block weights (per-layer blocks own DeviceBufs;
+/// the top-level mixer's are looked up from top_level_extras).
+pub struct HcW<'a> {
+    pub hc_norm: &'a DeviceBuf,
+    pub mix_down: &'a DeviceBuf,
+    pub mix_up: &'a DeviceBuf,
+    pub block_inject: Option<&'a DeviceBuf>,
+}
+
+impl<'a> From<&'a Qwen4HcWeights> for HcW<'a> {
+    fn from(hc: &'a Qwen4HcWeights) -> Self {
+        HcW { hc_norm: &hc.hc_norm, mix_down: &hc.mix_down, mix_up: &hc.mix_up, block_inject: hc.block_inject.as_ref() }
+    }
+}
+
+fn lin(
+    cublas: &CublasHandle, x: &DeviceBuf, w: &DeviceBuf, out: &DeviceBuf,
+    s: usize, n: usize, k: usize, op: &str,
+) -> Result<(), String> {
+    check(
+        unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, x.as_ptr(), w.as_ptr(), out.as_mut_ptr(), s as i32, n as i32, k as i32) },
+        op,
+    )
+}
+
+/// One qwen4 GatedResidual mix chain (hc_norm -> down/silu -> up/sigmoid ->
+/// mean over branches), writing `mixed` [S, D] and (when the block has
+/// block_inject) `inj` [S, 16] (2*sigmoid(inj/HC); columns [0,HC) are the
+/// branch weights).
+#[allow(clippy::too_many_arguments)]
+fn hc_mix_chain(
+    st: &StageRunner, tc: &TextConfig, hc: &HcW,
+    x: &DeviceBuf, normed: &DeviceBuf, low: &DeviceBuf, mixw: &DeviceBuf,
+    mixed: &DeviceBuf, inj: Option<&DeviceBuf>, s: usize,
+) -> Result<(), String> {
+    let cublas = &st.cublas;
+    let d = tc.hidden_size;
+    let hcd = tc.hc_mult * d;
+    let eps = tc.rms_norm_eps;
+    check(
+        unsafe { glm5_kernels::glm5_qhc_norm(x.as_ptr(), hc.hc_norm.as_ptr(), normed.as_mut_ptr(), s as i32, hcd as i32, d as i32, eps) },
+        "q4_hc_norm",
+    )?;
+    lin(cublas, normed, hc.mix_down, low, s, 256, hcd, "q4_hc_down")?;
+    check(
+        unsafe { glm5_kernels::glm5_qhc_silu_div(low.as_ptr(), low.as_mut_ptr(), (s * 256) as i64, tc.hc_mult as f32) },
+        "q4_hc_silu_div",
+    )?;
+    lin(cublas, low, hc.mix_up, mixw, s, hcd, 256, "q4_hc_up")?;
+    check(
+        unsafe { glm5_kernels::glm5_qhc_sigmoid(mixw.as_ptr(), mixw.as_mut_ptr(), (s * hcd) as i64) },
+        "q4_hc_sigmoid",
+    )?;
+    check(
+        unsafe { glm5_kernels::glm5_qhc_mix_mean(mixw.as_ptr(), normed.as_ptr(), mixed.as_mut_ptr(), s as i32, tc.hc_mult as i32, d as i32) },
+        "q4_hc_mix_mean",
+    )?;
+    if let (Some(w_inj), Some(inj_out)) = (hc.block_inject, inj) {
+        lin(cublas, normed, w_inj, inj_out, s, 16, hcd, "q4_hc_inj_gemm")?;
+        check(
+            unsafe { glm5_kernels::glm5_qhc_sigmoid2_div(inj_out.as_ptr(), inj_out.as_mut_ptr(), (s * 16) as i64, tc.hc_mult as f32) },
+            "q4_hc_sigmoid2_div",
+        )?;
+    }
+    Ok(())
+}
+
+/// GDN (linear_attention) layer forward on `x` -> `out` (both [S, D]).
+fn run_gdn_forward(
+    st: &StageRunner, q4: &Qwen4Scratch, tc: &TextConfig, g: &GdnWeights,
+    gst: &GdnLayerState, x: &DeviceBuf, out: &DeviceBuf, s: usize,
+) -> Result<(), String> {
+    let cublas = &st.cublas;
+    let d = tc.hidden_size;
+    let hd = tc.linear_head_dim;
+    let hv = tc.gdn_value_heads;
+    let hk = (tc.linear_num_heads - hv) / 2;
+    let qkv = tc.linear_num_heads * hd;
+    let key_dim = hk * hd;
+    let val_dim = hv * hd;
+
+    lin(cublas, x, &g.in_proj_qkv, &q4.gdn_qkv, s, qkv, d, "q4_gdn_qkv")?;
+    lin(cublas, x, &g.in_proj_a, &q4.gdn_a, s, hv, d, "q4_gdn_a")?;
+    lin(cublas, x, &g.in_proj_b, &q4.gdn_b, s, hv, d, "q4_gdn_b")?;
+    lin(cublas, x, &g.in_proj_z, &q4.gdn_z, s, val_dim, d, "q4_gdn_z")?;
+
+    // Depthwise causal conv + SiLU (state packed [C, K-1], updated in place).
+    check(
+        unsafe {
+            glm5_kernels::glm5_qgdn_conv1d_silu(
+                q4.gdn_qkv.as_ptr(), g.conv1d.as_ptr(),
+                gst.conv.as_ptr(), gst.conv.as_mut_ptr(),
+                q4.gdn_y.as_mut_ptr(), s as i32, qkv as i32, tc.linear_conv_kernel_dim as i32, 1,
+            )
+        },
+        "q4_gdn_conv",
+    )?;
+
+    // Split conv output into contiguous q/k/v (token-major [S, H, hd]).
+    check(
+        unsafe { glm5_kernels::glm5_split_2d_bf16(q4.gdn_y.as_ptr(), q4.gdn_qk.as_mut_ptr(), q4.gdn_v.as_mut_ptr(), s as i32, (2 * key_dim) as i32, val_dim as i32) },
+        "q4_gdn_split_qkv",
+    )?;
+    check(
+        unsafe { glm5_kernels::glm5_split_2d_bf16(q4.gdn_qk.as_ptr(), q4.gdn_q.as_mut_ptr(), q4.gdn_k.as_mut_ptr(), s as i32, key_dim as i32, key_dim as i32) },
+        "q4_gdn_split_qk",
+    )?;
+
+    check(
+        unsafe {
+            glm5_kernels::glm5_qgdn_gating(
+                q4.gdn_a.as_ptr(), q4.gdn_b.as_ptr(),
+                g.a_log.as_f32_ptr(), g.dt_bias.as_f32_ptr(),
+                q4.gdn_g.as_f32_mut_ptr(), q4.gdn_beta.as_f32_mut_ptr(),
+                s as i32, hv as i32,
+            )
+        },
+        "q4_gdn_gating",
+    )?;
+
+    if s == 1 {
+        check(
+            unsafe {
+                glm5_kernels::glm5_qgdn_recurrent(
+                    q4.gdn_q.as_ptr(), q4.gdn_k.as_ptr(), q4.gdn_v.as_ptr(),
+                    q4.gdn_g.as_f32_ptr(), q4.gdn_beta.as_f32_ptr(),
+                    gst.recurrent.as_f32_mut_ptr(), q4.gdn_rec.as_mut_ptr(),
+                    1, 1, hk as i32, hv as i32,
+                )
+            },
+            "q4_gdn_recurrent",
+        )?;
+    } else {
+        check(
+            unsafe {
+                glm5_kernels::glm5_qgdn_prefill(
+                    q4.gdn_q.as_ptr(), q4.gdn_k.as_ptr(), q4.gdn_v.as_ptr(),
+                    q4.gdn_g.as_f32_ptr(), q4.gdn_beta.as_f32_ptr(),
+                    gst.recurrent.as_f32_mut_ptr(), q4.gdn_rec.as_mut_ptr(),
+                    s as i32, 1, hk as i32, hv as i32,
+                )
+            },
+            "q4_gdn_prefill",
+        )?;
+    }
+
+    check(
+        unsafe {
+            glm5_kernels::glm5_qgdn_norm_gate(
+                q4.gdn_rec.as_ptr(), q4.gdn_z.as_ptr(), g.norm.as_ptr(),
+                q4.gdn_ng.as_mut_ptr(), s as i32, hv as i32, hd as i32,
+            )
+        },
+        "q4_gdn_norm_gate",
+    )?;
+    lin(cublas, &q4.gdn_ng, &g.out_proj, out, s, d, val_dim, "q4_gdn_out")?;
+    Ok(())
+}
+
+/// QSA (full_attention) layer forward on `x` -> `out` (both [S, D]).
+/// cos/sin are the host-staged per-chunk tables in `q4`; the indexer pool /
+/// tail / KV caches live in `qst`; the absolute past comes from
+/// `sc.d_step_params[0]` (device — graph-safe).
+#[allow(clippy::too_many_arguments)]
+fn run_qsa_forward(
+    st: &StageRunner, q4: &Qwen4Scratch, tc: &TextConfig, q: &QsaWeights,
+    qst: &QsaLayerState, x: &DeviceBuf, out: &DeviceBuf, s: usize,
+) -> Result<(), String> {
+    let cublas = &st.cublas;
+    let d = tc.hidden_size;
+    let hd = tc.qk_head_dim;
+    let hq = tc.num_attention_heads;
+    let hkv = tc.num_key_value_heads;
+    let id = tc.index_head_dim;
+    let ih = tc.index_n_heads;
+    let eps = tc.rms_norm_eps;
+    let max_blocks = qst.max_seq.div_ceil(tc.index_compress_ratio.max(1));
+    let d_past = st.scratch.d_step_params.as_i32_ptr(); // [0] = past_len
+
+    // q_proj -> de-interleave -> per-head RMSNorm (weight-multiply).
+    lin(cublas, x, &q.q_proj, &q4.qsa_qg, s, 2 * hq * hd, d, "q4_qsa_qproj")?;
+    check(
+        unsafe { glm5_kernels::glm5_qsa_split_qgate(q4.qsa_qg.as_ptr(), q4.qsa_q.as_mut_ptr(), q4.qsa_gate.as_mut_ptr(), s as i32, hq as i32, hd as i32) },
+        "q4_qsa_split",
+    )?;
+    check(
+        unsafe { glm5_kernels::glm5_qsa_head_norm(q4.qsa_q.as_ptr(), q.q_norm.as_ptr(), q4.qsa_q.as_mut_ptr(), s as i32, hq as i32, hd as i32, eps) },
+        "q4_qsa_qnorm",
+    )?;
+    lin(cublas, x, &q.k_proj, &q4.qsa_k, s, hkv * hd, d, "q4_qsa_kproj")?;
+    lin(cublas, x, &q.v_proj, &q4.qsa_v, s, hkv * hd, d, "q4_qsa_vproj")?;
+    check(
+        unsafe { glm5_kernels::glm5_qsa_head_norm(q4.qsa_k.as_ptr(), q.k_norm.as_ptr(), q4.qsa_k.as_mut_ptr(), s as i32, hkv as i32, hd as i32, eps) },
+        "q4_qsa_knorm",
+    )?;
+
+    // Indexer: q/k split, q norm (k stays RAW), rope on q.
+    lin(cublas, x, &q.idx_qk_proj, &q4.qsa_idxqk, s, (ih + 1) * id, d, "q4_qsa_idxproj")?;
+    check(
+        unsafe { glm5_kernels::glm5_split_2d_bf16(q4.qsa_idxqk.as_ptr(), q4.qsa_idx_q.as_mut_ptr(), q4.qsa_idx_kraw.as_mut_ptr(), s as i32, (ih * id) as i32, id as i32) },
+        "q4_qsa_idxsplit",
+    )?;
+    check(
+        unsafe { glm5_kernels::glm5_qsa_head_norm(q4.qsa_idx_q.as_ptr(), q.idx_q_norm.as_ptr(), q4.qsa_idx_q.as_mut_ptr(), s as i32, ih as i32, id as i32, eps) },
+        "q4_qsa_idxqnorm",
+    )?;
+
+    // Partial RoPE (first 64 dims, half-split) on q/k and indexer q.
+    check(
+        unsafe {
+            glm5_kernels::glm5_qsa_rope(
+                q4.qsa_q.as_mut_ptr(), q4.qsa_k.as_mut_ptr(),
+                q4.qsa_cos.as_f32_ptr(), q4.qsa_sin.as_f32_ptr(),
+                s as i32, 1, hq as i32, hkv as i32, hd as i32,
+            )
+        },
+        "q4_qsa_rope",
+    )?;
+    check(
+        unsafe {
+            glm5_kernels::glm5_qsa_rope(
+                q4.qsa_idx_q.as_mut_ptr(), std::ptr::null_mut(),
+                q4.qsa_cos.as_f32_ptr(), q4.qsa_sin.as_f32_ptr(),
+                s as i32, 1, ih as i32, 0, id as i32,
+            )
+        },
+        "q4_qsa_idxrope",
+    )?;
+
+    // Pool append (mean -> RMSNorm(idx_k_norm) -> group-start rope) + tail rotate.
+    check(
+        unsafe {
+            glm5_kernels::glm5_qsa_pool_append(
+                q4.qsa_idx_kraw.as_ptr(), q4.qsa_cos.as_f32_ptr(), q4.qsa_sin.as_f32_ptr(),
+                qst.tail_k.as_mut_ptr(), qst.tail_cs.as_f32_mut_ptr(),
+                d_past, qst.pool.as_mut_ptr(), q.idx_k_norm.as_ptr(),
+                s as i32, 1, max_blocks as i32,
+            )
+        },
+        "q4_qsa_pool",
+    )?;
+
+    // Block top-k (relu-sum scores, stable, 2051 indices with -1 padding).
+    check(
+        unsafe {
+            glm5_kernels::glm5_qsa_indexer_topk(
+                q4.qsa_idx_q.as_ptr(), qst.pool.as_ptr(),
+                d_past, q4.qsa_indices.as_i32_mut_ptr(),
+                s as i32, 1, max_blocks as i32,
+            )
+        },
+        "q4_qsa_topk",
+    )?;
+
+    // Append roped K + V to the head-major caches.
+    check(
+        unsafe {
+            glm5_kernels::glm5_qsa_cache_append(
+                q4.qsa_k.as_ptr(), q4.qsa_v.as_ptr(),
+                qst.k_cache.as_mut_ptr(), qst.v_cache.as_mut_ptr(),
+                d_past, s as i32, hkv as i32, hd as i32, qst.max_seq as i32,
+            )
+        },
+        "q4_qsa_append",
+    )?;
+
+    // Sparse attention over the selected indices.
+    check(
+        unsafe {
+            glm5_kernels::glm5_qsa_attn(
+                q4.qsa_q.as_ptr(), qst.k_cache.as_ptr(), qst.v_cache.as_ptr(),
+                q4.qsa_indices.as_i32_ptr(), q4.qsa_attn.as_mut_ptr(),
+                s as i32, 1, qst.max_seq as i32, hq as i32, hkv as i32,
+            )
+        },
+        "q4_qsa_attn",
+    )?;
+
+    // Output gating: out *= sigmoid(gate) (modeling:1485-1487).
+    check(
+        unsafe { glm5_kernels::glm5_qsa_mul_sigmoid(q4.qsa_attn.as_mut_ptr(), q4.qsa_gate.as_ptr(), (s * hq * hd) as i64) },
+        "q4_qsa_gate",
+    )?;
+    lin(cublas, &q4.qsa_attn, &q.o_proj, out, s, d, hq * hd, "q4_qsa_o")?;
+    Ok(())
+}
+
+/// Qwen4 MoE forward: FP32 softmax router -> top-8-on-probs -> renorm ->
+/// Marlin W4A16 grouped GEMM + sigmoid-gated shared expert ADDED
+/// (modeling:732-741). RouterKind dispatch: the GLM sigmoid router kernel is
+/// NOT called on this path.
+#[allow(clippy::too_many_arguments)]
+fn run_qwen4_moe_forward(
+    st: &StageRunner, q4: &Qwen4Scratch, tc: &TextConfig, moe: &crate::model::MoeWeights,
+    x: &DeviceBuf, out: &DeviceBuf, s: usize, layer_idx: usize, step_id: u64,
+    phase: Phase, profiler: Option<&mut Profiler>,
+) -> Result<(), String> {
+    let cublas = &st.cublas;
+    let sc = &st.scratch;
+    let d = tc.hidden_size;
+    let e = tc.n_routed_experts;
+    let k = tc.num_experts_per_tok;
+    let prof_on = profiler.as_ref().map(|p| p.is_enabled()).unwrap_or(false);
+    let t0 = if prof_on { Some(std::time::Instant::now()) } else { None };
+
+    // Router logits (FP32) + qwen4 softmax-top8-renorm (with expert telemetry).
+    check(
+        unsafe { glm5_kernels::glm5_linear_bf16_to_f32(cublas.raw, x.as_ptr(), moe.router_weight.as_ptr(), sc.router_logits.as_f32_mut_ptr(), s as i32, e as i32, d as i32) },
+        "q4_router_logits",
+    )?;
+    check(
+        unsafe {
+            glm5_kernels::glm5_qwen4_router_topk_hist(
+                sc.router_logits.as_f32_ptr(),
+                sc.moe_topk_idx.as_i32_mut_ptr(), sc.moe_topk_w.as_f32_mut_ptr(),
+                moe.d_expert_hist.as_mut_ptr() as *mut u32,
+                s as i32, e as i32, k as i32,
+            )
+        },
+        "q4_router_topk",
+    )?;
+
+    // Routed experts via the existing Marlin W4A16 path (swiglu_limit 0 = no clamp).
+    // Deterministic variant: decode-size batches (S <= 8) take the prefill16
+    // partials+reduce path — the default decode path reduces via FP32 atomicAdd
+    // whose order is warp-scheduling dependent (run-to-run token jitter).
+    check(
+        unsafe {
+            glm5_kernels::glm5_moe_w4a16_marlin_gpu_deterministic(
+                x.as_ptr(),
+                sc.moe_topk_idx.as_i32_ptr(),
+                sc.moe_topk_w.as_f32_ptr(),
+                moe.d_gate_p_ptrs.as_ptr_array(),
+                moe.d_gate_s_ptrs.as_ptr_array(),
+                moe.d_up_p_ptrs.as_ptr_array(),
+                moe.d_up_s_ptrs.as_ptr_array(),
+                moe.d_down_p_ptrs.as_ptr_array(),
+                moe.d_down_s_ptrs.as_ptr_array(),
+                sc.moe_x_f16.as_mut_ptr(),
+                sc.moe_dedup_i32.as_i32_mut_ptr(),
+                sc.moe_dedup_w.as_f32_mut_ptr(),
+                sc.moe_inter_f16.as_mut_ptr(),
+                sc.moe_partials_f32.as_f32_mut_ptr(),
+                sc.moe_acc_f32.as_f32_mut_ptr(),
+                s as i32, k as i32, d as i32, tc.moe_intermediate_size as i32,
+                tc.swiglu_limit,
+            )
+        },
+        "q4_moe_marlin",
+    )?;
+
+    // Shared expert (BF16 MLP) + sigmoid gate combine (modeling:735-741).
+    lin(cublas, x, &moe.shared.gate_up_proj, &sc.mlp_gate_up, s, 2 * tc.intermediate_size, d, "q4_shared_gu")?;
+    check(
+        unsafe { glm5_kernels::glm5_clamped_swiglu_fused_bf16(sc.mlp_gate_up.as_ptr(), sc.mlp_inter.as_mut_ptr(), s as i32, tc.intermediate_size as i32, tc.swiglu_limit) },
+        "q4_shared_swiglu",
+    )?;
+    lin(cublas, &sc.mlp_inter, &moe.shared.down_proj, &q4.moe_shared, s, d, tc.intermediate_size, "q4_shared_down")?;
+    let sg_w = moe.shared_gate.as_ref().ok_or("qwen4: missing shared_expert_gate")?;
+    // N=1: shared_expert_gate.weight is [1, hidden]. The moe_sgate buffer is
+    // [T, 16] padded capacity; qwen4_shared_gate reads gate[s] linearly, which
+    // matches the contiguous [S, 1] GEMM output. (An N=16 call here reads 15
+    // rows past the 1-row weight — OOB garbage/NaN in the gate.)
+    lin(cublas, x, sg_w, &q4.moe_sgate, s, 1, d, "q4_shared_gate")?;
+    check(
+        unsafe {
+            glm5_kernels::glm5_qwen4_shared_gate(
+                q4.moe_sgate.as_ptr(), q4.moe_shared.as_ptr(), sc.moe_acc_f32.as_f32_ptr(),
+                out.as_mut_ptr(), s as i32, d as i32,
+            )
+        },
+        "q4_shared_gate",
+    )?;
+
+    if let (Some(prof), Some(start)) = (profiler, t0) {
+        if prof.is_enabled() {
+            let n_assign = s * k;
+            let mut h_idx = vec![0i32; n_assign];
+            let h_bytes = unsafe { std::slice::from_raw_parts_mut(h_idx.as_mut_ptr() as *mut u8, n_assign * 4) };
+            sc.moe_topk_idx.copy_to_host(h_bytes)?;
+            let dur_ns = start.elapsed().as_nanos() as u64;
+            let routed: Vec<usize> = h_idx.iter().map(|&v| v as usize).collect();
+            prof.record_moe_step(step_id, layer_idx, st.dev as usize, phase, &routed, moe.single_expert_bytes, dur_ns, 0, 0, 0);
+        }
+    }
+    Ok(())
+}
+
+/// PLE n-gram inject (layer 1): hash+gather -> key/value/query projections ->
+/// per-branch gate -> dilated conv + silu -> add into the hyper stream
+/// (modeling:941-989; history/eos semantics in `build_ple_token_staging`).
+fn run_ple_forward(
+    st: &StageRunner, q4: &Qwen4Scratch, tc: &TextConfig, ple: &Qwen4PleWeights,
+    ple_state: &Qwen4PleState, x: &DeviceBuf, s: usize,
+) -> Result<(), String> {
+    let cublas = &st.cublas;
+    let d = tc.hidden_size;
+    let hcd = tc.hc_mult * d;
+    let eps = tc.rms_norm_eps;
+    // (ngram_size 3 - 1) * heads_per_ngram 8 = 16 heads of 128 dims —
+    // validated by the family adapter (ple_embed_dim / ngram_heads).
+    let n_heads = 16usize;
+    let hpb = 8usize;
+    let rd = 128usize;
+
+    check(
+        unsafe {
+            glm5_kernels::glm5_qple_hash_gather(
+                q4.ple_toks.as_i32_ptr(),
+                q4.ple_toks.as_i32_ptr().add(s),
+                q4.ple_toks.as_i32_ptr().add(2 * s),
+                ple.layer_multipliers.as_ptr() as *const u64,
+                ple.ngram_heads_vocab_sizes.as_ptr() as *const u64,
+                ple.ngram_heads_offsets.as_ptr() as *const u64,
+                ple.ngram_table.as_ptr(), ple.weight_scale.as_ptr(),
+                q4.ple_emb.as_mut_ptr(), s as i32, n_heads as i32, hpb as i32, rd as i32,
+            )
+        },
+        "q4_ple_hash",
+    )?;
+    lin(cublas, &q4.ple_emb, &ple.key_proj, &q4.ple_key, s, hcd, d, "q4_ple_key")?;
+    check(
+        unsafe { glm5_kernels::glm5_qhc_norm(q4.ple_key.as_ptr(), ple.norm_key.as_ptr(), q4.hc_normed.as_mut_ptr(), s as i32, hcd as i32, d as i32, eps) },
+        "q4_ple_keynorm",
+    )?;
+    lin(cublas, &q4.ple_emb, &ple.value_proj, &q4.ple_val, s, d, d, "q4_ple_value")?;
+    check(
+        unsafe { glm5_kernels::glm5_qhc_norm(x.as_ptr(), ple.norm_query.as_ptr(), q4.hc_mixw.as_mut_ptr(), s as i32, hcd as i32, d as i32, eps) },
+        "q4_ple_querynorm",
+    )?;
+    check(
+        unsafe {
+            glm5_kernels::glm5_qple_gate_value(
+                q4.hc_normed.as_ptr(), q4.hc_mixw.as_ptr(), q4.ple_val.as_ptr(),
+                q4.ple_gated.as_mut_ptr(), s as i32, tc.hc_mult as i32, d as i32,
+            )
+        },
+        "q4_ple_gate",
+    )?;
+    check(
+        unsafe { glm5_kernels::glm5_qhc_norm(q4.ple_gated.as_ptr(), ple.norm_conv.as_ptr(), q4.hc_normed.as_mut_ptr(), s as i32, hcd as i32, d as i32, eps) },
+        "q4_ple_convnorm",
+    )?;
+    check(
+        unsafe {
+            glm5_kernels::glm5_qple_conv1d_silu(
+                q4.hc_normed.as_ptr(), ple.conv1d.as_ptr(), ple_state.conv.as_mut_ptr(),
+                q4.ple_gated.as_ptr(), q4.ple_key.as_mut_ptr(),
+                s as i32, hcd as i32, 4, 3,
+            )
+        },
+        "q4_ple_conv",
+    )?;
+    // hidden_states += ple_out (elementwise, in-place on the hyper stream).
+    check(
+        unsafe { glm5_kernels::glm5_add_bf16(x.as_ptr(), q4.ple_key.as_ptr(), x.as_mut_ptr(), (s * hcd) as i32) },
+        "q4_ple_add",
+    )?;
+    Ok(())
+}
+
+/// The qwen4 stage body (single stage). Mirrors `run_stage_body_raw`'s role:
+/// embedding -> layers -> mixer head. `stage_states` holds one Gdn/Qsa state
+/// per layer PLUS one trailing `LayerState::Qwen4Ple` (the layer-1 PLE state).
+#[allow(clippy::too_many_arguments)]
+pub fn run_qwen4_stage_body_raw(
+    st: &StageRunner,
+    stage_states: &mut [LayerState],
+    tc: &TextConfig,
+    s: usize,
+    include_head_argmax: Option<usize>,
+    step_id: u64,
+    phase: Phase,
+    mut profiler: Option<&mut Profiler>,
+) -> Result<(), String> {
+    let sc = &st.scratch;
+    let q4 = sc.qwen4.as_ref().ok_or("qwen4: scratch not allocated")?;
+    let s_i = s as i32;
+    let d = tc.hidden_size;
+    let d_i = d as i32;
+    let hc_i = tc.hc_mult as i32;
+    let n_layers = st.layers.len();
+
+    // Embedding + branch-major expansion (hidden.repeat(1,1,hc_count),
+    // modeling:1662) into the hyper stream.
+    let d_toks = st.d_tokens.as_ref().unwrap();
+    check(
+        unsafe { glm5_kernels::glm5_embedding_bf16(st.embed_tokens.as_ref().unwrap().as_ptr(), d_toks.as_i32_ptr(), sc.collapsed.as_mut_ptr(), s_i, d_i) },
+        "q4_embed",
+    )?;
+    check(
+        unsafe { glm5_kernels::glm5_mhc_expand_bf16(sc.collapsed.as_ptr(), sc.streams_a.as_mut_ptr(), s_i, hc_i, d_i) },
+        "q4_expand",
+    )?;
+
+    for (li, lw) in st.layers.iter().enumerate() {
+        // PLE n-gram inject (layer index 1 only) into the hyper stream.
+        if lw.qwen4_ple.is_some() {
+            let ple_state = match &stage_states[n_layers] {
+                LayerState::Qwen4Ple(p) => p,
+                _ => return Err("qwen4: PLE state missing".to_string()),
+            };
+            run_ple_forward(st, q4, tc, lw.qwen4_ple.as_ref().unwrap(), ple_state, &sc.streams_a, s)?;
+        }
+
+        // ---- attn hyper-connection: mix chain + block inject ----
+        let hc_a = lw.qwen4_hc_attn.as_ref().ok_or("qwen4: missing attn HC")?;
+        hc_mix_chain(st, tc, &HcW::from(hc_a), &sc.streams_a, &q4.hc_normed, &q4.hc_low, &q4.hc_mixw, &q4.hc_mixed, Some(&q4.hc_inj), s)?;
+
+        // ---- attention ----
+        match (&lw.attn, &stage_states[li]) {
+            (AttnWeights::Gdn(g), LayerState::Gdn(gst)) => {
+                run_gdn_forward(st, q4, tc, g, gst, &q4.hc_mixed, &sc.sublayer_out, s)?;
+            }
+        (AttnWeights::Qsa(q), LayerState::Qsa(qst)) => {
+                run_qsa_forward(st, q4, tc, q, qst, &q4.hc_mixed, &sc.sublayer_out, s)?;
+            }
+            _ => return Err(format!("qwen4: layer {} state mismatch", lw.layer_idx)),
+        }
+
+        // ---- residual inject: hyper + attn_out * inj_w (branch-wise) ----
+        check(
+            unsafe {
+                glm5_kernels::glm5_qhc_inject_apply(
+                    sc.streams_a.as_ptr(), sc.sublayer_out.as_ptr(), q4.hc_inj.as_ptr(),
+                    sc.streams_a.as_mut_ptr(), s_i, hc_i, d_i, 16,
+                )
+            },
+            "q4_inject_attn",
+        )?;
+
+        // ---- ffn hyper-connection ----
+        let hc_f = lw.qwen4_hc_ffn.as_ref().ok_or("qwen4: missing ffn HC")?;
+        hc_mix_chain(st, tc, &HcW::from(hc_f), &sc.streams_a, &q4.hc_normed, &q4.hc_low, &q4.hc_mixw, &q4.hc_mixed, Some(&q4.hc_inj), s)?;
+
+        // ---- MoE ----
+        match &lw.mlp {
+            MlpWeights::Moe(moe) => {
+                run_qwen4_moe_forward(st, q4, tc, moe, &q4.hc_mixed, &sc.sublayer_out, s, lw.layer_idx, step_id, phase, profiler.as_deref_mut())?;
+            }
+            _ => return Err(format!("qwen4: layer {} expected MoE", lw.layer_idx)),
+        }
+
+        check(
+            unsafe {
+                glm5_kernels::glm5_qhc_inject_apply(
+                    sc.streams_a.as_ptr(), sc.sublayer_out.as_ptr(), q4.hc_inj.as_ptr(),
+                    sc.streams_a.as_mut_ptr(), s_i, hc_i, d_i, 16,
+                )
+            },
+            "q4_inject_ffn",
+        )?;
+    }
+
+    // ---- head: hyper_connection_mixer (use_combine=false) -> lm_head ----
+    // Final mixed hidden goes to `sc.normed` (GLM convention) so the shared
+    // forward_tokens tail (lm_head outside the stage body) works unchanged;
+    // argmax goes to st.d_logits/st.d_argmax_ids (graph-safe fixed addresses,
+    // read back by forward_tokens_greedy).
+    let mixer = qwen4_mixer_weights(st)?;
+    hc_mix_chain(st, tc, &mixer, &sc.streams_a, &q4.hc_normed, &q4.hc_low, &q4.hc_mixw, &sc.normed, None, s)?;
+
+    if let Some(n_logits) = include_head_argmax {
+        let n = n_logits.min(s).max(1);
+        let src = if n == 1 {
+            unsafe { (sc.normed.as_ptr() as *const u8).add((s - 1) * d * 2) as *const c_void }
+        } else {
+            sc.normed.as_ptr()
+        };
+        let d_logits = st.d_logits.as_ref().ok_or("qwen4: d_logits missing")?;
+        let d_argmax = st.d_argmax_ids.as_ref().ok_or("qwen4: d_argmax_ids missing")?;
+        check(
+            unsafe {
+                glm5_kernels::glm5_linear_bf16_to_f32(
+                    st.cublas.raw, src, st.lm_head.as_ref().unwrap().as_ptr(),
+                    d_logits.as_f32_mut_ptr(), n as i32, tc.vocab_size as i32, d_i,
+                )
+            },
+            "q4_lm_head",
+        )?;
+        check(
+            unsafe {
+                glm5_kernels::glm5_argmax_batch_f32_dev(
+                    d_logits.as_f32_ptr(), n as i32, tc.vocab_size as i32,
+                    d_argmax.as_i32_mut_ptr(),
+                )
+            },
+            "q4_argmax",
+        )?;
+    }
+    Ok(())
+}
+
+/// Borrow the top-level hyper_connection_mixer weights (use_combine=false —
+/// no block_inject) from the stage's family-specific extras.
+fn qwen4_mixer_weights(st: &StageRunner) -> Result<HcW<'_>, String> {
+    let mut norm: Option<&DeviceBuf> = None;
+    let mut down: Option<&DeviceBuf> = None;
+    let mut up: Option<&DeviceBuf> = None;
+    for (name, buf) in &st.top_level_extras {
+        if name.ends_with("hyper_connection_mixer.hc_norm.weight") {
+            norm = Some(buf);
+        } else if name.ends_with("hyper_connection_mixer.input_mix_weight_down.weight") {
+            down = Some(buf);
+        } else if name.ends_with("hyper_connection_mixer.input_mix_weight_up.weight") {
+            up = Some(buf);
+        }
+    }
+    Ok(HcW {
+        block_inject: None,
+        hc_norm: norm.ok_or("qwen4: mixer hc_norm missing")?,
+        mix_down: down.ok_or("qwen4: mixer mix_down missing")?,
+        mix_up: up.ok_or("qwen4: mixer mix_up missing")?,
+    })
+}

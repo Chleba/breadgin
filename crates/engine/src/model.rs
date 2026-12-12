@@ -164,6 +164,10 @@ pub struct MoeWeights {
     /// GLM: e_score_correction_bias F32. Qwen4 routers have NO bias -> None
     /// (kernel call sites pass a null pointer; forward is rejected for qwen4).
     pub router_bias: Option<DeviceBuf>,
+    /// Qwen4: shared_expert_gate.weight [1, hidden] BF16 — output gated by
+    /// sigmoid(gate) before being ADDED to the routed output (GLM: None —
+    /// shared expert is added unconditionally).
+    pub shared_gate: Option<DeviceBuf>,
     pub shared: DenseMlpWeights,
     pub experts: Vec<W4ExpertWeights>,
     // Device pointer tables [288] for ZERO-SYNC GPU-driven all-8-experts W4A16 dispatch!
@@ -467,6 +471,7 @@ impl LayerWeights {
             MlpWeights::Moe(MoeWeights {
                 router_weight,
                 router_bias,
+                shared_gate: None,
                 shared,
                 experts,
                 d_gate_p_ptrs,
@@ -514,8 +519,21 @@ impl LayerWeights {
         let hc_w = qc.hc_count * qc.hidden_size; // 4*2048 = 8192 working dim
 
         let load_hc = |prefix: String| -> Result<(Qwen4HcWeights, u64), String> {
+            // block_inject_weight is [HC=4, 4*hidden] — N=4 < the GLM gemm
+            // 16-column tile — so zero-pad to [16, 4*hidden] at load; the GEMM
+            // writes [S,16] and inject kernels read columns [0,HC) (same
+            // convention as the HC parity tests).
+            let inj_raw = load_bf16_buf(shards, dev, &format!("{}.block_inject_weight.weight", prefix))?;
+            let inj_cols = qc.hc_count * qc.hidden_size;
+            let inj_pad = DeviceBuf::alloc_zeroed(dev, 16 * inj_cols * 2)?;
+            unsafe {
+                check(glm5_kernels::glm5_memcpy_d2d_async(
+                    inj_pad.as_mut_ptr(), inj_raw.as_ptr(), (qc.hc_count * inj_cols * 2) as usize,
+                ), "qwen4_inj_pad")?;
+            }
+            sync_device()?;
             let hc = Qwen4HcWeights {
-                block_inject: Some(load_bf16_buf(shards, dev, &format!("{}.block_inject_weight.weight", prefix))?),
+                block_inject: Some(inj_pad),
                 hc_norm: load_bf16_buf(shards, dev, &format!("{}.hc_norm.weight", prefix))?,
                 mix_down: load_bf16_buf(shards, dev, &format!("{}.input_mix_weight_down.weight", prefix))?,
                 mix_up: load_bf16_buf(shards, dev, &format!("{}.input_mix_weight_up.weight", prefix))?,
@@ -539,8 +557,10 @@ impl LayerWeights {
                     conv1d: load_bf16_buf(shards, dev, &format!("{}.linear_attn.conv1d.weight", lp))?,
                     norm: load_bf16_buf(shards, dev, &format!("{}.linear_attn.norm.weight", lp))?,
                     out_proj: load_bf16_buf(shards, dev, &format!("{}.linear_attn.out_proj.weight", lp))?,
-                    a_log: load_bf16_buf(shards, dev, &format!("{}.linear_attn.A_log", lp))?,
-                    dt_bias: load_bf16_buf(shards, dev, &format!("{}.linear_attn.dt_bias", lp))?,
+                    // F32 on device: glm5_qgdn_gating consumes f32 A_log/dt_bias
+                    // (checkpoint stores BF16 [32]; converted at load).
+                    a_log: load_f32_buf(shards, dev, &format!("{}.linear_attn.A_log", lp))?,
+                    dt_bias: load_f32_buf(shards, dev, &format!("{}.linear_attn.dt_bias", lp))?,
                 };
                 fixed_bytes += (gdn.in_proj_qkv.bytes + gdn.in_proj_a.bytes + gdn.in_proj_b.bytes
                     + gdn.in_proj_z.bytes + gdn.conv1d.bytes + gdn.norm.bytes
@@ -721,6 +741,7 @@ impl LayerWeights {
         let mlp = MlpWeights::Moe(MoeWeights {
             router_weight,
             router_bias: None, // qwen4 router has no e_score_correction_bias
+            shared_gate: Some(shared_gate),
             shared,
             experts,
             d_gate_p_ptrs,
@@ -829,6 +850,8 @@ pub struct DeviceScratch {
     pub moe_topk_idx: DeviceBuf,
     pub moe_topk_w: DeviceBuf,
     pub moe_acc_f32: DeviceBuf,
+    /// Qwen4-only extra scratch (GLM: None).
+    pub qwen4: Option<crate::qwen4_forward::Qwen4Scratch>,
     pub total_bytes: u64,
 }
 
@@ -839,6 +862,7 @@ impl DeviceScratch {
         tc: &TextConfig,
         expert_headroom: usize,
         aux_taps_in_stage: usize,
+        qwen4_dims: Option<&crate::qwen4_forward::Qwen4Dims>,
     ) -> Result<Self, String> {
         set_device(dev)?;
         let t = max_tokens;
@@ -923,6 +947,11 @@ impl DeviceScratch {
         let moe_topk_w = DeviceBuf::alloc(dev, t * tc.num_experts_per_tok * 4)?;
         let moe_acc_f32 = DeviceBuf::alloc(dev, t * d * 4)?;
 
+        let qwen4 = match qwen4_dims {
+            Some(dims) => Some(crate::qwen4_forward::Qwen4Scratch::new(dev, t, tc, dims)?),
+            None => None,
+        };
+
         let aux_b: usize = aux_slots.iter().map(|b| b.bytes).sum();
         let total_bytes = (streams_a.bytes + streams_b.bytes + aux_b + d_step_params.bytes
             + mhc_flat_f32.bytes + mhc_mix_f32.bytes + mhc_post_f32.bytes + mhc_comb_f32.bytes
@@ -944,7 +973,7 @@ impl DeviceScratch {
             dsa_in_fused, dsa_qb_idxq, q_resid, q_b, kv_a_norm, q_abs, latent_out, dsa_attn_out,
             idx_q, idx_k, idx_gate, idx_w, topk_idx_dsa,
             mlp_gate_up, mlp_inter, moe_x_f16, moe_dedup_i32, moe_dedup_w, moe_inter_f16, moe_partials_f32,
-            router_logits, moe_topk_idx, moe_topk_w, moe_acc_f32, total_bytes,
+            router_logits, moe_topk_idx, moe_topk_w, moe_acc_f32, qwen4, total_bytes,
         })
     }
 }
@@ -1129,7 +1158,9 @@ impl GdnLayerState {
         let ksz = tc.linear_conv_kernel_dim;
         let v_heads = tc.gdn_value_heads;
         let hd = tc.linear_head_dim;
-        let conv = DeviceBuf::alloc_zeroed(dev, qkv * ksz * 2)?;
+        // Conv state is PACKED [C, K-1] (glm5_qgdn_conv1d_silu indexes
+        // st[(b*C+c)*(K-1) + j]) — NOT [C, K].
+        let conv = DeviceBuf::alloc_zeroed(dev, qkv * (ksz - 1) * 2)?;
         let recurrent = DeviceBuf::alloc_zeroed(dev, v_heads * hd * hd * 4)?;
         let bytes = (conv.bytes + recurrent.bytes) as u64;
         Ok(Self { conv, recurrent, bytes })
@@ -1208,6 +1239,10 @@ pub enum LayerState {
     Dsa(DsaLayerState),
     Gdn(GdnLayerState),
     Qsa(QsaLayerState),
+    /// Qwen4 layer-1 PLE n-gram state (conv state + host history mirror).
+    /// Appended as an EXTRA per-slot entry after the layer states (index
+    /// `st.layers.len()`); only meaningful on the stage owning layer 1.
+    Qwen4Ple(crate::qwen4_forward::Qwen4PleState),
 }
 
 /// Graph-captureable layer forward: reads `past_len` from `sc.d_step_params[0]` and `pending_accept` from `sc.d_step_params[1]`.
@@ -1594,6 +1629,10 @@ pub fn run_moe_forward_ov(
 
 pub struct StageRunner {
     pub dev: i32,
+    /// Model family served by this stage ("glm5" / "qwen4") — forward dispatch.
+    pub family_id: &'static str,
+    /// Qwen4 rope theta (GLM: 0.0). Used for host-side cos/sin staging.
+    pub qwen4_rope_theta: f64,
     pub layer_start: usize,
     pub layer_end: usize,
     pub stream: CudaStream,
@@ -1644,6 +1683,7 @@ impl SeqCache {
                     LayerState::Dsa(d) => d.reset()?,
                     LayerState::Gdn(g) => g.reset()?,
                     LayerState::Qsa(q) => q.reset()?,
+                    LayerState::Qwen4Ple(p) => p.reset()?,
                 }
             }
         }
@@ -1666,14 +1706,25 @@ impl Glm5Engine {
     /// Clean rejection for families whose forward pass is not implemented yet
     /// (qwen4 loads fully but cannot run). Called at every forward entry point.
     fn ensure_forward_supported(&self) -> Result<(), String> {
-        if self.family.id() != "glm5" {
-            return Err(format!(
+        match self.family.id() {
+            "glm5" => Ok(()),
+            "qwen4" => {
+                // DFlash2/vision stay GLM-only (loader already gates them; this
+                // is the belt-and-suspenders engine-level check).
+                if self.dflash2.is_some() {
+                    return Err("DFlash2 speculative decoding is not supported for qwen4".to_string());
+                }
+                if self.vision.is_some() {
+                    return Err("vision input is not supported for qwen4".to_string());
+                }
+                Ok(())
+            }
+            other => Err(format!(
                 "forward not implemented for family '{}' ({}) — model loads but cannot generate yet",
-                self.family.id(),
+                other,
                 self.family.display_name()
-            ));
+            )),
         }
-        Ok(())
     }
 
     /// EOS token ids from the loaded family config (server-facing accessor so
@@ -1826,7 +1877,14 @@ impl Glm5Engine {
                 })
                 .transpose()?
                 .unwrap_or(0);
-            let scratch = DeviceScratch::new(dev, max_chunk_tokens, tc, expert_headroom, aux_taps_in_stage)?;
+            let scratch = DeviceScratch::new(
+                dev,
+                max_chunk_tokens,
+                tc,
+                expert_headroom,
+                aux_taps_in_stage,
+                family.qwen4_dims(&config).as_ref(),
+            )?;
 
             let mut fixed_bytes = 0u64;
             let mut expert_bytes = 0u64;
@@ -1890,7 +1948,10 @@ impl Glm5Engine {
             );
 
             stages.push(StageRunner {
-                dev, layer_start: lo, layer_end: hi, stream, cublas, side_stream, side_cublas, ev_fork, ev_join, scratch, layers,
+                dev,
+                family_id: family.id(),
+                qwen4_rope_theta: family.qwen4_rope_theta(&config),
+                layer_start: lo, layer_end: hi, stream, cublas, side_stream, side_cublas, ev_fork, ev_join, scratch, layers,
                 top_level_extras,
                 embed_tokens, final_norm, lm_head, d_tokens, d_logits, d_argmax_ids,
                 fixed_bytes, expert_bytes, total_hbm_bytes: total_hbm as u64,
@@ -1931,6 +1992,19 @@ impl Glm5Engine {
     /// Compute exact max context length per slot and total KV pool capacity from actual free VRAM across all 4 GPUs.
     /// `gpu_memory_utilization` (e.g. 0.90) controls how much of total GPU HBM may be used.
     /// If `requested_max_seq == 0`, maximizes context length per slot up to the VRAM ceiling (capped at 1,048,576 by default if > 1M, or exact pool).
+    /// Family-specific hard cap on per-slot max_seq. Qwen4's QSA indexer
+    /// kernel keeps its per-block score table in STATIC shared memory
+    /// (QSA_MAX_BLOCKS 4096 in glm5_kernels.cu); with indexer_compress_ratio 4
+    /// that bounds the addressable sequence at 16384 tokens. GLM: uncapped.
+    pub fn family_max_seq_cap(&self) -> Option<usize> {
+        if self.family.id() == "qwen4" {
+            let tc = &self.config.text_config;
+            Some(4096usize * tc.index_compress_ratio.max(1))
+        } else {
+            None
+        }
+    }
+
     pub fn compute_auto_kv_capacity(
         &self,
         gpu_memory_utilization: f64,
@@ -1979,7 +2053,7 @@ impl Glm5Engine {
             let n_qsa = st.layers.iter().filter(|l| matches!(l.attn, AttnWeights::Qsa(_))).count();
             // Qwen4 GDN fixed per-slot state: fused conv [qkv, ksz] BF16 + recurrent
             // [v_heads, head_dim, head_dim] FP32.
-            let gdn_layer_bytes = tc.linear_num_heads * tc.linear_head_dim * tc.linear_conv_kernel_dim * 2
+            let gdn_layer_bytes = tc.linear_num_heads * tc.linear_head_dim * (tc.linear_conv_kernel_dim - 1) * 2
                 + tc.gdn_value_heads * tc.linear_head_dim * tc.linear_head_dim * 4;
             // Qwen4 QSA per-token bytes: KV (kv_heads x head_dim x K+V, BF16,
             // head-major) + pooled indexer keys (1 per compress_ratio tokens,
@@ -2011,6 +2085,10 @@ impl Glm5Engine {
         } else {
             requested_max_seq.min(max_vram_seq_per_slot)
         };
+        let eff_max_seq = match self.family_max_seq_cap() {
+            Some(c) => eff_max_seq.min(c),
+            None => eff_max_seq,
+        };
         if eff_max_seq < 4096 {
             return Err(format!(
                 "Insufficient VRAM for {} slots at util={:.2} (only {} tokens/slot fit)",
@@ -2023,6 +2101,11 @@ impl Glm5Engine {
     pub fn alloc_seq_cache(&self, max_seq: usize) -> Result<SeqCache, String> {
         let tc = &self.config.text_config;
         let eff_max = if self.max_seq_len == 0 { max_seq } else { max_seq.min(self.max_seq_len) };
+        // Qwen4 QSA indexer shared-memory bound (see family_max_seq_cap).
+        let eff_max = match self.family_max_seq_cap() {
+            Some(c) => eff_max.min(c),
+            None => eff_max,
+        };
         let mut stage_states = Vec::with_capacity(self.stages.len());
         let mut kda_bytes_per_dev = Vec::with_capacity(self.stages.len());
         let mut dsa_bytes_per_dev = Vec::with_capacity(self.stages.len());
@@ -2055,6 +2138,14 @@ impl Glm5Engine {
                         local.push(LayerState::Qsa(qs));
                     }
                 }
+            }
+            // Qwen4: one trailing per-slot PLE n-gram state (layer-1 conv state
+            // + host history mirror), indexed `st.layers.len()` by the qwen4
+            // stage body.
+            if st.family_id == "qwen4" {
+                let ps = crate::qwen4_forward::Qwen4PleState::new(st.dev, tc)?;
+                dsa_b += ps.bytes;
+                local.push(LayerState::Qwen4Ple(ps));
             }
             sync_device()?;
             stage_states.push(local);
@@ -2177,6 +2268,28 @@ impl Glm5Engine {
         let s_i = s as i32;
         let d_i = tc.hidden_size as i32;
         let h_i = tc.hc_mult as i32;
+
+        // Non-GLM families dispatch to their own stage body. Qwen4 is a
+        // single-GPU single-stage model: the qwen4 body owns embedding,
+        // layers, and head end-to-end.
+        if st.family_id != "glm5" {
+            if !is_first_stage || !is_last_stage {
+                return Err(format!(
+                    "{} forward requires a single-stage (1-GPU) pipeline",
+                    st.family_id
+                ));
+            }
+            return crate::qwen4_forward::run_qwen4_stage_body_raw(
+                st,
+                stage_states,
+                tc,
+                s,
+                include_head_argmax,
+                step_id,
+                phase,
+                profiler,
+            );
+        }
 
         if is_first_stage {
             let d_toks = st.d_tokens.as_ref().unwrap();
@@ -2626,6 +2739,40 @@ impl Glm5Engine {
                 st.d_tokens.as_ref().unwrap().copy_from_host_async(tok_bytes)?;
             }
             st.scratch.d_step_params.copy_from_host_async(p_bytes)?;
+
+            // Qwen4 per-chunk host staging (outside any graph capture, same
+            // discipline as d_tokens): PLE n-gram hash inputs (planar
+            // cur/prev1/prev2 with _shift_right_ignore_eos semantics; the host
+            // mirror lives in the slot's trailing Qwen4Ple state) and QSA
+            // cos/sin tables for absolute positions past..past+s.
+            if st.family_id == "qwen4" {
+                if let Some(q4) = st.scratch.qwen4.as_ref() {
+                    let n_layers = st.layers.len();
+                    if let LayerState::Qwen4Ple(p) = &mut cache.stage_states[stage_idx][n_layers] {
+                        let eos = tc.eos_token_id.first().copied().unwrap_or(0);
+                        let (staging, _) = crate::qwen4_forward::build_ple_token_staging(
+                            tokens,
+                            past_len,
+                            &p.prev_host,
+                            p.toks_since_eos,
+                            eos,
+                        );
+                        let sb: &[u8] = unsafe {
+                            std::slice::from_raw_parts(staging.as_ptr() as *const u8, staging.len() * 4)
+                        };
+                        q4.ple_toks.copy_from_host_async(sb)?;
+                        crate::qwen4_forward::update_ple_host(p, tokens, eos);
+                    }
+                    let (cos, sin) =
+                        crate::qwen4_forward::qsa_rope_tables(s, past_len, st.qwen4_rope_theta);
+                    let (cb, sb2) = unsafe { (
+                        std::slice::from_raw_parts(cos.as_ptr() as *const u8, cos.len() * 4),
+                        std::slice::from_raw_parts(sin.as_ptr() as *const u8, sin.len() * 4),
+                    ) };
+                    q4.qsa_cos.copy_from_host_async(cb)?;
+                    q4.qsa_sin.copy_from_host_async(sb2)?;
+                }
+            }
 
             if use_graph_s1 && cache.graphs_s1.is_some() {
                 cache.graphs_s1.as_ref().unwrap()[stage_idx].launch(&st.stream)?;

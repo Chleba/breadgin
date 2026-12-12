@@ -248,9 +248,17 @@ fn fill(spec: &Spec, out: &mut [u8], rng: &mut XorShift) {
             }
         }
         Dt::F8 => {
-            // FP8 E4M3 bytes as-is (loaded raw to GPU, never interpreted Rust-side).
+            // FP8 E4M3 FINITE values only. Raw random bytes include the two
+            // NaN encodings 0x7F/0xFF, which poison the PLE hash-gather
+            // (~2.4/256 rows NaN) and propagate NaN through the whole stream
+            // (real checkpoints are properly quantized — no NaN rows).
+            // Map the NaN magnitude encoding to the max finite value 0x7E
+            // (448), keep the sign bit.
             for k in 0..n {
-                out[k] = (rng.next_u32() & 0xFF) as u8;
+                let b = rng.next_u32() as u8;
+                let mag = b & 0x7F;
+                let mag = if mag == 0x7F { 0x7E } else { mag };
+                out[k] = mag | (b & 0x80);
             }
         }
         Dt::Bf16 => {

@@ -68,7 +68,7 @@ fn real_top_level_tensors() -> BTreeSet<String> {
 }
 
 #[test]
-fn qwen4_synth_loads_and_forward_is_rejected_cleanly() {
+fn qwen4_synth_loads_and_forward_runs() {
     let n_dev = device_count().unwrap_or(0);
     if n_dev < 1 {
         eprintln!("skipping: no CUDA device");
@@ -176,15 +176,16 @@ fn qwen4_synth_loads_and_forward_is_rejected_cleanly() {
     let cache = engine.alloc_seq_cache(max_seq).expect("seq cache alloc");
     assert_eq!(cache.stage_states.len(), 1);
     let states = &cache.stage_states[0];
-    assert_eq!(states.len(), 40);
+    assert_eq!(states.len(), 41, "40 layer states + 1 trailing PLE state");
     let mut gdn_states = 0usize;
     let mut qsa_states = 0usize;
+    let mut ple_states = 0usize;
     for s in states {
         match s {
             LayerState::Gdn(g) => {
                 gdn_states += 1;
-                // conv [8192, 4] BF16 + recurrent [32, 128, 128] FP32
-                assert_eq!(g.conv.bytes, 8192 * 4 * 2);
+                // conv [8192, K-1=3] BF16 (packed, kernel stride K-1) + recurrent [32, 128, 128] FP32
+                assert_eq!(g.conv.bytes, 8192 * 3 * 2);
                 assert_eq!(g.recurrent.bytes, 32 * 128 * 128 * 4);
             }
             LayerState::Qsa(q) => {
@@ -199,36 +200,35 @@ fn qwen4_synth_loads_and_forward_is_rejected_cleanly() {
                 assert_eq!(q.tail_cs.bytes, 3 * 128 * 4, "QSA tail_cs bytes");
                 assert_eq!(q.d_past.bytes, 4, "QSA d_past bytes");
             }
+            LayerState::Qwen4Ple(p) => {
+                ple_states += 1;
+                // PLE dilated conv state [HC*D=8192, (K-1)*DIL=9] BF16.
+                assert_eq!(p.conv.bytes, 8192 * 9 * 2);
+            }
             _ => panic!("unexpected state kind"),
         }
     }
     assert_eq!(gdn_states, 30);
     assert_eq!(qsa_states, 10);
+    assert_eq!(ple_states, 1);
 
-    // Engine forward must fail CLEANLY (no kernel panic, no UB).
+    // Forward is WIRED for qwen4 (single-GPU): a short prefill must run
+    // cleanly end-to-end and return vocab-sized last logits.
     let mut cache = cache;
-    let err = engine
+    let logits = engine
         .forward_tokens(&[1, 2, 3], &mut cache, 0, glm5_profiler::Phase::Prefill, None)
-        .unwrap_err();
-    assert!(
-        err.contains("forward not implemented") && err.contains("qwen4"),
-        "expected clean forward rejection, got: {}",
-        err
-    );
+        .expect("qwen4 forward must be wired");
+    assert_eq!(logits.len(), engine.config.text_config.vocab_size);
+    assert!(logits.iter().all(|v| v.is_finite()), "logits must be finite");
 
-    // SERVE-PATH rejection: PipelineEngine::prefill_only_multimodal is the chat
-    // entry point (main.rs / backend_adapter.rs). It must reject cleanly BEFORE
-    // touching layer weights (the old code panicked on attn_hc.unwrap()).
+    // SERVE-PATH: prefill_only_multimodal is the chat entry point
+    // (main.rs / backend_adapter.rs). With forward wired it must prefill
+    // cleanly (no DFlash2, no vision for qwen4).
     let pipeline = PipelineEngine::from_engine(engine, 1, 2048).expect("pipeline engine");
     let prompt_ids: Vec<i32> = (1..100).collect();
     let mut lease = pipeline.acquire_slot_for_prompt(&prompt_ids, false);
-    let err = match pipeline.prefill_only_multimodal(&mut lease, &prompt_ids, Vec::new(), false, false) {
-        Ok(_) => panic!("serve chat path must reject qwen4 cleanly, not prefill"),
-        Err(e) => e,
-    };
-    assert!(
-        err.contains("forward not implemented") && err.contains("qwen4"),
-        "expected clean serve-path rejection, got: {}",
-        err
-    );
+    let reply = pipeline
+        .prefill_only_multimodal(&mut lease, &prompt_ids, Vec::new(), false, false)
+        .expect("serve chat path must prefill qwen4 cleanly");
+    let _ = reply;
 }

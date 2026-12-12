@@ -813,6 +813,13 @@ impl PipelineEngine {
                         }
                     }
                 }
+                // Qwen4: trailing per-slot PLE n-gram state (see
+                // Glm5Engine::alloc_seq_cache) — index `st.layers.len()`.
+                if st.family_id == "qwen4" {
+                    local.push(LayerState::Qwen4Ple(
+                        crate::qwen4_forward::Qwen4PleState::new(st.dev, &tc)?,
+                    ));
+                }
                 per_slot.push(local);
                 per_slot_snaps.push([snap0, snap1]);
             }
@@ -1182,14 +1189,25 @@ impl PipelineEngine {
     }
 
     /// Clean rejection for families whose forward pass is not implemented yet.
+    /// Qwen4 forward is wired (single-GPU) but DFlash2 speculative decoding and
+    /// vision input stay GLM-only.
     fn ensure_forward_supported(&self) -> Result<(), String> {
-        if self.family_id != "glm5" {
-            return Err(format!(
+        match self.family_id.as_str() {
+            "glm5" => Ok(()),
+            "qwen4" => {
+                if self.has_dflash2 {
+                    return Err("DFlash2 speculative decoding is not supported for qwen4".to_string());
+                }
+                if self.vision_cfg.is_some() {
+                    return Err("vision input is not supported for qwen4".to_string());
+                }
+                Ok(())
+            }
+            other => Err(format!(
                 "forward not implemented for family '{}' — model loads but cannot generate yet",
-                self.family_id
-            ));
+                other
+            )),
         }
-        Ok(())
     }
 
     pub fn slot_cache_lengths(&self) -> Vec<(usize, usize, usize)> {
@@ -2455,6 +2473,7 @@ fn stage_worker_loop(
                             LayerState::Dsa(d) => d.reset(),
                             LayerState::Gdn(g) => g.reset(),
                             LayerState::Qsa(q) => q.reset(),
+                            LayerState::Qwen4Ple(p) => p.reset(),
                         };
                         if let Err(e) = r {
                             res = Err(e);
@@ -2486,6 +2505,11 @@ fn stage_worker_loop(
                 let res = (|| -> Result<(), String> {
                     st.stream.activate()?;
                     for (li, ls) in slot_states[slot_id].iter().enumerate() {
+                        // Qwen4 appends a trailing family-specific state
+                        // (Qwen4Ple) with no KDA snapshot — skip it.
+                        if li >= slot_kda_snaps[slot_id][ckpt_idx].len() {
+                            break;
+                        }
                         if let (LayerState::Kda(k), Some(ref snap)) =
                             (ls, &slot_kda_snaps[slot_id][ckpt_idx][li])
                         {
@@ -2519,6 +2543,11 @@ fn stage_worker_loop(
                 let res = (|| -> Result<(), String> {
                     st.stream.activate()?;
                     for (li, ls) in slot_states[slot_id].iter_mut().enumerate() {
+                        // Qwen4 appends a trailing family-specific state
+                        // (Qwen4Ple) with no KDA snapshot — skip it.
+                        if li >= slot_kda_snaps[slot_id][ckpt_idx].len() {
+                            break;
+                        }
                         if let (LayerState::Kda(k), Some(ref snap)) =
                             (ls, &slot_kda_snaps[slot_id][ckpt_idx][li])
                         {
@@ -2648,6 +2677,19 @@ fn stage_worker_loop(
                                             )?;
                                         }
                                     }
+                                }
+                                (LayerState::Qwen4Ple(sp), LayerState::Qwen4Ple(dp)) => {
+                                    // PLE conv state D2D + host history mirror.
+                                    unsafe {
+                                        check(
+                                            glm5_kernels::glm5_memcpy_d2d_async(
+                                                dp.conv.as_mut_ptr(), sp.conv.as_ptr(), sp.conv.bytes,
+                                            ),
+                                            "ple_copy_conv",
+                                        )?;
+                                    }
+                                    dp.prev_host = sp.prev_host;
+                                    dp.toks_since_eos = sp.toks_since_eos;
                                 }
                                 _ => {}
                             }

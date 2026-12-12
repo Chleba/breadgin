@@ -4081,7 +4081,7 @@ void w4a16_marlin_down_prefill64_kernel(
     }
 }
 
-extern "C" int glm5_moe_w4a16_marlin_gpu(
+static int glm5_moe_w4a16_marlin_gpu_impl(
     const void* X_bf16,
     const int32_t* d_topk_idx,
     const float* d_topk_w,
@@ -4097,7 +4097,8 @@ extern "C" int glm5_moe_w4a16_marlin_gpu(
     void* scratch_inter_f16,
     float* scratch_partials_f32,
     float* Y_f32,
-    int S, int topk, int hidden_size, int moe_inter_size, float swiglu_limit)
+    int S, int topk, int hidden_size, int moe_inter_size, float swiglu_limit,
+    bool force_prefill16)
 {
     if (S <= 0) return 0;
     const __nv_bfloat16* Xb = reinterpret_cast<const __nv_bfloat16*>(X_bf16);
@@ -4167,7 +4168,10 @@ extern "C" int glm5_moe_w4a16_marlin_gpu(
     }
 
     // Fast Batched Prefill Path (8 < S < 64): group ALL S tokens into 16-token expert tiles!
-    if (S > 8) {
+    // (force_prefill16 also routes S <= 8 here: the decode path below reduces via FP32
+    // atomicAdd whose order is warp-scheduling dependent — run-to-run nondeterministic.
+    // The prefill16 partials+reduce path is deterministic for any S >= 1.)
+    if (S > 8 || force_prefill16) {
         int n_x = S * hidden_size;
         int blocks_x = ((n_x + 7) / 8 + 255) / 256;
         bf16_to_f16_vec_kernel<<<blocks_x, 256, 0, g_glm5_stream>>>(Xb, Xh, n_x);
@@ -4237,6 +4241,59 @@ extern "C" int glm5_moe_w4a16_marlin_gpu(
         CHECK_RET(cudaGetLastError());
     }
     return 0;
+}
+
+extern "C" int glm5_moe_w4a16_marlin_gpu(
+    const void* X_bf16,
+    const int32_t* d_topk_idx,
+    const float* d_topk_w,
+    const void* const* d_gate_p_ptrs,
+    const void* const* d_gate_s_ptrs,
+    const void* const* d_up_p_ptrs,
+    const void* const* d_up_s_ptrs,
+    const void* const* d_down_p_ptrs,
+    const void* const* d_down_s_ptrs,
+    void* scratch_x_f16,
+    int32_t* scratch_dedup_i32,
+    float* scratch_dedup_w,
+    void* scratch_inter_f16,
+    float* scratch_partials_f32,
+    float* Y_f32,
+    int S, int topk, int hidden_size, int moe_inter_size, float swiglu_limit)
+{
+    return glm5_moe_w4a16_marlin_gpu_impl(
+        X_bf16, d_topk_idx, d_topk_w,
+        d_gate_p_ptrs, d_gate_s_ptrs, d_up_p_ptrs, d_up_s_ptrs, d_down_p_ptrs, d_down_s_ptrs,
+        scratch_x_f16, scratch_dedup_i32, scratch_dedup_w, scratch_inter_f16,
+        scratch_partials_f32, Y_f32, S, topk, hidden_size, moe_inter_size, swiglu_limit, false);
+}
+
+// Deterministic variant (qwen4): routes S <= 8 through the prefill16
+// partials+reduce path instead of the FP32 atomicAdd decode path, whose
+// addition order is warp-scheduling dependent (run-to-run token jitter).
+extern "C" int glm5_moe_w4a16_marlin_gpu_deterministic(
+    const void* X_bf16,
+    const int32_t* d_topk_idx,
+    const float* d_topk_w,
+    const void* const* d_gate_p_ptrs,
+    const void* const* d_gate_s_ptrs,
+    const void* const* d_up_p_ptrs,
+    const void* const* d_up_s_ptrs,
+    const void* const* d_down_p_ptrs,
+    const void* const* d_down_s_ptrs,
+    void* scratch_x_f16,
+    int32_t* scratch_dedup_i32,
+    float* scratch_dedup_w,
+    void* scratch_inter_f16,
+    float* scratch_partials_f32,
+    float* Y_f32,
+    int S, int topk, int hidden_size, int moe_inter_size, float swiglu_limit)
+{
+    return glm5_moe_w4a16_marlin_gpu_impl(
+        X_bf16, d_topk_idx, d_topk_w,
+        d_gate_p_ptrs, d_gate_s_ptrs, d_up_p_ptrs, d_up_s_ptrs, d_down_p_ptrs, d_down_s_ptrs,
+        scratch_x_f16, scratch_dedup_i32, scratch_dedup_w, scratch_inter_f16,
+        scratch_partials_f32, Y_f32, S, topk, hidden_size, moe_inter_size, swiglu_limit, true);
 }
 
 extern "C" int glm5_moe_w4a16_gpu_all(
@@ -13065,6 +13122,10 @@ __global__ void qwen4_router_topk_kernel(
         }
         if (lane == 0) {
             s_prob[bi] = -FLT_MAX;
+            // All-NaN probs never satisfy `v > bv`, leaving bi == E. Clamp so a
+            // NaN-poisoned stream cannot emit an OOB expert id (which the Marlin
+            // path would dereference via the per-expert pointer tables).
+            if (bi >= E) bi = E - 1;
             s_best_idx[k] = bi;
             s_best_w[k] = bv;
             w_sum += bv;

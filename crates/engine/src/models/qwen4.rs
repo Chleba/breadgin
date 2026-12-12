@@ -361,6 +361,18 @@ impl ModelFamily for Qwen4Family {
         288
     }
 
+    fn qwen4_dims(&self, config: &RootConfig) -> Option<crate::qwen4_forward::Qwen4Dims> {
+        let qc = self.config(config).ok()?;
+        Some(crate::qwen4_forward::Qwen4Dims {
+            hc_lowrank: qc.hc_lowrank,
+            ple_embed_dim: qc.ple_embed_dim,
+        })
+    }
+
+    fn qwen4_rope_theta(&self, config: &RootConfig) -> f64 {
+        self.config(config).map(|c| c.effective_rope_theta()).unwrap_or(0.0)
+    }
+
     /// Map the qwen4 config onto the GLM-shaped `TextConfig` the generic engine
     /// plumbing (DeviceScratch, KV sizing, expert loading) consumes. Field
     /// mapping documented inline; GLM-only fields are zeroed (their buffers

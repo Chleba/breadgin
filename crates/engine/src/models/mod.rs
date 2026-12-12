@@ -92,6 +92,21 @@ pub trait ModelFamily: Send + Sync {
         })
     }
 
+    // ---- family-specific forward plumbing (qwen4) ----
+
+    /// Qwen4-specific forward dims (GLM: None). Drives the qwen4-only extra
+    /// scratch allocation in `DeviceScratch::new`.
+    fn qwen4_dims(&self, config: &RootConfig) -> Option<crate::qwen4_forward::Qwen4Dims> {
+        let _ = config;
+        None
+    }
+
+    /// Qwen4 rope theta for host-side cos/sin staging (GLM: 0.0).
+    fn qwen4_rope_theta(&self, config: &RootConfig) -> f64 {
+        let _ = config;
+        0.0
+    }
+
     // ---- weight-name knowledge (top-level tensors + per-layer prefix) ----
 
     /// Embedding tensor name.
