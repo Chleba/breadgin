@@ -1904,7 +1904,7 @@ impl Glm5Engine {
                 .transpose()?
                 .unwrap_or(0);
             let aux_taps_in_stage = qwen4_trace_layers()
-                .map(|t| t.len())
+                .map(|t| if std::env::var("GLM5_Q4_TRACE_INTRA").is_ok() { t.len() * 7 } else { t.len() })
                 .unwrap_or(df_taps_in_stage);
             let scratch = DeviceScratch::new(
                 dev,
@@ -2797,6 +2797,10 @@ impl Glm5Engine {
                             p.toks_since_eos,
                             eos,
                         );
+                        if std::env::var("GLM5_Q4_DEBUG_PLE").is_ok() {
+                            eprintln!("[ple-debug] past={past_len} prev_host={:?} since_eos={} tokens={:?} staging={:?}",
+                                p.prev_host, p.toks_since_eos, tokens, staging);
+                        }
                         let sb: &[u8] = unsafe {
                             std::slice::from_raw_parts(staging.as_ptr() as *const u8, staging.len() * 4)
                         };

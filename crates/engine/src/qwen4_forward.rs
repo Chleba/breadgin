@@ -725,6 +725,15 @@ pub fn run_qwen4_stage_body_raw(
     let hc_i = tc.hc_mult as i32;
     let n_layers = st.layers.len();
     let mut local_tap_slot = 0usize;
+    // Intra-layer raw bisect taps (qwen4-only tooling): GLM5_Q4_TRACE_INTRA
+    // swaps each tapped layer's single post-layer tap for 7 raw d2d copies
+    // (post-PLE, post-attn-HC, post-attn, post-attn-inject, post-ffn-HC,
+    // post-ffn-inject) so a chain-vs-block divergence can be localized to
+    // ONE sub-step. Requires aux_slots sized 7/layer (model.rs).
+    let intra_trace = capture_aux && std::env::var("GLM5_Q4_TRACE_INTRA").is_ok();
+    let tap_raw = |slot_idx: usize, buf: &DeviceBuf, bytes: usize| -> Result<(), String> {
+        check(unsafe { glm5_kernels::glm5_memcpy_d2d_async(st.scratch.aux_slots[slot_idx].as_mut_ptr(), buf.as_ptr(), bytes) }, "q4_intra_tap")
+    };
 
     // Embedding + branch-major expansion (hidden.repeat(1,1,hc_count),
     // modeling:1662) into the hyper stream.
@@ -740,6 +749,7 @@ pub fn run_qwen4_stage_body_raw(
 
     for (li, lw) in st.layers.iter().enumerate() {
         // PLE n-gram inject (layer index 1 only) into the hyper stream.
+        let is_tapped = capture_aux && tap_layers_0based.map_or(false, |t| t.contains(&lw.layer_idx));
         if lw.qwen4_ple.is_some() {
             let ple_state = match &stage_states[n_layers] {
                 LayerState::Qwen4Ple(p) => p,
@@ -747,10 +757,18 @@ pub fn run_qwen4_stage_body_raw(
             };
             run_ple_forward(st, q4, tc, lw.qwen4_ple.as_ref().unwrap(), ple_state, &sc.streams_a, s)?;
         }
+        if intra_trace && is_tapped {
+            tap_raw(local_tap_slot, &sc.streams_a, s * tc.hc_mult * d * 2)?;
+            local_tap_slot += 1;
+        }
 
         // ---- attn hyper-connection: mix chain + block inject ----
         let hc_a = lw.qwen4_hc_attn.as_ref().ok_or("qwen4: missing attn HC")?;
         hc_mix_chain(st, tc, &HcW::from(hc_a), &sc.streams_a, &q4.hc_normed, &q4.hc_low, &q4.hc_mixw, &q4.hc_mixed, Some(&q4.hc_inj), s)?;
+        if intra_trace && is_tapped {
+            tap_raw(local_tap_slot, &q4.hc_mixed, s * d * 2)?;
+            local_tap_slot += 1;
+        }
 
         // ---- attention ----
         match (&lw.attn, &stage_states[li]) {
@@ -764,6 +782,10 @@ pub fn run_qwen4_stage_body_raw(
         }
 
         // ---- residual inject: hyper + attn_out * inj_w (branch-wise) ----
+        if intra_trace && is_tapped {
+            tap_raw(local_tap_slot, &sc.sublayer_out, s * d * 2)?;
+            local_tap_slot += 1;
+        }
         check(
             unsafe {
                 glm5_kernels::glm5_qhc_inject_apply(
@@ -773,10 +795,18 @@ pub fn run_qwen4_stage_body_raw(
             },
             "q4_inject_attn",
         )?;
+        if intra_trace && is_tapped {
+            tap_raw(local_tap_slot, &sc.streams_a, s * tc.hc_mult * d * 2)?;
+            local_tap_slot += 1;
+        }
 
         // ---- ffn hyper-connection ----
         let hc_f = lw.qwen4_hc_ffn.as_ref().ok_or("qwen4: missing ffn HC")?;
         hc_mix_chain(st, tc, &HcW::from(hc_f), &sc.streams_a, &q4.hc_normed, &q4.hc_low, &q4.hc_mixw, &q4.hc_mixed, Some(&q4.hc_inj), s)?;
+        if intra_trace && is_tapped {
+            tap_raw(local_tap_slot, &q4.hc_mixed, s * d * 2)?;
+            local_tap_slot += 1;
+        }
 
         // ---- MoE ----
         match &lw.mlp {
@@ -786,6 +816,10 @@ pub fn run_qwen4_stage_body_raw(
             _ => return Err(format!("qwen4: layer {} expected MoE", lw.layer_idx)),
         }
 
+        if intra_trace && is_tapped {
+            tap_raw(local_tap_slot, &sc.sublayer_out, s * d * 2)?;
+            local_tap_slot += 1;
+        }
         check(
             unsafe {
                 glm5_kernels::glm5_qhc_inject_apply(
@@ -798,20 +832,27 @@ pub fn run_qwen4_stage_body_raw(
 
         // DFlash2 aux tap: post-layer HC-head mean into the shared aux slot
         // (same semantics as the GLM body; transfer_stage_aux_taps reads it).
+        // With GLM5_Q4_TRACE_INTRA the final tap is the RAW post-layer stream
+        // (slot 7 of this layer's intra taps).
         if capture_aux {
             if let Some(taps) = tap_layers_0based {
                 if taps.contains(&lw.layer_idx) {
-                    check(
-                        unsafe {
-                            glm5_kernels::glm5_mhc_head_mean_bf16(
-                                sc.streams_a.as_ptr(),
-                                st.scratch.aux_slots[local_tap_slot].as_mut_ptr(),
-                                s_i, hc_i, d_i,
-                            )
-                        },
-                        "q4_aux_mean",
-                    )?;
-                    local_tap_slot += 1;
+                    if intra_trace {
+                        tap_raw(local_tap_slot, &sc.streams_a, s * tc.hc_mult * d * 2)?;
+                        local_tap_slot += 1;
+                    } else {
+                        check(
+                            unsafe {
+                                glm5_kernels::glm5_mhc_head_mean_bf16(
+                                    sc.streams_a.as_ptr(),
+                                    st.scratch.aux_slots[local_tap_slot].as_mut_ptr(),
+                                    s_i, hc_i, d_i,
+                                )
+                            },
+                            "q4_aux_mean",
+                        )?;
+                        local_tap_slot += 1;
+                    }
                 }
             }
         }
