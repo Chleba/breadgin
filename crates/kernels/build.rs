@@ -67,6 +67,12 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=CUDA_ARCH");
+    // GOTCHA: rerun-if-changed keys on the static archive file. A `git
+    // checkout` of an older/newer commit may not change the archive's mtime
+    // (or may change source without touching it), leaving a STALE binary that
+    // silently runs old kernels/code. After ANY git checkout in this repo,
+    // force a rebuild: `touch cuda/glm5_kernels.cu crates/kernels/src/lib.rs
+    // crates/engine/src/lib.rs` (or `cargo clean -p glm5-kernels -p glm5-engine`).
     println!("cargo:rerun-if-changed={}", cuda_dir.join("glm5_kernels.cu").display());
     println!("cargo:rerun-if-changed={}", cuda_dir.join("glm5_kernels.h").display());
     println!("cargo:rerun-if-changed={}", cuda_dir.join("Makefile").display());

@@ -16,6 +16,12 @@ use glm5_engine::qwen4_forward::{
 use glm5_kernels::set_device;
 use glm5_profiler::Phase;
 use std::path::Path;
+use std::sync::Mutex;
+
+/// Both tests in this binary load the full real checkpoint (~22 GiB VRAM) on
+/// GPU 0. Run in parallel they exceed a 32 GiB card and one randomly dies with
+/// CUDA OOM. Serialize them: only one engine may be resident at a time.
+static VRAM_MUTEX: Mutex<()> = Mutex::new(());
 
 fn repo_root() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -50,6 +56,7 @@ fn argmax(v: &[f32]) -> i32 {
 
 #[test]
 fn qwen4_layer_trace_chain_vs_block() {
+    let _gpu = VRAM_MUTEX.lock().unwrap();
     let dir = repo_root().join("models/Qwen4-35B-A3B-GPTQ-Int4");
     if !dir.exists() {
         eprintln!("skipping: real checkpoint not present");
@@ -60,6 +67,10 @@ fn qwen4_layer_trace_chain_vs_block() {
         "GLM5_Q4_TRACE_LAYERS",
         (0..n_layers).map(|i| i.to_string()).collect::<Vec<_>>().join(","),
     );
+    // The intra-trace test in this same binary sets GLM5_Q4_TRACE_INTRA (env
+    // persists in-process); it changes aux-slot sizing/tap semantics and would
+    // corrupt this test's per-layer tap layout.
+    std::env::remove_var("GLM5_Q4_TRACE_INTRA");
     set_device(0).unwrap();
     let engine = Glm5Engine::load_1gpu_with_options(&dir, None, false, 2048, 4096)
         .expect("real model must load");
@@ -113,9 +124,9 @@ fn qwen4_layer_trace_chain_vs_block() {
     assert!(div0.is_none() && div1.is_none(), "body is NOT row-exact: row0 diverged at layer {:?}, row1 at {:?}", div0, div1);
 }
 
-// ---- Intra-layer bisect: localize the layer-1 row-1 divergence to ONE
-// sub-step. GLM5_Q4_TRACE_LAYERS="1" + GLM5_Q4_TRACE_INTRA=1 gives 7 raw
-// taps per pass:
+// ---- Intra-layer bisect: localize a layer's row divergence to ONE
+// sub-step. GLM5_Q4_TRACE_LAYERS="L" + GLM5_Q4_TRACE_INTRA=1 gives 7 raw
+// taps per pass (GLM5_Q4_INTRA_LAYER selects L, default 1):
 //   0: post-PLE streams_a [s, 8192]
 //   1: post-attn-HC hc_mixed [s, 2048]
 //   2: post-attention sublayer_out [s, 2048]
@@ -126,12 +137,14 @@ fn qwen4_layer_trace_chain_vs_block() {
 // Chain pass 2 (B alone, s=1) row 0 vs block pass ([A,B], s=2) row 1.
 #[test]
 fn qwen4_layer1_intra_trace() {
+    let _gpu = VRAM_MUTEX.lock().unwrap();
     let dir = repo_root().join("models/Qwen4-35B-A3B-GPTQ-Int4");
     if !dir.exists() {
         eprintln!("skipping: real checkpoint not present");
         return;
     }
-    std::env::set_var("GLM5_Q4_TRACE_LAYERS", "1");
+    let intra_layer: usize = std::env::var("GLM5_Q4_INTRA_LAYER").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    std::env::set_var("GLM5_Q4_TRACE_LAYERS", intra_layer.to_string());
     std::env::set_var("GLM5_Q4_TRACE_INTRA", "1");
     set_device(0).unwrap();
     let engine = Glm5Engine::load_1gpu_with_options(&dir, None, false, 2048, 4096)

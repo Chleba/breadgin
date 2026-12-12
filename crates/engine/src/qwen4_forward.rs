@@ -206,7 +206,16 @@ pub fn build_ple_token_staging(
         let seg = since_eos; // non-eos run ending at abs (inclusive)
         cur.push(tok);
         let (p1, p2) = if abs >= 1 && seg >= 1 {
-            (if t >= 1 { tokens[t - 1] } else { prev_host[1] }, if t >= 2 { tokens[t - 2] } else { prev_host[0] })
+            // prev2 source is abs-2: inside the chunk (t>=2) it is tokens[t-2];
+            // at the chunk boundary it is the host mirror's SECOND-to-last
+            // token for t==1 (abs-2 = past-1 = prev_host[1]) and the
+            // third-to-last slot for t==0 (abs-2 = past-2 = prev_host[0]).
+            // Using prev_host[0] for t==1 hashed the wrong trigram for row 1
+            // of every multi-token verify pass (S-dependent PLE divergence).
+            (
+                if t >= 1 { tokens[t - 1] } else { prev_host[1] },
+                if t >= 2 { tokens[t - 2] } else if t == 1 { prev_host[1] } else { prev_host[0] },
+            )
         } else {
             (eos, eos)
         };
@@ -260,7 +269,10 @@ fn lin(
     s: usize, n: usize, k: usize, op: &str,
 ) -> Result<(), String> {
     check(
-        unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, x.as_ptr(), w.as_ptr(), out.as_mut_ptr(), s as i32, n as i32, k as i32) },
+        // q4 row-invariant dispatch: row m of an M<=8 launch is bit-identical
+        // to the M=1 launch (spec-decode losslessness; GLM keeps the original
+        // glm5_linear_bf16 dispatch).
+        unsafe { glm5_kernels::glm5_linear_bf16_q4(cublas.raw, x.as_ptr(), w.as_ptr(), out.as_mut_ptr(), s as i32, n as i32, k as i32) },
         op,
     )
 }
@@ -1037,4 +1049,60 @@ pub fn qwen4_restore_spec_snap(
         p.toks_since_eos = ps.toks_since_eos;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod ple_staging_tests {
+    use super::*;
+
+    /// Block-chunk staging must be row-identical to feeding the same tokens
+    /// one at a time (sequential decode): for every row i, (cur, prev1, prev2)
+    /// must match the single-token staging of the same token at the same
+    /// absolute position with the same history. This is the losslessness
+    /// contract for the PLE n-gram hash in spec-decode verify passes.
+    #[test]
+    fn block_staging_matches_sequential() {
+        let eos = 151643i32;
+        let cases: Vec<Vec<i32>> = vec![
+            vec![198, 13],
+            vec![9707, 11, 1879, 11, 7563],
+            vec![5, 4, 3, 2, 1, 0],
+            vec![eos, 7, 7, eos, 9],
+            vec![42],
+            vec![7, eos],
+        ];
+        for tokens in cases {
+            for past in [0usize, 1, 2, 5, 16] {
+                for hist in [[0, 0], [11, 13], [eos, 4991], [4991, eos]] {
+                    // Starting toks_since_eos consistent with the history mirror:
+                    // 0 if the last history token is eos, 1 if the second-last is,
+                    // else >= 2 (any value >= 2 is equivalent for the seg checks).
+                    let se0 = if hist[1] == eos { 0 } else if hist[0] == eos { 1 } else { 2 };
+                    // Sequential: feed tokens one by one, threading the host mirror.
+                    let mut prev_host = hist;
+                    let mut since_eos = se0;
+                    let mut seq_rows: Vec<(i32, i32, i32)> = Vec::new();
+                    for (t, &tok) in tokens.iter().enumerate() {
+                        let (st, se) = build_ple_token_staging(&[tok], past + t, &prev_host, since_eos, eos);
+                        seq_rows.push((st[0], st[1], st[2]));
+                        // Mirror of update_ple_host's prev_host rule (kept CPU-only;
+                        // update_ple_host itself needs a GPU-backed Qwen4PleState).
+                        prev_host = [prev_host[1], tok];
+                        since_eos = se;
+                    }
+                    // Block: one call with the same starting mirror.
+                    let (blk, _) = build_ple_token_staging(&tokens, past, &hist, se0, eos);
+                    let s = tokens.len();
+                    for i in 0..s {
+                        let b = (blk[i], blk[s + i], blk[2 * s + i]);
+                        assert_eq!(
+                            b, seq_rows[i],
+                            "tokens={tokens:?} past={past} hist={hist:?} row {i}: block {b:?} vs sequential {:?}",
+                            seq_rows[i]
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
