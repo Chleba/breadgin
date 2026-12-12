@@ -425,3 +425,180 @@ fn qwen4_moe_marlin_parity_cpu_ref() {
         assert!(max_diff <= 2e-2, "qwen4 MoE Marlin parity FAILED at S={s}: max_abs_diff={max_diff}");
     }
 }
+
+// ---- S-invariance microtest (decisive bisect experiment) ----
+// The SAME token row (identical x, topk_idx, topk_w) through
+// glm5_moe_w4a16_marlin_gpu_deterministic at S in {1,2,4,8}; all rows are
+// duplicates of row 0 to maximize dedup-tile collisions. Row 0's f32 output
+// must be BITWISE identical across batch sizes.
+#[test]
+fn qwen4_moe_s_invariance() {
+    let model_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../synth-qwen4").canonicalize().unwrap();
+    let dev = 0;
+    set_device(dev).unwrap();
+    let (mut cfg, family) = load_family_config(&model_dir).unwrap();
+    cfg.text_config = family.engine_text_config(&cfg).unwrap();
+    let tc = &cfg.text_config;
+    let plan = family.layer_plan(&cfg).unwrap();
+    let shards = glm5_engine::safetensors::ModelShards::open_for_layers(&model_dir, &[3], false, false).unwrap();
+    let lw = family.load_layer_weights(&shards, dev, &cfg, tc, plan[3], 3).unwrap();
+    let moe = match &lw.mlp {
+        glm5_engine::model::MlpWeights::Moe(m) => m,
+        _ => panic!("expected MoE"),
+    };
+    let d = tc.hidden_size;
+    let e = tc.n_routed_experts;
+    let k = tc.num_experts_per_tok;
+    let inter = tc.moe_intermediate_size;
+    println!("dims: d={} e={} k={} moe_inter={}", d, e, k, inter);
+
+    // Scratch identical in shape to DeviceScratch for t=2048.
+    let t = 2048usize;
+    let moe_x_f16 = DeviceBuf::alloc(dev, t.max(64) * d * 2).unwrap();
+    let max_tiles16 = (t.min(64) * k) / 16 + 288;
+    let max_tiles32 = (t * k) / 32 + 288;
+    let max_tiles64 = (t * k) / 64 + 288;
+    let dedup_i32_len = (1 + 34 * max_tiles16).max(1 + 66 * max_tiles32).max(1 + 130 * max_tiles64).max(1153);
+    let dedup_w_len = (16 * max_tiles16).max(32 * max_tiles32).max(64 * max_tiles64).max(512);
+    let moe_inter_rows = (16 * max_tiles16).max(32 * max_tiles32).max(64 * max_tiles64).max(64 * 8);
+    let moe_dedup_i32 = DeviceBuf::alloc(dev, dedup_i32_len * 4).unwrap();
+    let moe_dedup_w = DeviceBuf::alloc(dev, dedup_w_len * 4).unwrap();
+    let moe_inter_f16 = DeviceBuf::alloc(dev, moe_inter_rows * inter * 2).unwrap();
+    let moe_partials_f32 = DeviceBuf::alloc(dev, t.max(64) * k * d * 4).unwrap();
+    let y_f32 = DeviceBuf::alloc(dev, t * d * 4).unwrap();
+
+    // Fixed row-0 input + routing (identical across all S).
+    let x_row = bf16_vec(d, 42);
+    let idx_row: Vec<i32> = (0..k).map(|j| (j * 7 % e) as i32).collect();
+    let w_row: Vec<f32> = (0..k).map(|j| 0.1f32 + j as f32 * 0.01).collect();
+
+    let mut baseline: Option<Vec<u8>> = None;
+    for &s in &[1usize, 2, 4, 8] {
+        // ALL rows are exact duplicates of row 0 (harshest dedup/reduce case).
+        let mut x_host = Vec::with_capacity(s * d * 2);
+        for _ in 0..s { x_host.extend_from_slice(&x_row); }
+        let x = DeviceBuf::from_bytes(dev, &x_host).unwrap();
+        let mut idx_host = Vec::with_capacity(s * k);
+        let mut w_host = Vec::with_capacity(s * k);
+        for _ in 0..s { idx_host.extend_from_slice(&idx_row); }
+        for _ in 0..s { w_host.extend_from_slice(&w_row); }
+        let topk_idx = DeviceBuf::from_bytes(dev, unsafe {
+            std::slice::from_raw_parts(idx_host.as_ptr() as *const u8, idx_host.len() * 4)
+        }).unwrap();
+        let topk_w = DeviceBuf::from_bytes(dev, unsafe {
+            std::slice::from_raw_parts(w_host.as_ptr() as *const u8, w_host.len() * 4)
+        }).unwrap();
+
+        check(unsafe {
+            glm5_kernels::glm5_moe_w4a16_marlin_gpu_deterministic(
+                x.as_ptr(),
+                topk_idx.as_i32_ptr(),
+                topk_w.as_f32_ptr(),
+                moe.d_gate_p_ptrs.as_ptr_array(),
+                moe.d_gate_s_ptrs.as_ptr_array(),
+                moe.d_up_p_ptrs.as_ptr_array(),
+                moe.d_up_s_ptrs.as_ptr_array(),
+                moe.d_down_p_ptrs.as_ptr_array(),
+                moe.d_down_s_ptrs.as_ptr_array(),
+                moe_x_f16.as_mut_ptr(),
+                moe_dedup_i32.as_i32_mut_ptr(),
+                moe_dedup_w.as_f32_mut_ptr(),
+                moe_inter_f16.as_mut_ptr(),
+                moe_partials_f32.as_f32_mut_ptr(),
+                y_f32.as_f32_mut_ptr(),
+                s as i32, k as i32, d as i32, inter as i32,
+                tc.swiglu_limit,
+            )
+        }, "moe_s_inv").unwrap();
+        glm5_kernels::sync_device().unwrap();
+
+        let mut row = vec![0u8; d * 4];
+        y_f32.copy_to_host(&mut row).unwrap(); // row 0 = first d f32
+        // Also verify all rows within one run are identical to row 0.
+        let mut full = vec![0u8; s * d * 4];
+        y_f32.copy_to_host(&mut full).unwrap();
+        for r in 1..s {
+            if full[r * d * 4..(r + 1) * d * 4] != row[..] {
+                panic!("S={s}: row {} differs from row 0 WITHIN the same run (intra-batch jitter)", r);
+            }
+        }
+        let hash: u64 = row.chunks_exact(8)
+            .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+            .fold(0xcbf29ce484222325, |h, v| (h ^ v).wrapping_mul(0x100000001b3));
+        println!("S={} row0_hash={:016x}", s, hash);
+        match &baseline {
+            None => baseline = Some(row),
+            Some(b) => {
+                if b[..] != row[..] {
+                    let bb: Vec<f32> = b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                    let rr: Vec<f32> = row.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                    let ndiff = bb.iter().zip(&rr).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                    let maxd = bb.iter().zip(&rr).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                    panic!("S-INVARIANCE VIOLATED at S={s}: row0 bitwise-diff vs S=1 ({} of {} lanes differ, max_abs={:.3e})", ndiff, d, maxd);
+                }
+            }
+        }
+    }
+    println!("MOE S-INVARIANCE OK: row0 bitwise-identical for S in {{1,2,4,8}}");
+}
+
+// ---- cuBLAS GEMM S-invariance microtest ----
+// The HC mix chain (glm5_linear_bf16) and router/lm_head
+// (glm5_linear_bf16_to_f32) run at M=s. If cuBLAS picks a different kernel
+// for M=1 (GEMV) vs M>=2 (GEMM), the SAME row gets a different K-reduction
+// order -> bitwise-different output. This is the classic S-dependence.
+#[test]
+fn qwen4_gemm_s_invariance() {
+    let dev = 0;
+    set_device(dev).unwrap();
+    let cublas = CublasHandle::new(dev).unwrap();
+
+    // Shapes from the real layer chain: (name, n, k, to_f32)
+    let shapes = [
+        ("hc_down", 256usize, 8192usize, false),   // hc mix_down: [S,256] = [S,8192] x W
+        ("hc_up", 8192, 256, false),               // hc mix_up
+        ("router_f32", 256, 2048, true),           // router logits (f32 out)
+        ("lm_head_f32", 4096, 2048, true),         // lm_head-like (f32 out)
+    ];
+    for (name, n, k, to_f32) in shapes {
+        let x_host = bf16_vec(8 * k, 7);
+        let w_host = bf16_vec(n * k, 8);
+        let x8 = DeviceBuf::from_bytes(dev, &x_host).unwrap();
+        let w = DeviceBuf::from_bytes(dev, &w_host).unwrap();
+        let out_bytes = 8 * n * if to_f32 { 4 } else { 2 };
+        let out = DeviceBuf::alloc(dev, out_bytes).unwrap();
+        let mut baseline: Option<Vec<u8>> = None;
+        for &m in &[1usize, 2, 4, 8] {
+            if to_f32 {
+                // sinv variant: the qwen4 router/lm_head path (M==1 takes the
+                // same splitk kernel as M>=2).
+                check(unsafe {
+                    glm5_kernels::glm5_linear_bf16_to_f32_sinv(
+                        cublas.raw, x8.as_ptr(), w.as_ptr(), out.as_f32_mut_ptr(),
+                        m as i32, n as i32, k as i32,
+                    )
+                }, "gemm_f32").unwrap();
+            } else {
+                check(unsafe {
+                    glm5_kernels::glm5_linear_bf16(
+                        cublas.raw, x8.as_ptr(), w.as_ptr(), out.as_mut_ptr(),
+                        m as i32, n as i32, k as i32,
+                    )
+                }, "gemm_bf16").unwrap();
+            }
+            glm5_kernels::sync_device().unwrap();
+            let row_bytes = n * if to_f32 { 4 } else { 2 };
+            let mut row = vec![0u8; row_bytes];
+            out.copy_to_host(&mut row).unwrap();
+            let hash: u64 = row.chunks_exact(8)
+                .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                .fold(0xcbf29ce484222325, |h, v| (h ^ v).wrapping_mul(0x100000001b3));
+            println!("{} M={} row0_hash={:016x}", name, m, hash);
+            match &baseline {
+                None => baseline = Some(row),
+                Some(b) => assert!(b[..] == row[..], "{}: GEMM S-INVARIANCE VIOLATED at M={} (row0 bitwise-diff vs M=1)", name, m),
+            }
+        }
+    }
+    println!("GEMM S-INVARIANCE OK");
+}

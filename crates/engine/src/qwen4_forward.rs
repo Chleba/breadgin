@@ -547,7 +547,7 @@ fn run_qwen4_moe_forward(
 
     // Router logits (FP32) + qwen4 softmax-top8-renorm (with expert telemetry).
     check(
-        unsafe { glm5_kernels::glm5_linear_bf16_to_f32(cublas.raw, x.as_ptr(), moe.router_weight.as_ptr(), sc.router_logits.as_f32_mut_ptr(), s as i32, e as i32, d as i32) },
+        unsafe { glm5_kernels::glm5_linear_bf16_to_f32_sinv(cublas.raw, x.as_ptr(), moe.router_weight.as_ptr(), sc.router_logits.as_f32_mut_ptr(), s as i32, e as i32, d as i32) },
         "q4_router_logits",
     )?;
     check(
@@ -713,6 +713,8 @@ pub fn run_qwen4_stage_body_raw(
     include_head_argmax: Option<usize>,
     step_id: u64,
     phase: Phase,
+    tap_layers_0based: Option<&[usize]>,
+    capture_aux: bool,
     mut profiler: Option<&mut Profiler>,
 ) -> Result<(), String> {
     let sc = &st.scratch;
@@ -722,6 +724,7 @@ pub fn run_qwen4_stage_body_raw(
     let d_i = d as i32;
     let hc_i = tc.hc_mult as i32;
     let n_layers = st.layers.len();
+    let mut local_tap_slot = 0usize;
 
     // Embedding + branch-major expansion (hidden.repeat(1,1,hc_count),
     // modeling:1662) into the hyper stream.
@@ -792,6 +795,26 @@ pub fn run_qwen4_stage_body_raw(
             },
             "q4_inject_ffn",
         )?;
+
+        // DFlash2 aux tap: post-layer HC-head mean into the shared aux slot
+        // (same semantics as the GLM body; transfer_stage_aux_taps reads it).
+        if capture_aux {
+            if let Some(taps) = tap_layers_0based {
+                if taps.contains(&lw.layer_idx) {
+                    check(
+                        unsafe {
+                            glm5_kernels::glm5_mhc_head_mean_bf16(
+                                sc.streams_a.as_ptr(),
+                                st.scratch.aux_slots[local_tap_slot].as_mut_ptr(),
+                                s_i, hc_i, d_i,
+                            )
+                        },
+                        "q4_aux_mean",
+                    )?;
+                    local_tap_slot += 1;
+                }
+            }
+        }
     }
 
     // ---- head: hyper_connection_mixer (use_combine=false) -> lm_head ----
@@ -813,7 +836,7 @@ pub fn run_qwen4_stage_body_raw(
         let d_argmax = st.d_argmax_ids.as_ref().ok_or("qwen4: d_argmax_ids missing")?;
         check(
             unsafe {
-                glm5_kernels::glm5_linear_bf16_to_f32(
+                glm5_kernels::glm5_linear_bf16_to_f32_sinv(
                     st.cublas.raw, src, st.lm_head.as_ref().unwrap().as_ptr(),
                     d_logits.as_f32_mut_ptr(), n as i32, tc.vocab_size as i32, d_i,
                 )
@@ -854,4 +877,123 @@ fn qwen4_mixer_weights(st: &StageRunner) -> Result<HcW<'_>, String> {
         mix_down: down.ok_or("qwen4: mixer mix_down missing")?,
         mix_up: up.ok_or("qwen4: mixer mix_up missing")?,
     })
+}
+
+// ---- Speculative-decode state snapshots (DFlash2 verify/repair) ----
+// Captures the SEQUENTIAL state a verify block advances: GDN conv+recurrent,
+// QSA pool tails (tail_k/tail_cs), and the PLE conv + host mirror. KV/pool
+// appends are position-indexed and idempotently overwritten by the repair
+// re-run, and QSA's d_past is the shared host-managed scratch param
+// (d_step_params[0]), so neither needs saving.
+
+pub enum Qwen4LayerSnap {
+    Gdn { conv: DeviceBuf, recurrent: DeviceBuf },
+    Qsa { tail_k: DeviceBuf, tail_cs: DeviceBuf },
+}
+
+pub struct Qwen4PleSnap {
+    pub conv: DeviceBuf,
+    pub prev_host: [i32; 2],
+    pub toks_since_eos: usize,
+}
+
+pub struct Qwen4SpecSnap {
+    pub layers: Vec<Qwen4LayerSnap>,
+    pub ple: Option<Qwen4PleSnap>,
+}
+
+fn snap_d2d(dst: &DeviceBuf, src: &DeviceBuf) -> Result<(), String> {
+    glm5_kernels::copy_between_devices(dst, src, src.bytes)
+}
+
+/// Allocate a snapshot template sized from the config + stage layer plan.
+pub fn qwen4_build_spec_snap(st: &StageRunner, tc: &TextConfig) -> Result<Qwen4SpecSnap, String> {
+    let qkv = tc.linear_num_heads * tc.linear_head_dim;
+    let ksz = tc.linear_conv_kernel_dim;
+    let v_heads = tc.gdn_value_heads;
+    let hd = tc.linear_head_dim;
+    let id = tc.index_head_dim;
+    let rot = QSA_ROTARY_DIM;
+    let mut layers = Vec::with_capacity(st.layers.len());
+    for lw in &st.layers {
+        match &lw.attn {
+            AttnWeights::Gdn(_) => layers.push(Qwen4LayerSnap::Gdn {
+                conv: DeviceBuf::alloc(st.dev, qkv * (ksz - 1) * 2)?,
+                recurrent: DeviceBuf::alloc(st.dev, v_heads * hd * hd * 4)?,
+            }),
+            AttnWeights::Qsa(_) => layers.push(Qwen4LayerSnap::Qsa {
+                tail_k: DeviceBuf::alloc(st.dev, 3 * id * 2)?,
+                tail_cs: DeviceBuf::alloc(st.dev, 3 * 2 * rot * 4)?,
+            }),
+            _ => return Err("qwen4: unexpected attn kind in spec snap".to_string()),
+        }
+    }
+    // Qwen4 stages always carry the trailing per-slot PLE state (index
+    // st.layers.len()); allocate its snapshot unconditionally.
+    let ple = Some(Qwen4PleSnap {
+        conv: DeviceBuf::alloc(st.dev, tc.hc_mult * tc.hidden_size * 9 * 2)?,
+        prev_host: [0; 2],
+        toks_since_eos: 0,
+    });
+    Ok(Qwen4SpecSnap { layers, ple })
+}
+
+/// Copy the current sequential state (device + PLE host mirror) into `snap`.
+pub fn qwen4_capture_spec_snap(
+    _st: &StageRunner,
+    stage_states: &mut [LayerState],
+    snap: &mut Qwen4SpecSnap,
+) -> Result<(), String> {
+    let n_layers = snap.layers.len();
+    for (li, ls) in snap.layers.iter_mut().enumerate() {
+        match (ls, &stage_states[li]) {
+            (Qwen4LayerSnap::Gdn { conv, recurrent }, LayerState::Gdn(g)) => {
+                snap_d2d(conv, &g.conv)?;
+                snap_d2d(recurrent, &g.recurrent)?;
+            }
+            (Qwen4LayerSnap::Qsa { tail_k, tail_cs }, LayerState::Qsa(q)) => {
+                snap_d2d(tail_k, &q.tail_k)?;
+                snap_d2d(tail_cs, &q.tail_cs)?;
+            }
+            _ => return Err(format!("qwen4: snap layer {} state mismatch", li)),
+        }
+    }
+    if let (Some(ps), Some(LayerState::Qwen4Ple(p))) =
+        (snap.ple.as_mut(), stage_states.get_mut(n_layers))
+    {
+        snap_d2d(&ps.conv, &p.conv)?;
+        ps.prev_host = p.prev_host;
+        ps.toks_since_eos = p.toks_since_eos;
+    }
+    Ok(())
+}
+
+/// Restore the sequential state (device + PLE host mirror) from `snap`.
+pub fn qwen4_restore_spec_snap(
+    _st: &StageRunner,
+    stage_states: &mut [LayerState],
+    snap: &Qwen4SpecSnap,
+) -> Result<(), String> {
+    let n_layers = snap.layers.len();
+    for (li, ls) in snap.layers.iter().enumerate() {
+        match (ls, &mut stage_states[li]) {
+            (Qwen4LayerSnap::Gdn { conv, recurrent }, LayerState::Gdn(g)) => {
+                snap_d2d(&g.conv, conv)?;
+                snap_d2d(&g.recurrent, recurrent)?;
+            }
+            (Qwen4LayerSnap::Qsa { tail_k, tail_cs }, LayerState::Qsa(q)) => {
+                snap_d2d(&q.tail_k, tail_k)?;
+                snap_d2d(&q.tail_cs, tail_cs)?;
+            }
+            _ => return Err(format!("qwen4: restore layer {} state mismatch", li)),
+        }
+    }
+    if let (Some(ps), Some(LayerState::Qwen4Ple(p))) =
+        (snap.ple.as_ref(), stage_states.get_mut(n_layers))
+    {
+        snap_d2d(&p.conv, &ps.conv)?;
+        p.prev_host = ps.prev_host;
+        p.toks_since_eos = ps.toks_since_eos;
+    }
+    Ok(())
 }

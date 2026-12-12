@@ -1023,6 +1023,63 @@ extern "C" int glm5_linear_bf16_q4(glm5_cublas_handle_t handle, const void* X, c
     return 0;
 }
 
+// S-INVARIANT variant of glm5_linear_bf16_to_f32 (qwen4 speculative-decode
+// losslessness): identical dispatch EXCEPT the N<=576 && K>=512 branch drops
+// the M==1 special case, so M=1 and M>=2 take the SAME
+// gemm_bf16_mma_grid_splitk_kernel path (deterministic fixed-order partial
+// reduce). The default M==1 smalln kernel accumulates K in a different order
+// than the splitk kernel -> one-ULP logit diffs -> top-8 expert flips between
+// the s=1 chain pass and the s=N verify block. GLM keeps the original
+// function (its decode is bitwise-pinned by the golden recipe).
+extern "C" int glm5_linear_bf16_to_f32_sinv(glm5_cublas_handle_t handle, const void* X, const void* W, float* Y, int M, int N, int K) {
+    if (M <= 0 || N <= 0 || K <= 0) return 0;
+    if (M <= 8 && (K & 7) == 0) {
+        if (N <= 576 && K >= 512) {
+            if ((K & 63) == 0) {
+                int n_tiles = (N + 15) / 16;
+                int sk = (n_tiles <= 12) ? 8 : 4;
+                gemm_bf16_mma_grid_splitk_kernel<true, 4><<<dim3(n_tiles, sk), 128, 0, g_glm5_stream>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K, sk);
+            } else {
+                gemm_bf16_small_n_kernel<true, 8><<<N, 256, 0, g_glm5_stream>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
+            }
+        } else if (K >= 512 && N <= 12288) {
+            gemm_bf16_mma_splitk_kernel<true, 8><<<(N + 15) / 16, 256, 0, g_glm5_stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
+        } else if (K >= 512 && N <= 24576) {
+            gemm_bf16_mma_splitk_kernel<true, 4><<<(N + 15) / 16, 128, 0, g_glm5_stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
+        } else {
+            gemm_bf16_mma_splitk_kernel<true, 2><<<(N + 15) / 16, 64, 0, g_glm5_stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
+        }
+        CHECK_RET(cudaGetLastError());
+        return 0;
+    }
+    if (M == 1 || handle == nullptr) {
+        for (int m = 0; m < M; ++m) {
+            const __nv_bfloat16* xm = reinterpret_cast<const __nv_bfloat16*>(X) + (size_t)m * K;
+            float* ym = Y + (size_t)m * N;
+            gemv_bf16_fallback_kernel<true><<<(N + 7) / 8, 256, 0, g_glm5_stream>>>(xm, reinterpret_cast<const __nv_bfloat16*>(W), ym, N, K);
+        }
+        CHECK_RET(cudaGetLastError());
+        return 0;
+    }
+    float alpha = 1.0f, beta = 0.0f;
+    CHECK_CUBLAS(cublasGemmEx(
+        reinterpret_cast<cublasHandle_t>(handle),
+        CUBLAS_OP_T, CUBLAS_OP_N,
+        N, M, K,
+        &alpha,
+        W, CUDA_R_16BF, K,
+        X, CUDA_R_16BF, K,
+        &beta,
+        Y, CUDA_R_32F, N,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    return 0;
+}
+
 extern "C" int glm5_linear_bf16_to_f32_q4(glm5_cublas_handle_t handle, const void* X, const void* W, float* Y, int M, int N, int K) {
     if (M <= 0 || N <= 0 || K <= 0) return 0;
     if (M <= 8 && (K & 7) == 0) {
