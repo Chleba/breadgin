@@ -2952,6 +2952,36 @@ impl Glm5Engine {
                 let out_b = unsafe { std::slice::from_raw_parts_mut(&mut next_tok as *mut i32 as *mut u8, 4) };
                 last_st.d_argmax_ids.as_ref().unwrap().copy_to_host_async(out_b)?;
                 last_st.stream.sync()?;
+                // GLM5_DUMP_LOGITS debug env: on the FIRST forward, dump the
+                // last-position logits (f32 LE, [vocab_size]) plus the input
+                // token ids (i32 LE sidecar `<path>.tokens`) for offline logit
+                // comparison (e.g. M4 transformers CPU-reference parity).
+                if let Ok(dump_path) = std::env::var("GLM5_DUMP_LOGITS") {
+                    if !dump_path.is_empty() {
+                        static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                        if !DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            let tc = &self.config.text_config;
+                            last_st.stream.activate()?;
+                            let last_tok_ptr = unsafe { (last_st.scratch.normed.as_ptr() as *const u8).add((s - 1) * tc.hidden_size * 2) as *const c_void };
+                            let d_logits = last_st.d_logits.as_ref().unwrap();
+                            check(unsafe {
+                                glm5_kernels::glm5_linear_bf16_to_f32(
+                                    last_st.cublas.raw, last_tok_ptr, last_st.lm_head.as_ref().unwrap().as_ptr(),
+                                    d_logits.as_f32_mut_ptr(), 1, tc.vocab_size as i32, tc.hidden_size as i32,
+                                )
+                            }, "lm_head")?;
+                            let mut lg = vec![0.0f32; tc.vocab_size];
+                            let lb = unsafe { std::slice::from_raw_parts_mut(lg.as_mut_ptr() as *mut u8, tc.vocab_size * 4) };
+                            d_logits.copy_to_host_async(lb)?;
+                            last_st.stream.sync()?;
+                            let bytes: Vec<u8> = lg.iter().flat_map(|f| f.to_le_bytes()).collect();
+                            let _ = std::fs::write(&dump_path, &bytes);
+                            let tb: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+                            let _ = std::fs::write(format!("{dump_path}.tokens"), &tb);
+                            eprintln!("[glm5-engine] GLM5_DUMP_LOGITS: wrote {} logits + {} tokens to {}", lg.len(), tokens.len(), dump_path);
+                        }
+                    }
+                }
             }
         }
         Ok(next_tok)
