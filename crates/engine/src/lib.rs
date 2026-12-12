@@ -7,5 +7,6 @@ pub mod models;
 pub mod model;
 pub mod pipeline;
 pub mod qwen4_forward;
+pub mod qwen4_tokenizer;
 pub mod safetensors;
 pub mod vision;
