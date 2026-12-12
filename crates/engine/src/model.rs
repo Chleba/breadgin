@@ -5,7 +5,7 @@ use crate::safetensors::ModelShards;
 use crate::vision::VisionEncoder;
 use glm5_kernels::{
     capture_graph, check, copy_between_devices, device_count, mem_get_info, set_device, set_stream,
-    sync_device, CublasHandle, CudaEvent, CudaGraphExec, CudaStream, DeviceBuf,
+    sync_device, CublasHandle, CudaEvent, CudaGraphExec, CudaStream, DeviceBuf, HostPinnedBuf,
 };
 use glm5_profiler::{DeviceMemoryLedger, Phase, Profiler, ProfilerLevel};
 use rand::Rng;
@@ -123,7 +123,9 @@ pub struct Qwen4PleWeights {
     /// Concatenated ngram_embedding shards, FP8 E4M3 bytes as-is
     /// [total_padded_rows, head_dim_per_ngram] (real: [160,003,584, 128];
     /// shards concatenate along dim0 directly — see notes/qwen4/PLE_LAYOUT.md).
-    pub ngram_table: DeviceBuf,
+    /// PINNED HOST RAM (cudaMallocHost, UVA device-visible) — zero-copy gathered
+    /// by glm5_qple_hash_gather; NOT in VRAM (real table ~19 GiB cannot fit).
+    pub ngram_table: HostPinnedBuf,
     pub ngram_rows: usize,
     /// Per-head embedding dim (ple_embed_dim / ngram_heads; real: 128).
     pub row_dim: usize,
@@ -628,15 +630,22 @@ impl LayerWeights {
                 ));
             }
             let ngram_bytes = total_rows * head_dim;
-            let ngram_table = DeviceBuf::alloc(dev, ngram_bytes)?;
+            // PLE n-gram table lives in PINNED HOST RAM (cudaMallocHost, UVA
+            // device-visible): shards are concatenated with plain host memcpys
+            // (no H2D) and the kernel gathers zero-copy over PCIe. The real
+            // table is ~19 GiB and cannot fit in VRAM alongside the weights.
+            let ngram_table = HostPinnedBuf::alloc(ngram_bytes)?;
             let mut off = 0usize;
-            for (raw, len) in &raw_parts {
-                unsafe {
-                    let dst = (ngram_table.as_mut_ptr() as *mut u8).add(off) as *mut c_void;
-                    check(glm5_kernels::glm5_memcpy_h2d(dst, raw.as_ptr() as *const c_void, *len), "ple_ngram_h2d")?;
-                }
-                off += *len;
+            for (raw, _len) in &raw_parts {
+                ngram_table.write_at(off, raw)?;
+                off += raw.len();
             }
+            eprintln!(
+                "[glm5-engine] qwen4 PLE n-gram table: {} rows x {} FP8 = {:.2} GiB in PINNED HOST RAM (zero-copy gather, not VRAM)",
+                total_rows,
+                head_dim,
+                ngram_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            );
             let weight_scale = load_bf16_buf(shards, dev, &format!("{}.ple_embedding.ngram_embedding.weight_scale", pp))?;
             let ple = Qwen4PleWeights {
                 conv1d: load_bf16_buf(shards, dev, &format!("{}.conv1d.weight", pp))?,
@@ -655,8 +664,10 @@ impl LayerWeights {
             };
             fixed_bytes += (ple.conv1d.bytes + ple.key_proj.bytes + ple.value_proj.bytes
                 + ple.norm_query.bytes + ple.norm_key.bytes + ple.norm_conv.bytes
-                + ple.ngram_table.bytes + ple.weight_scale.bytes + ple.layer_multipliers.bytes
+                + ple.weight_scale.bytes + ple.layer_multipliers.bytes
                 + ple.ngram_heads_offsets.bytes + ple.ngram_heads_vocab_sizes.bytes) as u64;
+            // NOTE: ple.ngram_table is deliberately EXCLUDED from fixed_bytes —
+            // it is pinned HOST RAM, not VRAM.
             Some(ple)
         } else {
             None

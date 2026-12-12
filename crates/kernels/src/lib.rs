@@ -768,6 +768,56 @@ impl Drop for DeviceBuf {
     }
 }
 
+/// Page-locked, device-visible HOST buffer (cudaMallocHost). Under UVA the host
+/// pointer is directly usable as a device pointer in kernel launches — zero-copy
+/// reads stream over PCIe without an explicit H2D copy. Used for the qwen4 PLE
+/// n-gram table (~19 GiB) which cannot fit in VRAM alongside the weights.
+pub struct HostPinnedBuf {
+    pub ptr: *mut c_void,
+    pub bytes: usize,
+}
+
+unsafe impl Send for HostPinnedBuf {}
+unsafe impl Sync for HostPinnedBuf {}
+
+impl HostPinnedBuf {
+    pub fn alloc(bytes: usize) -> Result<Self, String> {
+        let alloc_bytes = bytes.max(16);
+        let mut ptr: *mut c_void = ptr::null_mut();
+        check(unsafe { glm5_malloc_host(&mut ptr, alloc_bytes) }, "malloc_host")?;
+        Ok(Self { ptr, bytes })
+    }
+
+    /// Host-side write of `data` at byte `offset` (plain memcpy — this memory IS
+    /// host RAM; no CUDA call involved).
+    pub fn write_at(&self, offset: usize, data: &[u8]) -> Result<(), String> {
+        if offset + data.len() > self.bytes {
+            return Err(format!(
+                "HostPinnedBuf::write_at overflow: {} + {} > {}",
+                offset,
+                data.len(),
+                self.bytes
+            ));
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), (self.ptr as *mut u8).add(offset), data.len());
+        }
+        Ok(())
+    }
+
+    #[inline] pub fn as_ptr(&self) -> *const c_void { self.ptr }
+    #[inline] pub fn as_mut_ptr(&self) -> *mut c_void { self.ptr }
+}
+
+impl Drop for HostPinnedBuf {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { let _ = glm5_free_host(self.ptr); }
+            self.ptr = ptr::null_mut();
+        }
+    }
+}
+
 pub struct CudaEvent {
     pub dev: i32,
     pub raw: CudaEventRaw,

@@ -10,7 +10,7 @@
 //! the JSON). The Rust splitmix64 derivation below must reproduce it bit-for-bit.
 
 use glm5_engine::safetensors::{bf16_bytes_to_f32_vec, f32_slice_to_bf16_bytes, round_bf16};
-use glm5_kernels::{device_count, set_device, sync_device, CublasHandle, DeviceBuf};
+use glm5_kernels::{device_count, set_device, sync_device, CublasHandle, DeviceBuf, HostPinnedBuf};
 
 const E: usize = 256; // routed experts
 const K: usize = 8; // top-k
@@ -775,6 +775,91 @@ fn qple_hash_gather_parity() {
         let gpu = download_bf16(&d_out, s * PLE_DIM).unwrap();
         let r#ref = cpu_hash_gather(&toks, &mult, &sizes, &offsets, &table, scale, s);
         assert_close(&format!("ple hash_gather S={s}"), &gpu, &r#ref, 1e-6);
+    }
+}
+
+/// PINNED-HOST-RAM parity: the SAME gather run with the table in pinned host
+/// RAM (cudaMallocHost, UVA zero-copy) must produce BYTE-IDENTICAL output to
+/// the table-in-VRAM run — the kernel takes a raw pointer and cannot tell the
+/// difference, but this pins that guarantee (real qwen4 table lives in host RAM).
+#[test]
+fn qple_hash_gather_pinned_host_parity() {
+    let dev = setup().unwrap();
+    let mut rng = Rng::state();
+
+    let mult = build_layer_multipliers(248320, 3, 0, 1234);
+    let mut sizes = Vec::with_capacity(HEADS);
+    let mut offsets = Vec::with_capacity(HEADS);
+    let mut total: u64 = 0;
+    for h in 0..HEADS {
+        let size = find_nth_prime_after(4000, h as u64 + 1);
+        sizes.push(size);
+        offsets.push(total);
+        total += size;
+    }
+
+    let table = make_ple_table(&mut rng);
+    let scale = round_bf16(0.03);
+    // Same table bytes in VRAM and in pinned host RAM.
+    let d_table_vram = DeviceBuf::from_bytes(dev, &table).unwrap();
+    let h_table_pinned = HostPinnedBuf::alloc(table.len()).unwrap();
+    h_table_pinned.write_at(0, &table).unwrap();
+    let d_scale = upload_bf16(dev, &[scale]).unwrap();
+    let d_mult = DeviceBuf::from_bytes(
+        dev,
+        &mult.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+    )
+    .unwrap();
+    let d_sizes = DeviceBuf::from_bytes(
+        dev,
+        &sizes.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+    )
+    .unwrap();
+    let d_offsets = DeviceBuf::from_bytes(
+        dev,
+        &offsets.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+    )
+    .unwrap();
+
+    for s in [1usize, 7, 130, 512] {
+        let toks: Vec<[u64; 3]> = (0..s)
+            .map(|_| {
+                [
+                    rng.uniform(0.0, 248320.0) as u64,
+                    rng.uniform(0.0, 248320.0) as u64,
+                    rng.uniform(0.0, 248320.0) as u64,
+                ]
+            })
+            .collect();
+        let d_cur = DeviceBuf::from_bytes(dev, &toks.iter().map(|t| t[0] as i32).flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        let d_p1 = DeviceBuf::from_bytes(dev, &toks.iter().map(|t| t[1] as i32).flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        let d_p2 = DeviceBuf::from_bytes(dev, &toks.iter().map(|t| t[2] as i32).flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+
+        // Run 1: table in VRAM. Run 2: table in pinned host RAM (zero-copy).
+        let mut outs: Vec<Vec<u8>> = Vec::new();
+        for table_ptr in [d_table_vram.as_ptr(), h_table_pinned.as_ptr()] {
+            let d_out = DeviceBuf::alloc(dev, s * PLE_DIM * 2).unwrap();
+            check_rc(unsafe {
+                glm5_kernels::glm5_qple_hash_gather(
+                    d_cur.as_ptr() as *const i32, d_p1.as_ptr() as *const i32, d_p2.as_ptr() as *const i32,
+                    d_mult.as_ptr() as *const u64, d_sizes.as_ptr() as *const u64, d_offsets.as_ptr() as *const u64,
+                    table_ptr, d_scale.as_ptr(),
+                    d_out.as_mut_ptr(), s as i32, HEADS as i32, HPB as i32, RD as i32,
+                )
+            });
+            sync_device().unwrap();
+            let mut raw = vec![0u8; s * PLE_DIM * 2];
+            d_out.copy_to_host(&mut raw).unwrap();
+            outs.push(raw);
+        }
+
+        // BYTE-IDENTICAL between VRAM table and pinned-host table.
+        assert_eq!(outs[0], outs[1], "pinned-host gather must be byte-identical to VRAM gather (S={s})");
+
+        // And both match the CPU reference.
+        let gpu_f32 = bf16_bytes_to_f32_vec(&outs[0]);
+        let r#ref = cpu_hash_gather(&toks, &mult, &sizes, &offsets, &table, scale, s);
+        assert_close(&format!("ple pinned-host hash_gather S={s}"), &gpu_f32, &r#ref, 1e-6);
     }
 }
 
