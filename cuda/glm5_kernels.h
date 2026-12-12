@@ -59,6 +59,9 @@ int glm5_embedding_bf16(const void* embed_table, const int32_t* d_tokens, void* 
 // Uses roofline-tuned bf16_v2 GEMV for M==1 (~1.46 TB/s) and cuBLAS BF16 Tensor Core GEMM for M>=2!
 int glm5_linear_bf16(glm5_cublas_handle_t handle, const void* X, const void* W, void* Y, int M, int N, int K);
 int glm5_linear_bf16_to_f32(glm5_cublas_handle_t handle, const void* X, const void* W, float* Y, int M, int N, int K);
+// Qwen4-only row-invariant variants (spec-decode losslessness; see .cu).
+int glm5_linear_bf16_q4(glm5_cublas_handle_t handle, const void* X, const void* W, void* Y, int M, int N, int K);
+int glm5_linear_bf16_to_f32_q4(glm5_cublas_handle_t handle, const void* X, const void* W, float* Y, int M, int N, int K);
 int glm5_linear_f32_wbf16_to_f32(const float* X, const void* W_bf16, float* Y, int M, int N, int K);
 
 // Single-expert W4A16 ops (kept for prefill buckets / unit tests)

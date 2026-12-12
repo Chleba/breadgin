@@ -23,6 +23,10 @@ pub struct DFlash2SubConfig {
     pub target_layer_ids: Vec<usize>, // 0-based post-layer indices: [5, 14, 24, 33, 42]
 }
 
+fn default_dflash2_rope_theta() -> f32 {
+    10000.0
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct DFlash2Config {
     pub hidden_size: usize,
@@ -34,6 +38,12 @@ pub struct DFlash2Config {
     pub rms_norm_eps: f32,
     pub sliding_window: usize,
     pub vocab_size: usize,
+    /// NeoX RoPE base for the drafter's K/Q rotary. GLM drafter configs omit
+    /// this field (kernel call sites historically hardcoded 10000.0); the
+    /// RadixArk qwen4 drafter uses 1e7 full rotary. The default keeps the GLM
+    /// path byte-identical.
+    #[serde(default = "default_dflash2_rope_theta")]
+    pub rope_theta: f32,
     pub dflash_config: DFlash2SubConfig,
 }
 
@@ -361,8 +371,8 @@ impl DFlash2Model {
         // => 0-based post-layer indices are [5, 14, 24, 33, 42]!
         let tap_layers_0based: Vec<usize> = cfg.dflash_config.target_layer_ids.clone();
         eprintln!(
-            "[dflash2] Loaded GLM-5.3-Flash-DFlash2 on GPU {} (5 layers, block_size={}, tap_layers_0based={:?})",
-            dev, b, tap_layers_0based
+            "[dflash2] Loaded DFlash2 drafter on GPU {} ({} layers, hidden {}, block_size={}, tap_layers_0based={:?}, rope_theta={})",
+            dev, cfg.num_hidden_layers, cfg.hidden_size, b, tap_layers_0based, cfg.rope_theta
         );
 
         Ok(Self {
@@ -484,7 +494,7 @@ impl DFlash2Model {
                         self.cfg.num_key_value_heads as i32,
                         self.cfg.head_dim as i32,
                         self.cfg.rms_norm_eps,
-                        10000.0,
+                        self.cfg.rope_theta,
                     )
                 },
                 "dflash2_ctx_kv_rope_ring",
@@ -540,7 +550,7 @@ impl DFlash2Model {
                     self.scratch.qkv_blk.as_ptr(), lw.q_norm.as_ptr(), lw.k_norm.as_ptr(), d_params,
                     self.scratch.q_blk.as_mut_ptr(), self.scratch.k_blk.as_mut_ptr(), self.scratch.v_blk.as_mut_ptr(),
                     b_i, self.cfg.num_attention_heads as i32, self.cfg.num_key_value_heads as i32, self.cfg.head_dim as i32,
-                    self.cfg.rms_norm_eps, 10000.0,
+                    self.cfg.rms_norm_eps, self.cfg.rope_theta,
                 )
             }, "df_qkv_rope")?;
             check(

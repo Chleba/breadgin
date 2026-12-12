@@ -12,6 +12,9 @@
 
 use crate::config::{TextConfig, VisionConfig};
 use crate::dflash2::{DFlash2Cache, DFlash2Model, DFlash2Snapshot};
+use crate::qwen4_forward::{
+    qwen4_build_spec_snap, qwen4_capture_spec_snap, qwen4_restore_spec_snap, Qwen4SpecSnap,
+};
 use crate::model::{
     sample_token_with_params, AttnWeights, BatchSlice, DsaLayerState, GdnLayerState, Glm5Engine,
     KdaLayerState, KdaStateSnapshot, LayerState, MlpWeights, QsaLayerState, SamplingParams,
@@ -204,6 +207,11 @@ struct ForwardJob {
     advance_df_ctx_only: bool,
     aux_seq: u64,
     spec_verify_drafts: Option<Vec<i32>>,
+    /// Qwen4 spec repair: restore the per-slot pre-verify snapshots (GDN
+    /// recurrent/conv, QSA pool tails, PLE conv + host mirror) before staging
+    /// and running this job's body. Used after a partial draft acceptance to
+    /// rebuild the sequential states for the committed prefix (losslessness).
+    qwen4_repair: bool,
     visual_buf: Option<Arc<DeviceBuf>>,
     visual_splices: Vec<(usize, usize, usize)>,
     head_mode: HeadMode,
@@ -767,6 +775,8 @@ impl PipelineEngine {
         // Allocate per-stage per-slot LayerStates, 2x KDA prefix-cache snapshots, and ping-pong receive buffers
         let stream_buf_bytes = max_chunk_tokens * tc.hc_mult * tc.hidden_size * 2;
         let mut all_stage_slot_states: Vec<Vec<Vec<LayerState>>> = Vec::with_capacity(num_stages);
+        let mut all_stage_spec_snaps: Vec<Vec<Option<Qwen4SpecSnap>>> =
+            Vec::with_capacity(num_stages);
         let mut all_stage_slot_kda_snaps: Vec<Vec<[Vec<Option<KdaStateSnapshot>>; 2]>> =
             Vec::with_capacity(num_stages);
         let mut all_stage_recv_bufs: Vec<Option<[DeviceBuf; 2]>> = Vec::with_capacity(num_stages);
@@ -785,6 +795,7 @@ impl PipelineEngine {
             }
             let mut per_slot = Vec::with_capacity(num_slots);
             let mut per_slot_snaps = Vec::with_capacity(num_slots);
+            let mut per_slot_spec_snaps = Vec::with_capacity(num_slots);
             for _ in 0..num_slots {
                 let mut local = Vec::with_capacity(st.layers.len());
                 let mut snap0 = Vec::with_capacity(st.layers.len());
@@ -820,11 +831,19 @@ impl PipelineEngine {
                         crate::qwen4_forward::Qwen4PleState::new(st.dev, &tc)?,
                     ));
                 }
+                // Qwen4 speculative-decode state snapshots (drafter loaded only).
+                let spec_snap = if st.family_id == "qwen4" && engine.dflash2.is_some() {
+                    Some(qwen4_build_spec_snap(st, &tc)?)
+                } else {
+                    None
+                };
+                per_slot_spec_snaps.push(spec_snap);
                 per_slot.push(local);
                 per_slot_snaps.push([snap0, snap1]);
             }
             sync_device()?;
             all_stage_slot_states.push(per_slot);
+            all_stage_spec_snaps.push(per_slot_spec_snaps);
             all_stage_slot_kda_snaps.push(per_slot_snaps);
         }
 
@@ -873,6 +892,7 @@ impl PipelineEngine {
         // Spawn 4 dedicated per-GPU worker threads + 3 dedicated async PCIe transfer threads (100% compute/PCIe overlap!)
         let mut stages_iter = engine.stages.into_iter();
         let mut states_iter = all_stage_slot_states.into_iter();
+        let mut spec_snaps_iter = all_stage_spec_snaps.into_iter();
         let mut kda_snaps_iter = all_stage_slot_kda_snaps.into_iter();
         let mut recv_iter = all_stage_recv_bufs.into_iter();
         let mut aux_iter = stage_aux_targets.into_iter();
@@ -893,6 +913,7 @@ impl PipelineEngine {
         for stage_idx in 0..num_stages {
             let st = stages_iter.next().unwrap();
             let slot_states = states_iter.next().unwrap();
+            let slot_spec_snaps = spec_snaps_iter.next().unwrap();
             let slot_kda_snaps = kda_snaps_iter.next().unwrap();
             let recv_bufs = recv_iter.next().unwrap();
             let aux_targets = aux_iter.next().unwrap();
@@ -1136,6 +1157,7 @@ impl PipelineEngine {
                         taps_w,
                         recv_bufs,
                         slot_states,
+                        slot_spec_snaps,
                         slot_kda_snaps,
                         aux_targets,
                         rx,
@@ -1189,16 +1211,12 @@ impl PipelineEngine {
     }
 
     /// Clean rejection for families whose forward pass is not implemented yet.
-    /// Qwen4 forward is wired (single-GPU) but DFlash2 speculative decoding and
-    /// vision input stay GLM-only.
+    /// Qwen4 forward is wired (single-GPU) and DFlash2 speculative decoding is
+    /// supported for qwen4 (RadixArk drafter); vision input stays GLM-only.
     fn ensure_forward_supported(&self) -> Result<(), String> {
         match self.family_id.as_str() {
-            "glm5" => Ok(()),
-            "qwen4" => {
-                if self.has_dflash2 {
-                    return Err("DFlash2 speculative decoding is not supported for qwen4".to_string());
-                }
-                if self.vision_cfg.is_some() {
+            "glm5" | "qwen4" => {
+                if self.family_id == "qwen4" && self.vision_cfg.is_some() {
                     return Err("vision input is not supported for qwen4".to_string());
                 }
                 Ok(())
@@ -1519,6 +1537,7 @@ impl PipelineEngine {
                 advance_df_ctx_only: use_dflash && self.has_dflash2 && !need_aux,
                 aux_seq: 0,
                 spec_verify_drafts: None,
+                qwen4_repair: false,
                 visual_buf: chunk_vis_buf,
                 visual_splices: chunk_splices,
                 head_mode,
@@ -1575,6 +1594,7 @@ impl PipelineEngine {
             advance_df_ctx_only: false,
             aux_seq: 0,
             spec_verify_drafts: None,
+            qwen4_repair: false,
             visual_buf: None,
             visual_splices: Vec::new(),
             head_mode: if greedy {
@@ -1952,6 +1972,14 @@ impl PipelineEngine {
 
                     while gen_ids.len() < max_new {
                         spec_steps += 1;
+                        // Debug hook (all draft sources): force every draft to be
+                        // rejected so every step takes the repair path. Used to
+                        // bisect losslessness (repair path vs acceptance path).
+                        if std::env::var("GLM5_SPEC_REJECT_ALL").is_ok() {
+                            for d in drafts.iter_mut() {
+                                *d = -1;
+                            }
+                        }
                         let active = self.active_requests.load(Ordering::Relaxed);
                         let ema_p = lease.meta.ema_acc / (lease.meta.ema_acc + lease.meta.ema_rej).max(1e-4);
                         let k_ver = choose_adaptive_k(ema_p, lease.meta.cur_k, active, drafts.len().min(7));
@@ -1980,6 +2008,7 @@ impl PipelineEngine {
                             advance_df_ctx_only: false,
                             aux_seq,
                             spec_verify_drafts: Some(drafts[..k_ver].to_vec()),
+                            qwen4_repair: false,
                             visual_buf: None,
                             visual_splices: Vec::new(),
                             head_mode: HeadMode::Argmax(b),
@@ -2009,6 +2038,13 @@ impl PipelineEngine {
                             emitted.push(target_preds[k_ver]);
                         }
                         total_accepted_drafts += accepted_drafts;
+                        if std::env::var("GLM5_SPEC_DEBUG").is_ok() {
+                            eprintln!(
+                                "[specdbg] step={} k_ver={} acc={} accept_len={} repair={} drafts={:?} preds={:?} emitted={:?}",
+                                spec_steps, k_ver, accepted_drafts, accepted_drafts + 1, accepted_drafts < k_ver,
+                                &drafts[..k_ver], &target_preds, emitted
+                            );
+                        }
 
                         let rej = if accepted_drafts < k_ver { 1.0f32 } else { 0.0f32 };
                         lease.meta.ema_acc = 0.80 * lease.meta.ema_acc + 0.20 * (accepted_drafts as f32);
@@ -2016,7 +2052,10 @@ impl PipelineEngine {
 
                         let accept_len = accepted_drafts + 1;
                         lease.meta.seq_len += accept_len;
-                        lease.meta.pending_accept = accept_len;
+                        // Qwen4 has no pending-state machinery: the repair path
+                        // (below) leaves all sequential states committed at the
+                        // accepted prefix, so pending_accept stays 0.
+                        lease.meta.pending_accept = if self.family_id == "qwen4" { 0 } else { accept_len };
                         if !has_images {
                             fed_tokens.extend_from_slice(&verify_block[..accept_len]);
                         }
@@ -2066,7 +2105,41 @@ impl PipelineEngine {
                         }
                         anchor = *emitted.last().unwrap();
                         drafts = if let Some(nd) = pre_drafted {
-                            nd
+                            if nd.is_empty() {
+                                // Qwen4 partial acceptance: the worker skipped
+                                // ingest+draft. Restore the pre-verify snapshots and
+                                // re-run the body for the committed prefix (repair
+                                // job ingests its own aux taps), then re-draft from
+                                // the new anchor. Lossless: identical token stream
+                                // to the non-speculative path.
+                                let round_past = lease.meta.seq_len - accept_len;
+                                let (tx_r, rx_r) = mpsc::sync_channel(1);
+                                let repair = ForwardJob {
+                                    slot_id: lease.meta.slot_id,
+                                    tokens: verify_block[..accept_len].to_vec(),
+                                    s: accept_len,
+                                    past_len: round_past,
+                                    pending_accept: 0,
+                                    speculative_mode: false,
+                                    capture_aux: true,
+                                    ingest_aux_prefill: true,
+                                    advance_df_ctx_only: false,
+                                    aux_seq: 0,
+                                    spec_verify_drafts: None,
+                                    qwen4_repair: true,
+                                    visual_buf: None,
+                                    visual_splices: Vec::new(),
+                                    head_mode: HeadMode::None,
+                                    reply: Some(tx_r),
+                                };
+                                self.stage0_tx
+                                    .send(StageMsg::Forward { job: repair, in_ping: 0 })
+                                    .map_err(|_| "pipeline closed".to_string())?;
+                                rx_r.recv().map_err(|_| "repair reply dropped".to_string())??;
+                                self.dflash2_ingest_and_draft(lease.meta.slot_id, 0, Some(anchor))?
+                            } else {
+                                nd
+                            }
                         } else {
                             self.dflash2_ingest_and_draft(lease.meta.slot_id, accept_len, Some(anchor))?
                         };
@@ -2287,6 +2360,7 @@ fn stage_worker_loop(
     tap_layers: Option<Vec<usize>>,
     recv_bufs: Option<[DeviceBuf; 2]>,
     mut slot_states: Vec<Vec<LayerState>>,
+    mut slot_spec_snaps: Vec<Option<Qwen4SpecSnap>>,
     slot_kda_snaps: Vec<[Vec<Option<KdaStateSnapshot>>; 2]>,
     aux_targets: Vec<Vec<AuxDstTarget>>,
     rx: Receiver<StageMsg>,
@@ -2333,7 +2407,9 @@ fn stage_worker_loop(
 
         // Stage 0 multi-user micro-batch coalescing under load (active >= 3):
         // Pairs 2 concurrent decode requests (e.g. 2 x S=4 = S_tot=8) into ONE shared forward pass!
-        if is_first && active_requests.load(Ordering::Relaxed) >= 3 {
+        // GLM-only: qwen4's per-slot sequential states (GDN/QSA pool/PLE) and
+        // per-slot host staging cannot share one batched body pass.
+        if is_first && active_requests.load(Ordering::Relaxed) >= 3 && st.family_id == "glm5" {
             if let StageMsg::Forward { job, in_ping } = msg {
                 if job.speculative_mode && job.capture_aux && job.s <= 4 && matches!(job.head_mode, HeadMode::Argmax(_)) {
                     let mut batch = vec![job];
@@ -2923,6 +2999,52 @@ fn stage_worker_loop(
                         "pipe_write_params",
                     )?;
 
+                    // Qwen4 per-job host staging + speculative-decode state
+                    // management (the engine-path equivalent lives in
+                    // forward_chunk_pipeline). Order matters: snapshots are
+                    // captured BEFORE staging mutates the PLE host mirror.
+                    if st.family_id == "qwen4" {
+                        let sid0 = job.slot_id;
+                        if job.qwen4_repair {
+                            if let Some(snap) = slot_spec_snaps[sid0].as_mut() {
+                                qwen4_restore_spec_snap(&st, &mut slot_states[sid0], snap)?;
+                            }
+                        } else if job.speculative_mode && job.capture_aux {
+                            if let Some(snap) = slot_spec_snaps[sid0].as_mut() {
+                                qwen4_capture_spec_snap(&st, &mut slot_states[sid0], snap)?;
+                            }
+                        }
+                        if let Some(q4) = st.scratch.qwen4.as_ref() {
+                            let n_layers = st.layers.len();
+                            if let LayerState::Qwen4Ple(p) = &mut slot_states[sid0][n_layers] {
+                                let eos = tc.eos_token_id.first().copied().unwrap_or(0);
+                                let (staging, _) = crate::qwen4_forward::build_ple_token_staging(
+                                    &job.tokens,
+                                    job.past_len,
+                                    &p.prev_host,
+                                    p.toks_since_eos,
+                                    eos,
+                                );
+                                let sb: &[u8] = unsafe {
+                                    std::slice::from_raw_parts(staging.as_ptr() as *const u8, staging.len() * 4)
+                                };
+                                q4.ple_toks.copy_from_host_async(sb)?;
+                                crate::qwen4_forward::update_ple_host(p, &job.tokens, eos);
+                            }
+                            let (cos, sin) = crate::qwen4_forward::qsa_rope_tables(
+                                job.s,
+                                job.past_len,
+                                st.qwen4_rope_theta,
+                            );
+                            let (cb, sb2) = unsafe { (
+                                std::slice::from_raw_parts(cos.as_ptr() as *const u8, cos.len() * 4),
+                                std::slice::from_raw_parts(sin.as_ptr() as *const u8, sin.len() * 4),
+                            ) };
+                            q4.qsa_cos.copy_from_host_async(cb)?;
+                            q4.qsa_sin.copy_from_host_async(sb2)?;
+                        }
+                    }
+
                     let include_head_argmax = match job.head_mode {
                         HeadMode::Argmax(n) => Some(n),
                         _ => None,
@@ -3143,17 +3265,32 @@ fn stage_worker_loop(
                                             }
                                         }
                                     }
-                                    df.pack_and_ingest_context_kv(&st.stream, &st.cublas, dfc, accept_len)?;
-                                    let next_drafts = df.draft_block(
-                                        &st.stream,
-                                        &st.cublas,
-                                        st.lm_head.as_ref().unwrap(),
-                                        dfc,
-                                        anchor,
-                                    )?;
-                                    ForwardReply::SpecVerifyAndDraft {
-                                        target_preds: ids,
-                                        next_drafts,
+                                    if acc < k_ver && st.family_id == "qwen4" {
+                                        // Qwen4 partial acceptance: the verify body
+                                        // advanced the sequential states (GDN/QSA
+                                        // pool/PLE) past the committed prefix. Skip
+                                        // ingest+draft here — the decode loop sends a
+                                        // qwen4_repair job (snapshot restore + committed-
+                                        // prefix re-run + aux ingest) and then re-drafts
+                                        // via DFlash2IngestAndDraft. Losslessness: the
+                                        // drafter KV only ever ingests committed rows.
+                                        ForwardReply::SpecVerifyAndDraft {
+                                            target_preds: ids,
+                                            next_drafts: Vec::new(),
+                                        }
+                                    } else {
+                                        df.pack_and_ingest_context_kv(&st.stream, &st.cublas, dfc, accept_len)?;
+                                        let next_drafts = df.draft_block(
+                                            &st.stream,
+                                            &st.cublas,
+                                            st.lm_head.as_ref().unwrap(),
+                                            dfc,
+                                            anchor,
+                                        )?;
+                                        ForwardReply::SpecVerifyAndDraft {
+                                            target_preds: ids,
+                                            next_drafts,
+                                        }
                                     }
                                 } else {
                                     ForwardReply::Argmax(ids)

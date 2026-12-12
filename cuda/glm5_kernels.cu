@@ -958,6 +958,118 @@ extern "C" int glm5_linear_bf16_to_f32(glm5_cublas_handle_t handle, const void* 
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Qwen4-only ROW-INVARIANT linear variants (speculative-decode losslessness).
+//
+// The qwen4 DFlash2 verify pass runs the body with M in 2..8 while plain
+// decode runs M=1. Losslessness requires row 0 of every M in 2..8 GEMM to be
+// BIT-IDENTICAL to the M=1 GEMM on the same input row. The shared dispatch
+// above satisfies this everywhere EXCEPT the N<=576 & K>=512 & K%64==0
+// branch, where M=1 takes gemm_bf16_small_n_kernel<*,1> (sequential fp32 fma
+// chain + warp reduce) but M in 2..8 takes gemm_bf16_mma_grid_splitk_kernel
+// (tensor-core mma + grid split-K) — a different reduction order producing
+// 1-ulp differences that flip near-tie argmaxes downstream.
+//
+// These variants dispatch gemm_bf16_small_n_kernel<*,8> for M in 2..8 in that
+// branch: the kernel's per-row math (accumulator chain, warp reduction, final
+// warp-partial sum) is independent of M, so row m of an M<=8 launch is
+// bit-identical to the M=1 launch. GLM keeps the original dispatch
+// (no GLM behavior change).
+// ---------------------------------------------------------------------------
+extern "C" int glm5_linear_bf16_q4(glm5_cublas_handle_t handle, const void* X, const void* W, void* Y, int M, int N, int K) {
+    if (M <= 0 || N <= 0 || K <= 0) return 0;
+    if (M <= 8 && (K & 7) == 0) {
+        if (N <= 576 && K >= 512) {
+            if (M == 1) {
+                gemm_bf16_small_n_kernel<false, 1><<<N, 256, 0, g_glm5_stream>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, 1, N, K);
+            } else {
+                gemm_bf16_small_n_kernel<false, 8><<<N, 256, 0, g_glm5_stream>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
+            }
+        } else if (K >= 512 && N <= 12288) {
+            gemm_bf16_mma_splitk_kernel<false, 8><<<(N + 15) / 16, 256, 0, g_glm5_stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
+        } else if (K >= 512 && N <= 24576) {
+            gemm_bf16_mma_splitk_kernel<false, 4><<<(N + 15) / 16, 128, 0, g_glm5_stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
+        } else {
+            gemm_bf16_mma_splitk_kernel<false, 2><<<(N + 15) / 16, 64, 0, g_glm5_stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
+        }
+        CHECK_RET(cudaGetLastError());
+        return 0;
+    }
+    if (M == 1 || handle == nullptr) {
+        for (int m = 0; m < M; ++m) {
+            const __nv_bfloat16* xm = reinterpret_cast<const __nv_bfloat16*>(X) + (size_t)m * K;
+            __nv_bfloat16* ym = reinterpret_cast<__nv_bfloat16*>(Y) + (size_t)m * N;
+            gemv_bf16_fallback_kernel<false><<<(N + 7) / 8, 256, 0, g_glm5_stream>>>(xm, reinterpret_cast<const __nv_bfloat16*>(W), ym, N, K);
+        }
+        CHECK_RET(cudaGetLastError());
+        return 0;
+    }
+    float alpha = 1.0f, beta = 0.0f;
+    CHECK_CUBLAS(cublasGemmEx(
+        reinterpret_cast<cublasHandle_t>(handle),
+        CUBLAS_OP_T, CUBLAS_OP_N,
+        N, M, K,
+        &alpha,
+        W, CUDA_R_16BF, K,
+        X, CUDA_R_16BF, K,
+        &beta,
+        Y, CUDA_R_16BF, N,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    return 0;
+}
+
+extern "C" int glm5_linear_bf16_to_f32_q4(glm5_cublas_handle_t handle, const void* X, const void* W, float* Y, int M, int N, int K) {
+    if (M <= 0 || N <= 0 || K <= 0) return 0;
+    if (M <= 8 && (K & 7) == 0) {
+        if (N <= 576 && K >= 512) {
+            if (M == 1) {
+                gemm_bf16_small_n_kernel<true, 1><<<N, 256, 0, g_glm5_stream>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, 1, N, K);
+            } else {
+                gemm_bf16_small_n_kernel<true, 8><<<N, 256, 0, g_glm5_stream>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
+            }
+        } else if (K >= 512 && N <= 12288) {
+            gemm_bf16_mma_splitk_kernel<true, 8><<<(N + 15) / 16, 256, 0, g_glm5_stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
+        } else if (K >= 512 && N <= 24576) {
+            gemm_bf16_mma_splitk_kernel<true, 4><<<(N + 15) / 16, 128, 0, g_glm5_stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
+        } else {
+            gemm_bf16_mma_splitk_kernel<true, 2><<<(N + 15) / 16, 64, 0, g_glm5_stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
+        }
+        CHECK_RET(cudaGetLastError());
+        return 0;
+    }
+    if (M == 1 || handle == nullptr) {
+        for (int m = 0; m < M; ++m) {
+            const __nv_bfloat16* xm = reinterpret_cast<const __nv_bfloat16*>(X) + (size_t)m * K;
+            float* ym = Y + (size_t)m * N;
+            gemv_bf16_fallback_kernel<true><<<(N + 7) / 8, 256, 0, g_glm5_stream>>>(xm, reinterpret_cast<const __nv_bfloat16*>(W), ym, N, K);
+        }
+        CHECK_RET(cudaGetLastError());
+        return 0;
+    }
+    float alpha = 1.0f, beta = 0.0f;
+    CHECK_CUBLAS(cublasGemmEx(
+        reinterpret_cast<cublasHandle_t>(handle),
+        CUBLAS_OP_T, CUBLAS_OP_N,
+        N, M, K,
+        &alpha,
+        W, CUDA_R_16BF, K,
+        X, CUDA_R_16BF, K,
+        &beta,
+        Y, CUDA_R_32F, N,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    return 0;
+}
+
 // Fast vectorized 256-thread/row F32 x BF16 -> F32 (for mHC fn [24, 16384], 90x per token!)
 __global__ void linear_f32_wbf16_fast_kernel(
     const float* __restrict__ X,
@@ -11078,11 +11190,13 @@ __global__ void dflash2_topk_stage1_kernel(
     int lane = tid & 31, warp = tid >> 5;
     int out_base = (step * DF_TOPK_CHUNKS + chunk) * top_k;
 
-    // Load all <= 10 elements ONCE from HBM into registers (16x less HBM traffic!)
-    float r_val[12];
-    int32_t r_idx[12];
+    // Load all <= 16 elements ONCE from HBM into registers (16x less HBM traffic!)
+    // 16 regs/thread covers V up to 64*256*16 = 262144 (GLM 154880 -> 10,
+    // qwen4 drafter vocab 248320 -> 16).
+    float r_val[16];
+    int32_t r_idx[16];
     int cnt = 0;
-    for (int i = v_start + tid; i < v_end && cnt < 12; i += 256) {
+    for (int i = v_start + tid; i < v_end && cnt < 16; i += 256) {
         r_val[cnt] = __ldg(row + i);
         r_idx[cnt] = i;
         cnt++;
@@ -11097,7 +11211,7 @@ __global__ void dflash2_topk_stage1_kernel(
         int32_t best_i = -1;
         int best_slot = -1;
         #pragma unroll
-        for (int j = 0; j < 12; ++j) {
+        for (int j = 0; j < 16; ++j) {
             if (j < cnt && r_val[j] > best_v) {
                 best_v = r_val[j];
                 best_i = r_idx[j];

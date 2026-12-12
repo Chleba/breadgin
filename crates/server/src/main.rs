@@ -425,10 +425,12 @@ where
         }
 
         let mut anchor = first_tok;
+        let spec_dbg = std::env::var("GLM5_SPEC_DEBUG").is_ok();
         while gen_ids.len() < max_new {
             spec_steps += 1;
             let (emitted, acc) = engine.step_dflash2_greedy(anchor, cache, dfc, spec_steps as u64, Some(prof))?;
             total_accepted_drafts += acc;
+            if spec_dbg { eprintln!("[specdbg] gen_idx={} emitted={:?} acc={}", gen_ids.len(), emitted, acc); }
 
             let mut chunk_emit = Vec::new();
             let mut hit_stop = false;
@@ -464,6 +466,7 @@ where
                 break;
             }
             gen_ids.push(next_tok);
+            if std::env::var("GLM5_SPEC_DEBUG").is_ok() { eprintln!("[specdbg] gen_idx={} tok={}", gen_ids.len() - 1, next_tok); }
             if !on_new_tokens(&[next_tok]) {
                 break;
             }

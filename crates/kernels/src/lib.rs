@@ -55,6 +55,9 @@ extern "C" {
     pub fn glm5_embedding_bf16(embed_table: *const c_void, d_tokens: *const i32, out: *mut c_void, s: i32, d: i32) -> i32;
     pub fn glm5_linear_bf16(handle: CublasHandleRaw, x: *const c_void, w: *const c_void, y: *mut c_void, m: i32, n: i32, k: i32) -> i32;
     pub fn glm5_linear_bf16_to_f32(handle: CublasHandleRaw, x: *const c_void, w: *const c_void, y: *mut f32, m: i32, n: i32, k: i32) -> i32;
+    // Qwen4-only row-invariant variants (spec-decode losslessness).
+    pub fn glm5_linear_bf16_q4(handle: CublasHandleRaw, x: *const c_void, w: *const c_void, y: *mut c_void, m: i32, n: i32, k: i32) -> i32;
+    pub fn glm5_linear_bf16_to_f32_q4(handle: CublasHandleRaw, x: *const c_void, w: *const c_void, y: *mut f32, m: i32, n: i32, k: i32) -> i32;
     pub fn glm5_linear_f32_wbf16_to_f32(x: *const f32, w_bf16: *const c_void, y: *mut f32, m: i32, n: i32, k: i32) -> i32;
 
     pub fn glm5_w4a16_gate_up_swiglu(

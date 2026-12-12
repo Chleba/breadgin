@@ -1680,6 +1680,9 @@ pub struct SeqCache {
     pub warmed_spec: [bool; 3], // S = 4, 6, 8
     pub graphs_s1: Option<Vec<CudaGraphExec>>,
     pub graphs_spec: [Option<Vec<CudaGraphExec>>; 3], // S = 4, 6, 8
+    /// Qwen4 speculative-decode state snapshots (lazily allocated on the first
+    /// spec step when the DFlash2 drafter is loaded; None otherwise).
+    pub qwen4_spec_snap: Option<crate::qwen4_forward::Qwen4SpecSnap>,
 }
 
 impl SeqCache {
@@ -1715,17 +1718,14 @@ pub struct Glm5Engine {
 
 impl Glm5Engine {
     /// Clean rejection for families whose forward pass is not implemented yet
-    /// (qwen4 loads fully but cannot run). Called at every forward entry point.
+    /// (qwen4 loads fully and runs; DFlash2 speculative decoding is supported
+    /// for qwen4 via the RadixArk drafter). Called at every forward entry point.
     fn ensure_forward_supported(&self) -> Result<(), String> {
         match self.family.id() {
-            "glm5" => Ok(()),
-            "qwen4" => {
-                // DFlash2/vision stay GLM-only (loader already gates them; this
+            "glm5" | "qwen4" => {
+                // Vision stays GLM-only for qwen4 (loader already gates it; this
                 // is the belt-and-suspenders engine-level check).
-                if self.dflash2.is_some() {
-                    return Err("DFlash2 speculative decoding is not supported for qwen4".to_string());
-                }
-                if self.vision.is_some() {
+                if self.family.id() == "qwen4" && self.vision.is_some() {
                     return Err("vision input is not supported for qwen4".to_string());
                 }
                 Ok(())
@@ -2175,6 +2175,7 @@ impl Glm5Engine {
             warmed_spec: [false, false, false],
             graphs_s1: None,
             graphs_spec: [None, None, None],
+            qwen4_spec_snap: None,
         })
     }
 
@@ -2298,6 +2299,8 @@ impl Glm5Engine {
                 include_head_argmax,
                 step_id,
                 phase,
+                tap_layers_0based,
+                capture_aux,
                 profiler,
             );
         }
@@ -2700,8 +2703,12 @@ impl Glm5Engine {
         }
 
         let prof_on = profiler.as_ref().map(|p| p.is_enabled()).unwrap_or(false);
-        let use_graph_s1 = !prof_on && !speculative_mode && !capture_aux && s == 1 && include_head_argmax == Some(1);
-        let spec_slot = if !prof_on && speculative_mode && capture_aux && include_head_argmax == Some(s) {
+        // GLM5_SPEC_PARITY_DBG: force eager execution (no graph capture/replay)
+        // so the parity checker's temp DeviceBuf allocs are legal and every
+        // M in 2..8 op is checked on the exact dispatch the spec path uses.
+        let parity_dbg = std::env::var("GLM5_SPEC_PARITY_DBG").is_ok() || std::env::var("GLM5_SPEC_TRACE").is_ok();
+        let use_graph_s1 = !prof_on && !speculative_mode && !capture_aux && s == 1 && include_head_argmax == Some(1) && std::env::var("GLM5_NO_GRAPH").is_err() && !parity_dbg;
+        let spec_slot = if !prof_on && !parity_dbg && speculative_mode && capture_aux && include_head_argmax == Some(s) {
             match s {
                 4 => Some(0usize),
                 6 => Some(1usize),
@@ -2918,6 +2925,35 @@ impl Glm5Engine {
         Ok(next_tok)
     }
 
+    /// Run one s=1 plain-decode pass with argmax readout (GLM5_SPEC_ROWTEST
+    /// helper). speculative_mode=false so seq_len advances (normal decode
+    /// commit); the pass's aux tap is ingested immediately (normal decode
+    /// drafter-feeding discipline).
+    fn rowtest_s1(
+        &self,
+        tok: i32,
+        cache: &mut SeqCache,
+        mut df_cache: Option<&mut DFlash2Cache>,
+        step_id: u64,
+        mut profiler: Option<&mut Profiler>,
+    ) -> Result<i32, String> {
+        let last_st = self.stages.last().unwrap();
+        self.forward_chunk_pipeline(
+            &[tok], cache, df_cache.as_deref(), step_id, Phase::Decode,
+            false, df_cache.is_some(), Some(1), profiler.as_deref_mut(),
+        )?;
+        let mut t = [0i32; 1];
+        last_st.stream.activate()?;
+        let tb = unsafe { std::slice::from_raw_parts_mut(t.as_mut_ptr() as *mut u8, 4) };
+        last_st.d_argmax_ids.as_ref().unwrap().copy_to_host_async(tb)?;
+        last_st.stream.sync()?;
+        if let (Some(df), Some(df_c)) = (&self.dflash2, df_cache.as_deref_mut()) {
+            df.pack_and_ingest_context_kv(&last_st.stream, &last_st.cublas, df_c, 1)?;
+            last_st.stream.sync()?;
+        }
+        Ok(t[0])
+    }
+
     /// Execute ONE DFlash2 speculative step (CUDA-Graphed draft + CUDA-Graphed 4-GPU Marlin verify!):
     /// Returns `(emitted_tokens, accepted_draft_count)`.
     pub fn step_dflash2_greedy(
@@ -2932,10 +2968,10 @@ impl Glm5Engine {
         let last_st = self.stages.last().unwrap();
 
         // 1. Draft 7 candidate tokens on GPU 3 (1 CUDA Graph launch!)
-        let drafts = df.draft_block(&last_st.stream, &last_st.cublas, last_st.lm_head.as_ref().unwrap(), df_cache, anchor_token)?;
+        let mut drafts = df.draft_block(&last_st.stream, &last_st.cublas, last_st.lm_head.as_ref().unwrap(), df_cache, anchor_token)?;
         // Adaptive lossless verification depth S in {4, 6, 8} based on EMA acceptance!
         // Cuts unique active MoE experts in half on low-acceptance prose while staying at S=8 on code/structured!
-        let k_ver = if cache.ema_accept < 1.6 {
+        let k_ver = if std::env::var("GLM5_SPEC_K1").is_ok() { 1usize } else if cache.ema_accept < 1.6 {
             3usize
         } else if cache.ema_accept < 3.0 {
             5usize
@@ -2943,9 +2979,23 @@ impl Glm5Engine {
             drafts.len().min(7)
         };
         let b = k_ver + 1;
+        if std::env::var("GLM5_SPEC_REJECT_ALL").is_ok() { for d in drafts.iter_mut() { *d = -1; } }
         let mut verify_block = Vec::with_capacity(b);
         verify_block.push(anchor_token);
         verify_block.extend_from_slice(&drafts[..k_ver]);
+
+        // Qwen4: capture the pre-verify sequential states (GDN recurrent/conv,
+        // QSA pool tails, PLE conv + host mirror). A verify block advances them
+        // past the committed prefix; on partial acceptance they are restored and
+        // a repair body re-run rebuilds them for exactly the committed tokens.
+        let is_q4 = self.family.id() == "qwen4";
+        if is_q4 {
+            if cache.qwen4_spec_snap.is_none() {
+                cache.qwen4_spec_snap = Some(crate::qwen4_forward::qwen4_build_spec_snap(last_st, &self.config.text_config)?);
+            }
+            let snap = cache.qwen4_spec_snap.as_mut().unwrap();
+            crate::qwen4_forward::qwen4_capture_spec_snap(last_st, &mut cache.stage_states[0], snap)?;
+        }
 
         // 2. Target parallel verification on B in {4, 6, 8} tokens (4 CUDA Graph launches incl. lm_head + argmax!)
         self.forward_chunk_pipeline(&verify_block, cache, Some(df_cache), step_id, Phase::Decode, true, true, Some(b), profiler.as_deref_mut())?;
@@ -2972,8 +3022,34 @@ impl Glm5Engine {
         if accepted_drafts == k_ver {
             emitted.push(target_preds[k_ver]);
         }
+        // Debug hook: cap the accepted-draft count so every step takes the
+        // repair path with a controlled block size (accept_len = cap + 1).
+        // Bisects S-dependence of the repair re-run (0 = reject-all).
+        if let Ok(cap) = std::env::var("GLM5_SPEC_ACCEPT_MAX") {
+            if let Ok(cap) = cap.parse::<usize>() {
+                if accepted_drafts > cap {
+                    accepted_drafts = cap;
+                    emitted.clear();
+                    emitted.extend_from_slice(&drafts[..cap]);
+                    emitted.push(target_preds[cap]);
+                }
+            }
+        }
+        // Debug experiment: force exactly one accepted draft and run the repair
+        // at s=2 on [anchor, target_preds[0]] (the verify's own row-0 argmax =
+        // the true continuation) with argmax readout. Comparing the repair's
+        // row-1 argmax against the no-spec baseline isolates M=2 body
+        // row-exactness from orchestration bugs.
+        let repair2_dbg = is_q4 && std::env::var("GLM5_SPEC_REPAIR2_DBG").is_ok();
+        if repair2_dbg && accepted_drafts != 1 && k_ver >= 2 {
+            accepted_drafts = 1;
+            emitted.clear();
+            emitted.extend_from_slice(&target_preds[..2]);
+        }
 
         // Update adaptive depth EMA (fast step-up when hitting full block acceptance!)
+        let dbg = std::env::var("GLM5_SPEC_DEBUG").is_ok();
+        if dbg { eprintln!("[specdbg] step={} k_ver={} acc={} accept_len={} repair={} drafts={:?} preds={:?} emitted={:?}", step_id, k_ver, accepted_drafts, accepted_drafts + 1, accepted_drafts < k_ver, &drafts[..k_ver], &target_preds, emitted); }
         if accepted_drafts == k_ver && k_ver < 7 {
             cache.ema_accept = (cache.ema_accept + 2.5).min(7.0);
         } else {
@@ -2982,8 +3058,125 @@ impl Glm5Engine {
 
         // 5. Commit exact state with ZERO KDA GPU copies! (KDA conv+recurrent commits lazily inside next step's CUDA Graph!)
         let accept_len = accepted_drafts + 1;
+        let reject_all_dbg = std::env::var("GLM5_SPEC_REJECT_ALL").is_ok();
+        // Row-exactness measurement mode (GLM5_SPEC_ROWTEST=N, qwen4 only):
+        // (1) restore the pre-verify snapshot, (2) collect N true continuation
+        // tokens via proven-exact s=1 decode passes, (3) restore again, (4) run
+        // ONE body pass at s=N on [anchor, true_0..true_{N-2}] and log every
+        // row's argmax against the sequential truth, (5) restore + re-run the
+        // s=1 chain so the committed state and emitted stream stay baseline-
+        // exact. Any row mismatch proves the s=N body is not row-invariant.
+        let rowtest = is_q4
+            .then(|| std::env::var("GLM5_SPEC_ROWTEST").ok())
+            .flatten()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| (2..=8).contains(n));
+        if let Some(n) = rowtest {
+            let p0 = cache.seq_len; // pre-verify past_len
+            // (1)+(2): sequential chain (no drafter interaction), collecting N
+            // true tokens.
+            crate::qwen4_forward::qwen4_restore_spec_snap(
+                last_st, &mut cache.stage_states[0], cache.qwen4_spec_snap.as_ref().unwrap(),
+            )?;
+            let mut true_toks = Vec::with_capacity(n);
+            let mut prev = anchor_token;
+            for _ in 0..n {
+                prev = self.rowtest_s1(prev, cache, None, step_id, profiler.as_deref_mut())?;
+                true_toks.push(prev);
+            }
+            // (3)+(4): restore, reset past_len, one s=N body pass on
+            // [anchor, true_0..true_{n-2}] (spec mode: no seq_len advance).
+            crate::qwen4_forward::qwen4_restore_spec_snap(
+                last_st, &mut cache.stage_states[0], cache.qwen4_spec_snap.as_ref().unwrap(),
+            )?;
+            cache.seq_len = p0;
+            let mut block = Vec::with_capacity(n);
+            block.push(anchor_token);
+            block.extend_from_slice(&true_toks[..n - 1]);
+            self.forward_chunk_pipeline(
+                &block, cache, Some(df_cache), step_id, Phase::Decode,
+                true, true, Some(n), profiler.as_deref_mut(),
+            )?;
+            let mut rp = vec![0i32; n];
+            last_st.stream.activate()?;
+            let rb = unsafe { std::slice::from_raw_parts_mut(rp.as_mut_ptr() as *mut u8, n * 4) };
+            last_st.d_argmax_ids.as_ref().unwrap().copy_to_host_async(rb)?;
+            last_st.stream.sync()?;
+            let mism: Vec<usize> = (0..n).filter(|i| rp[*i] != true_toks[*i]).collect();
+            if dbg {
+                eprintln!(
+                    "[rowtest] step={} n={} block={:?} seq_preds={:?} sN_preds={:?} mism_rows={:?}",
+                    step_id, n, &block, &true_toks, &rp, &mism
+                );
+            }
+            // (5): restore + sequential commit (n s=1 passes, each ingesting
+            // its own aux tap); emitted stream = true tokens.
+            crate::qwen4_forward::qwen4_restore_spec_snap(
+                last_st, &mut cache.stage_states[0], cache.qwen4_spec_snap.as_ref().unwrap(),
+            )?;
+            cache.seq_len = p0;
+            prev = anchor_token;
+            for _ in 0..n {
+                prev = self.rowtest_s1(prev, cache, Some(&mut *df_cache), step_id, profiler.as_deref_mut())?;
+            }
+            emitted.clear();
+            emitted.extend_from_slice(&true_toks);
+            accepted_drafts = n - 1;
+            return Ok((emitted, accepted_drafts));
+        }
+        if is_q4 && accepted_drafts < k_ver {
+            // Qwen4 partial acceptance: restore the pre-verify snapshots and
+            // re-run the body for the committed prefix (spec mode: no seq_len
+            // advance; the re-run's aux taps feed the ingest below). KV/pool
+            // appends are position-indexed and idempotently overwritten.
+            let snap = cache.qwen4_spec_snap.as_ref().unwrap();
+            crate::qwen4_forward::qwen4_restore_spec_snap(last_st, &mut cache.stage_states[0], snap)?;
+            let repair_toks: Vec<i32> = if repair2_dbg {
+                vec![verify_block[0], target_preds[0]]
+            } else {
+                verify_block[..accept_len].to_vec()
+            };
+            self.forward_chunk_pipeline(
+                &repair_toks,
+                cache,
+                Some(df_cache),
+                step_id,
+                Phase::Decode,
+                true,
+                true,
+                if repair2_dbg {
+                    Some(2)
+                } else if reject_all_dbg {
+                    Some(1)
+                } else {
+                    None
+                },
+                profiler.as_deref_mut(),
+            )?;
+            if repair2_dbg {
+                let mut rp = vec![0i32; 2];
+                last_st.stream.activate()?;
+                let rb = unsafe { std::slice::from_raw_parts_mut(rp.as_mut_ptr() as *mut u8, 8) };
+                last_st.d_argmax_ids.as_ref().unwrap().copy_to_host_async(rb)?;
+                last_st.stream.sync()?;
+                if dbg { eprintln!("[specdbg] repair2 step={} repair_toks={:?} repair_preds={:?} verify_preds={:?}", step_id, &repair_toks, &rp, &target_preds[..3]); }
+            }
+            if reject_all_dbg {
+                // Experiment: emit the REPAIR pass's own argmax (s=1, same GEMM
+                // shapes as plain decode). If this matches the no-drafter run
+                // byte-for-byte, the snapshot/repair state machinery is exact
+                // and any divergence comes from the verify pass's logits.
+                let mut rp = [0i32; 1];
+                last_st.stream.activate()?;
+                let rb = unsafe { std::slice::from_raw_parts_mut(rp.as_mut_ptr() as *mut u8, 4) };
+                last_st.d_argmax_ids.as_ref().unwrap().copy_to_host_async(rb)?;
+                last_st.stream.sync()?;
+                if dbg { eprintln!("[specdbg] repair_argmax={} verify_pred={}", rp[0], target_preds[0]); }
+                emitted[0] = rp[0];
+            }
+        }
         cache.seq_len += accept_len;
-        cache.pending_accept = accept_len;
+        cache.pending_accept = if is_q4 { 0 } else { accept_len };
 
         // 6. Pack & ingest only the `accept_len` accepted target aux hidden states on GPU 3!
         df.pack_and_ingest_context_kv(&last_st.stream, &last_st.cublas, df_cache, accept_len)?;
