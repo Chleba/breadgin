@@ -1,0 +1,427 @@
+//! TEMP bisect: qwen4 MoE Marlin decode-path fault isolation.
+//! Run: cargo test --release -p glm5-engine --test qwen4_moe_debug -- --nocapture
+
+use glm5_engine::models::load_family_config;
+use glm5_kernels::{check, set_device, CublasHandle, DeviceBuf};
+use std::path::Path;
+
+fn bf16_vec(n: usize, seed: u64) -> Vec<u8> {
+    // deterministic bf16 values in [-0.5, 0.5]
+    let mut s = seed;
+    let mut out = Vec::with_capacity(n * 2);
+    for _ in 0..n {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let f = ((s >> 33) as f32 / (u32::MAX as f32) - 0.5) * 0.1;
+        let h = f16_from_f32(f);
+        out.extend_from_slice(&h.to_le_bytes());
+    }
+    out
+}
+
+fn f16_from_f32(f: f32) -> u16 {
+    // RNE conversion via f32 bits
+    let bits = f.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let man = bits & 0x7f_ffff;
+    if exp <= 0 {
+        return sign;
+    }
+    if exp >= 31 {
+        return sign | 0x7c00;
+    }
+    let man = (man >> 13) as u16;
+    sign | ((exp as u16) << 10) | man
+}
+
+#[test]
+fn qwen4_marlin_prefill_sweep() {
+    let model_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../synth-qwen4").canonicalize().unwrap();
+    let dev = 0;
+    set_device(dev).unwrap();
+    let (mut cfg, family) = load_family_config(&model_dir).unwrap();
+    cfg.text_config = family.engine_text_config(&cfg).unwrap();
+    let tc = &cfg.text_config;
+    let plan = family.layer_plan(&cfg).unwrap();
+    let shards = glm5_engine::safetensors::ModelShards::open_for_layers(&model_dir, &[3], false, false).unwrap();
+    let lw = family.load_layer_weights(&shards, dev, &cfg, tc, plan[3], 3).unwrap();
+    let moe = match &lw.mlp {
+        glm5_engine::model::MlpWeights::Moe(m) => m,
+        _ => panic!("expected MoE"),
+    };
+    let d = tc.hidden_size;
+    let e = tc.n_routed_experts;
+    let k = tc.num_experts_per_tok;
+    println!("dims: d={} e={} k={} moe_inter={}", d, e, k, tc.moe_intermediate_size);
+
+    // Scratch identical in shape to DeviceScratch for t=2048.
+    let t = 2048usize;
+    let moe_x_f16 = DeviceBuf::alloc(dev, t.max(64) * d * 2).unwrap();
+    let max_tiles16 = (t.min(64) * k) / 16 + 288;
+    let max_tiles32 = (t * k) / 32 + 288;
+    let max_tiles64 = (t * k) / 64 + 288;
+    let dedup_i32_len = (1 + 34 * max_tiles16).max(1 + 66 * max_tiles32).max(1 + 130 * max_tiles64).max(1153);
+    let dedup_w_len = (16 * max_tiles16).max(32 * max_tiles32).max(64 * max_tiles64).max(512);
+    let moe_inter_rows = (16 * max_tiles16).max(32 * max_tiles32).max(64 * max_tiles64).max(64 * 8);
+    let moe_dedup_i32 = DeviceBuf::alloc(dev, dedup_i32_len * 4).unwrap();
+    let moe_dedup_w = DeviceBuf::alloc(dev, dedup_w_len * 4).unwrap();
+    let moe_inter_f16 = DeviceBuf::alloc(dev, moe_inter_rows * tc.moe_intermediate_size * 2).unwrap();
+    let moe_partials_f32 = DeviceBuf::alloc(dev, t.max(64) * k * d * 4).unwrap();
+    let moe_acc_f32 = DeviceBuf::alloc(dev, t * d * 4).unwrap();
+
+    for &s in &[3usize, 9, 16, 32, 48, 63, 64, 100] {
+        let x_host = bf16_vec(s * d, 42);
+        let x = DeviceBuf::from_bytes(dev, &x_host).unwrap();
+        // Hand-valid indices: deterministic, in [0, e).
+        let idx_host: Vec<i32> = (0..s * k).map(|i| (i * 7 % e) as i32).collect();
+        let w_host: Vec<f32> = vec![0.1f32; s * k];
+        let topk_idx = DeviceBuf::from_bytes(dev, unsafe {
+            std::slice::from_raw_parts(idx_host.as_ptr() as *const u8, idx_host.len() * 4)
+        }).unwrap();
+        let topk_w = DeviceBuf::from_bytes(dev, unsafe {
+            std::slice::from_raw_parts(w_host.as_ptr() as *const u8, w_host.len() * 4)
+        }).unwrap();
+        println!("--- marlin S={} ...", s);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            check(unsafe {
+                glm5_kernels::glm5_moe_w4a16_marlin_gpu(
+                    x.as_ptr(),
+                    topk_idx.as_i32_ptr(),
+                    topk_w.as_f32_ptr(),
+                    moe.d_gate_p_ptrs.as_ptr_array(),
+                    moe.d_gate_s_ptrs.as_ptr_array(),
+                    moe.d_up_p_ptrs.as_ptr_array(),
+                    moe.d_up_s_ptrs.as_ptr_array(),
+                    moe.d_down_p_ptrs.as_ptr_array(),
+                    moe.d_down_s_ptrs.as_ptr_array(),
+                    moe_x_f16.as_mut_ptr(),
+                    moe_dedup_i32.as_i32_mut_ptr(),
+                    moe_dedup_w.as_f32_mut_ptr(),
+                    moe_inter_f16.as_mut_ptr(),
+                    moe_partials_f32.as_f32_mut_ptr(),
+                    moe_acc_f32.as_f32_mut_ptr(),
+                    s as i32, k as i32, d as i32, tc.moe_intermediate_size as i32,
+                    tc.swiglu_limit,
+                )
+            }, "marlin_sweep")
+        }));
+        match r {
+            Ok(Ok(())) => {
+                glm5_kernels::sync_device().unwrap();
+                println!("--- marlin S={} OK", s);
+            }
+            Ok(Err(e)) => panic!("marlin S={} FAULTED: {}", s, e),
+            Err(_) => panic!("marlin S={} PANICKED", s),
+        }
+    }
+    println!("ALL S OK");
+}
+
+#[test]
+fn qwen4_marlin_decode_bisect() {
+    let model_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../synth-qwen4").canonicalize().unwrap();
+    let dev = 0;
+    set_device(dev).unwrap();
+    let (mut cfg, family) = load_family_config(&model_dir).unwrap();
+    cfg.text_config = family.engine_text_config(&cfg).unwrap();
+    let tc = &cfg.text_config;
+    let plan = family.layer_plan(&cfg).unwrap();
+    let shards = glm5_engine::safetensors::ModelShards::open_for_layers(&model_dir, &[3], false, false).unwrap();
+    let lw = family.load_layer_weights(&shards, dev, &cfg, tc, plan[3], 3).unwrap();
+    let moe = match &lw.mlp {
+        glm5_engine::model::MlpWeights::Moe(m) => m,
+        _ => panic!("expected MoE"),
+    };
+    let d = tc.hidden_size;
+    let e = tc.n_routed_experts;
+    let k = tc.num_experts_per_tok;
+    let s = 3usize;
+    println!("dims: d={} e={} k={} moe_inter={}", d, e, k, tc.moe_intermediate_size);
+
+    let cublas = CublasHandle::new(dev).unwrap();
+
+    // Input x [s, d] bf16
+    let x_host = bf16_vec(s * d, 42);
+    let x = DeviceBuf::from_bytes(dev, &x_host).unwrap();
+
+    // Router logits GEMM (same as wiring)
+    let logits = DeviceBuf::alloc(dev, s * e * 4).unwrap();
+    check(unsafe {
+        glm5_kernels::glm5_linear_bf16_to_f32(
+            cublas.raw, x.as_ptr(), moe.router_weight.as_ptr(),
+            logits.as_f32_mut_ptr(), s as i32, e as i32, d as i32,
+        )
+    }, "router_logits").unwrap();
+    glm5_kernels::sync_device().unwrap();
+    let mut lg_raw = vec![0u8; s * e * 4];
+    logits.copy_to_host(&mut lg_raw).unwrap();
+    let lg: Vec<f32> = lg_raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let lg_min = lg.iter().cloned().fold(f32::INFINITY, f32::min);
+    let lg_max = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    println!("router logits: min={} max={} first8={:?}", lg_min, lg_max, &lg[..8]);
+    println!("router logits GEMM ok");
+
+    // Run the REAL qwen4 router kernel on these logits and dump the indices.
+    let hist = DeviceBuf::alloc_zeroed(dev, e * 4).unwrap();
+    let r_idx = DeviceBuf::alloc(dev, s * k * 4).unwrap();
+    let r_w = DeviceBuf::alloc(dev, s * k * 4).unwrap();
+    check(unsafe {
+        glm5_kernels::glm5_qwen4_router_topk_hist(
+            logits.as_f32_ptr(), r_idx.as_i32_mut_ptr(), r_w.as_f32_mut_ptr(),
+            hist.as_mut_ptr() as *mut u32, s as i32, e as i32, k as i32,
+        )
+    }, "router_topk").unwrap();
+    glm5_kernels::sync_device().unwrap();
+    let mut idx_raw = vec![0u8; s * k * 4];
+    let mut w_raw = vec![0u8; s * k * 4];
+    r_idx.copy_to_host(&mut idx_raw).unwrap();
+    r_w.copy_to_host(&mut w_raw).unwrap();
+    let idx_out: Vec<i32> = idx_raw
+        .chunks_exact(4)
+        .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    let w_out: Vec<f32> = w_raw
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    println!("router idx: {:?}", idx_out);
+    println!("router w (first 8): {:?}", &w_out[..8]);
+    assert!(idx_out.iter().all(|&v| v >= 0 && (v as usize) < e), "router emitted OOB expert id!");
+    let bad = *idx_out.iter().max().unwrap();
+    println!("max idx = {}", bad);
+
+    // HAND-VALID topk: expert i for slot i (mod e), weight 0.1
+    let idx_host: Vec<i32> = (0..s * k).map(|i| (i * 7 % e) as i32).collect();
+    let w_host: Vec<f32> = vec![0.1f32; s * k];
+    let topk_idx = DeviceBuf::from_bytes(dev, unsafe {
+        std::slice::from_raw_parts(idx_host.as_ptr() as *const u8, idx_host.len() * 4)
+    }).unwrap();
+    let topk_w = DeviceBuf::from_bytes(dev, unsafe {
+        std::slice::from_raw_parts(w_host.as_ptr() as *const u8, w_host.len() * 4)
+    }).unwrap();
+
+    // Scratch (same sizes as DeviceScratch for t=2048)
+    let t = 2048usize;
+    let moe_x_f16 = DeviceBuf::alloc(dev, t.max(64) * d * 2).unwrap();
+    let max_tiles16 = (t.min(64) * k) / 16 + 288;
+    let max_tiles32 = (t * k) / 32 + 288;
+    let max_tiles64 = (t * k) / 64 + 288;
+    let dedup_i32_len = (1 + 34 * max_tiles16).max(1 + 66 * max_tiles32).max(1 + 130 * max_tiles64).max(1153);
+    let dedup_w_len = (16 * max_tiles16).max(32 * max_tiles32).max(64 * max_tiles64).max(512);
+    let moe_inter_rows = (16 * max_tiles16).max(32 * max_tiles32).max(64 * max_tiles64).max(64 * 8);
+    let moe_dedup_i32 = DeviceBuf::alloc(dev, dedup_i32_len * 4).unwrap();
+    let moe_dedup_w = DeviceBuf::alloc(dev, dedup_w_len * 4).unwrap();
+    let moe_inter_f16 = DeviceBuf::alloc(dev, moe_inter_rows * tc.moe_intermediate_size * 2).unwrap();
+    let moe_partials_f32 = DeviceBuf::alloc(dev, t.max(64) * k * d * 4).unwrap();
+    let moe_acc_f32 = DeviceBuf::alloc(dev, t * d * 4).unwrap();
+
+    println!("running marlin decode S={}...", s);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        check(unsafe {
+            glm5_kernels::glm5_moe_w4a16_marlin_gpu(
+                x.as_ptr(),
+                topk_idx.as_i32_ptr(),
+                topk_w.as_f32_ptr(),
+                moe.d_gate_p_ptrs.as_ptr_array(),
+                moe.d_gate_s_ptrs.as_ptr_array(),
+                moe.d_up_p_ptrs.as_ptr_array(),
+                moe.d_up_s_ptrs.as_ptr_array(),
+                moe.d_down_p_ptrs.as_ptr_array(),
+                moe.d_down_s_ptrs.as_ptr_array(),
+                moe_x_f16.as_mut_ptr(),
+                moe_dedup_i32.as_i32_mut_ptr(),
+                moe_dedup_w.as_f32_mut_ptr(),
+                moe_inter_f16.as_mut_ptr(),
+                moe_partials_f32.as_f32_mut_ptr(),
+                moe_acc_f32.as_f32_mut_ptr(),
+                s as i32, k as i32, d as i32, tc.moe_intermediate_size as i32,
+                tc.swiglu_limit,
+            )
+        }, "marlin_bisect")
+    }));
+    match r {
+        Ok(Ok(())) => {
+            glm5_kernels::sync_device().unwrap();
+            println!("MARLIN OK with hand-valid indices -> router output is the suspect");
+        }
+        Ok(Err(e)) => panic!("MARLIN FAULTED with valid indices -> weights/kernel bug: {}", e),
+        Err(_) => panic!("MARLIN PANICKED with valid indices"),
+    }
+}
+
+// ---- MoE Marlin parity at qwen4 dims vs CPU reference ----
+// GPU: glm5_moe_w4a16_marlin_gpu_deterministic (the path qwen4 forward uses)
+// on REAL synth-qwen4 layer-3 expert weights. CPU: unpack the raw
+// compressed-tensors W4A16 payload (8 nibbles/i32, value = nibble - 8,
+// per-(row, k/128) BF16 scales) and evaluate the grouped GEMM in f32.
+
+fn bf16_bits_from_f32(f: f32) -> u16 {
+    let b = f.to_bits();
+    let lsb = (b >> 16) & 1;
+    ((b + 0x7FFF + lsb) >> 16) as u16
+}
+fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+/// Unpack [N, K/8] i32 (8 int4 nibbles per word, low nibble first) -> f32
+/// nibble values (bias -8 applied later with the scale).
+fn unpack_w4_rows(w: &[u8], n: usize, k: usize) -> Vec<f32> {
+    let wpr = k / 8;
+    let mut out = vec![0f32; n * k];
+    for r in 0..n {
+        for kw in 0..wpr {
+            let off = (r * wpr + kw) * 4;
+            let word = u32::from_le_bytes([w[off], w[off + 1], w[off + 2], w[off + 3]]);
+            for j in 0..4u32 {
+                for l in 0..2u32 {
+                    let nib = ((word >> (j * 8 + l * 4)) & 0xF) as i32 - 8;
+                    out[r * k + (kw * 8 + (j * 2 + l) as usize)] = nib as f32;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn silu(f: f32) -> f32 {
+    f / (1.0 + (-f).exp())
+}
+
+#[test]
+fn qwen4_moe_marlin_parity_cpu_ref() {
+    let model_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../synth-qwen4").canonicalize().unwrap();
+    let dev = 0;
+    set_device(dev).unwrap();
+    let (mut cfg, family) = load_family_config(&model_dir).unwrap();
+    cfg.text_config = family.engine_text_config(&cfg).unwrap();
+    let tc = &cfg.text_config;
+    let plan = family.layer_plan(&cfg).unwrap();
+    let shards = glm5_engine::safetensors::ModelShards::open_for_layers(&model_dir, &[3], false, false).unwrap();
+    let lw = family.load_layer_weights(&shards, dev, &cfg, tc, plan[3], 3).unwrap();
+    let moe = match &lw.mlp {
+        glm5_engine::model::MlpWeights::Moe(m) => m,
+        _ => panic!("expected MoE"),
+    };
+    let d = tc.hidden_size;
+    let e = tc.n_routed_experts;
+    let k = tc.num_experts_per_tok;
+    let inter = tc.moe_intermediate_size;
+    assert_eq!(tc.swiglu_limit, 0.0, "qwen4 has no swiglu clamp");
+
+    for &s in &[5usize, 1] {
+        // Proper BF16 activations in [-0.5, 0.5] (RNE quantized; CPU uses the
+        // SAME quantized values so inputs are bit-identical).
+        let mut seed = 42u64;
+        let mut x_f32 = vec![0f32; s * d];
+        let mut x_bytes = Vec::with_capacity(s * d * 2);
+        for v in x_f32.iter_mut() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let f = ((seed >> 33) as f32 / (u32::MAX as f32) - 0.5);
+            *v = bf16_to_f32(bf16_bits_from_f32(f));
+        }
+        for v in &x_f32 {
+            x_bytes.extend_from_slice(&bf16_bits_from_f32(*v).to_le_bytes());
+        }
+        let x = DeviceBuf::from_bytes(dev, &x_bytes).unwrap();
+
+        // Hand-valid routing: expert (i*7 % e), weight 0.1.
+        let idx_host: Vec<i32> = (0..s * k).map(|i| (i * 7 % e) as i32).collect();
+        let w_host: Vec<f32> = vec![0.1f32; s * k];
+        let topk_idx = DeviceBuf::from_bytes(dev, unsafe {
+            std::slice::from_raw_parts(idx_host.as_ptr() as *const u8, idx_host.len() * 4)
+        }).unwrap();
+        let topk_w = DeviceBuf::from_bytes(dev, unsafe {
+            std::slice::from_raw_parts(w_host.as_ptr() as *const u8, w_host.len() * 4)
+        }).unwrap();
+
+        // Scratch (same shape as DeviceScratch t=2048).
+        let t = 2048usize;
+        let moe_x_f16 = DeviceBuf::alloc(dev, t.max(64) * d * 2).unwrap();
+        let max_tiles16 = (t.min(64) * k) / 16 + 288;
+        let max_tiles32 = (t * k) / 32 + 288;
+        let max_tiles64 = (t * k) / 64 + 288;
+        let dedup_i32_len = (1 + 34 * max_tiles16).max(1 + 66 * max_tiles32).max(1 + 130 * max_tiles64).max(1153);
+        let dedup_w_len = (16 * max_tiles16).max(32 * max_tiles32).max(64 * max_tiles64).max(512);
+        let moe_inter_rows = (16 * max_tiles16).max(32 * max_tiles32).max(64 * max_tiles64).max(64 * 8);
+        let moe_dedup_i32 = DeviceBuf::alloc(dev, dedup_i32_len * 4).unwrap();
+        let moe_dedup_w = DeviceBuf::alloc(dev, dedup_w_len * 4).unwrap();
+        let moe_inter_f16 = DeviceBuf::alloc(dev, moe_inter_rows * inter * 2).unwrap();
+        let moe_partials_f32 = DeviceBuf::alloc(dev, t.max(64) * k * d * 4).unwrap();
+        let y_f32 = DeviceBuf::alloc(dev, t * d * 4).unwrap();
+
+        check(unsafe {
+            glm5_kernels::glm5_moe_w4a16_marlin_gpu_deterministic(
+                x.as_ptr(),
+                topk_idx.as_i32_ptr(),
+                topk_w.as_f32_ptr(),
+                moe.d_gate_p_ptrs.as_ptr_array(),
+                moe.d_gate_s_ptrs.as_ptr_array(),
+                moe.d_up_p_ptrs.as_ptr_array(),
+                moe.d_up_s_ptrs.as_ptr_array(),
+                moe.d_down_p_ptrs.as_ptr_array(),
+                moe.d_down_s_ptrs.as_ptr_array(),
+                moe_x_f16.as_mut_ptr(),
+                moe_dedup_i32.as_i32_mut_ptr(),
+                moe_dedup_w.as_f32_mut_ptr(),
+                moe_inter_f16.as_mut_ptr(),
+                moe_partials_f32.as_f32_mut_ptr(),
+                y_f32.as_f32_mut_ptr(),
+                s as i32, k as i32, d as i32, inter as i32,
+                tc.swiglu_limit,
+            )
+        }, "marlin_parity").unwrap();
+        glm5_kernels::sync_device().unwrap();
+
+        let mut gpu_raw = vec![0u8; s * d * 4];
+        y_f32.copy_to_host(&mut gpu_raw).unwrap();
+        let gpu: Vec<f32> = gpu_raw.chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+
+        // CPU reference from the RAW checkpoint payload.
+        let mp = "model.language_model.layers.3.mlp";
+        let mut max_diff = 0f32;
+        for tok in 0..s {
+            let mut y_ref = vec![0f32; d];
+            for j in 0..k {
+                let eid = idx_host[tok * k + j] as usize;
+                let wt = w_host[tok * k + j];
+                let (gp, _) = shards.get_bytes(&format!("{mp}.experts.{eid}.gate_proj.weight_packed")).unwrap();
+                let (gw, _) = shards.load_as_bf16_bytes(&format!("{mp}.experts.{eid}.gate_proj.weight_scale")).unwrap();
+                let (up, _) = shards.get_bytes(&format!("{mp}.experts.{eid}.up_proj.weight_packed")).unwrap();
+                let (uw, _) = shards.load_as_bf16_bytes(&format!("{mp}.experts.{eid}.up_proj.weight_scale")).unwrap();
+                let (dnp, _) = shards.get_bytes(&format!("{mp}.experts.{eid}.down_proj.weight_packed")).unwrap();
+                let (dw, _) = shards.load_as_bf16_bytes(&format!("{mp}.experts.{eid}.down_proj.weight_scale")).unwrap();
+                let wg = unpack_w4_rows(gp, inter, d);
+                let wu = unpack_w4_rows(up, inter, d);
+                let wd = unpack_w4_rows(dnp, d, inter);
+                let sg: Vec<f32> = gw.chunks_exact(2).map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect();
+                let su: Vec<f32> = uw.chunks_exact(2).map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect();
+                let sd: Vec<f32> = dw.chunks_exact(2).map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect();
+                let xrow = &x_f32[tok * d..(tok + 1) * d];
+                let mut h = vec![0f32; inter];
+                for r in 0..inter {
+                    let mut g = 0f32;
+                    let mut u = 0f32;
+                    for c in 0..d {
+                        g += wg[r * d + c] * sg[r * (d / 128) + c / 128] * xrow[c];
+                        u += wu[r * d + c] * su[r * (d / 128) + c / 128] * xrow[c];
+                    }
+                    h[r] = silu(g) * u;
+                }
+                for r2 in 0..d {
+                    let mut acc = 0f32;
+                    for c in 0..inter {
+                        acc += wd[r2 * inter + c] * sd[r2 * (inter / 128) + c / 128] * h[c];
+                    }
+                    y_ref[r2] += wt * acc;
+                }
+            }
+            for r2 in 0..d {
+                max_diff = max_diff.max((gpu[tok * d + r2] - y_ref[r2]).abs());
+            }
+        }
+        println!("qwen4 MoE parity S={s}: max_abs_diff={max_diff:.3e}");
+        assert!(max_diff <= 2e-2, "qwen4 MoE Marlin parity FAILED at S={s}: max_abs_diff={max_diff}");
+    }
+}
