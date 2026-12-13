@@ -29,6 +29,7 @@ use glm5_kernels::{
 };
 use std::ffi::c_void;
 use std::path::Path;
+use std::sync::OnceLock;
 
 // MTP geometry (validated against the checkpoint at load; same QSA dims as a
 // main-model full_attention layer).
@@ -50,6 +51,16 @@ const THETA: f64 = 1e7; // mtp.rope_theta
 
 /// Total mtp.* tensor count in the checkpoint (loader validates the full set).
 pub const MTP_TENSORS: usize = 31;
+
+// GLM5_MTP_PROFILE: per-phase wall-time instrumentation for the MTP drafter
+// forward (input build / QSA / router / routed experts / shared expert / head
+// mixer + lm_head / argmax). Profile mode syncs the device at each phase
+// boundary so elapsed times are true serialized phase costs; behavior is
+// unchanged when the env is unset.
+fn mtp_prof_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("GLM5_MTP_PROFILE").is_ok())
+}
 
 // ---------------------------------------------------------------------------
 // Weights
@@ -245,7 +256,7 @@ struct MtpScratch {
     topk_w: DeviceBuf,        // [S, TOPK] f32
     gu_out: DeviceBuf,        // [1, 2*INTER] bf16 (per-assignment)
     inter: DeviceBuf,         // [1, INTER] bf16
-    down_out: DeviceBuf,      // [1, D] f32 (per-assignment)
+    down_all: DeviceBuf,      // [S*TOPK, D] f32 (per-assignment down outputs)
     routed_f32: DeviceBuf,    // [S, D] f32
     shared_gu: DeviceBuf,     // [S, 2*INTER]
     shared_inter: DeviceBuf,  // [S, INTER]
@@ -255,6 +266,7 @@ struct MtpScratch {
     // head
     logits: DeviceBuf,        // [S, vocab] f32
     arg_ids: DeviceBuf,       // [S] i32 device argmax output
+    arg_hist: DeviceBuf,      // [8] i32 per-draft-step argmax stash (D2D)
     d_toks: DeviceBuf,        // [S] i32
 }
 
@@ -292,7 +304,7 @@ impl MtpScratch {
             topk_w: DeviceBuf::alloc(dev, t * TOPK * 4)?,
             gu_out: DeviceBuf::alloc(dev, bf(2 * INTER))?,
             inter: DeviceBuf::alloc(dev, bf(INTER))?,
-            down_out: DeviceBuf::alloc(dev, D * 4)?,
+            down_all: DeviceBuf::alloc(dev, t * TOPK * D * 4)?,
             routed_f32: DeviceBuf::alloc(dev, t * D * 4)?,
             shared_gu: DeviceBuf::alloc(dev, bf(t * 2 * INTER))?,
             shared_inter: DeviceBuf::alloc(dev, bf(t * INTER))?,
@@ -301,6 +313,7 @@ impl MtpScratch {
             moe_out: DeviceBuf::alloc(dev, bf(t * D))?,
             logits: DeviceBuf::alloc(dev, t * vocab * 4)?,
             arg_ids: DeviceBuf::alloc(dev, t * 4)?,
+            arg_hist: DeviceBuf::alloc(dev, 8 * 4)?,
             d_toks: DeviceBuf::alloc(dev, t * 4)?,
         })
     }
@@ -472,17 +485,28 @@ impl MtpDrafter {
     /// [S, HC*D] buffer starting at token `idx`) into slots 0..count — an
     /// s-token ingest needs s input streams (count == s, count <= 2).
     pub fn prime_stream(&self, slot: &mut MtpSlotState, src: &DeviceBuf, idx: usize, count: usize) -> Result<(), String> {
-        assert!(count >= 1 && count <= 2, "count 1..=2");
-        check(
-            unsafe {
-                glm5_kernels::glm5_memcpy_d2d(
-                    slot.stream.as_mut_ptr(),
-                    (src.as_ptr() as *const u8).add(idx * HC_D * 2) as *const c_void,
-                    count * HC_D * 2,
-                )
-            },
-            "mtp_prime_stream",
-        )
+        let t0 = std::time::Instant::now();
+        let r = (|| -> Result<(), String> {
+            assert!(count >= 1 && count <= 2, "count 1..=2");
+            check(
+                unsafe {
+                    glm5_kernels::glm5_memcpy_d2d(
+                        slot.stream.as_mut_ptr(),
+                        (src.as_ptr() as *const u8).add(idx * HC_D * 2) as *const c_void,
+                        count * HC_D * 2,
+                    )
+                },
+                "mtp_prime_stream",
+            )
+        })();
+        if mtp_prof_on() {
+            eprintln!(
+                "[mtpprof] prime count={} ms={:.3}",
+                count,
+                t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        r
     }
 
     /// TEST/DEBUG: prime the recycled stream from a host f32 (bf16-rounded)
@@ -675,7 +699,7 @@ impl MtpDrafter {
     /// `draft_k`/`ingest_tokens` which never download logits.)
     pub fn forward_step(&self, slot: &mut MtpSlotState, tokens: &[i32]) -> Result<Vec<f32>, String> {
         let s = tokens.len();
-        self.run_layer(slot, tokens)?;
+        self.run_layer(slot, tokens, std::ptr::null())?;
         // ---- head mixer chain -> lm_head ----
         self.head_mixer(s)?;
         let sc = &self.sc;
@@ -691,8 +715,11 @@ impl MtpDrafter {
 
     /// Layer body only: input construction + attn HC + QSA + ffn HC + MoE +
     /// injects + stream recycle. NO head. Advances the QSA state by s tokens.
-    fn run_layer(&self, slot: &mut MtpSlotState, tokens: &[i32]) -> Result<(), String> {
-        let s = tokens.len();
+    /// `dev_tok`: when non-null, the (single) input token id is staged from
+    /// DEVICE memory (4 B D2D — draft recursion feeds the device argmax id
+    /// straight back) instead of the `tokens` host slice; `tokens` is ignored.
+    fn run_layer(&self, slot: &mut MtpSlotState, tokens: &[i32], dev_tok: *const c_void) -> Result<(), String> {
+        let s = if dev_tok.is_null() { tokens.len() } else { 1 };
         if s == 0 || s > 2 {
             return Err(format!("mtp: batch {} must be 1..=2", s));
         }
@@ -704,17 +731,31 @@ impl MtpDrafter {
         let w = &self.w;
         let s_i = s as i32;
         let d_i = D as i32;
+        let prof = mtp_prof_on();
 
         // d_past for the QSA kernels (device, graph-safe convention).
         slot.qsa.d_past.copy_from_host(&(slot.past as i32).to_le_bytes())?;
-        sc.d_toks.copy_from_host(unsafe {
-            std::slice::from_raw_parts(tokens.as_ptr() as *const u8, s * 4)
-        })?;
+        if dev_tok.is_null() {
+            sc.d_toks.copy_from_host(unsafe {
+                std::slice::from_raw_parts(tokens.as_ptr() as *const u8, s * 4)
+            })?;
+        } else {
+            // Draft recursion: token id from the device argmax (D2D, no host
+            // round-trip). Only valid for s == 1.
+            check(
+                unsafe { glm5_kernels::glm5_memcpy_d2d(sc.d_toks.as_mut_ptr(), dev_tok, 4) },
+                "mtp_tok_d2d",
+            )?;
+        }
 
         // ---- input construction ----
+        let t_build = std::time::Instant::now();
         self.build_input(slot, s)?;
+        if prof { sync_device()?; }
+        let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
 
-        // ---- attn HC mix chain (block_inject) ----
+        // ---- attn HC mix chain (block_inject) + QSA + o_proj + inject ----
+        let t_qsa = std::time::Instant::now();
         self.hc_mix_chain(&w.hc_attn, sc.x_stream.as_ptr(), s)?;
         // ---- QSA attention (own state) ----
         self.qsa_forward(slot, s)?;
@@ -734,11 +775,23 @@ impl MtpDrafter {
         )?;
         // ---- residual inject (attn) ----
         self.hc_inject(&sc.sublayer, s)?;
+        if prof { sync_device()?; }
+        let qsa_ms = t_qsa.elapsed().as_secs_f64() * 1e3;
+
         // ---- ffn HC mix chain ----
+        let t_ffn = std::time::Instant::now();
         self.hc_mix_chain(&w.hc_ffn, sc.x_stream.as_ptr(), s)?;
+        if prof { sync_device()?; }
+        let ffn_ms = t_ffn.elapsed().as_secs_f64() * 1e3;
+
         // ---- BF16 MoE ----
+        let t_moe = std::time::Instant::now();
         self.moe_forward(s)?;
+        if prof { sync_device()?; }
+        let moe_ms = t_moe.elapsed().as_secs_f64() * 1e3;
+
         // ---- residual inject (ffn) ----
+        let t_tail = std::time::Instant::now();
         self.hc_inject(&sc.moe_out, s)?;
 
         // ---- recycle: output stream = post-ffn-inject stream (pre-mixer) ----
@@ -756,6 +809,14 @@ impl MtpDrafter {
         )?;
         slot.past += s;
         slot.last_s = s;
+        if prof {
+            sync_device()?;
+            let tail_ms = t_tail.elapsed().as_secs_f64() * 1e3;
+            eprintln!(
+                "[mtpprof] layer s={} build_ms={:.3} qsa_ms={:.3} ffnhc_ms={:.3} moe_ms={:.3} tail_ms={:.3}",
+                s, build_ms, qsa_ms, ffn_ms, moe_ms, tail_ms
+            );
+        }
         Ok(())
     }
 
@@ -763,8 +824,13 @@ impl MtpDrafter {
     fn head_mixer(&self, s: usize) -> Result<(), String> {
         set_device(self.dev)?;
         let s_i = s as i32;
+        let prof = mtp_prof_on();
+        let t_mix = std::time::Instant::now();
         self.hc_mix_chain(&self.w.mixer, self.sc.x_stream.as_ptr(), s)?;
+        if prof { sync_device()?; }
+        let mix_ms = t_mix.elapsed().as_secs_f64() * 1e3;
         // hc_mixed now holds the head's mixed hidden [S, D].
+        let t_lm = std::time::Instant::now();
         check(
             unsafe {
                 glm5_kernels::glm5_linear_bf16_to_f32_sinv(
@@ -778,18 +844,32 @@ impl MtpDrafter {
                 )
             },
             "mtp_lm_head",
-        )
+        )?;
+        if prof {
+            sync_device()?;
+            let lm_ms = t_lm.elapsed().as_secs_f64() * 1e3;
+            eprintln!("[mtpprof] head s={} mixer_ms={:.3} lm_head_ms={:.3}", s, mix_ms, lm_ms);
+        }
+        Ok(())
     }
 
     /// Draft k tokens recursively: ingest `anchor` (the last committed token;
     /// `stream` must already be primed for its position) -> device argmax ->
-    /// feed back. Advances the QSA state by k tokens. Never downloads logits
-    /// (device argmax, 4 B/token D2H).
+    /// feed back. Advances the QSA state by k tokens. The argmax token id is
+    /// fed back to the next layer input via D2D (no per-step host round-trip);
+    /// ONE D2H of all k ids happens at the end.
     pub fn draft_k(&self, slot: &mut MtpSlotState, anchor: i32, k: usize) -> Result<Vec<i32>, String> {
-        let mut drafts = Vec::with_capacity(k);
-        let mut tok = anchor;
-        for _ in 0..k {
-            self.run_layer(slot, &[tok])?;
+        assert!((1..=8).contains(&k), "mtp: draft k must be 1..=8");
+        set_device(self.dev)?;
+        for i in 0..k {
+            // Step 0 ingests the HOST anchor token; steps >= 1 feed the
+            // previous step's device argmax id back via D2D (no host copy).
+            let (tokens, tok_dev) = if i == 0 {
+                (std::slice::from_ref(&anchor), std::ptr::null())
+            } else {
+                ([0i32].as_slice(), self.sc.arg_ids.as_ptr() as *const c_void)
+            };
+            self.run_layer(slot, tokens, tok_dev)?;
             self.head_mixer(1)?;
             check(
                 unsafe {
@@ -802,12 +882,24 @@ impl MtpDrafter {
                 },
                 "mtp_argmax",
             )?;
-            let mut b = [0u8; 4];
-            self.sc.arg_ids.copy_to_host(&mut b)?;
-            tok = i32::from_le_bytes(b);
-            drafts.push(tok);
+            // Stash the argmax id (D2D) for the final host download.
+            check(
+                unsafe {
+                    glm5_kernels::glm5_memcpy_d2d(
+                        (self.sc.arg_hist.as_ptr() as *const u8).add(i * 4) as *mut c_void,
+                        self.sc.arg_ids.as_ptr(),
+                        4,
+                    )
+                },
+                "mtp_arg_hist",
+            )?;
         }
-        Ok(drafts)
+        // Single D2H: all k draft token ids.
+        let mut b = vec![0u8; 8 * 4];
+        self.sc.arg_hist.copy_to_host(&mut b)?;
+        Ok((0..k)
+            .map(|i| i32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]))
+            .collect())
     }
 
     /// Realignment ingest: run the layer body over already-COMMITTED tokens
@@ -817,7 +909,7 @@ impl MtpDrafter {
     /// consume two primed stream slots).
     pub fn ingest_tokens(&self, slot: &mut MtpSlotState, tokens: &[i32]) -> Result<(), String> {
         for ch in tokens.chunks(2) {
-            self.run_layer(slot, ch)?;
+            self.run_layer(slot, ch, std::ptr::null())?;
         }
         Ok(())
     }
@@ -1259,15 +1351,22 @@ impl MtpDrafter {
 
     /// BF16 fused MoE: FP32 softmax router -> top-8-on-probs -> renorm ->
     /// per-assignment BF16 GEMV chain (fused gate_up -> swiglu -> down-to-f32)
-    /// with the routed sum accumulated in f32 ON HOST (no scalar-weighted f32
-    /// accumulate kernel exists; <= 16 assignments x 8 KiB D2H per step) ->
-    /// upload -> sigmoid-gated shared expert combine (GPU).
+    /// with per-assignment outputs stored ON DEVICE in down_all [s*TOPK, D]
+    /// and the weighted f32 routed sum accumulated ON GPU by
+    /// glm5_qwen4_moe_scatter_add (k-ascending order per token — bitwise
+    /// identical to the old host accumulation). Only the top-k INDICES come
+    /// back to host (s*8*4 B, needed for the per-expert weight pointer
+    /// offsets); routing weights stay on device. Then sigmoid-gated shared
+    /// expert combine (GPU).
     fn moe_forward(&self, s: usize) -> Result<(), String> {
         let sc = &self.sc;
         let w = &self.w;
         let s_i = s as i32;
+        let prof = mtp_prof_on();
+        let mut syncs = 0usize;
 
         // Router logits (FP32) + softmax-top8-renorm.
+        let t_router = std::time::Instant::now();
         check(
             unsafe {
                 glm5_kernels::glm5_linear_bf16_to_f32_sinv(
@@ -1297,26 +1396,22 @@ impl MtpDrafter {
         )?;
         sync_device()?;
         let mut idx_b = vec![0u8; s * TOPK * 4];
-        let mut wt_b = vec![0u8; s * TOPK * 4];
         sc.topk_idx.copy_to_host(&mut idx_b)?;
-        sc.topk_w.copy_to_host(&mut wt_b)?;
+        syncs += 1;
+        // topk_w stays on device — the scatter-add kernel consumes it there.
+        if prof { sync_device()?; }
+        let router_ms = t_router.elapsed().as_secs_f64() * 1e3;
         let idx: Vec<i32> = idx_b
             .chunks_exact(4)
             .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect();
-        let wt: Vec<f32> = wt_b
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect();
 
-        // Routed experts: per-assignment GEMV chain, host f32 accumulation.
-        let mut acc = vec![0.0f32; s * D];
-        let mut y = vec![0u8; D * 4];
+        // Routed experts: per-assignment GEMV chain, GPU f32 accumulation.
+        let t_routed = std::time::Instant::now();
         for t in 0..s {
             let x_t = unsafe { (sc.hc_mixed.as_ptr() as *const u8).add(t * D * 2) } as *const c_void;
             for k in 0..TOPK {
                 let e = idx[t * TOPK + k] as usize;
-                let wgt = wt[t * TOPK + k];
                 let gu_e = unsafe { (w.experts_gate_up.as_ptr() as *const u8).add(e * 2 * INTER * D * 2) } as *const c_void;
                 let dn_e = unsafe { (w.experts_down.as_ptr() as *const u8).add(e * D * INTER * 2) } as *const c_void;
                 check(
@@ -1336,26 +1431,38 @@ impl MtpDrafter {
                     },
                     "mtp_expert_swiglu",
                 )?;
+                // Down GEMV -> per-assignment row of down_all [s*TOPK, D].
                 check(
                     unsafe {
                         glm5_kernels::glm5_linear_bf16_to_f32(
                             self.cublas.raw, sc.inter.as_ptr(), dn_e,
-                            sc.down_out.as_f32_mut_ptr(), 1, D as i32, INTER as i32,
+                            sc.down_all.as_f32_mut_ptr().add((t * TOPK + k) * D), 1, D as i32, INTER as i32,
                         )
                     },
                     "mtp_expert_down",
                 )?;
-                sc.down_out.copy_to_host(&mut y)?;
-                for (i, chunk) in y.chunks_exact(4).enumerate() {
-                    acc[t * D + i] += wgt * f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                }
             }
         }
-        sc.routed_f32.copy_from_host(unsafe {
-            std::slice::from_raw_parts(acc.as_ptr() as *const u8, acc.len() * 4)
-        })?;
+        // Weighted routed sum on GPU: routed_f32[t] = sum_k w[t,k]*down_all[t*TOPK+k]
+        // (k-ascending f32 order — bitwise identical to the old host loop).
+        check(
+            unsafe {
+                glm5_kernels::glm5_qwen4_moe_scatter_add(
+                    sc.down_all.as_f32_ptr(),
+                    sc.topk_w.as_f32_ptr(),
+                    sc.routed_f32.as_f32_mut_ptr(),
+                    s_i,
+                    TOPK as i32,
+                    D as i32,
+                )
+            },
+            "mtp_moe_scatter",
+        )?;
+        if prof { sync_device()?; }
+        let routed_ms = t_routed.elapsed().as_secs_f64() * 1e3;
 
         // Shared expert (BF16) + sigmoid gate combine.
+        let t_shared = std::time::Instant::now();
         check(
             unsafe {
                 glm5_kernels::glm5_linear_bf16_q4(
@@ -1422,6 +1529,14 @@ impl MtpDrafter {
             },
             "mtp_shared_combine",
         )?;
+        if prof {
+            sync_device()?;
+            let shared_ms = t_shared.elapsed().as_secs_f64() * 1e3;
+            eprintln!(
+                "[mtpprof] moe s={} router_ms={:.3} routed_ms={:.3} d2h_syncs={} shared_ms={:.3}",
+                s, router_ms, routed_ms, syncs, shared_ms
+            );
+        }
         Ok(())
     }
 }

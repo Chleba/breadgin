@@ -448,6 +448,14 @@ extern "C" {
         out_bf16: *mut c_void, s: i32, d: i32,
     ) -> i32;
 
+    // Qwen4 MTP routed-MoE GPU accumulation (qwen4-only): out[s,d] =
+    // sum_k w[s,k]*y[(s*K+k)*D+d], f32, k-ascending order (bitwise identical
+    // to the old host accumulation). y [S*K, D] f32, w [S,K] f32, out [S,D] f32.
+    pub fn glm5_qwen4_moe_scatter_add(
+        y_f32: *const f32, w_f32: *const f32, out_f32: *mut f32,
+        s: i32, k: i32, d: i32,
+    ) -> i32;
+
     pub fn glm5_dsa_append_caches_d(
         kv_cache_bf16: *mut c_void, idx_k_cache_bf16: *mut c_void, idx_gate_cache_bf16: *mut c_void,
         kv_a_norm_bf16: *const c_void, idx_k_bf16: *const c_void, idx_gate_bf16: *const c_void,

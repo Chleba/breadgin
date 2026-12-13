@@ -732,6 +732,12 @@ int glm5_qsa_mul_sigmoid(void* out_bf16, const void* gate_bf16, long n);
 // gate [S] bf16, shared [S,D] bf16, routed acc [S,D] f32, out [S,D] bf16.
 int glm5_qwen4_shared_gate(const void* gate_bf16, const void* shared_bf16,
                            const float* routed_f32, void* out_bf16, int S, int D);
+
+// Qwen4 MTP routed-MoE GPU accumulation: out[s,d] = sum_k w[s,k]*y[(s*K+k)*D+d]
+// (f32, k-ascending order — bitwise identical to the old host accumulation).
+// y [S*K, D] f32 per-assignment outputs, w [S,K] f32, out [S,D] f32.
+int glm5_qwen4_moe_scatter_add(const float* y, const float* w, float* out,
+                              int S, int K, int D);
 #ifdef __cplusplus
 }
 #endif

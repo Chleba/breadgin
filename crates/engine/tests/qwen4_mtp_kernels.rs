@@ -1272,3 +1272,61 @@ fn mtp_real_checkpoint_loads() {
         assert!(w.hc_ffn.block_inject.is_some());
     });
 }
+
+/// (f) glm5_qwen4_moe_scatter_add — bitwise parity vs the host accumulation
+/// the GPU kernel replaced (per-token k-ascending f32 accumulation, the exact
+/// order the old host loop used: acc[t*D+i] += wgt * y in k order). The MTP
+/// routed-MoE swap is lossless ONLY if this is bitwise.
+#[test]
+fn moe_scatter_add_parity() {
+    let n_dev = device_count().unwrap_or(0);
+    if n_dev < 1 {
+        eprintln!("skipping: no CUDA device");
+        return;
+    }
+    run_big_stack(move || {
+        let dev = setup().unwrap();
+        let mut rng = Rng::state();
+        for s in [1usize, 2] {
+            let y: Vec<f32> = (0..s * TOPK * D).map(|_| rng.next_f32()).collect();
+            let w: Vec<f32> = (0..s * TOPK).map(|_| rng.next_f32()).collect();
+            // Host reference: k-ascending accumulation per (t, d).
+            let mut want = vec![0.0f32; s * D];
+            for t in 0..s {
+                for k in 0..TOPK {
+                    let wgt = w[t * TOPK + k];
+                    for i in 0..D {
+                        want[t * D + i] += wgt * y[(t * TOPK + k) * D + i];
+                    }
+                }
+            }
+            let yd = upload_f32(dev, &y).unwrap();
+            let wd = upload_f32(dev, &w).unwrap();
+            let out = DeviceBuf::alloc(dev, s * D * 4).unwrap();
+            check_rc(unsafe {
+                glm5_kernels::glm5_qwen4_moe_scatter_add(
+                    yd.as_f32_ptr(),
+                    wd.as_f32_ptr(),
+                    out.as_f32_mut_ptr(),
+                    s as i32,
+                    TOPK as i32,
+                    D as i32,
+                )
+            });
+            sync_device().unwrap();
+            let mut raw = vec![0u8; s * D * 4];
+            out.copy_to_host(&mut raw).unwrap();
+            let got: Vec<f32> = raw
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            // BITWISE: same f32 ops in the same order as the host loop.
+            for (i, (g, wv)) in got.iter().zip(want.iter()).enumerate() {
+                assert_eq!(
+                    g.to_bits(), wv.to_bits(),
+                    "s={s} elem {i}: gpu {g} vs host {wv}"
+                );
+            }
+        }
+    });
+}

@@ -14240,3 +14240,41 @@ extern "C" int glm5_qwen4_shared_gate(
     CHECK_RET(cudaGetLastError());
     return 0;
 }
+
+// Qwen4 MTP routed-MoE GPU accumulation (replaces the per-assignment D2H
+// host accumulation): out[s,d] = sum_k w[s,k] * y[(s*TOPK+k)*D + d], f32,
+// accumulated in k-ascending order per (s,d) — the SAME order as the old
+// host loop (acc += wgt * y in k order), so results are bitwise identical.
+// y [S*TOPK, D] f32 per-assignment down-proj outputs, w [S, TOPK] f32 routing
+// weights, out [S, D] f32 routed accumulator (input to qwen4_shared_gate).
+__global__ void qwen4_moe_scatter_add_kernel(
+    const float* y, const float* w, float* out, long total, int S, int TOPK, int D)
+{
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long stride = (long)gridDim.x * blockDim.x;
+    for (; i < total; i += stride) {
+        int s = (int)(i / D);
+        int d = (int)(i - (long)s * D);
+        float acc = 0.0f;
+        for (int k = 0; k < TOPK; ++k) {
+            // __fmul_rn/__fadd_rn: prevent nvcc's default mul+add -> FFMA
+            // contraction so the accumulation is BITWISE identical to the old
+            // host loop (separate f32 mul then add, k-ascending order).
+            acc = __fadd_rn(acc, __fmul_rn(w[s * TOPK + k], y[(long)(s * TOPK + k) * D + d]));
+        }
+        out[i] = acc;
+    }
+}
+
+extern "C" int glm5_qwen4_moe_scatter_add(
+    const float* y, const float* w, float* out, int S, int TOPK, int D)
+{
+    if (S <= 0) return 0;
+    long total = (long)S * D;
+    long blocks = (total + 255) / 256;
+    if (blocks > 65535) blocks = 65535;
+    qwen4_moe_scatter_add_kernel<<<(int)blocks, 256, 0, g_glm5_stream>>>(
+        y, w, out, total, S, TOPK, D);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
