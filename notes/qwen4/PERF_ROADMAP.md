@@ -1,0 +1,126 @@
+# qwen4 decode-perf roadmap — next-session brief
+
+Self-contained handoff for the next decode-perf session on qwen4-35b-a3b (RTX 5090, `sm_120`).
+Everything here is measured on this host; no re-derivation needed. Companion docs:
+[evidence/mtp/sweep/SUMMARY.md](../../evidence/mtp/sweep/SUMMARY.md) (per-stage sweep history),
+[evidence/qwen4_decode_profile.md](../../evidence/qwen4_decode_profile.md) (segment profiles),
+[evidence/STATUS.md](../../evidence/STATUS.md) (banked state).
+
+## 1. Current banked state (DP2c final, 2026-12-13)
+
+Decode-perf campaign result (700-token server completions, temp 0, `tools/k_sweep.sh`, r3):
+
+| mode | tok/s | vs plain | mean step ms |
+|---|---:|---:|---:|
+| plain (`--drafter none`) | 118.5 | 1.00x | 8.40 (fwd) |
+| dflash2 K=3 | 141.6 | 1.19x | 13.78 |
+| mtp K=1 | 133.2 | 1.12x | 12.76 |
+| **mtp K=2 — recommended default** | **141.4** | **1.19x** | 14.55 |
+| mtp K=3 | 130.5 | 1.10x | 16.22 |
+
+Campaign trajectory: plain **67.5 → 83.2 (DP2a) → 116.7 (DP2b) → 118.5 (DP2c) = 1.76x**;
+step time **14.3 → 8.40 ms**. MTP K=2 and DFlash2 K=3 are statistically tied; MTP K=2 stays
+the recommended default (no separate drafter checkpoint dependency).
+
+Determinism / byte-identity md5 baselines (temp 0):
+
+- `e1b674f9f500` — CLI 512-token RoPE-prompt generate, new default (gdn grouping ON) vs
+  all-fixes-off: byte-identical. This is the fresh-prompt CLI determinism reference (the
+  historical `e62d0498ca43` prompt was not archived).
+- `239a8a19ff1e` — CLI determinism with ALL fixes ON (incl. opt-in hc-fused/lm-head; differs
+  from `e1b674f9f500` only because those opt-in paths re-baseline accumulation by design).
+- `aff369072f29` — server sweep byte-identity: all 15 responses (5 modes × 3 reps)
+  byte-identical, unchanged from DP2b (gdn grouping is bitwise end-to-end).
+
+Honest gap: the DP2c session target (plain ≥ 150 tok/s) was NOT met; the basalt reference
+(plain 313 tok/s, same model + GPU — see `/home/chleba/Documents/basalt-git/docs/models/qwen4-35b-a3b.md`,
+Speed section) needs roughly another 2.6x step-time reduction (~3.2 ms/step).
+
+## 2. Measured step segments (plain, 8.40 ms/step, `GLM5_DECODE_PROFILE=3`)
+
+| segment | ms/step | note |
+|---|---:|---|
+| attn_gdn group | 1.92 | gdn_proj 1.06 + gdn_out ~0.42 + gdn_core ~0.35; recurrence itself unexamined |
+| moe total | ~2.14 | routed 1.14 + shared ~0.54 + router ~0.37 |
+| HC mix chains | 1.78 | cuBLAS-bound at 8192×2048; standalone fusion FAILED (below) |
+| qsa_attn | 1.03 | warp-per-index kernel (DP2b win) |
+| lm_head | 0.90 | sinv mma; already at bandwidth floor |
+
+## 3. What worked (banked kernel wins)
+
+| kernel | before | after | how | numerics |
+|---|---:|---:|---|---|
+| qsa_topk | 2.360 ms | 0.206 ms | parallel stable rank-count at decode S==1 (DP2a) | bitwise selection |
+| qsa_attn | 2.726 ms | 1.073 ms | warp-per-index kernel, chunks of 8, one barrier/chunk (DP2b) | parity ≤ 1e-2 (bf16 rounding), re-baselined |
+| moe_routed | 2.067 ms | 1.140 ms | dequant-in-register GEMV for S≤8, then tight per-(expert,tile) grouped grids (DP2a/b) | accumulation order changed, re-baselined |
+| gdn_proj | 1.200 ms | 1.056 ms | four GDN in-projection GEMMs as ONE grouped launch for S≤8 (DP2c) | bitwise per-row |
+| doorbell decode loop | — | — | mapped pinned {seq,token,eos} publish instead of per-step sync/D2H (DP1) | structural; throughput-neutral at batch 1, wins at concurrency |
+
+## 4. What FAILED (do not retry standalone — measured evidence)
+
+- **HC mix chain standalone fusion** (`GLM5_HC_FUSED=1`, `glm5_qhc_fused_down/up`):
+  custom GEMV **1.86 ms vs the cuBLAS chain 0.89 ms** at 8192×2048 (~2x SLOWER). The chain is
+  cuBLAS-bound at this shape, not fusion-bound. Any future attempt must fuse into
+  NEIGHBORING projection epilogues/prologues, not replace the chain with a standalone kernel.
+- **Fast lm_head GEMV** (`GLM5_HEAD_FAST=1`, `glm5_lm_head_fast`): **0.911 vs 0.905 ms** —
+  no win; the existing sinv-mma lm_head is already at the bandwidth floor. Dead end unless
+  the surrounding sampling/epilogue changes.
+
+Both stay in the tree as opt-in env-gated paths with parity tests
+(`crates/engine/tests/qwen4_dp2c_kernels.rs`); they are OFF by default.
+
+## 5. Ranked next-stage levers
+
+1. **moe_routed persistent/batched-expert kernel** — 1.14 ms, **~15x off its bandwidth
+   floor**, the largest absolute headroom. Reference implementation (basalt):
+   `/home/chleba/Documents/basalt-git/src/models/qwen4exp/kernels/dec_moe_kernels.cuh` —
+   `dm_route` plans ALL groups up front + grouped MMA streaming weights through shared
+   memory, with fixed-order deterministic tree reductions (deterministic, unlike GLM's
+   atomic MoE kernel).
+2. **HC chains (1.78 ms)** — fuse into NEIGHBORING projection epilogues/prologues.
+   Standalone fusion FAILED (section 4) — do not repeat it.
+3. **attn_gdn (1.92 ms)** — GDN decode recurrence is unexamined; largest single group.
+4. **int8 dense projections** — ~1.5 ms ceiling (~18% of the step is dense/HC projections);
+   changes numerics → parity-gated (M4 ≤ 2e-2 + re-baseline).
+5. **NVFP4 experts** — basalt's actual expert format (E2M1 + UE4M3/16,
+   `/home/chleba/Documents/basalt-git/...nvfp4_grouped_mma.cuh`); a quant-format campaign of
+   its own, not a kernel tweak.
+6. **int8 KV cache** — halves QSA/GDN KV bandwidth; parity-gated.
+
+Basalt reference point: plain **313 tok/s** on the same model + GPU
+(`/home/chleba/Documents/basalt-git/docs/models/qwen4-35b-a3b.md`, Speed section).
+
+## 6. Gates recipe (any perf change)
+
+1. `cargo test --release -p glm5-engine -p glm5-kernels` — 67 tests (incl. 3 DP2c kernel
+   parity tests; the two `qwen4_layer_trace` full-checkpoint tests are VRAM-mutex-serialized).
+2. `tools/spec_losslessness_server.sh mtp2 k3` — server-path byte-identity vs `--drafter none`.
+3. `tools/k_sweep.sh` — 5 modes × 3 reps; all 15 responses must be byte-identical unless
+   numerics changed by design (then re-baseline + record the new md5).
+4. `GLM5_DECODE_PROFILE=3` segment profile — confirm the targeted segment moved and nothing
+   else regressed (see `evidence/qwen4_decode_profile.md`).
+5. Determinism 3× (CLI 512-token RoPE prompt, temp 0) — compare against `e1b674f9f500`
+   (default flags) or re-baseline if numerics changed.
+6. M4 transformers parity ≤ 2e-2 if numerics change — `tools/convert_m4.py` +
+   `/tmp/m4venv` recipe in [M4_TRANSFORMERS_PARITY.md](M4_TRANSFORMERS_PARITY.md).
+7. GLM isolation: qwen4-only diffs (grep the .cu diff for GLM call sites; GLM golden recipe
+   is not re-runnable on this single-GPU sm_120 host).
+
+## 7. Env-flag inventory (qwen4 decode)
+
+Default-ON (opt OUT with `=0`):
+
+- `GLM5_MOE_GEMV` — routed-expert dequant-in-register GEMV for decode/verify S≤8 (Marlin
+  stays for prefill).
+- `GLM5_QSA_TOPK_PAR` — parallel stable rank-count QSA indexer topk at decode S==1.
+- `GLM5_QSA_ATTN_FAST` — warp-per-index QSA decode attention.
+- `GLM5_GDN_PROJ_GROUP` — four GDN in-projection GEMMs as one grouped launch (S≤8, bitwise).
+
+Opt-in (default OFF — FAILED perf gates, do not enable for perf):
+
+- `GLM5_HC_FUSED=1` — fused HC mix chain (1.86 vs 0.89 ms cuBLAS at 8192×2048).
+- `GLM5_HEAD_FAST=1` — fast lm_head GEMV (0.911 vs 0.905 ms).
+
+Diagnostics: `GLM5_DECODE_PROFILE` (=2 CUDA events, =3 fine-grained phase accumulator),
+`GLM5_SPEC_PROFILE`, `GLM5_MTP_PROFILE`, `GLM5_NO_GRAPH`, `GLM5_SPEC_REJECT_ALL` (debug
+forced-reject), `GLM5_DFLASH2_K` (force draft K).

@@ -20,6 +20,11 @@ against the real checkpoint).
   no repair path, losslessness argument.
 - `M4_TRANSFORMERS_PARITY.md` — M4 transformers logit-parity recipe: `tools/convert_m4.py`,
   golden comparisons (max diff 0.0091/0.0175 ≤ 2e-2).
+- `PERF_ROADMAP.md` — decode-perf campaign state + next-session brief: banked numbers and
+  determinism md5s, measured per-segment step table, what worked (4 kernel wins with
+  before/after) and what FAILED (hc standalone fusion, lm_head fast — with measured evidence
+  so they are not retried blindly), ranked next-stage levers with basalt reference files,
+  gates recipe, and the env-flag inventory.
 
 ## Golden artifacts (extracts from the REAL checkpoints)
 
@@ -53,8 +58,9 @@ Snapshots from the real checkpoints (downloaded under ./models/, mirrored in
 
 ## Evidence
 
-- `evidence/mtp/sweep/SUMMARY.md` — K-sweep results: throughput table (MTP K=2
-  112.4 tok/s = 1.66x vs plain 67.5 — recommended default), acceptance stats,
-  QSA drafter-phase profile, and losslessness results.
+- `evidence/mtp/sweep/SUMMARY.md` — K-sweep results: throughput table (final DP2c state:
+  MTP K=2 141.4 tok/s = 1.19x vs plain 118.5 — recommended default; plain itself gained
+  1.76x over the decode-perf campaign, 67.5 → 118.5), acceptance stats, per-stage sweep
+  history (DP1/DP2a/DP2b/DP2c), QSA drafter-phase profile, and losslessness results.
 - `evidence/mtp/` — raw sweep responses (`resp_<mode>_r*.json`), wall times
   (`wall_<mode>*.txt`), serve logs, and CLI base/mtp outputs.

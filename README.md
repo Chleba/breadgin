@@ -60,7 +60,7 @@ Measured with the identical OpenAI SSE suite ([tools/compare_engines.py](tools/c
 
 ## Qwen4-35B-A3B (`sm_120` / RTX 5090)
 
-The same engine also targets **Qwen4-35B-A3B** on Blackwell consumer GPUs (tested on **1× RTX 5090, `sm_120`**): 40 layers (30 GDN linear-attention + 10 QSA at interval 4), hidden 2048, vocab 248320, MoE with 256 experts (top-8 + 1 shared), a PLE n-gram embedding block at layer 1 (19.07 GiB in pinned host RAM, zero-copy UVA), and native **MTP / DFlash2 speculative decoding**. Single-GPU load in ~18 s (22.12 GiB VRAM). Checkpoint: `./models/Qwen4-35B-A3B-GPTQ-Int4` (43 GB, `mtp.*` draft tensors included — no separate drafter download needed for MTP). Deep-dive design docs: [notes/qwen4/README.md](notes/qwen4/README.md).
+The same engine also targets **Qwen4-35B-A3B** on Blackwell consumer GPUs (tested on **1× RTX 5090, `sm_120`**): 40 layers (30 GDN linear-attention + 10 QSA at interval 4), hidden 2048, vocab 248320, MoE with 256 experts (top-8 + 1 shared), a PLE n-gram embedding block at layer 1 (19.07 GiB in pinned host RAM, zero-copy UVA), and native **MTP / DFlash2 speculative decoding**. Single-GPU load in ~18 s (22.12 GiB VRAM). Model provenance: checkpoint [canada-quant/Qwen4-35B-A3B-GPTQ-Int4](https://huggingface.co/canada-quant/Qwen4-35B-A3B-GPTQ-Int4) (43 GB W4A16 GPTQ; includes the native MTP draft head + BF16 vision tower; local `./models/Qwen4-35B-A3B-GPTQ-Int4`), base model [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), optional DFlash2 drafter [canada-quant/Qwen4-35B-A3B-Dflash2](https://huggingface.co/canada-quant/Qwen4-35B-A3B-Dflash2) (local `./models/Qwen4-35B-A3B-Dflash2`). Deep-dive design docs: [notes/qwen4/README.md](notes/qwen4/README.md).
 
 ### Build (`sm_120`)
 
@@ -74,7 +74,7 @@ Multi-arch builds produce arch-tagged static libs (`libglm5_sm80.a` / `libglm5_s
 ### Serve & Generate
 
 ```bash
-# Recommended: native MTP speculative decoding (K=2) — 139.4 tok/s vs plain 116.7 (1.19x);
+# Recommended: native MTP speculative decoding (K=2) — 141.4 tok/s vs plain 118.5 (1.19x);
 glm53f-sm80 serve \
   --model-dir ./models/Qwen4-35B-A3B-GPTQ-Int4 \
   --drafter mtp --mtp-k 2 \
@@ -94,16 +94,21 @@ glm53f-sm80 generate --model-dir ./models/Qwen4-35B-A3B-GPTQ-Int4 \
 
 | mode | tok/s | vs plain |
 |---|---:|---:|
-| plain (`--drafter none`) | 116.7 | 1.00x |
-| DFlash2 K=3 (`--drafter dflash2`, `GLM5_DFLASH2_K=3`) | 140.0 | 1.20x |
-| MTP K=1 | 131.4 | 1.13x |
-| **MTP K=2 (`--drafter mtp --mtp-k 2`) — recommended** | **139.4** | **1.19x** |
-| MTP K=3 | 128.9 | 1.10x |
+| plain (`--drafter none`) | 118.5 | 1.00x |
+| DFlash2 K=3 (`--drafter dflash2`, `GLM5_DFLASH2_K=3`) | 141.6 | 1.19x |
+| MTP K=1 | 133.2 | 1.12x |
+| **MTP K=2 (`--drafter mtp --mtp-k 2`) — recommended** | **141.4** | **1.19x** |
+| MTP K=3 | 130.5 | 1.10x |
 
-> Decode-perf campaign (DP1/DP2a/DP2b): plain decode went **67.5 → 116.7 tok/s (1.73x)**
-> (step time 14.3 → 8.55 ms) via grouped MoE GEMV + QSA topk/attention kernel restructures —
-> the ratios above are drafted-vs-plain on the *current* binary, so they look smaller than the
-> historical 1.66x (which was vs the old 67.5 plain baseline).
+> Decode-perf campaign (DP1 → DP2a → DP2b → DP2c): plain decode went **67.5 → 118.5 tok/s
+> (1.76x)** (step time 14.3 → 8.40 ms) via a sync-free doorbell decode loop (DP1, structural),
+> grouped MoE GEMV + QSA indexer-topk/attention kernel restructures (DP2a/b), and grouped GDN
+> in-projections (DP2c, bitwise) — per-step segment wins: qsa_topk 2.360 → 0.206 ms,
+> qsa_attn 2.726 → 1.073 ms, moe_routed 2.067 → 1.140 ms, gdn_proj 1.200 → 1.056 ms.
+> The ratios above are drafted-vs-plain on the *current* binary, so they look smaller than the
+> historical 1.66x (which was vs the old 67.5 plain baseline). Next-stage levers (moe_routed
+> persistent/batched-expert kernel, HC-chain fusion into neighboring ops, GDN recurrence):
+> [notes/qwen4/PERF_ROADMAP.md](notes/qwen4/PERF_ROADMAP.md).
 
 Full table, acceptance stats, and the QSA drafter-phase profile: [evidence/mtp/sweep/SUMMARY.md](evidence/mtp/sweep/SUMMARY.md).
 
@@ -119,7 +124,7 @@ Full table, acceptance stats, and the QSA drafter-phase profile: [evidence/mtp/s
 - Local model checkpoints (can be downloaded automatically by `./install.sh`):
   - **Target model (177.7 GiB, W4A16 INT4 + BF16 Vision):** [`canada-quant/GLM-5.3-Flash-W4A16-MTP`](https://huggingface.co/canada-quant/GLM-5.3-Flash-W4A16-MTP) (quantized from [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash))
   - **Speculative drafter (2.18 GiB, optional, strongly recommended):** [`incoai/GLM-5.3-Flash-DFlash2`](https://huggingface.co/incoai/GLM-5.3-Flash-DFlash2) (also compatible with [`canada-quant/GLM-5.3-Flash-DFlash2-G`](https://huggingface.co/canada-quant/GLM-5.3-Flash-DFlash2-G))
-  - **Qwen4-35B-A3B (43 GB, W4A16 INT4, `mtp.*` draft tensors included):** `./models/Qwen4-35B-A3B-GPTQ-Int4` — the native MTP drafter loads from this same checkpoint; the optional DFlash2 drafter lives in `./models/Qwen4-35B-A3B-Dflash2`
+  - **Qwen4-35B-A3B (43 GB, W4A16 INT4, `mtp.*` draft tensors included):** [`canada-quant/Qwen4-35B-A3B-GPTQ-Int4`](https://huggingface.co/canada-quant/Qwen4-35B-A3B-GPTQ-Int4) → `./models/Qwen4-35B-A3B-GPTQ-Int4` — the native MTP drafter loads from this same checkpoint; the optional DFlash2 drafter [`canada-quant/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/canada-quant/Qwen4-35B-A3B-Dflash2) lives in `./models/Qwen4-35B-A3B-Dflash2`
 
 ## Quick Install & Model Download
 

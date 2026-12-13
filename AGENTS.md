@@ -66,11 +66,11 @@ OpenAI-compatible HTTP/SSE server + live web dashboard.
 - Checkpoint `./models/Qwen4-35B-A3B-GPTQ-Int4` (43 GB, compressed-tensors W4 group-128,
   `mtp.*` tensors included); loads on 1 GPU in ~18 s (22.12 GiB VRAM).
 - Drafters (lossless, byte-identical outputs vs no-drafter at temp 0):
-  - `--drafter mtp --mtp-k 2` — RECOMMENDED default, 139.4 tok/s = 1.19x vs plain 116.7 on
-    RTX 5090 (700-token server completions; plain decode itself gained 1.73x over the
-    decode-perf campaign, 67.5 → 116.7); MTP = the checkpoint's native 1-layer QSA draft
+  - `--drafter mtp --mtp-k 2` — RECOMMENDED default, 141.4 tok/s = 1.19x vs plain 118.5 on
+    RTX 5090 (700-token server completions; plain decode itself gained 1.76x over the
+    decode-perf campaign, 67.5 → 118.5, step 14.3 → 8.40 ms); MTP = the checkpoint's native 1-layer QSA draft
     head (`mtp.*` tensors, BF16, shared embed/lm_head), loads from the main checkpoint.
-  - `--drafter dflash2` (K=3 via `GLM5_DFLASH2_K=3`) — 140.0 tok/s (1.20x), needs
+  - `--drafter dflash2` (K=3 via `GLM5_DFLASH2_K=3`) — 141.6 tok/s (1.19x), needs
     `./models/Qwen4-35B-A3B-Dflash2` (separate 5-layer sliding-attn drafter).
   - Full table + acceptance stats: `evidence/mtp/sweep/SUMMARY.md`.
 
@@ -88,8 +88,9 @@ OpenAI-compatible HTTP/SSE server + live web dashboard.
   embedded SASS via `cuobjdump`. Flags: `--no-install`, `--test`, `--download-models`,
   `--models-dir=`, `--prefix=`.
 - Manual: `make -C cuda all && cargo build --release --bin glm53f-sm80`. Tests:
-  `cargo test --release` (62 tests in `cargo test --release -p glm5-engine -p glm5-kernels`,
-  incl. per-kernel-family CPU-reference parity suites + 7 MTP parity tests).
+  `cargo test --release` (67 tests in `cargo test --release -p glm5-engine -p glm5-kernels`,
+  incl. per-kernel-family CPU-reference parity suites + 7 MTP parity tests + 3 DP2c kernel
+  parity tests).
 - `./serve.sh` — wrapper for `glm53f-sm80 serve`. Env: `MODEL_DIR`
   (default `./models/GLM-5.3-Flash-W4A16-MTP`), `DFLASH2_DIR`, `HOST=0.0.0.0`, `PORT=8000`,
   `GPU_MEMORY_UTILIZATION=0.95`, `MAX_SEQ_LEN=0` (auto-size KV to fill VRAM, up to 1M ctx),
@@ -112,7 +113,7 @@ OpenAI-compatible HTTP/SSE server + live web dashboard.
 - Server: family-aware `/v1/models` ids (`qwen4-35b-a3b` / `glm-5.3-flash`;
   `--served-model-name` overrides), config-driven dashboard dims (40×256 vs 42×288),
   topology-aware CLI about strings.
-- Validation gates: `cargo test --release -p glm5-engine -p glm5-kernels` (64 tests);
+- Validation gates: `cargo test --release -p glm5-engine -p glm5-kernels` (67 tests);
   losslessness: CLI `generate` cmp + `tools/spec_losslessness_server.sh`; perf sweep:
   `tools/k_sweep.sh`; GLM golden regression (tok4715 recipe); M4 transformers logit parity
   (max diff 0.0191/0.0162 ≤ 2e-2; `tools/convert_m4.py` + `notes/qwen4/M4_TRANSFORMERS_PARITY.md`).
@@ -160,14 +161,19 @@ OpenAI-compatible HTTP/SSE server + live web dashboard.
   opts out), QSA decode attention uses the warp-per-index kernel (`GLM5_QSA_ATTN_FAST=0`
   opts out), and the four GDN in-projection GEMMs run as ONE grouped launch for S<=8
   (`GLM5_GDN_PROJ_GROUP=0` opts out; bit-identical per-row math, 1.20 -> 1.06 ms/step).
-  Opt-in DP2c candidates that FAILED their perf gates and stay OFF: `GLM5_HC_FUSED=1`
-  (fused HC mix chain — ~2x slower than the cuBLAS chain) and `GLM5_HEAD_FAST=1` (fast
-  lm_head GEMV — no win vs sinv mma). Numerics re-baselines, by design: MoE GEMV changed
+  Opt-in DP2c candidates that FAILED their perf gates and stay OFF — do NOT re-try them
+  standalone: `GLM5_HC_FUSED=1` (fused HC mix chain — custom GEMV 1.86 vs cuBLAS chain
+  0.89 ms at 8192×2048, ~2x slower; beating it needs fusion into NEIGHBORING projection
+  epilogues/prologues, not a standalone kernel) and `GLM5_HEAD_FAST=1` (fast lm_head GEMV —
+  0.911 vs 0.905 ms; sinv mma is already at the bandwidth floor). Numerics re-baselines, by
+design: MoE GEMV changed
   accumulation order (CLI determinism baseline md5 `7c104e94…`), QSA attn restructure
   re-baselined again (sweep md5 `aff36907…`; CLI md5 `e62d0498…`, prompt not archived —
   fresh-prompt reference `e1b674f9…`). Drafter-vs-no-drafter losslessness holds
   byte-identical throughout. Server-path `GLM5_DECODE_PROFILE=3` graph-capture bug fixed
   in DP2c (pipeline.rs `use_graph_s1*` now mirrors the model.rs prof3/`GLM5_NO_GRAPH` guards).
+  Next-stage decode-perf roadmap (ranked levers, basalt references, gates recipe):
+  `notes/qwen4/PERF_ROADMAP.md`.
 - **qwen4 max_seq cap:** 16384 tokens per slot — `family_max_seq_cap()`
   (`crates/engine/src/model.rs` ~2082): the QSA indexer kernel keeps its per-block score
   table in STATIC shared memory (`QSA_MAX_BLOCKS 4096` in `glm5_kernels.cu`); with
@@ -188,7 +194,8 @@ OpenAI-compatible HTTP/SSE server + live web dashboard.
 - Read `README.md` for benchmarks/highlights, RUNBOOK for GLM architecture detail (with the
   plan-only caveat), `evidence/STATUS.md` for current state, and `notes/qwen4/` (start at its
   `README.md` index) for qwen4 design docs (GDN/QSA/PLE/MTP math, spec-commit design, parity
-  recipes).
+  recipes). For decode-perf work, read `notes/qwen4/PERF_ROADMAP.md` first (banked state,
+  failed-candidate evidence, ranked next levers, gates recipe).
 - Which gates to run for which change:
   - Kernel changes → `cargo test --release -p glm5-kernels` (CPU-reference parity suites).
   - Engine/model changes → `cargo test --release -p glm5-engine` (+ qwen4 layer-trace tests
