@@ -638,12 +638,14 @@ fn run_qsa_forward(
     p3_end!();
 
     // Block top-k (relu-sum scores, stable, 2051 indices with -1 padding).
-    // GLM5_QSA_TOPK_PAR=1: parallel rank-count variant (BITWISE-identical
-    // selection — same blocks, same order, ties -> lowest index; see the
-    // kernel comment). Default stays the shared serial-argmax kernel.
+    // Parallel rank-count variant (BITWISE-identical selection — same blocks,
+    // same order, ties -> lowest index; see the kernel comment), default ON
+    // for decode (S==1): qsa_topk 2.36 -> 0.21 ms/step. GLM5_QSA_TOPK_PAR=0
+    // opts out (shared serial-argmax kernel). Prefill and the drafter path
+    // are untouched.
     p3_begin!("qsa_topk");
     let topk_par = s == 1
-        && std::env::var("GLM5_QSA_TOPK_PAR").map_or(false, |v| v == "1");
+        && std::env::var("GLM5_QSA_TOPK_PAR").map_or(true, |v| v != "0");
     if topk_par {
         check(
             unsafe {
@@ -825,18 +827,23 @@ fn run_qwen4_moe_forward(
     )?;
     p3_end!();
 
-    // Routed experts. Default: the existing Marlin W4A16 path (swiglu_limit 0
-    // = no clamp), deterministic variant (decode-size batches take the
-    // prefill16 partials+reduce path — the default decode path reduces via
-    // FP32 atomicAdd whose order is warp-scheduling dependent).
-    // GLM5_MOE_GEMV=1: qwen4-only M<=2 GEMV path — W4A16 group-128
-    // dequant-in-register dot-product GEMV on the SAME Marlin-repacked layout,
-    // deterministic fixed-order FP32 accumulation. Decode-only (S <= 2);
-    // verify passes (S > 2) keep Marlin. Numerics differ from the Marlin mma
-    // path (FP32 products vs FP16 mma) -> outputs re-baselined when enabled.
+    // Routed experts. Default: the qwen4 GEMV W4A16 path for every decode/
+    // verify batch size (S <= 8 = max verify depth K=7 + 1); Marlin stays for
+    // prefill (S > 8). GLM5_MOE_GEMV=0 opts out (Marlin everywhere).
+    // Rationale: the GEMV computes each (token, topk-slot) assignment
+    // independently with fixed-order FP32 accumulation, so a row's output is
+    // BITWISE independent of S — decode (S=1) and verify (S=K+1) rows agree
+    // exactly, which is what keeps spec-decode lossless vs the no-drafter
+    // baseline (both sides GEMV; server gate mtp2/k3/k7 byte-identical). It is
+    // also faster than Marlin at every S <= 8 on RTX 5090 (moe_routed segment
+    // 2.06 -> 1.64 ms at S=1; mtp2 127.6 vs 125.1 tok/s, dflash2 K=7 147.7 vs
+    // 143.9 tok/s). Numerics differ from the Marlin mma path (FP32 products vs
+    // FP16 mma) -> temp-0 outputs re-baselined (CLI 512-token md5 7c104e94…,
+    // deterministic 3x); M4 transformers parity re-validated with GEMV on
+    // (max abs 0.0191 @ N=5 / 0.0162 @ N=8 <= 2e-2, argmax 4715 both sides).
     p3_begin!("moe_routed");
-    let moe_gemv = s <= 2
-        && std::env::var("GLM5_MOE_GEMV").map_or(false, |v| v == "1");
+    let moe_gemv = s <= 8
+        && std::env::var("GLM5_MOE_GEMV").map_or(true, |v| v != "0");
     if moe_gemv {
         check(
             unsafe {

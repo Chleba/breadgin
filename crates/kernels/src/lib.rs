@@ -143,11 +143,13 @@ extern "C" {
         swiglu_limit: f32,
     ) -> i32;
 
-    /// Qwen4-only M<=2 GEMV MoE (env GLM5_MOE_GEMV=1 in the engine call site).
-    /// Same Marlin-repacked weight layout; scratch_inter_f16 is used as
+    /// Qwen4-only GEMV MoE for decode/verify batch sizes (engine default for
+    /// S <= 8; GLM5_MOE_GEMV=0 opts out). Same Marlin-repacked weight layout;
+    /// scratch_inter_f16 is used as
     /// [S*topk, moe_inter_size] fp16 (NOT the Marlin [64,8,N] layout);
     /// scratch_x_f16 / dedup scratch unused. Deterministic fixed-order FP32
-    /// accumulation; Y_f32 = sum_j w_j * down_out via the partials reduce.
+    /// accumulation; per-row output is bitwise independent of S; Y_f32 =
+    /// sum_j w_j * down_out via the partials reduce.
     #[allow(clippy::too_many_arguments)]
     pub fn glm5_qwen4_moe_gemv(
         x_bf16: *const c_void,
@@ -415,8 +417,9 @@ extern "C" {
         s: i32, b: i32, max_blocks: i32,
     ) -> i32;
 
-    /// MAIN-MODEL-PATH parallel variant of `glm5_qsa_indexer_topk` (env
-    /// GLM5_QSA_TOPK_PAR=1): MTP-variant rank-count selection, BITWISE-identical
+    /// MAIN-MODEL-PATH parallel variant of `glm5_qsa_indexer_topk` (engine
+    /// default for decode S==1; GLM5_QSA_TOPK_PAR=0 opts out): MTP-variant
+    /// rank-count selection, BITWISE-identical
     /// output (same blocks, same order, ties -> lowest index).
     pub fn glm5_qsa_indexer_topk_par(
         q_idx_bf16: *const c_void, pool_bf16: *const c_void,

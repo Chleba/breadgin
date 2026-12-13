@@ -4477,7 +4477,8 @@ extern "C" int glm5_moe_w4a16_marlin_gpu_deterministic(
 
 
 // ===========================================================================
-// QWEN4-ONLY MoE M<=2 GEMV (env GLM5_MOE_GEMV=1). W4A16 group-128
+// QWEN4-ONLY MoE GEMV, decode/verify batch sizes (engine default for
+// S <= 8; GLM5_MOE_GEMV=0 opts out). W4A16 group-128
 // dequant-in-register dot-product GEMV consuming the SAME Marlin-repacked
 // weight layout (no requantization): per (warp_tile, grp) tile of 64 uint4,
 // lane l covers rows r0 = tile*16 + (l>>2), r1 = r0 + 8 at k offsets
@@ -4657,7 +4658,9 @@ __global__ void qwen4_moe_gemv_down_kernel(
     }
 }
 
-// Qwen4-only M<=2 GEMV MoE entry (GLM5_MOE_GEMV=1). Same argument contract as
+// Qwen4-only GEMV MoE entry (engine default for S <= 8; GLM5_MOE_GEMV=0
+// opts out). Per-row output is bitwise independent of S (independent per-slot
+// assignments, fixed-order reduce). Same argument contract as
 // glm5_moe_w4a16_marlin_gpu_deterministic, but scratch_inter_f16 is used as
 // [S*topk, moe_inter_size] fp16 (the Marlin [64,8,N] layout is NOT reused) and
 // scratch_x_f16 / dedup scratch are unused. Y_f32 = sum_j w_j * down_out via
