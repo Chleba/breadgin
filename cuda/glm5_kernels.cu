@@ -4527,6 +4527,7 @@ __global__ void qwen4_moe_gemv_gate_up_kernel(
     const __nv_bfloat16* x_row = X + (size_t)s * K;
 
     float acc_g0 = 0.0f, acc_g1 = 0.0f, acc_u0 = 0.0f, acc_u1 = 0.0f;
+    #pragma unroll 4
     for (int grp = 0; grp < K_groups; ++grp) {
         uint4 gw0 = ld_cs_u4(g_tile + (size_t)grp * 64 + lane);       // half 0
         uint4 gw1 = ld_cs_u4(g_tile + (size_t)grp * 64 + 32 + lane);  // half 1
@@ -4622,6 +4623,7 @@ __global__ void qwen4_moe_gemv_down_kernel(
     const __half* x_row = inter + (size_t)slot * K;
 
     float acc0 = 0.0f, acc1 = 0.0f;
+    #pragma unroll 4
     for (int grp = 0; grp < K_groups; ++grp) {
         uint4 dw0 = ld_cs_u4(d_tile + (size_t)grp * 64 + lane);
         uint4 dw1 = ld_cs_u4(d_tile + (size_t)grp * 64 + 32 + lane);
@@ -4682,7 +4684,10 @@ extern "C" int glm5_qwen4_moe_gemv(
 {
     if (S <= 0) return 0;
     int slots = S * topk;
-    dim3 g1((moe_inter_size + 15) / 16, slots);
+    // grid.x covers 16-row warp tiles, WARPS per block: ceil(tiles/WARPS).
+    // (The previous grid.x = tiles launched 4x early-return blocks.)
+    int gu_tiles = (moe_inter_size + 15) / 16;
+    dim3 g1((gu_tiles + 3) / 4, slots);
     qwen4_moe_gemv_gate_up_kernel<4><<<g1, 128, 0, g_glm5_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(X_bf16), d_topk_idx,
         d_gate_p_ptrs, d_gate_s_ptrs, d_up_p_ptrs, d_up_s_ptrs,
@@ -4690,7 +4695,8 @@ extern "C" int glm5_qwen4_moe_gemv(
         topk, hidden_size, moe_inter_size, swiglu_limit);
     CHECK_RET(cudaGetLastError());
 
-    dim3 g2((hidden_size + 15) / 16, slots);
+    int dn_tiles = (hidden_size + 15) / 16;
+    dim3 g2((dn_tiles + 3) / 4, slots);
     qwen4_moe_gemv_down_kernel<4><<<g2, 128, 0, g_glm5_stream>>>(
         reinterpret_cast<__half*>(scratch_inter_f16), d_topk_idx, d_topk_w,
         d_down_p_ptrs, d_down_s_ptrs, scratch_partials_f32,
