@@ -1,6 +1,6 @@
-# qwen4 server K-sweep: MTP vs DFlash2 vs plain (2026-12-13)
+# qwen4 server K-sweep: MTP vs DFlash2 vs plain (2026-12-13, post QSA-variant optimization)
 
-Setup: 1× GPU, qwen4-35b-a3b W4A16, `--no-vision`, port 8932, temp 0,
+Setup: 1× GPU (RTX 5090, sm_120), qwen4-35b-a3b W4A16, `--no-vision`, port 8932, temp 0,
 non-streaming `/v1/completions`, max_tokens 700 (all runs hit the 700 cap,
 finish_reason=length), 3 completions per server start (r1 = warmup; table
 reports r3, r2 agreed within ~0.3%). `GLM5_SPEC_PROFILE=1` for per-step stats.
@@ -8,15 +8,20 @@ Harness: `tools/k_sweep.sh`. Raw responses: `resp_<mode>_r{1,2,3}.json`,
 wall times: `wall_<mode>_r{1,2,3}.txt` (serve logs with raw `[specprof]`
 lines are gitignored — stats below are aggregated from them).
 
+This sweep was re-run in full after the MTP-only QSA kernel variants
+(`glm5_qsa_indexer_topk_mtp`, `glm5_qsa_attn_mtp` — drafter path only, shared
+kernels untouched) landed. Baseline table (pre-optimization) in the previous
+revision of this file: plain 67.7 | dfk3 110.9 | mtp1 99.1 | mtp2 105.2 | mtp3 101.7.
+
 ## Throughput (700-token completions)
 
 | mode          | tok/s  | vs plain | mean tok/step | mean step ms | mean verify ms |
 |---------------|--------|----------|---------------|--------------|----------------|
-| plain         |  67.7  | 1.00x    | 1.000         | 14.76 (fwd)  | —              |
-| dflash2 K=3   | 110.9  | 1.64x    | 1.891         | 16.99         | 16.99          |
-| mtp K=1       |  99.1  | 1.46x    | 1.684         | 16.85         | 16.85          |
-| mtp K=2       | 105.2  | 1.55x    | 2.032         | 19.15         | 19.14          |
-| mtp K=3       | 101.7  | 1.50x    | 2.186         | 21.39         | 21.39          |
+| plain         |  67.5  | 1.00x    | 1.000         | 14.78 (fwd)  | —              |
+| dflash2 K=3   | 110.9  | 1.64x    | 1.891         | 17.00         | 17.00          |
+| mtp K=1       | 102.5  | 1.52x    | 1.684         | 16.33         | 16.33          |
+| mtp K=2       | 112.4  | 1.66x    | 2.026         | 17.92         | 17.92          |
+| mtp K=3       | 111.5  | 1.65x    | 2.179         | 19.43         | 19.43          |
 
 ## Acceptance per position (fraction of steps with acc >= j)
 
@@ -24,23 +29,47 @@ lines are gitignored — stats below are aggregated from them).
 |-------------|-----------|-----------|-----------|----------|
 | dflash2 K=3 | 0.533     | 0.245     | 0.114     | 0.891    |
 | mtp K=1     | 0.684     | —         | —         | 0.684    |
-| mtp K=2     | 0.691     | 0.341     | —         | 1.032    |
-| mtp K=3     | 0.682     | 0.349     | 0.154     | 1.186     |
+| mtp K=2     | 0.689     | 0.337     | —         | 1.026    |
+| mtp K=3     | 0.680     | 0.345     | 0.154     | 1.179    |
+
+## QSA drafter-phase profile (GLM5_MTP_PROFILE=1, mtp K=2, per draft step)
+
+| phase | before (shared kernels) | after (MTP-only variants) |
+|-------|-------------------------|---------------------------|
+| qsa proj   | —        | 0.088 ms |
+| qsa rope   | —        | 0.019 ms |
+| qsa pool   | —        | 0.024 ms |
+| qsa attn  | 0.694 ms | 0.088 ms |
+| qsa total | 0.869 ms | 0.220 ms |
+
+The MTP-only variants restructure the drafter's tiny-batch (S=1..2, B=1) QSA
+path: topk replaces the shared kernel's 512-iteration serial block-wide argmax
+with a parallel stable rank-count (bitwise-identical selection); attn processes
+indices in chunks of 8 with one cross-warp barrier per chunk instead of two per
+index (bitwise-identical scores/weights; output parity at <=1e-2, bf16 rounding
+dominates). Shared `glm5_qsa_indexer_topk` / `glm5_qsa_attn` call sites and
+bodies are untouched (diff is purely additive), so the main-model and dflash2
+paths are unchanged.
 
 ## Verdict
 
-- DFlash2 K=3 remains the fastest mode (1.64x) and stays the default drafter.
-- Best MTP setting is K=2 (1.55x): position-1 acceptance is high (0.69) but
-  each extra verify position costs ~1.4 ms/step (16.9 → 19.1 → 21.4 ms), so
-  K=3's extra acceptance (P>=3 = 0.154) does not pay for itself.
+- **MTP K=2 is now the fastest mode (1.66x) and beats DFlash2 K=3 (1.64x)** —
+  it is the recommended default drafter. MTP K=3 (1.65x) also edges out DFlash2.
+- The win comes from the drafter's QSA phase dropping 0.87 → 0.22 ms per draft
+  step; MTP K=2's step cost (17.92 ms) is now only ~0.9 ms above DFlash2 K=3
+  (17.00 ms) while accepting more per step (2.026 vs 1.891 tok/step).
 - MTP K=2 needs no separate drafter checkpoint (loads the MTP layer from the
-  main checkpoint), so it is the recommended fallback when the DFlash2 drafter
-  dir is unavailable.
+  main checkpoint), so it also removes the DFlash2 drafter-dir dependency.
+- CLI (engine path, 512-token RoPE prompt): base 70.0 tok/s, mtp K=2 124.9
+  (1.78x), mtp K=3 131.9 (1.88x).
 
 ## Losslessness (same run, same prompt, temp 0)
 
 `choices[0].text` byte-identical across plain / dfk3 / mtp1 / mtp2 / mtp3
-(3411 chars each; full JSON differs only in id/created/timing fields).
-CLI losslessness: `evidence/mtp/cli_base.txt` md5-identical to
-`cli_mtp_k{1,2,3}.txt` (512-token RoPE-prompt generations); re-verified
-K=2 post-sweep — byte-identical, 115.8 tok/s vs 70.0 plain (1.65x CLI).
+(3402 chars each; full JSON differs only in id/created/timing fields).
+CLI losslessness (current binary): `cli_base` md5 `305a77d4…` identical to
+mtp K=2 and K=3 (512-token RoPE-prompt generations). Server-path gate
+(`tools/spec_losslessness_server.sh mtp2 mtp3`): PASS, byte-identical (1258
+bytes each). Reject path (`GLM5_SPEC_REJECT_ALL=1`, CLI K=2): rc=0, no
+drift/abort, byte-identical output, all 512 steps rejected
+(mean_tok_per_step=1.00).
