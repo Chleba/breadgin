@@ -100,9 +100,10 @@ chain on the fused expert slices —
 expert / main-model fused `gate_up_proj` convention) → `swiglu_fused` →
 `down[e]` rows [e*2048, (e+1)*2048) of [256*2048, 512] via
 `linear_bf16_to_f32` (f32 out). The routed sum ∑ w_k · expert_k(x) is
-accumulated in f32 ON HOST (per-assignment 8 KiB D2H; no scalar-weighted f32
-accumulate kernel exists in the FFI — flagged for M2b: a tiny scale-add kernel
-would remove 16 syncs/step if profiling ever shows them). The f32 routed sum is
+accumulated ON GPU (per-assignment accumulation D2H removed — GPU-side
+`glm5_qwen4_moe_scatter_add` landed in f797e27); one s*8*4-byte topk-index
+download remains per MoE call for pointer dispatch (selecting expert slices
+for the GEMV launches; `topk_w` stays on device). The f32 routed sum is
 uploaded and combined with the sigmoid-gated shared expert via
 `glm5_qwen4_shared_gate` (GPU, existing kernel).
 

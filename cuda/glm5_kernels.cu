@@ -13511,8 +13511,10 @@ extern "C" int glm5_qsa_attn(
 // * attn_mtp: same thread<->dim mapping and reduction order as the shared
 //   kernel, but indices are processed in chunks of 8 with the cross-warp
 //   barrier once per chunk instead of twice per index (the per-index shuffle
-//   trees stay inside each warp, so no sync is needed between them). Outputs
-//   are bitwise identical; pass-1 barrier count drops 2*2051 -> 2*ceil(2051/8).
+//   trees stay inside each warp, so no sync is needed between them). Output
+//   parity <=1e-2, NOT bitwise (pass-2 accumulation order differs — see the
+//   pass-2 comment below); topk selection is bitwise identical. Pass-1
+//   barrier count drops 2*2051 -> 2*ceil(2051/8).
 // ===========================================================================
 
 __global__ void qsa_indexer_topk_mtp_kernel(
@@ -13537,6 +13539,8 @@ __global__ void qsa_indexer_topk_mtp_kernel(
     for (int i = threadIdx.x; i < H * DI; i += blockDim.x) {
         s_q[i] = __bfloat162float(q_idx[((long)(b * S + t) * H + i / DI) * DI + i % DI]);
     }
+    __syncthreads();
+
     // Scores over visible blocks; -inf beyond (bounded by pool capacity).
     // One thread per block g, same serial dot loop as the shared kernel.
     for (int g = threadIdx.x; g < max_blocks; g += blockDim.x) {

@@ -1328,7 +1328,8 @@ impl MtpDrafter {
             "mtp_qsa_append",
         )?;
         // Sparse attention (MTP-only variant: chunked barrier schedule,
-        // bitwise-identical output, latency-optimized at tiny batch).
+        // output parity <=1e-2, not bitwise (accumulation order differs);
+        // latency-optimized at tiny batch).
         if prof { sync_device()?; }
         let pool_ms = t_pool.elapsed().as_secs_f64() * 1e3;
         let t_attn = std::time::Instant::now();

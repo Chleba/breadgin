@@ -60,6 +60,9 @@ paths are unchanged.
   (17.00 ms) while accepting more per step (2.026 vs 1.891 tok/step).
 - MTP K=2 needs no separate drafter checkpoint (loads the MTP layer from the
   main checkpoint), so it also removes the DFlash2 drafter-dir dependency.
+- Drafter MoE state: per-assignment accumulation D2H removed (GPU-side
+  scatter-add); one s*8*4-byte topk-index download remains per MoE call for
+  pointer dispatch (`topk_w` stays on device).
 - CLI (engine path, 512-token RoPE prompt): base 70.0 tok/s, mtp K=2 124.9
   (1.78x), mtp K=3 131.9 (1.88x).
 
