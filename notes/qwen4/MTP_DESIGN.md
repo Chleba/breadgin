@@ -212,3 +212,43 @@ input row — in-place aliasing corrupts the input and produced the 0.38
 input-construction error and a 7.4e-2 step-1 end-to-end error. Fixed by adding
 a dedicated `e_out` scratch buffer (mtp.rs). `fc_hidden` already used distinct
 buffers and was unaffected.
+
+## 8. State discipline in the spec loop (engine + server paths)
+
+### Full-accept vs partial-accept asymmetry (draft-quality only)
+
+After each verify pass the MTP drafter state is realigned to the committed
+prefix:
+
+- **Full accept** (all K drafts accepted): the drafter KEEPS its
+  self-recursion hiddens — `draft_k` ingested anchor + drafts[0..K-2] through
+  its own recursion, and every ingested token was committed, so the QSA state
+  is already exact. Only the next draft's stream is primed from verify row K
+  (the target hidden that predicted the bonus token).
+- **Partial accept / full reject** (acc < K, INCLUDING acc == 0): the
+  pre-draft QSA snapshot is RESTORED (rolling back the uncommitted draft
+  ingests) and the accepted drafts are replayed from the TARGET's pre-mixer
+  streams (`streams_a`), then row acc is primed for the corrected token. A
+  full reject replays zero rows: restore + prime row 0.
+
+The asymmetry is draft-quality-only: on partial accept the drafter's next
+hiddens derive from target forwards instead of its own recursion. Acceptance
+is decided by the target's argmax only, so committed output is identical
+either way (losslessness holds under both).
+
+WARNING (fixed 2026-12): the engine/CLI path (`step_mtp_greedy`,
+model.rs) originally skipped the restore on full reject, claiming "only the
+anchor was ingested". False for K>=2: `draft_k` ingests anchor +
+drafts[0..K-2] BEFORE verify, so the reject branch drifted the QSA state
++(K-1) per rejected step (stale rejected rows readable; long CLI generations
+eventually aborted with "mtp: past + s exceeds max_seq"). Both server paths
+(pipeline.rs fused + batched) always restored when acc < K and were correct.
+
+### GLM checkpoints: --drafter mtp fails fast
+
+`--drafter mtp` on a GLM checkpoint fails at startup with
+"mtp drafter is qwen4-only" (`PipelineEngine::load_mtp_drafter`, model.rs).
+This is intentional and stricter than silently ignoring the flag: the MTP
+layer 45 only exists in qwen4 checkpoints, and a silent fallback to
+no-drafter would mask a user error. GLM behavior is otherwise unchanged
+(its DFlash2 path is untouched).

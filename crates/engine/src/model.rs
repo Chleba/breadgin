@@ -3443,11 +3443,22 @@ impl Glm5Engine {
     /// - full accept: MTP already ingested anchor+drafts (all committed);
     ///   prime the next draft's stream from row k (hidden at the last draft's
     ///   position, i.e. one before the bonus token).
-    /// - partial accept: restore the pre-draft QSA snapshot (rolls back the
-    ///   uncommitted draft ingests; KV/pool rows are position-indexed and get
-    ///   overwritten), replay the accepted drafts with TARGET hiddens
-    ///   (rows 0..acc-1), prime row acc for the corrected token.
-    /// - reject: only the anchor was ingested (committed); prime row 0.
+    /// - partial accept OR full reject: restore the pre-draft QSA snapshot
+    ///   (rolls back the uncommitted draft ingests; for K>=2 draft_k already
+    ///   ingested anchor + drafts[0..k-2] into the MTP QSA state, so WITHOUT
+    ///   the restore the state would drift +(k-1) per rejected step), replay
+    ///   the accepted drafts with TARGET hiddens (rows 0..acc-1), prime row
+    ///   acc for the corrected token. Full reject (acc == 0) replays zero
+    ///   rows: just restore + prime row 0.
+    ///
+    /// State asymmetry (draft-quality only, never losslessness): on FULL
+    /// accept the MTP drafter keeps its self-recursion hiddens (the drafts'
+    /// own hidden states stay in the QSA state, since every ingested token
+    /// was committed); on PARTIAL accept / reject the state is rebuilt by
+    /// replaying accepted drafts from the TARGET's pre-mixer streams
+    /// (streams_a), so the drafter's next-draft hiddens come from target
+    /// forwards rather than its own recursion. Acceptance is decided by the
+    /// target's argmax only, so either way the committed output is identical.
     /// Returns `(emitted_tokens, accepted_draft_count)` — identical contract
     /// to step_dflash2_greedy.
     pub fn step_mtp_greedy(
@@ -3470,8 +3481,17 @@ impl Glm5Engine {
         // 2. Draft k tokens recursively (anchor ingest consumes the primed
         //    stream; recursion self-recycles per ASSUMPTION A2).
         let t_draft = std::time::Instant::now();
-        let drafts = mtp.draft_k(mtp_slot, anchor_token, k_draft)?;
+        let mut drafts = mtp.draft_k(mtp_slot, anchor_token, k_draft)?;
         let draft_ms = t_draft.elapsed().as_secs_f64() * 1e3;
+        // Debug hook (parity with step_dflash2_greedy and the server paths):
+        // force every draft to be rejected so every step takes the
+        // restore/replay realignment path. Token ids are >= 0, so -1 never
+        // matches the target argmax; acceptance stays target-side (lossless).
+        if std::env::var("GLM5_SPEC_REJECT_ALL").is_ok() {
+            for d in drafts.iter_mut() {
+                *d = -1;
+            }
+        }
 
         // 3. Target parallel verification on k+1 rows (same machinery as
         //    DFlash2: deferred commit, argmax at every row).
@@ -3538,7 +3558,16 @@ impl Glm5Engine {
         let t_align = std::time::Instant::now();
         if accepted_drafts == k_draft {
             mtp.prime_stream(mtp_slot, &last_st.scratch.streams_a, k_draft, 1)?;
-        } else if accepted_drafts > 0 {
+        } else {
+            // Partial accept OR full reject (acc == 0): restore the pre-draft
+            // snapshot — for K>=2 draft_k ingested anchor + drafts[0..k-2]
+            // beyond the anchor, so skipping the restore on reject would drift
+            // the QSA state +(k-1) per rejected step (stale rejected rows stay
+            // readable and past eventually exceeds max_seq). Then replay the
+            // accepted drafts with TARGET hiddens; a full reject replays zero
+            // rows (restore + prime row 0 only). Mirrors the server paths
+            // (pipeline.rs fused + batched), which restore whenever
+            // acc < k_ver including acc == 0.
             mtp.restore_state(mtp_slot, &snap)?;
             let acc = accepted_drafts;
             let mut off = 0usize;
@@ -3549,10 +3578,21 @@ impl Glm5Engine {
                 off += n;
             }
             mtp.prime_stream(mtp_slot, &last_st.scratch.streams_a, acc, 1)?;
-        } else {
-            mtp.prime_stream(mtp_slot, &last_st.scratch.streams_a, 0, 1)?;
         }
         last_st.stream.sync()?;
+        if dbg {
+            // Drift check: past must track the committed seq_len with a
+            // CONSTANT offset (un-ingested pending anchor/bonus only). A
+            // growing delta means rejected draft ingests leaked into the
+            // QSA state (the pre-fix reject-branch bug).
+            eprintln!(
+                "[mtpdbg] step={} realign past={} seq_len={} delta={}",
+                step_id,
+                mtp.past_len(mtp_slot),
+                cache.seq_len,
+                mtp.past_len(mtp_slot) as i64 - cache.seq_len as i64
+            );
+        }
         let align_ms = t_align.elapsed().as_secs_f64() * 1e3;
         if prof_on {
             eprintln!(
