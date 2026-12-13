@@ -88,7 +88,7 @@ glm53f-sm80 generate --model-dir ./models/Qwen4-35B-A3B-GPTQ-Int4 \
   --drafter mtp --mtp-k 2 --chat --prompt "Explain GDN linear attention." --max-tokens 512
 ```
 
-> Qwen4 checkpoints ship no vision weights — serve with `--no-vision`.
+> The Qwen4 checkpoint ships its BF16 vision tower (`model.visual.*`, 333 tensors), but the engine's qwen4 vision path is **not implemented** (the loader is GLM-specific) — serve with `--no-vision`. Adding the tower is a scoped follow-up (see `notes/qwen4/`).
 
 ### Drafter throughput (RTX 5090, 700-token server completions, temp 0)
 
