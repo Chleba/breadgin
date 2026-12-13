@@ -4,6 +4,7 @@ pub mod cpu_oracle;
 pub mod dflash2;
 pub mod gates;
 pub mod models;
+pub mod mtp;
 pub mod model;
 pub mod pipeline;
 pub mod qwen4_forward;

@@ -1,0 +1,1228 @@
+//! Qwen4 native MTP draft head (M2a: loader + forward + parity; NO spec-loop
+//! wiring — M2b wires it as an alternative drafter behind a flag).
+//!
+//! Math + tensor map: notes/qwen4/MTP_DESIGN.md. The MTP module is ONE extra
+//! decoder layer operating on the 4-branch hyper-connection stream, preceded
+//! by an input-construction block (pre_fc_norms + two square fc projections)
+//! and followed by a hyper_connection_mixer head into the SHARED target
+//! lm_head. All 31 mtp.* tensors are BF16 (quantization ignore list).
+//!
+//! Input formula (resolved from shapes; assumptions A1/A2 documented in the
+//! design doc):
+//!   normed_h = branch_rmsnorm(h_prev_stream, pre_fc_norm_hidden)   [S,4,2048]
+//!   normed_e = rmsnorm(embed(tok), pre_fc_norm_embedding)          [S,2048]
+//!   h_proj   = fc_hidden PER BRANCH (view [S*4,2048] GEMM)         [S,4,2048]
+//!   e_proj   = fc_embedding(normed_e)                              [S,2048]
+//!   x_stream = h_proj + expand4(e_proj)                            [S,4,2048]
+//! then: attn-HC -> QSA (own KV state) -> inject -> ffn-HC -> BF16 MoE ->
+//! inject -> mixer head -> shared lm_head -> draft logits.
+//!
+//! GLM paths are NOT touched; all kernels are the qwen4-only set.
+
+use crate::config::TextConfig;
+use crate::model::QsaLayerState;
+use crate::model::{DenseMlpWeights, QsaWeights, Qwen4HcWeights};
+use crate::qwen4_forward::{qsa_rope_tables, QSA_NI};
+use crate::safetensors::{bf16_bytes_to_f32_vec, f32_slice_to_bf16_bytes, ModelShards};
+use glm5_kernels::{
+    check, set_device, sync_device, CublasHandle, DeviceBuf,
+};
+use std::ffi::c_void;
+use std::path::Path;
+
+// MTP geometry (validated against the checkpoint at load; same QSA dims as a
+// main-model full_attention layer).
+const D: usize = 2048; // hidden
+const HC: usize = 4; // hyper-connection branches
+const HC_D: usize = HC * D; // 8192 stream width
+const LOW: usize = 256; // hc_lowrank
+const HQ: usize = 16; // QSA query heads
+const HKV: usize = 2; // QSA kv heads
+const HD: usize = 256; // QSA head dim
+const IH: usize = 4; // indexer query heads
+const ID: usize = 128; // indexer head dim
+const N_EXP: usize = 256;
+const TOPK: usize = 8;
+const INTER: usize = 512; // moe_intermediate_size == shared_expert_intermediate_size
+const ROT: usize = 64; // baked QSA_ROTARY_DIM (head_dim * partial 0.25)
+const EPS: f32 = 1e-6;
+const THETA: f64 = 1e7; // mtp.rope_theta
+
+/// Total mtp.* tensor count in the checkpoint (loader validates the full set).
+pub const MTP_TENSORS: usize = 31;
+
+// ---------------------------------------------------------------------------
+// Weights
+// ---------------------------------------------------------------------------
+
+/// All 31 MTP tensors on device (BF16). Fields are pub so the parity tests can
+/// build synthetic weights without a checkpoint.
+pub struct MtpWeights {
+    pub pre_fc_norm_hidden: DeviceBuf,    // [8192]
+    pub pre_fc_norm_embedding: DeviceBuf, // [2048]
+    pub fc_hidden: DeviceBuf,             // [2048, 2048]
+    pub fc_embedding: DeviceBuf,          // [2048, 2048]
+    pub mixer: Qwen4HcWeights,            // head (no block_inject)
+    pub hc_attn: Qwen4HcWeights,          // layer attn HC (with block_inject)
+    pub attn: QsaWeights,                 // layer self_attn (QSA)
+    pub hc_ffn: Qwen4HcWeights,           // layer ffn HC (with block_inject)
+    pub router_weight: DeviceBuf,         // [256, 2048]
+    /// Fused routed experts [256*1024, 2048]: expert e occupies rows
+    /// [e*1024, (e+1)*1024) = [gate 512; up 512] (assumption A3).
+    pub experts_gate_up: DeviceBuf,
+    /// Fused routed experts down [256*2048, 512]: expert e rows [e*2048, (e+1)*2048).
+    pub experts_down: DeviceBuf,
+    pub shared: DenseMlpWeights,   // gate_up fused [1024, 2048] + down [2048, 512]
+    pub shared_gate: DeviceBuf,    // [1, 2048]
+}
+
+fn load_bf16(shards: &ModelShards, dev: i32, name: &str) -> Result<DeviceBuf, String> {
+    let (raw, meta) = shards.get_bytes(name)?;
+    if meta.dtype != "BF16" {
+        return Err(format!("mtp: {} dtype {} != BF16", name, meta.dtype));
+    }
+    DeviceBuf::from_bytes(dev, raw)
+}
+
+fn load_hc(
+    shards: &ModelShards,
+    dev: i32,
+    prefix: &str,
+    with_inject: bool,
+) -> Result<Qwen4HcWeights, String> {
+    // block_inject_weight [4, 8192] zero-padded to [16, 8192] (same convention
+    // as the main-model loader: the GEMM writes [S,16], inject kernels read
+    // columns [0,4)).
+    let block_inject = if with_inject {
+        let raw = load_bf16(shards, dev, &format!("{}.block_inject_weight.weight", prefix))?;
+        if raw.bytes != HC * HC_D * 2 {
+            return Err(format!("mtp: {} block_inject bytes {}", prefix, raw.bytes));
+        }
+        let pad = DeviceBuf::alloc_zeroed(dev, 16 * HC_D * 2)?;
+        check(
+            unsafe { glm5_kernels::glm5_memcpy_d2d(pad.as_mut_ptr(), raw.as_ptr(), HC * HC_D * 2) },
+            "mtp_inj_pad",
+        )?;
+        Some(pad)
+    } else {
+        None
+    };
+    Ok(Qwen4HcWeights {
+        block_inject,
+        hc_norm: load_bf16(shards, dev, &format!("{}.hc_norm.weight", prefix))?,
+        mix_down: load_bf16(shards, dev, &format!("{}.input_mix_weight_down.weight", prefix))?,
+        mix_up: load_bf16(shards, dev, &format!("{}.input_mix_weight_up.weight", prefix))?,
+    })
+}
+
+impl MtpWeights {
+    /// Load + shape-validate all 31 mtp.* tensors from the MAIN checkpoint dir.
+    pub fn load(model_dir: &Path, dev: i32) -> Result<Self, String> {
+        set_device(dev)?;
+        let shards = ModelShards::open(model_dir, None)?;
+        let expect = |name: &str, elems: usize| -> Result<(), String> {
+            let (_, meta) = shards.get_bytes(name)?;
+            let got: usize = meta.shape.iter().product();
+            if got != elems {
+                return Err(format!("mtp: {} shape {:?} != {} elems", name, meta.shape, elems));
+            }
+            Ok(())
+        };
+        expect("mtp.pre_fc_norm_hidden.weight", HC_D)?;
+        expect("mtp.pre_fc_norm_embedding.weight", D)?;
+        expect("mtp.fc_hidden.weight", D * D)?;
+        expect("mtp.fc_embedding.weight", D * D)?;
+        expect("mtp.layers.0.mlp.gate.weight", N_EXP * D)?;
+        expect("mtp.layers.0.mlp.experts.gate_up_proj", N_EXP * 2 * INTER * D)?;
+        expect("mtp.layers.0.mlp.experts.down_proj", N_EXP * D * INTER)?;
+        expect("mtp.layers.0.mlp.shared_expert.gate_proj.weight", INTER * D)?;
+        expect("mtp.layers.0.mlp.shared_expert.up_proj.weight", INTER * D)?;
+        expect("mtp.layers.0.mlp.shared_expert.down_proj.weight", D * INTER)?;
+        expect("mtp.layers.0.mlp.shared_expert_gate.weight", D)?;
+        expect("mtp.layers.0.self_attn.q_proj.weight", 2 * HQ * HD * D)?;
+        expect("mtp.layers.0.self_attn.k_proj.weight", HKV * HD * D)?;
+        expect("mtp.layers.0.self_attn.v_proj.weight", HKV * HD * D)?;
+        expect("mtp.layers.0.self_attn.o_proj.weight", D * HQ * HD)?;
+        expect("mtp.layers.0.self_attn.q_norm.weight", HD)?;
+        expect("mtp.layers.0.self_attn.k_norm.weight", HD)?;
+        expect("mtp.layers.0.self_attn.indexer.index_qk_proj.weight", (IH + 1) * ID * D)?;
+        expect("mtp.layers.0.self_attn.indexer.q_layernorm.weight", ID)?;
+        expect("mtp.layers.0.self_attn.indexer.k_layernorm.weight", ID)?;
+
+        let ap = "mtp.layers.0.self_attn";
+        let attn = QsaWeights {
+            q_proj: load_bf16(&shards, dev, &format!("{}.q_proj.weight", ap))?,
+            k_proj: load_bf16(&shards, dev, &format!("{}.k_proj.weight", ap))?,
+            v_proj: load_bf16(&shards, dev, &format!("{}.v_proj.weight", ap))?,
+            o_proj: load_bf16(&shards, dev, &format!("{}.o_proj.weight", ap))?,
+            q_norm: load_bf16(&shards, dev, &format!("{}.q_norm.weight", ap))?,
+            k_norm: load_bf16(&shards, dev, &format!("{}.k_norm.weight", ap))?,
+            idx_qk_proj: load_bf16(&shards, dev, &format!("{}.indexer.index_qk_proj.weight", ap))?,
+            idx_q_norm: load_bf16(&shards, dev, &format!("{}.indexer.q_layernorm.weight", ap))?,
+            idx_k_norm: load_bf16(&shards, dev, &format!("{}.indexer.k_layernorm.weight", ap))?,
+        };
+        // Shared expert: fuse gate_proj + up_proj into [1024, 2048] (gate first).
+        let shared = DenseMlpWeights {
+            gate_up_proj: {
+                let g = load_bf16(&shards, dev, "mtp.layers.0.mlp.shared_expert.gate_proj.weight")?;
+                let u = load_bf16(&shards, dev, "mtp.layers.0.mlp.shared_expert.up_proj.weight")?;
+                // D2D copies into a fresh buffer (gate rows then up rows).
+                let fused = DeviceBuf::alloc(dev, g.bytes + u.bytes)?;
+                check(
+                    unsafe { glm5_kernels::glm5_memcpy_d2d(fused.as_mut_ptr(), g.as_ptr(), g.bytes) },
+                    "mtp_shared_g",
+                )?;
+                check(
+                    unsafe {
+                        glm5_kernels::glm5_memcpy_d2d(
+                            (fused.as_mut_ptr() as *mut u8).add(g.bytes) as *mut c_void,
+                            u.as_ptr(),
+                            u.bytes,
+                        )
+                    },
+                    "mtp_shared_u",
+                )?;
+                fused
+            },
+            down_proj: load_bf16(&shards, dev, "mtp.layers.0.mlp.shared_expert.down_proj.weight")?,
+        };
+        let w = MtpWeights {
+            pre_fc_norm_hidden: load_bf16(&shards, dev, "mtp.pre_fc_norm_hidden.weight")?,
+            pre_fc_norm_embedding: load_bf16(&shards, dev, "mtp.pre_fc_norm_embedding.weight")?,
+            fc_hidden: load_bf16(&shards, dev, "mtp.fc_hidden.weight")?,
+            fc_embedding: load_bf16(&shards, dev, "mtp.fc_embedding.weight")?,
+            mixer: load_hc(&shards, dev, "mtp.hyper_connection_mixer", false)?,
+            hc_attn: load_hc(&shards, dev, "mtp.layers.0.attn_hyper_connection", true)?,
+            attn,
+            hc_ffn: load_hc(&shards, dev, "mtp.layers.0.mlp_hyper_connection", true)?,
+            router_weight: load_bf16(&shards, dev, "mtp.layers.0.mlp.gate.weight")?,
+            experts_gate_up: load_bf16(&shards, dev, "mtp.layers.0.mlp.experts.gate_up_proj")?,
+            experts_down: load_bf16(&shards, dev, "mtp.layers.0.mlp.experts.down_proj")?,
+            shared,
+            shared_gate: load_bf16(&shards, dev, "mtp.layers.0.mlp.shared_expert_gate.weight")?,
+        };
+        sync_device()?;
+        Ok(w)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scratch
+// ---------------------------------------------------------------------------
+
+struct MtpScratch {
+    emb: DeviceBuf,        // [S, D] bf16
+    normed_h: DeviceBuf,   // [S, HC*D] bf16
+    h_proj: DeviceBuf,     // [S, HC*D] bf16
+    e_proj: DeviceBuf,     // [S, D] bf16 (normed_e staging)
+    e_out: DeviceBuf,      // [S, D] bf16 (fc_embedding output; NOT in-place —
+                           // the split-K GEMM kernel reads the full input row
+                           // per output tile, so X==Y corrupts the input)
+    e_exp: DeviceBuf,      // [S, HC*D] bf16
+    x_stream: DeviceBuf,   // [S, HC*D] bf16 (layer working stream)
+    hc_normed: DeviceBuf,  // [S, HC*D]
+    hc_low: DeviceBuf,     // [S, LOW]
+    hc_mixw: DeviceBuf,    // [S, HC*D]
+    hc_mixed: DeviceBuf,   // [S, D]
+    hc_inj: DeviceBuf,     // [S, 16]
+    sublayer: DeviceBuf,   // [S, D]
+    // QSA
+    qg: DeviceBuf,         // [S, 2*HQ*HD]
+    q: DeviceBuf,          // [S, HQ*HD]
+    gate: DeviceBuf,       // [S, HQ*HD]
+    k: DeviceBuf,          // [S, HKV*HD]
+    v: DeviceBuf,          // [S, HKV*HD]
+    idxqk: DeviceBuf,      // [S, (IH+1)*ID]
+    idx_q: DeviceBuf,      // [S, IH*ID]
+    idx_kraw: DeviceBuf,   // [S, ID]
+    indices: DeviceBuf,    // [S, QSA_NI] i32
+    attn_out: DeviceBuf,   // [S, HQ*HD]
+    cos: DeviceBuf,        // [S, ROT] f32
+    sin: DeviceBuf,        // [S, ROT] f32
+    // MoE
+    router_logits: DeviceBuf, // [S, N_EXP] f32
+    topk_idx: DeviceBuf,      // [S, TOPK] i32
+    topk_w: DeviceBuf,        // [S, TOPK] f32
+    gu_out: DeviceBuf,        // [1, 2*INTER] bf16 (per-assignment)
+    inter: DeviceBuf,         // [1, INTER] bf16
+    down_out: DeviceBuf,      // [1, D] f32 (per-assignment)
+    routed_f32: DeviceBuf,    // [S, D] f32
+    shared_gu: DeviceBuf,     // [S, 2*INTER]
+    shared_inter: DeviceBuf,  // [S, INTER]
+    shared_out: DeviceBuf,    // [S, D]
+    sgate: DeviceBuf,         // [S, 16] (N=1 GEMM, first S elems valid)
+    moe_out: DeviceBuf,       // [S, D]
+    // head
+    logits: DeviceBuf,        // [S, vocab] f32
+    d_toks: DeviceBuf,        // [S] i32
+}
+
+impl MtpScratch {
+    fn new(dev: i32, t: usize, vocab: usize) -> Result<Self, String> {
+        let bf = |n: usize| n * 2;
+        Ok(Self {
+            emb: DeviceBuf::alloc(dev, bf(t * D))?,
+            normed_h: DeviceBuf::alloc(dev, bf(t * HC_D))?,
+            h_proj: DeviceBuf::alloc(dev, bf(t * HC_D))?,
+            e_proj: DeviceBuf::alloc(dev, bf(t * D))?,
+            e_out: DeviceBuf::alloc(dev, bf(t * D))?,
+            e_exp: DeviceBuf::alloc(dev, bf(t * HC_D))?,
+            x_stream: DeviceBuf::alloc(dev, bf(t * HC_D))?,
+            hc_normed: DeviceBuf::alloc(dev, bf(t * HC_D))?,
+            hc_low: DeviceBuf::alloc(dev, bf(t * LOW))?,
+            hc_mixw: DeviceBuf::alloc(dev, bf(t * HC_D))?,
+            hc_mixed: DeviceBuf::alloc(dev, bf(t * D))?,
+            hc_inj: DeviceBuf::alloc(dev, bf(t * 16))?,
+            sublayer: DeviceBuf::alloc(dev, bf(t * D))?,
+            qg: DeviceBuf::alloc(dev, bf(t * 2 * HQ * HD))?,
+            q: DeviceBuf::alloc(dev, bf(t * HQ * HD))?,
+            gate: DeviceBuf::alloc(dev, bf(t * HQ * HD))?,
+            k: DeviceBuf::alloc(dev, bf(t * HKV * HD))?,
+            v: DeviceBuf::alloc(dev, bf(t * HKV * HD))?,
+            idxqk: DeviceBuf::alloc(dev, bf(t * (IH + 1) * ID))?,
+            idx_q: DeviceBuf::alloc(dev, bf(t * IH * ID))?,
+            idx_kraw: DeviceBuf::alloc(dev, bf(t * ID))?,
+            indices: DeviceBuf::alloc(dev, t * QSA_NI * 4)?,
+            attn_out: DeviceBuf::alloc(dev, bf(t * HQ * HD))?,
+            cos: DeviceBuf::alloc(dev, t * ROT * 4)?,
+            sin: DeviceBuf::alloc(dev, t * ROT * 4)?,
+            router_logits: DeviceBuf::alloc(dev, t * N_EXP * 4)?,
+            topk_idx: DeviceBuf::alloc(dev, t * TOPK * 4)?,
+            topk_w: DeviceBuf::alloc(dev, t * TOPK * 4)?,
+            gu_out: DeviceBuf::alloc(dev, bf(2 * INTER))?,
+            inter: DeviceBuf::alloc(dev, bf(INTER))?,
+            down_out: DeviceBuf::alloc(dev, D * 4)?,
+            routed_f32: DeviceBuf::alloc(dev, t * D * 4)?,
+            shared_gu: DeviceBuf::alloc(dev, bf(t * 2 * INTER))?,
+            shared_inter: DeviceBuf::alloc(dev, bf(t * INTER))?,
+            shared_out: DeviceBuf::alloc(dev, bf(t * D))?,
+            sgate: DeviceBuf::alloc(dev, bf(t * 16))?,
+            moe_out: DeviceBuf::alloc(dev, bf(t * D))?,
+            logits: DeviceBuf::alloc(dev, t * vocab * 4)?,
+            d_toks: DeviceBuf::alloc(dev, t * 4)?,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drafter
+// ---------------------------------------------------------------------------
+
+/// The native MTP drafter. Borrows the target's shared `embed_tokens` and
+/// `lm_head` buffers (mtp_use_dedicated_embeddings: false); the caller must
+/// keep them alive for the drafter's lifetime (the engine owns them for the
+/// process lifetime).
+pub struct MtpDrafter<'a> {
+    dev: i32,
+    cublas: CublasHandle,
+    w: MtpWeights,
+    qsa: QsaLayerState,
+    max_seq: usize,
+    past: usize,
+    /// Token count of the last forward_step (for the last_topk debug hook).
+    last_s: usize,
+    /// Recycled hidden stream [2, HC*D] bf16 (ASSUMPTION A2: the layer output
+    /// stream pre-mixer; primed from the target's final pre-mixer stream).
+    /// Two slots: an s=2 ingest consumes TWO input streams (the target's
+    /// stashed pre-mixer streams at the two ingested positions).
+    stream: DeviceBuf,
+    sc: MtpScratch,
+    embed_tokens: &'a DeviceBuf,
+    lm_head: &'a DeviceBuf,
+    vocab: usize,
+}
+
+impl<'a> MtpDrafter<'a> {
+    pub fn new(
+        dev: i32,
+        w: MtpWeights,
+        tc: &TextConfig,
+        max_seq: usize,
+        embed_tokens: &'a DeviceBuf,
+        lm_head: &'a DeviceBuf,
+    ) -> Result<Self, String> {
+        set_device(dev)?;
+        if tc.hidden_size != D || tc.hc_mult != HC || tc.n_routed_experts != N_EXP {
+            return Err("mtp: config dims mismatch (want 2048/4/256)".to_string());
+        }
+        let vocab = tc.vocab_size;
+        let qsa = QsaLayerState::new(dev, max_seq, tc)?;
+        Ok(Self {
+            dev,
+            cublas: CublasHandle::new(dev)?,
+            w,
+            qsa,
+            max_seq,
+            past: 0,
+            last_s: 1,
+            stream: DeviceBuf::alloc_zeroed(dev, 2 * HC_D * 2)?,
+            sc: MtpScratch::new(dev, 2, vocab)?,
+            embed_tokens,
+            lm_head,
+            vocab,
+        })
+    }
+
+    pub fn reset_state(&mut self) -> Result<(), String> {
+        self.qsa.reset()?;
+        self.past = 0;
+        self.stream.zero()?;
+        Ok(())
+    }
+
+    /// Prime the recycled hidden from the target's final pre-mixer stream.
+    /// Copies `count` consecutive token streams ([count, HC*D] bf16 rows of a
+    /// [S, HC*D] buffer starting at token `idx`) into slots 0..count — an
+    /// s-token ingest needs s input streams (count == s, count <= 2).
+    pub fn prime_stream(&mut self, src: &DeviceBuf, idx: usize, count: usize) -> Result<(), String> {
+        assert!(count >= 1 && count <= 2, "count 1..=2");
+        check(
+            unsafe {
+                glm5_kernels::glm5_memcpy_d2d(
+                    self.stream.as_mut_ptr(),
+                    (src.as_ptr() as *const u8).add(idx * HC_D * 2) as *const c_void,
+                    count * HC_D * 2,
+                )
+            },
+            "mtp_prime_stream",
+        )
+    }
+
+    /// TEST/DEBUG: prime the recycled stream from a host f32 (bf16-rounded)
+    /// slice [s, HC*D], s in 1..=2.
+    pub fn prime_stream_from_host(&mut self, stream: &[f32]) -> Result<(), String> {
+        assert!(stream.len() == HC_D || stream.len() == 2 * HC_D, "stream len");
+        set_device(self.dev)?;
+        self.stream.copy_from_host(&f32_slice_to_bf16_bytes(stream))
+    }
+
+    /// TEST/DEBUG: download the current recycled stream slot 0 [HC*D] as f32
+    /// (bf16 values).
+    pub fn current_stream(&self) -> Result<Vec<f32>, String> {
+        set_device(self.dev)?;
+        let mut raw = vec![0u8; HC_D * 2];
+        self.stream.copy_to_host(&mut raw)?;
+        Ok(bf16_bytes_to_f32_vec(&raw))
+    }
+
+    pub fn past_len(&self) -> usize {
+        self.past
+    }
+
+    /// TEST/DEBUG: the top-8 expert indices + weights from the LAST
+    /// forward_step/moe_forward (router flip diagnostics in the parity tests).
+    pub fn last_topk(&self) -> Result<(Vec<i32>, Vec<f32>), String> {
+        set_device(self.dev)?;
+        let s = self.last_s;
+        let mut ib = vec![0u8; s * TOPK * 4];
+        let mut wb = vec![0u8; s * TOPK * 4];
+        self.sc.topk_idx.copy_to_host(&mut ib)?;
+        self.sc.topk_w.copy_to_host(&mut wb)?;
+        let idx: Vec<i32> = ib
+            .chunks_exact(4)
+            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        let wt: Vec<f32> = wb
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        Ok((idx, wt))
+    }
+
+    /// TEST/DEBUG HOOK (a): run ONLY the input construction (embed + pre_fc
+    /// norms + fc projections + expand + add) from the current recycled stream
+    /// and return x_stream [s, HC*D] as f32 (bf16 values). No state advance.
+    pub fn build_input_stream(&mut self, tokens: &[i32]) -> Result<Vec<f32>, String> {
+        let s = tokens.len();
+        if s == 0 || s > 2 {
+            return Err(format!("mtp: batch {} must be 1..=2", s));
+        }
+        set_device(self.dev)?;
+        self.sc
+            .d_toks
+            .copy_from_host(unsafe { std::slice::from_raw_parts(tokens.as_ptr() as *const u8, s * 4) })?;
+        self.build_input(s)?;
+        sync_device()?;
+        let mut raw = vec![0u8; s * HC_D * 2];
+        self.sc.x_stream.copy_to_host(&mut raw)?;
+        Ok(bf16_bytes_to_f32_vec(&raw))
+    }
+
+    /// TEST/DEBUG HOOK (c): run ONLY the BF16 MoE on the given input [s, D]
+    /// (f32, bf16-rounded values) and return moe_out [s, D] as f32.
+    pub fn moe_debug(&self, x: &[f32], s: usize) -> Result<Vec<f32>, String> {
+        if s == 0 || s > 2 {
+            return Err(format!("mtp: batch {} must be 1..=2", s));
+        }
+        set_device(self.dev)?;
+        let bytes = f32_slice_to_bf16_bytes(x);
+        self.sc.hc_mixed.copy_from_host(&bytes)?;
+        self.moe_forward(s)?;
+        sync_device()?;
+        let mut raw = vec![0u8; s * D * 2];
+        self.sc.moe_out.copy_to_host(&mut raw)?;
+        Ok(bf16_bytes_to_f32_vec(&raw))
+    }
+
+    /// Input construction (shared by forward_step and build_input_stream):
+    /// writes x_stream [s, HC*D] into sc.x_stream. Reads self.stream; the
+    /// token ids must already be staged in sc.d_toks.
+    fn build_input(&self, s: usize) -> Result<(), String> {
+        let sc = &self.sc;
+        let w = &self.w;
+        let s_i = s as i32;
+        let d_i = D as i32;
+        let hcd_i = HC_D as i32;
+
+        // emb = embed_tokens[tokens]
+        check(
+            unsafe {
+                glm5_kernels::glm5_embedding_bf16(
+                    self.embed_tokens.as_ptr(),
+                    sc.d_toks.as_i32_ptr(),
+                    sc.emb.as_mut_ptr(),
+                    s_i,
+                    d_i,
+                )
+            },
+            "mtp_embed",
+        )?;
+        // normed_h = branch_rmsnorm(stream, pre_fc_norm_hidden)
+        check(
+            unsafe {
+                glm5_kernels::glm5_qhc_norm(
+                    self.stream.as_ptr(),
+                    w.pre_fc_norm_hidden.as_ptr(),
+                    sc.normed_h.as_mut_ptr(),
+                    s_i,
+                    hcd_i,
+                    d_i,
+                    EPS,
+                )
+            },
+            "mtp_pre_fc_norm_h",
+        )?;
+        // h_proj = fc_hidden per branch: [S*4, 2048] @ fc_hidden^T
+        check(
+            unsafe {
+                glm5_kernels::glm5_linear_bf16_q4(
+                    self.cublas.raw,
+                    sc.normed_h.as_ptr(),
+                    w.fc_hidden.as_ptr(),
+                    sc.h_proj.as_mut_ptr(),
+                    (s * HC) as i32,
+                    d_i,
+                    d_i,
+                )
+            },
+            "mtp_fc_hidden",
+        )?;
+        // normed_e + e_proj. pre_fc_norm_embedding is a Qwen4MoeTextRMSNorm
+        // ((1+w) semantics; the checkpoint weight is zero-centered, verified
+        // mean~0) so it goes through glm5_qhc_norm with a single group
+        // (C=D, G=D) — same convention as pre_fc_norm_hidden.
+        check(
+            unsafe {
+                glm5_kernels::glm5_qhc_norm(
+                    sc.emb.as_ptr(),
+                    w.pre_fc_norm_embedding.as_ptr(),
+                    sc.e_proj.as_mut_ptr(), // reuse as normed_e staging
+                    s_i,
+                    d_i,
+                    d_i,
+                    EPS,
+                )
+            },
+            "mtp_pre_fc_norm_e",
+        )?;
+        check(
+            unsafe {
+                glm5_kernels::glm5_linear_bf16_q4(
+                    self.cublas.raw,
+                    sc.e_proj.as_ptr(),
+                    w.fc_embedding.as_ptr(),
+                    sc.e_out.as_mut_ptr(),
+                    s_i,
+                    d_i,
+                    d_i,
+                )
+            },
+            "mtp_fc_embedding",
+        )?;
+        // e_exp = expand4(e_out); x_stream = h_proj + e_exp
+        check(
+            unsafe {
+                glm5_kernels::glm5_mhc_expand_bf16(sc.e_out.as_ptr(), sc.e_exp.as_mut_ptr(), s_i, HC as i32, d_i)
+            },
+            "mtp_expand_e",
+        )?;
+        check(
+            unsafe {
+                glm5_kernels::glm5_add_bf16(
+                    sc.h_proj.as_ptr(),
+                    sc.e_exp.as_ptr(),
+                    sc.x_stream.as_mut_ptr(),
+                    (s * HC_D) as i32,
+                )
+            },
+            "mtp_input_add",
+        )?;
+        Ok(())
+    }
+
+    /// One draft step: ingest `tokens` (1..=2 committed token ids) at absolute
+    /// positions past..past+s, return draft logits [s, vocab] f32 (row-major;
+    /// argmax of the LAST row = the draft token for the next position).
+    /// Advances the internal QSA state and recycles the output stream.
+    pub fn forward_step(&mut self, tokens: &[i32]) -> Result<Vec<f32>, String> {
+        let s = tokens.len();
+        if s == 0 || s > 2 {
+            return Err(format!("mtp: batch {} must be 1..=2", s));
+        }
+        if self.past + s > self.max_seq {
+            return Err("mtp: past + s exceeds max_seq".to_string());
+        }
+        set_device(self.dev)?;
+        let sc = &self.sc;
+        let w = &self.w;
+        let s_i = s as i32;
+        let d_i = D as i32;
+
+        // d_past for the QSA kernels (device, graph-safe convention).
+        self.qsa.d_past.copy_from_host(&(self.past as i32).to_le_bytes())?;
+        sc.d_toks.copy_from_host(unsafe {
+            std::slice::from_raw_parts(tokens.as_ptr() as *const u8, s * 4)
+        })?;
+
+        // ---- input construction ----
+        self.build_input(s)?;
+
+        // ---- attn HC mix chain (block_inject) ----
+        self.hc_mix_chain(&w.hc_attn, sc.x_stream.as_ptr(), s)?;
+        // ---- QSA attention (own state) ----
+        self.qsa_forward(s)?;
+        check(
+            unsafe {
+                glm5_kernels::glm5_linear_bf16_q4(
+                    self.cublas.raw,
+                    sc.attn_out.as_ptr(),
+                    w.attn.o_proj.as_ptr(),
+                    sc.sublayer.as_mut_ptr(),
+                    s_i,
+                    d_i,
+                    (HQ * HD) as i32,
+                )
+            },
+            "mtp_qsa_o",
+        )?;
+        // ---- residual inject (attn) ----
+        self.hc_inject(&sc.sublayer, s)?;
+        // ---- ffn HC mix chain ----
+        self.hc_mix_chain(&w.hc_ffn, sc.x_stream.as_ptr(), s)?;
+        // ---- BF16 MoE ----
+        self.moe_forward(s)?;
+        // ---- residual inject (ffn) ----
+        self.hc_inject(&sc.moe_out, s)?;
+
+        // ---- recycle: output stream = post-ffn-inject stream (pre-mixer) ----
+        // Keep the LAST ingested token's row: the next self-recursion step
+        // (K>=2) feeds the drafted token back with this hidden.
+        check(
+            unsafe {
+                glm5_kernels::glm5_memcpy_d2d(
+                    self.stream.as_mut_ptr(),
+                    (sc.x_stream.as_ptr() as *const u8).add((s - 1) * HC_D * 2) as *const c_void,
+                    HC_D * 2,
+                )
+            },
+            "mtp_recycle",
+        )?;
+
+        // ---- head mixer chain -> lm_head ----
+        self.hc_mix_chain(&w.mixer, sc.x_stream.as_ptr(), s)?;
+        // hc_mixed now holds the head's mixed hidden [S, D].
+        check(
+            unsafe {
+                glm5_kernels::glm5_linear_bf16_to_f32_sinv(
+                    self.cublas.raw,
+                    sc.hc_mixed.as_ptr(),
+                    self.lm_head.as_ptr(),
+                    sc.logits.as_f32_mut_ptr(),
+                    s_i,
+                    self.vocab as i32,
+                    d_i,
+                )
+            },
+            "mtp_lm_head",
+        )?;
+        sync_device()?;
+        let mut out = vec![0u8; s * self.vocab * 4];
+        sc.logits.copy_to_host(&mut out)?;
+        let logits: Vec<f32> = out
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        self.past += s;
+        self.last_s = s;
+        Ok(logits)
+    }
+
+    /// Qwen4 gated-residual HC mix chain (hc_norm -> down/silu -> up/sigmoid ->
+    /// mean) on `x` [S, HC*D], writing mixed [S, D] into sc.hc_mixed and (when
+    /// the block has block_inject) inj [S, 16] into sc.hc_inj.
+    fn hc_mix_chain(&self, hc: &Qwen4HcWeights, x: *const c_void, s: usize) -> Result<(), String> {
+        let sc = &self.sc;
+        let s_i = s as i32;
+        check(
+            unsafe {
+                glm5_kernels::glm5_qhc_norm(
+                    x,
+                    hc.hc_norm.as_ptr(),
+                    sc.hc_normed.as_mut_ptr(),
+                    s_i,
+                    HC_D as i32,
+                    D as i32,
+                    EPS,
+                )
+            },
+            "mtp_hc_norm",
+        )?;
+        check(
+            unsafe {
+                glm5_kernels::glm5_linear_bf16_q4(
+                    self.cublas.raw,
+                    sc.hc_normed.as_ptr(),
+                    hc.mix_down.as_ptr(),
+                    sc.hc_low.as_mut_ptr(),
+                    s_i,
+                    LOW as i32,
+                    HC_D as i32,
+                )
+            },
+            "mtp_hc_down",
+        )?;
+        check(
+            unsafe {
+                glm5_kernels::glm5_qhc_silu_div(
+                    sc.hc_low.as_ptr(),
+                    sc.hc_low.as_mut_ptr(),
+                    (s * LOW) as i64,
+                    HC as f32,
+                )
+            },
+            "mtp_hc_silu",
+        )?;
+        check(
+            unsafe {
+                glm5_kernels::glm5_linear_bf16_q4(
+                    self.cublas.raw,
+                    sc.hc_low.as_ptr(),
+                    hc.mix_up.as_ptr(),
+                    sc.hc_mixw.as_mut_ptr(),
+                    s_i,
+                    HC_D as i32,
+                    LOW as i32,
+                )
+            },
+            "mtp_hc_up",
+        )?;
+        check(
+            unsafe {
+                glm5_kernels::glm5_qhc_sigmoid(sc.hc_mixw.as_ptr(), sc.hc_mixw.as_mut_ptr(), (s * HC_D) as i64)
+            },
+            "mtp_hc_sigmoid",
+        )?;
+        check(
+            unsafe {
+                glm5_kernels::glm5_qhc_mix_mean(
+                    sc.hc_mixw.as_ptr(),
+                    sc.hc_normed.as_ptr(),
+                    sc.hc_mixed.as_mut_ptr(),
+                    s_i,
+                    HC as i32,
+                    D as i32,
+                )
+            },
+            "mtp_hc_mix_mean",
+        )?;
+        if let Some(inj_w) = &hc.block_inject {
+            check(
+                unsafe {
+                    glm5_kernels::glm5_linear_bf16_q4(
+                        self.cublas.raw,
+                        sc.hc_normed.as_ptr(),
+                        inj_w.as_ptr(),
+                        sc.hc_inj.as_mut_ptr(),
+                        s_i,
+                        16,
+                        HC_D as i32,
+                    )
+                },
+                "mtp_hc_inj_gemm",
+            )?;
+            check(
+                unsafe {
+                    glm5_kernels::glm5_qhc_sigmoid2_div(
+                        sc.hc_inj.as_ptr(),
+                        sc.hc_inj.as_mut_ptr(),
+                        (s * 16) as i64,
+                        HC as f32,
+                    )
+                },
+                "mtp_hc_inj_act",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Residual inject: stream += sublayer_out * inj_w (branch-wise), in place
+    /// on sc.x_stream. `out` is the CURRENT block's sub-layer output (attn
+    /// o_proj output / MoE output); requires hc_mix_chain to have run for that
+    /// block (sc.hc_inj = inject weights).
+    fn hc_inject(&self, out: &DeviceBuf, s: usize) -> Result<(), String> {
+        let sc = &self.sc;
+        check(
+            unsafe {
+                glm5_kernels::glm5_qhc_inject_apply(
+                    sc.x_stream.as_ptr(),
+                    out.as_ptr(),
+                    sc.hc_inj.as_ptr(),
+                    sc.x_stream.as_mut_ptr(),
+                    s as i32,
+                    HC as i32,
+                    D as i32,
+                    16,
+                )
+            },
+            "mtp_inject",
+        )
+    }
+
+    /// QSA attention forward: sc.hc_mixed [S, D] -> sc.attn_out [S, HQ*HD]
+    /// (pre-o_proj). Mirrors run_qsa_forward's eager (non-speculative) path
+    /// with the drafter's OWN state; d_past = self.qsa.d_past.
+    fn qsa_forward(&self, s: usize) -> Result<(), String> {
+        let sc = &self.sc;
+        let w = &self.w.attn;
+        let qst = &self.qsa;
+        let s_i = s as i32;
+        let d_past = qst.d_past.as_i32_ptr();
+        let max_blocks = qst.max_seq.div_ceil(4);
+
+        // q_proj -> de-interleave -> per-head RMSNorm.
+        check(
+            unsafe {
+                glm5_kernels::glm5_linear_bf16_q4(
+                    self.cublas.raw,
+                    sc.hc_mixed.as_ptr(),
+                    w.q_proj.as_ptr(),
+                    sc.qg.as_mut_ptr(),
+                    s_i,
+                    (2 * HQ * HD) as i32,
+                    D as i32,
+                )
+            },
+            "mtp_qsa_qproj",
+        )?;
+        check(
+            unsafe {
+                glm5_kernels::glm5_qsa_split_qgate(
+                    sc.qg.as_ptr(),
+                    sc.q.as_mut_ptr(),
+                    sc.gate.as_mut_ptr(),
+                    s_i,
+                    HQ as i32,
+                    HD as i32,
+                )
+            },
+            "mtp_qsa_split",
+        )?;
+        check(
+            unsafe {
+                glm5_kernels::glm5_qsa_head_norm(
+                    sc.q.as_ptr(),
+                    w.q_norm.as_ptr(),
+                    sc.q.as_mut_ptr(),
+                    s_i,
+                    HQ as i32,
+                    HD as i32,
+                    EPS,
+                )
+            },
+            "mtp_qsa_qnorm",
+        )?;
+        check(
+            unsafe {
+                glm5_kernels::glm5_linear_bf16_q4(
+                    self.cublas.raw,
+                    sc.hc_mixed.as_ptr(),
+                    w.k_proj.as_ptr(),
+                    sc.k.as_mut_ptr(),
+                    s_i,
+                    (HKV * HD) as i32,
+                    D as i32,
+                )
+            },
+            "mtp_qsa_kproj",
+        )?;
+        check(
+            unsafe {
+                glm5_kernels::glm5_linear_bf16_q4(
+                    self.cublas.raw,
+                    sc.hc_mixed.as_ptr(),
+                    w.v_proj.as_ptr(),
+                    sc.v.as_mut_ptr(),
+                    s_i,
+                    (HKV * HD) as i32,
+                    D as i32,
+                )
+            },
+            "mtp_qsa_vproj",
+        )?;
+        check(
+            unsafe {
+                glm5_kernels::glm5_qsa_head_norm(
+                    sc.k.as_ptr(),
+                    w.k_norm.as_ptr(),
+                    sc.k.as_mut_ptr(),
+                    s_i,
+                    HKV as i32,
+                    HD as i32,
+                    EPS,
+                )
+            },
+            "mtp_qsa_knorm",
+        )?;
+        // Indexer: q/k split, q norm (k stays RAW).
+        check(
+            unsafe {
+                glm5_kernels::glm5_linear_bf16_q4(
+                    self.cublas.raw,
+                    sc.hc_mixed.as_ptr(),
+                    w.idx_qk_proj.as_ptr(),
+                    sc.idxqk.as_mut_ptr(),
+                    s_i,
+                    ((IH + 1) * ID) as i32,
+                    D as i32,
+                )
+            },
+            "mtp_qsa_idxproj",
+        )?;
+        check(
+            unsafe {
+                glm5_kernels::glm5_split_2d_bf16(
+                    sc.idxqk.as_ptr(),
+                    sc.idx_q.as_mut_ptr(),
+                    sc.idx_kraw.as_mut_ptr(),
+                    s_i,
+                    (IH * ID) as i32,
+                    ID as i32,
+                )
+            },
+            "mtp_qsa_idxsplit",
+        )?;
+        check(
+            unsafe {
+                glm5_kernels::glm5_qsa_head_norm(
+                    sc.idx_q.as_ptr(),
+                    w.idx_q_norm.as_ptr(),
+                    sc.idx_q.as_mut_ptr(),
+                    s_i,
+                    IH as i32,
+                    ID as i32,
+                    EPS,
+                )
+            },
+            "mtp_qsa_idxqnorm",
+        )?;
+        // Partial RoPE tables (host) + rope on q/k and indexer q.
+        let (cos, sin) = qsa_rope_tables(s, self.past, THETA);
+        sc.cos.copy_from_host(unsafe {
+            std::slice::from_raw_parts(cos.as_ptr() as *const u8, cos.len() * 4)
+        })?;
+        sc.sin.copy_from_host(unsafe {
+            std::slice::from_raw_parts(sin.as_ptr() as *const u8, sin.len() * 4)
+        })?;
+        check(
+            unsafe {
+                glm5_kernels::glm5_qsa_rope(
+                    sc.q.as_mut_ptr(),
+                    sc.k.as_mut_ptr(),
+                    sc.cos.as_f32_ptr(),
+                    sc.sin.as_f32_ptr(),
+                    s_i,
+                    1,
+                    HQ as i32,
+                    HKV as i32,
+                    HD as i32,
+                )
+            },
+            "mtp_qsa_rope",
+        )?;
+        check(
+            unsafe {
+                glm5_kernels::glm5_qsa_rope(
+                    sc.idx_q.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                    sc.cos.as_f32_ptr(),
+                    sc.sin.as_f32_ptr(),
+                    s_i,
+                    1,
+                    IH as i32,
+                    0,
+                    ID as i32,
+                )
+            },
+            "mtp_qsa_idxrope",
+        )?;
+        // Pool append + tail rotate.
+        check(
+            unsafe {
+                glm5_kernels::glm5_qsa_pool_append(
+                    sc.idx_kraw.as_ptr(),
+                    sc.cos.as_f32_ptr(),
+                    sc.sin.as_f32_ptr(),
+                    qst.tail_k.as_mut_ptr(),
+                    qst.tail_cs.as_f32_mut_ptr(),
+                    d_past,
+                    qst.pool.as_mut_ptr(),
+                    w.idx_k_norm.as_ptr(),
+                    s_i,
+                    1,
+                    max_blocks as i32,
+                )
+            },
+            "mtp_qsa_pool",
+        )?;
+        // Block top-k.
+        check(
+            unsafe {
+                glm5_kernels::glm5_qsa_indexer_topk(
+                    sc.idx_q.as_ptr(),
+                    qst.pool.as_ptr(),
+                    d_past,
+                    sc.indices.as_i32_mut_ptr(),
+                    s_i,
+                    1,
+                    max_blocks as i32,
+                )
+            },
+            "mtp_qsa_topk",
+        )?;
+        // Append roped K + V.
+        check(
+            unsafe {
+                glm5_kernels::glm5_qsa_cache_append(
+                    sc.k.as_ptr(),
+                    sc.v.as_ptr(),
+                    qst.k_cache.as_mut_ptr(),
+                    qst.v_cache.as_mut_ptr(),
+                    d_past,
+                    s_i,
+                    HKV as i32,
+                    HD as i32,
+                    qst.max_seq as i32,
+                )
+            },
+            "mtp_qsa_append",
+        )?;
+        // Sparse attention.
+        check(
+            unsafe {
+                glm5_kernels::glm5_qsa_attn(
+                    sc.q.as_ptr(),
+                    qst.k_cache.as_ptr(),
+                    qst.v_cache.as_ptr(),
+                    sc.indices.as_i32_ptr(),
+                    sc.attn_out.as_mut_ptr(),
+                    s_i,
+                    1,
+                    qst.max_seq as i32,
+                    HQ as i32,
+                    HKV as i32,
+                )
+            },
+            "mtp_qsa_attn",
+        )?;
+        // Output gating: out *= sigmoid(gate).
+        check(
+            unsafe {
+                glm5_kernels::glm5_qsa_mul_sigmoid(
+                    sc.attn_out.as_mut_ptr(),
+                    sc.gate.as_ptr(),
+                    (s * HQ * HD) as i64,
+                )
+            },
+            "mtp_qsa_gate",
+        )?;
+        Ok(())
+    }
+
+    /// BF16 fused MoE: FP32 softmax router -> top-8-on-probs -> renorm ->
+    /// per-assignment BF16 GEMV chain (fused gate_up -> swiglu -> down-to-f32)
+    /// with the routed sum accumulated in f32 ON HOST (no scalar-weighted f32
+    /// accumulate kernel exists; <= 16 assignments x 8 KiB D2H per step) ->
+    /// upload -> sigmoid-gated shared expert combine (GPU).
+    fn moe_forward(&self, s: usize) -> Result<(), String> {
+        let sc = &self.sc;
+        let w = &self.w;
+        let s_i = s as i32;
+
+        // Router logits (FP32) + softmax-top8-renorm.
+        check(
+            unsafe {
+                glm5_kernels::glm5_linear_bf16_to_f32_sinv(
+                    self.cublas.raw,
+                    sc.hc_mixed.as_ptr(),
+                    w.router_weight.as_ptr(),
+                    sc.router_logits.as_f32_mut_ptr(),
+                    s_i,
+                    N_EXP as i32,
+                    D as i32,
+                )
+            },
+            "mtp_router_logits",
+        )?;
+        check(
+            unsafe {
+                glm5_kernels::glm5_qwen4_router_topk(
+                    sc.router_logits.as_f32_ptr(),
+                    sc.topk_idx.as_i32_mut_ptr(),
+                    sc.topk_w.as_f32_mut_ptr(),
+                    s_i,
+                    N_EXP as i32,
+                    TOPK as i32,
+                )
+            },
+            "mtp_router_topk",
+        )?;
+        sync_device()?;
+        let mut idx_b = vec![0u8; s * TOPK * 4];
+        let mut wt_b = vec![0u8; s * TOPK * 4];
+        sc.topk_idx.copy_to_host(&mut idx_b)?;
+        sc.topk_w.copy_to_host(&mut wt_b)?;
+        let idx: Vec<i32> = idx_b
+            .chunks_exact(4)
+            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        let wt: Vec<f32> = wt_b
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+
+        // Routed experts: per-assignment GEMV chain, host f32 accumulation.
+        let mut acc = vec![0.0f32; s * D];
+        let mut y = vec![0u8; D * 4];
+        for t in 0..s {
+            let x_t = unsafe { (sc.hc_mixed.as_ptr() as *const u8).add(t * D * 2) } as *const c_void;
+            for k in 0..TOPK {
+                let e = idx[t * TOPK + k] as usize;
+                let wgt = wt[t * TOPK + k];
+                let gu_e = unsafe { (w.experts_gate_up.as_ptr() as *const u8).add(e * 2 * INTER * D * 2) } as *const c_void;
+                let dn_e = unsafe { (w.experts_down.as_ptr() as *const u8).add(e * D * INTER * 2) } as *const c_void;
+                check(
+                    unsafe {
+                        glm5_kernels::glm5_linear_bf16(
+                            self.cublas.raw, x_t, gu_e,
+                            sc.gu_out.as_mut_ptr(), 1, (2 * INTER) as i32, D as i32,
+                        )
+                    },
+                    "mtp_expert_gu",
+                )?;
+                check(
+                    unsafe {
+                        glm5_kernels::glm5_clamped_swiglu_fused_bf16(
+                            sc.gu_out.as_ptr(), sc.inter.as_mut_ptr(), 1, INTER as i32, 0.0,
+                        )
+                    },
+                    "mtp_expert_swiglu",
+                )?;
+                check(
+                    unsafe {
+                        glm5_kernels::glm5_linear_bf16_to_f32(
+                            self.cublas.raw, sc.inter.as_ptr(), dn_e,
+                            sc.down_out.as_f32_mut_ptr(), 1, D as i32, INTER as i32,
+                        )
+                    },
+                    "mtp_expert_down",
+                )?;
+                sc.down_out.copy_to_host(&mut y)?;
+                for (i, chunk) in y.chunks_exact(4).enumerate() {
+                    acc[t * D + i] += wgt * f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                }
+            }
+        }
+        sc.routed_f32.copy_from_host(unsafe {
+            std::slice::from_raw_parts(acc.as_ptr() as *const u8, acc.len() * 4)
+        })?;
+
+        // Shared expert (BF16) + sigmoid gate combine.
+        check(
+            unsafe {
+                glm5_kernels::glm5_linear_bf16_q4(
+                    self.cublas.raw,
+                    sc.hc_mixed.as_ptr(),
+                    w.shared.gate_up_proj.as_ptr(),
+                    sc.shared_gu.as_mut_ptr(),
+                    s_i,
+                    (2 * INTER) as i32,
+                    D as i32,
+                )
+            },
+            "mtp_shared_gu",
+        )?;
+        check(
+            unsafe {
+                glm5_kernels::glm5_clamped_swiglu_fused_bf16(
+                    sc.shared_gu.as_ptr(), sc.shared_inter.as_mut_ptr(), s_i, INTER as i32, 0.0,
+                )
+            },
+            "mtp_shared_swiglu",
+        )?;
+        check(
+            unsafe {
+                glm5_kernels::glm5_linear_bf16_q4(
+                    self.cublas.raw,
+                    sc.shared_inter.as_ptr(),
+                    w.shared.down_proj.as_ptr(),
+                    sc.shared_out.as_mut_ptr(),
+                    s_i,
+                    D as i32,
+                    INTER as i32,
+                )
+            },
+            "mtp_shared_down",
+        )?;
+        // N=1 GEMM: shared_expert_gate [1, D]; output lands in the first s
+        // elements of the padded [S, 16] buffer (qwen4_shared_gate reads it
+        // linearly — same convention as the main model).
+        check(
+            unsafe {
+                glm5_kernels::glm5_linear_bf16_q4(
+                    self.cublas.raw,
+                    sc.hc_mixed.as_ptr(),
+                    w.shared_gate.as_ptr(),
+                    sc.sgate.as_mut_ptr(),
+                    s_i,
+                    1,
+                    D as i32,
+                )
+            },
+            "mtp_shared_gate",
+        )?;
+        check(
+            unsafe {
+                glm5_kernels::glm5_qwen4_shared_gate(
+                    sc.sgate.as_ptr(),
+                    sc.shared_out.as_ptr(),
+                    sc.routed_f32.as_f32_ptr(),
+                    sc.moe_out.as_mut_ptr(),
+                    s_i,
+                    D as i32,
+                )
+            },
+            "mtp_shared_combine",
+        )?;
+        Ok(())
+    }
+}
