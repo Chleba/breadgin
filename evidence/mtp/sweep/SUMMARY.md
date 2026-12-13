@@ -232,3 +232,76 @@ moe_routed 1.638 → 1.140 ms/step; plain mean fwd 11.98 → 8.55 ms.
   step-time reduction — next levers: gdn_proj (1.20), HC chains (1.78),
   lm_head (0.90); moe_routed (1.14, still ~15x off its bandwidth floor)
   needs a persistent/batched-expert formulation.
+
+## DP2c re-sweep (2026-12-13, gdn in-projection grouping default-ON)
+
+DP2c built three env-gated kernel candidates (parity tests in
+`crates/engine/tests/qwen4_dp2c_kernels.rs`): grouped GDN in-projections
+(`glm5_qgdn_proj_grouped`, bit-identical per-row math), a fused HC mix chain
+(`glm5_qhc_fused_down/up`), and a fast lm_head GEMV (`glm5_lm_head_fast`).
+Gate outcomes: **gdn grouping LANDED (default ON, GLM5_GDN_PROJ_GROUP=0 opts
+out); hc-fused and lm-head-fast FAILED their perf gates and stay opt-in OFF**
+(hc fused is ~2x slower than the cuBLAS chain: 1.86 vs 0.89 ms/chain;
+lm_head fast 0.911 vs 0.905 ms — see evidence/qwen4_decode_profile.md).
+
+Sweep re-run with the landed default (gdn grouping ON, hc/head OFF), same
+harness. All 15 responses byte-identical, md5 `aff369072f29` (3696 chars) —
+UNCHANGED from DP2b, confirming end-to-end bitwise preservation.
+
+| mode          | DP2b tok/s | DP2c tok/s (r3) | vs plain |
+|---------------|-----------|-----------------|----------|
+| plain         |  116.7    | 118.5           | 1.00x    |
+| dflash2 K=3   |  140.0    | 141.6           | 1.19x    |
+| mtp K=1       |  131.4    | 133.2           | 1.12x    |
+| mtp K=2       |  139.4    | 141.4           | 1.19x    |
+| mtp K=3       |  128.9    | 130.5           | 1.10x    |
+
+(r2 agreed within ~1%: plain 118.5, dfk3 141.6, mtp1 133.2, mtp2 141.1,
+mtp3 130.4. Plain mean fwd 8.55 -> 8.40 ms/step.)
+
+Acceptance per position (all reps aggregated): dfk3 1.966 tok/step
+(P1 0.577 / P2 0.273 / P3 0.115) at 13.78 ms; mtp1 1.715 (P1 0.715) at
+12.76 ms; mtp2 2.077 (P1 0.717 / P2 0.360) at 14.55 ms; mtp3 2.135
+(P1 0.688 / P2 0.339 / P3 0.107) at 16.22 ms — all within noise of DP2b,
+as expected for a bitwise-identical change.
+
+## DP2c gates (all PASS for the landed fix)
+
+- **Byte-identity (CLI)**: 512-token temp-0 generate, new default (gdn
+  grouping ON) vs all-fixes-off: BYTE-IDENTICAL (md5 `e1b674f9f500`). Note:
+  the historical `e62d0498ca43` baseline prompt was not archived (only model
+  output was kept), so a fresh fixed RoPE prompt establishes `e1b674f9f500`
+  as the new CLI determinism reference; the grouped kernel is bitwise vs the
+  4-launch path, so the old baseline remains valid for the old prompt.
+- **Determinism (CLI, all fixes ON)**: 3x byte-identical,
+  md5 `239a8a19ff1e` (differs from `e1b674f9f500` only because the opt-in
+  hc-fused/lm-head paths re-baseline accumulation by design).
+- **Losslessness (server)**: `tools/spec_losslessness_server.sh mtp2 k3` —
+  PASS, byte-identical vs `--drafter none` (1348 bytes each).
+- **Losslessness (sweep)**: all 15 responses byte-identical, md5
+  `aff369072f29` — identical to DP2b.
+- **Test suite**: 67/67 pass (`cargo test --release -p glm5-engine -p
+  glm5-kernels`, all binaries; includes the 3 new qwen4_dp2c_kernels parity
+  tests).
+- **M4 transformers parity**: not re-run — the landed change is bitwise
+  (same mma kernel bodies, one launch instead of four), so forward-math
+  parity is unaffected; the DP2a result (max abs 0.019131 / 0.016154 <= 2e-2)
+  stands.
+- **GLM**: .cu diff purely additive (0 removed lines), qwen4-only kernels;
+  no GLM call sites touched.
+
+## Verdict (DP2c)
+
+- **Target NOT met: plain 118.5 tok/s vs the >= 150 target.** The gdn
+  grouping win is real but small (+1.5%); the two candidates aimed at the
+  bigger segments (hc chains 1.78, lm_head 0.90) both LOST time vs cuBLAS
+  and stay env-gated OFF. Honest accounting: hc-fused delivered +1.95 ms/step
+  (target was -0.9..-1.2), lm-head-fast delivered +0.006 (target -0.3..-0.4).
+- MTP K=2 (141.4) and DFlash2 K=3 (141.6) remain statistically tied;
+  **MTP K=2 remains the recommended default drafter**.
+- **Honest remaining gap vs the basalt reference (plain 313 tok/s):** step
+  ~8.4 ms. The hc mix chain is cuBLAS-bound at this shape, not fusion-bound —
+  beating it needs a fundamentally different formulation (e.g. fusing the
+  chain into neighboring ops), and moe_routed (1.14 ms, ~15x off its
+  bandwidth floor) remains the largest absolute headroom via a
+  persistent/batched-expert kernel.

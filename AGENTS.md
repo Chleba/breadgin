@@ -154,16 +154,20 @@ OpenAI-compatible HTTP/SSE server + live web dashboard.
 - **Test serialization:** the two `qwen4_layer_trace` full-checkpoint tests are serialized
   behind a static `VRAM_MUTEX` (`crates/engine/tests/qwen4_layer_trace.rs`) — concurrent
   22 GiB loads OOM a 32 GiB card.
-- **qwen4 decode-perf defaults (DP2a/DP2b):** routed-expert MoE uses the dequant-in-register
+- **qwen4 decode-perf defaults (DP2a/DP2b/DP2c):** routed-expert MoE uses the dequant-in-register
   GEMV for every decode/verify batch S<=8 (Marlin stays for prefill; `GLM5_MOE_GEMV=0` opts
   out), QSA indexer topk uses parallel stable rank-count at decode S==1 (`GLM5_QSA_TOPK_PAR=0`
-  opts out), and QSA decode attention uses the warp-per-index kernel (`GLM5_QSA_ATTN_FAST=0`
-  opts out). Numerics re-baselines, by design: MoE GEMV changed accumulation order (CLI
-  determinism baseline md5 `7c104e94…`), QSA attn restructure re-baselined again (sweep md5
-  `aff36907…`, CLI md5 `e62d0498…`). Drafter-vs-no-drafter losslessness holds byte-identical
-  throughout. Known bug: server-path `GLM5_DECODE_PROFILE=3` aborts after step 0
-  (`pipeline.rs` `use_graph_s1` lacks the prof3/`GLM5_NO_GRAPH` guards that `model.rs` has) —
-  one-line fix planned in DP2c; CLI path works.
+  opts out), QSA decode attention uses the warp-per-index kernel (`GLM5_QSA_ATTN_FAST=0`
+  opts out), and the four GDN in-projection GEMMs run as ONE grouped launch for S<=8
+  (`GLM5_GDN_PROJ_GROUP=0` opts out; bit-identical per-row math, 1.20 -> 1.06 ms/step).
+  Opt-in DP2c candidates that FAILED their perf gates and stay OFF: `GLM5_HC_FUSED=1`
+  (fused HC mix chain — ~2x slower than the cuBLAS chain) and `GLM5_HEAD_FAST=1` (fast
+  lm_head GEMV — no win vs sinv mma). Numerics re-baselines, by design: MoE GEMV changed
+  accumulation order (CLI determinism baseline md5 `7c104e94…`), QSA attn restructure
+  re-baselined again (sweep md5 `aff36907…`; CLI md5 `e62d0498…`, prompt not archived —
+  fresh-prompt reference `e1b674f9…`). Drafter-vs-no-drafter losslessness holds
+  byte-identical throughout. Server-path `GLM5_DECODE_PROFILE=3` graph-capture bug fixed
+  in DP2c (pipeline.rs `use_graph_s1*` now mirrors the model.rs prof3/`GLM5_NO_GRAPH` guards).
 - **qwen4 max_seq cap:** 16384 tokens per slot — `family_max_seq_cap()`
   (`crates/engine/src/model.rs` ~2082): the QSA indexer kernel keeps its per-block score
   table in STATIC shared memory (`QSA_MAX_BLOCKS 4096` in `glm5_kernels.cu`); with

@@ -170,3 +170,56 @@ its S=1 CUDA graph when `GLM5_DECODE_PROFILE=3` is set (`use_graph_s1` in
 `model.rs` has), so server-side prof3 aborts after step 0 with "operation not
 permitted when stream is capturing". The profile above uses the CLI path,
 which gates correctly — same methodology as the DP2/DP2a before-values.
+
+## DP2c after-profile (2026-12-13, gdn proj grouping + hc-fused/lm-head-fast candidates)
+
+Same method (GLM5_DECODE_PROFILE=3, CLI generate, eager, 127 steps, ~70-token
+RoPE prompt + 128 generated, temp 0, real checkpoint). Three DP2c candidates
+were built as env-gated kernel variants (all with CPU-reference parity tests
+in `crates/engine/tests/qwen4_dp2c_kernels.rs`):
+
+- `glm5_qgdn_proj_grouped` (GLM5_GDN_PROJ_GROUP): the four GDN in-projection
+  GEMMs (qkv/a/b/z, all K=D) in ONE launch; per-row math BIT-IDENTICAL to the
+  4-launch cuBLAS dispatch (body copies of exactly the same mma kernels).
+  **Default ON** (GLM5_GDN_PROJ_GROUP=0 opts out).
+- `glm5_qhc_fused_down` + `glm5_qhc_fused_up` (GLM5_HC_FUSED=1): the 7-launch
+  HC mix chain fused into 2 kernels (norm+down+silu / up+sigmoid+mix+inject).
+  `normed` bitwise vs qhc_norm; low/mixw/mixed re-baselined by design.
+- `glm5_lm_head_fast` (GLM5_HEAD_FAST=1): warp-per-row uint4-vectorized GEMV
+  for the lm_head instead of the sinv mma split-K dispatch.
+
+| segment    | DP2b before | DP2c after (all on) | delta        |
+|------------|-------------|---------------------|--------------|
+| gdn_proj  | 1.200 ms    | 1.056 ms            | **-0.144 ms** |
+| hc_attn   | 0.889 ms    | 1.864 ms            | **+0.975 ms** |
+| hc_ffn    | 0.888 ms    | 1.868 ms            | **+0.980 ms** |
+| head_lmhead | 0.905 ms  | 0.911 ms            | +0.006 ms    |
+
+Verdicts:
+
+- **gdn_proj grouping: LANDED (default ON).** -0.144 ms/step, byte-identical
+  CLI output vs the 4-launch path (512-token temp-0 cmp) and byte-identical
+  sweep text (md5 aff369072f29, unchanged from DP2b). Target 0.5-0.7 ms
+  missed (the four GEMMs are launch-latency-bound; one launch of the same
+  bodies saves ~0.14 ms, not ~0.6), but it is a free, lossless win.
+- **HC fused chain: PERF GATE FAILED — stays env-gated OFF.** The fused
+  two-kernel chain is ~2x SLOWER than the unfused cuBLAS dispatch (1.86 vs
+  0.89 ms per chain, +1.95 ms/step total): at D=2048/HC=4 the custom GEMV
+  loses to cuBLAS's tiled kernels on the 8192x2048 down-projection. The
+  parity/determinism properties are fine (normed bitwise, run-to-run
+  deterministic); it is purely a speed loss. Opt-in for experimentation only.
+- **lm_head fast GEMV: PERF GATE FAILED — stays env-gated OFF.** 0.905 ->
+  0.911 ms/step (no win): the sinv mma split-K dispatch is already at the
+  bandwidth floor for the 248320x2048 bf16 weight read.
+
+With only the landed fix (gdn grouping), plain decode fwd is 8.55 -> 8.40
+ms/step (server specprof, 700-token completions); k_sweep r3: plain 118.5,
+dfk3 141.6, mtp1 133.2, mtp2 141.4, mtp3 130.5 tok/s (DP2b: 116.7 / 140.0 /
+131.4 / 139.4 / 128.9). The >= 150 tok/s DP2c target was NOT met — the two
+failed candidates would have needed to deliver ~-1.9 ms (hc) and ~-0.4 ms
+(lm_head) and delivered +1.95 and +0.006 instead. Honest remaining gap vs the
+basalt reference (plain 313 tok/s): step is ~8.4 ms; dominators unchanged
+(attn_gdn 1.92, moe 2.14, hc chains 1.78, qsa_attn 1.03, lm_head 0.90).
+Next levers: the hc chains need a different formulation (the mix chain is
+cuBLAS-bound, not fusion-bound), and moe_routed (1.14) still has the biggest
+absolute headroom via a persistent/batched-expert kernel.
