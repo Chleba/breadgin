@@ -66,10 +66,11 @@ OpenAI-compatible HTTP/SSE server + live web dashboard.
 - Checkpoint `./models/Qwen4-35B-A3B-GPTQ-Int4` (43 GB, compressed-tensors W4 group-128,
   `mtp.*` tensors included); loads on 1 GPU in ~18 s (22.12 GiB VRAM).
 - Drafters (lossless, byte-identical outputs vs no-drafter at temp 0):
-  - `--drafter mtp --mtp-k 2` — RECOMMENDED default, 112.4 tok/s = 1.66x vs plain 67.5 on
-    RTX 5090 (700-token server completions); MTP = the checkpoint's native 1-layer QSA draft
+  - `--drafter mtp --mtp-k 2` — RECOMMENDED default, 139.4 tok/s = 1.19x vs plain 116.7 on
+    RTX 5090 (700-token server completions; plain decode itself gained 1.73x over the
+    decode-perf campaign, 67.5 → 116.7); MTP = the checkpoint's native 1-layer QSA draft
     head (`mtp.*` tensors, BF16, shared embed/lm_head), loads from the main checkpoint.
-  - `--drafter dflash2` (K=3 via `GLM5_DFLASH2_K=3`) — 110.9 tok/s (1.64x), needs
+  - `--drafter dflash2` (K=3 via `GLM5_DFLASH2_K=3`) — 140.0 tok/s (1.20x), needs
     `./models/Qwen4-35B-A3B-Dflash2` (separate 5-layer sliding-attn drafter).
   - Full table + acceptance stats: `evidence/mtp/sweep/SUMMARY.md`.
 
@@ -102,14 +103,19 @@ OpenAI-compatible HTTP/SSE server + live web dashboard.
 - Key env vars: `GLM5_DFLASH2_K` (force draft K, qwen4), `GLM5_SPEC_PROFILE` (per-phase
   `[specprof]` timing), `GLM5_SPEC_REJECT_ALL` (debug: force all drafts rejected),
   `GLM5_SPEC_DEBUG` (past/seq_len drift log), `GLM5_DUMP_LOGITS` (logit dump for parity
-  testing), `GLM5_MTP_PROFILE`, `GLM5_NO_GRAPH`.
+  testing), `GLM5_MTP_PROFILE`, `GLM5_NO_GRAPH`, `GLM5_MOE_GEMV` (qwen4 decode: routed-expert
+  GEMV for S<=8, default ON; `=0` opts out → Marlin everywhere), `GLM5_QSA_TOPK_PAR`
+  (qwen4 decode S==1 parallel QSA indexer topk, default ON; `=0` opts out),
+  `GLM5_QSA_ATTN_FAST` (qwen4 decode warp-per-index QSA attention, default ON; `=0` opts out
+  → legacy serial kernel), `GLM5_DECODE_PROFILE` (qwen4 per-phase decode profiler; `=2` CUDA
+  events, `=3` fine-grained phase accumulator).
 - Server: family-aware `/v1/models` ids (`qwen4-35b-a3b` / `glm-5.3-flash`;
   `--served-model-name` overrides), config-driven dashboard dims (40×256 vs 42×288),
   topology-aware CLI about strings.
-- Validation gates: `cargo test --release -p glm5-engine -p glm5-kernels` (62 tests);
+- Validation gates: `cargo test --release -p glm5-engine -p glm5-kernels` (64 tests);
   losslessness: CLI `generate` cmp + `tools/spec_losslessness_server.sh`; perf sweep:
   `tools/k_sweep.sh`; GLM golden regression (tok4715 recipe); M4 transformers logit parity
-  (max diff 0.0091/0.0175 ≤ 2e-2; `tools/convert_m4.py` + `notes/qwen4/M4_TRANSFORMERS_PARITY.md`).
+  (max diff 0.0191/0.0162 ≤ 2e-2; `tools/convert_m4.py` + `notes/qwen4/M4_TRANSFORMERS_PARITY.md`).
 - Endpoints: `/v1/models`, `/v1/chat/completions` (text + `image_url` + tools/tool_calls),
   `/v1/completions`, `/dashboard`, `/api/telemetry` (GET), `/api/telemetry/reset` (POST),
   `/v1/profiler/dashboard`.
@@ -148,6 +154,16 @@ OpenAI-compatible HTTP/SSE server + live web dashboard.
 - **Test serialization:** the two `qwen4_layer_trace` full-checkpoint tests are serialized
   behind a static `VRAM_MUTEX` (`crates/engine/tests/qwen4_layer_trace.rs`) — concurrent
   22 GiB loads OOM a 32 GiB card.
+- **qwen4 decode-perf defaults (DP2a/DP2b):** routed-expert MoE uses the dequant-in-register
+  GEMV for every decode/verify batch S<=8 (Marlin stays for prefill; `GLM5_MOE_GEMV=0` opts
+  out), QSA indexer topk uses parallel stable rank-count at decode S==1 (`GLM5_QSA_TOPK_PAR=0`
+  opts out), and QSA decode attention uses the warp-per-index kernel (`GLM5_QSA_ATTN_FAST=0`
+  opts out). Numerics re-baselines, by design: MoE GEMV changed accumulation order (CLI
+  determinism baseline md5 `7c104e94…`), QSA attn restructure re-baselined again (sweep md5
+  `aff36907…`, CLI md5 `e62d0498…`). Drafter-vs-no-drafter losslessness holds byte-identical
+  throughout. Known bug: server-path `GLM5_DECODE_PROFILE=3` aborts after step 0
+  (`pipeline.rs` `use_graph_s1` lacks the prof3/`GLM5_NO_GRAPH` guards that `model.rs` has) —
+  one-line fix planned in DP2c; CLI path works.
 - **qwen4 max_seq cap:** 16384 tokens per slot — `family_max_seq_cap()`
   (`crates/engine/src/model.rs` ~2082): the QSA indexer kernel keeps its per-block score
   table in STATIC shared memory (`QSA_MAX_BLOCKS 4096` in `glm5_kernels.cu`); with

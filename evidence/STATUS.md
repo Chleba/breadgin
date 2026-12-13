@@ -10,17 +10,24 @@
   from `./models/Qwen4-35B-A3B-GPTQ-Int4` (43 GB, `mtp.*` tensors included). OpenAI-compatible
   server + CLI with family-aware model ids (`qwen4-35b-a3b`), config-driven dashboard dims
   (40×256), and both speculative drafters wired end-to-end.
-- **Performance (700-token server completions, temp 0, RTX 5090):** plain 67.5 tok/s;
-  DFlash2 K=3 110.9 (1.64x); MTP K=1 102.5 (1.52x); **MTP K=2 112.4 (1.66x) — recommended
-  default** (`--drafter mtp --mtp-k 2`, loads from the main checkpoint, no extra dir);
-  MTP K=3 111.5 (1.65x). Full table + acceptance stats + QSA drafter-phase profile:
-  [mtp/sweep/SUMMARY.md](mtp/sweep/SUMMARY.md).
+- **Performance (700-token server completions, temp 0, RTX 5090, post decode-perf campaign
+  DP2b):** plain 116.7 tok/s; DFlash2 K=3 140.0 (1.20x); MTP K=1 131.4 (1.13x); **MTP K=2
+  139.4 (1.19x) — recommended default** (`--drafter mtp --mtp-k 2`, loads from the main
+  checkpoint, no extra dir); MTP K=3 128.9 (1.10x). Full table + acceptance stats + QSA
+  drafter-phase profile: [mtp/sweep/SUMMARY.md](mtp/sweep/SUMMARY.md).
+- **Decode-perf campaign (DP1 → DP2a → DP2b, plain decode 67.5 → 116.7 tok/s = 1.73x, step
+  time 14.3 → 8.55 ms):** DP1 = doorbell structural fix (no kernel change); DP2a = MoE M=1
+  GEMV + QSA topk parallel selection (plain 83.2; qsa_topk 2.360 → 0.206 ms, moe_routed
+  2.067 → 1.638 ms); DP2b = grouped MoE GEMV + QSA decode attention restructure (plain 116.7;
+  qsa_attn 2.726 → 1.073 ms, moe_routed 1.638 → 1.140 ms). Remaining levers (per
+  [qwen4_decode_profile.md](qwen4_decode_profile.md)): gdn_proj 1.20 ms, HC mix chains
+  1.78 ms, lm_head 0.90 ms, moe_routed 1.14 ms (still ~15x off its bandwidth floor).
 - **Validation status:** 62 tests pass (`cargo test --release -p glm5-engine -p
   glm5-kernels`), incl. per-kernel-family CPU-reference parity suites + 7 MTP parity tests.
   Losslessness verified: server-path byte-identical outputs across plain/dfk3/mtp1/2/3 at
   temp 0 (`tools/spec_losslessness_server.sh` PASS), CLI generate cmp byte-identical,
   forced-reject path (`GLM5_SPEC_REJECT_ALL=1`) byte-identical. M4 transformers logit parity:
-  max diff 0.0091/0.0175 ≤ 2e-2 (`tools/convert_m4.py`, `notes/qwen4/M4_TRANSFORMERS_PARITY.md`).
+  max diff 0.0191/0.0162 ≤ 2e-2 (`tools/convert_m4.py`, `notes/qwen4/M4_TRANSFORMERS_PARITY.md`).
 - **Known issues (documented, untouched):** qwen4 vision rejected (checkpoint ships no vision
   weights — serve with `--no-vision`); max_seq capped at 16384 tokens/slot (QSA indexer static
   shared-memory table, `QSA_MAX_BLOCKS 4096` × compress ratio 4); MTP K≥3 verify cost

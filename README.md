@@ -74,7 +74,7 @@ Multi-arch builds produce arch-tagged static libs (`libglm5_sm80.a` / `libglm5_s
 ### Serve & Generate
 
 ```bash
-# Recommended: native MTP speculative decoding (K=2) — 1.66x vs plain decode:
+# Recommended: native MTP speculative decoding (K=2) — 139.4 tok/s vs plain 116.7 (1.19x);
 glm53f-sm80 serve \
   --model-dir ./models/Qwen4-35B-A3B-GPTQ-Int4 \
   --drafter mtp --mtp-k 2 \
@@ -94,11 +94,16 @@ glm53f-sm80 generate --model-dir ./models/Qwen4-35B-A3B-GPTQ-Int4 \
 
 | mode | tok/s | vs plain |
 |---|---:|---:|
-| plain (`--drafter none`) | 67.5 | 1.00x |
-| DFlash2 K=3 (`--drafter dflash2`, `GLM5_DFLASH2_K=3`) | 110.9 | 1.64x |
-| MTP K=1 | 102.5 | 1.52x |
-| **MTP K=2 (`--drafter mtp --mtp-k 2`) — recommended** | **112.4** | **1.66x** |
-| MTP K=3 | 111.5 | 1.65x |
+| plain (`--drafter none`) | 116.7 | 1.00x |
+| DFlash2 K=3 (`--drafter dflash2`, `GLM5_DFLASH2_K=3`) | 140.0 | 1.20x |
+| MTP K=1 | 131.4 | 1.13x |
+| **MTP K=2 (`--drafter mtp --mtp-k 2`) — recommended** | **139.4** | **1.19x** |
+| MTP K=3 | 128.9 | 1.10x |
+
+> Decode-perf campaign (DP1/DP2a/DP2b): plain decode went **67.5 → 116.7 tok/s (1.73x)**
+> (step time 14.3 → 8.55 ms) via grouped MoE GEMV + QSA topk/attention kernel restructures —
+> the ratios above are drafted-vs-plain on the *current* binary, so they look smaller than the
+> historical 1.66x (which was vs the old 67.5 plain baseline).
 
 Full table, acceptance stats, and the QSA drafter-phase profile: [evidence/mtp/sweep/SUMMARY.md](evidence/mtp/sweep/SUMMARY.md).
 
