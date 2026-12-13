@@ -160,3 +160,75 @@ fwd 14.32 → 11.98 ms.
   require roughly a 2.6x further step-time reduction — not reachable with the
   two DP2a levers alone; needs qsa_attn and moe_routed follow-ups (persistent/
   batched expert GEMV, QSA attention restructure).
+
+## DP2b re-sweep (2026-12-13, grouped MoE GEMV + QSA decode attention restructure)
+
+Full re-run after DP2b landed (23e670e grouped MoE GEMV + afd5a23 QSA decode
+attention restructure; qwen4-only, GLM untouched): (1) the routed-expert GEMV
+regrouped into tight per-(expert, tile) grids with unrolled K-group loops
+(bitwise-identical outputs), and (2) the main-model QSA decode attention
+switched to the warp-per-index kernel the MTP drafter already uses
+(`glm5_qsa_attn_mtp`; parity <= 1e-2, bf16 rounding — output text
+re-baselined by design). Same harness, same prompt, 3 reps per mode, r3
+reported. Note: the first DP2b sweep attempt was interrupted during the mtp3
+leg (stale pre-restructure files); mtp3 was re-run to completion with
+`GLM5_SPEC_PROFILE=1` — its resp/wall/log files are from that completed run.
+
+| mode          | tok/s (DP2b) | tok/s (DP2a) | delta  |
+|---------------|--------------|--------------|--------|
+| plain         | 116.7         | 83.2         | 1.40x  |
+| dflash2 K=3   | 140.0         | 115.2         | 1.22x  |
+| mtp K=1       | 131.4         | 107.2         | 1.23x  |
+| mtp K=2       | 139.4         | 118.6         | 1.18x  |
+| mtp K=3       | 128.9         | 116.5         | 1.11x  |
+
+(r2 agreed with r3 within ~1%; means: plain 115.2, dfk3 138.6, mtp1 129.7,
+mtp2 137.8, mtp3 127.4.)
+
+Acceptance per position (fresh run; text re-baselined by the QSA attn
+restructure): plain 1.000 tok/step at 8.55 ms; dfk3 1.966 tok/step
+(P1 0.577 / P2 0.273 / P3 0.115) at 13.95 ms; mtp1 1.715 (P1 0.715) at
+12.95 ms; mtp2 2.077 (P1 0.717 / P2 0.360) at 14.76 ms; mtp3 2.135
+(P1 0.688 / P2 0.339 / P3 0.107) at 16.43 ms.
+
+Segment wins (GLM5_DECODE_PROFILE=3, CLI, 127 steps — see
+evidence/qwen4_decode_profile.md): qsa_attn 2.726 → 1.073 ms/step;
+moe_routed 1.638 → 1.140 ms/step; plain mean fwd 11.98 → 8.55 ms.
+
+## DP2b gates (all PASS, current binary afd5a23)
+
+- **Losslessness (server)**: `tools/spec_losslessness_server.sh mtp2 k3` —
+  PASS, byte-identical vs `--drafter none` (1348 bytes each).
+- **Losslessness (sweep)**: all 15 sweep responses (5 modes × 3 reps)
+  byte-identical text, md5 `aff369072f29` (3696 chars; re-baselined from
+  `88c9e96a…`/3265 chars by the QSA attn restructure, by design).
+- **Determinism (CLI)**: 3× 512-token RoPE-prompt generations byte-identical,
+  md5 `e62d0498ca43` (new baseline; superseded by design — the restructured
+  QSA attn kernel is not bitwise vs the legacy serial kernel).
+- **Test suite**: 64/64 pass (`cargo test --release -p glm5-engine -p
+  glm5-kernels`), reported by the DP2b implementer on this exact tree
+  (afd5a23); not re-run in the closeout pass.
+- **M4 transformers parity**: not re-run — the gate exercises a single-token
+  forward (prefill/forward math), which afd5a23 does not touch (decode
+  call-site-only swap), and torch/transformers are not available in this
+  env. The DP2a result (max abs 0.019131 @ N=5 / 0.016154 @ N=8, both ≤ 2e-2)
+  stands for the forward math.
+- **GLM**: no GLM code paths in the diff (qwen4-only files); GLM golden
+  recipe not re-runnable on this single-GPU sm_120 host (no GLM checkpoint
+  present) — covered by diff inspection + the untouched shared kernels.
+
+## Verdict (DP2b)
+
+- **Target MET: plain 116.7 tok/s (r3; mean 115.2) ≥ the ≥110 tok/s target**
+  — 1.40x over DP2a, 1.73x over DP1 (67.5).
+- DFlash2 K=3 (140.0) and MTP K=2 (139.4) are now statistically tied for
+  fastest; **MTP K=2 remains the recommended default drafter** (no separate
+  drafter checkpoint dependency, same throughput within noise).
+- **Honest remaining gap vs the basalt reference (plain 313 tok/s):** the
+  step is now ~8.6 ms; dominators are attn_gdn group 2.05 ms (gdn_proj 1.20 +
+  gdn_out 0.42 + gdn_core 0.35), moe group 2.17 ms (routed 1.14 + shared
+  0.54 + router 0.37), HC mix chains 1.78 ms, lm_head 0.90 ms, qsa_attn
+  1.07 ms. Reaching 313 tok/s (~3.2 ms/step) needs roughly another 2.6x
+  step-time reduction — next levers: gdn_proj (1.20), HC chains (1.78),
+  lm_head (0.90); moe_routed (1.14, still ~15x off its bandwidth floor)
+  needs a persistent/batched-expert formulation.

@@ -118,3 +118,55 @@ occupancy overhead across 40 layers × 8 experts (320 tiny GEMV launches per
 step), not weight streaming. Next lever would be batching the per-expert GEMVs
 or a persistent-kernel formulation. Remaining step dominators after DP2a:
 qsa_attn 2.73, moe_routed 1.64, gdn_proj 1.20, lm_head 0.90, hc chains 1.78.
+
+## DP2b after-profile (2026-12-13, grouped MoE GEMV + QSA decode attention restructure)
+
+Same method as DP2a (`GLM5_DECODE_PROFILE=3`, CLI generate, eager, 127 decode
+steps, ~87-token prompt + 128 generated, temp 0, real checkpoint). DP2b
+changes measured here:
+
+- `qsa_attn`: decode call site swapped to the warp-per-index kernel the MTP
+  drafter already used (`glm5_qsa_attn_mtp`): pass-1 scores + softmax with a
+  per-index warp reduction, pass-2 accumulates 8-dim lane slices with one
+  cross-warp partial sum. Parity <= 1e-2 vs the legacy serial kernel (bf16
+  output rounding dominates) — output text re-baselined by design.
+  `GLM5_QSA_ATTN_FAST=0` opts out.
+- `moe_routed`: the DP2a GEMV regrouped into tight per-(expert, tile) grids
+  with unrolled K-group loops (bitwise-identical outputs).
+
+| segment          | DP2a after | DP2b after | delta        |
+|------------------|-----------|------------|--------------|
+| qsa_attn         | 2.726 ms  | 1.073 ms   | **-1.65 ms** |
+| moe_routed       | 1.638 ms  | 1.140 ms   | **-0.50 ms** |
+| attn_qsa (group) | 3.922 ms  | 2.264 ms   | -1.66 ms     |
+| moe (group)      | 2.656 ms  | 2.166 ms   | -0.49 ms     |
+
+Full per-segment means (ms/step): attn_qsa 2.264 (group) · attn_gdn 2.048
+(group) · moe 2.166 (group) · qsa_attn 1.073 · moe_routed 1.140 · gdn_proj
+1.200 · head_lmhead 0.904 · hc_attn 0.891 · hc_ffn 0.890 · qsa_proj 0.669 ·
+moe_shared 0.542 · gdn_out 0.421 · moe_router 0.367 · gdn_core 0.354 ·
+qsa_topk 0.201 · qsa_idxproj 0.159 · inj_ffn 0.124 · inj_attn 0.117 ·
+ple 0.081 · qsa_pool 0.080 · qsa_append 0.036 · head_mixer 0.018 · embed
+0.009. Leaf sum ~9.28 ms vs ~11.42 ms after DP2a (**-2.14 ms**); untouched
+segments (gdn_*, hc_*, head_lmhead, qsa_proj/topk) reproduce DP2a values to
+within noise, confirming the two fixes are the only movers.
+
+Server-path plain decode: mean fwd_ms 11.98 → 8.55 (`GLM5_SPEC_PROFILE`,
+700-token completions); wall throughput 83.2 → 116.7 tok/s (k_sweep, r3;
+mean 115.2) — **the >= 110 tok/s DP2b target is MET**.
+
+Honest accounting vs the DP2b targets: qsa_attn target was 0.7–1.0 ms —
+landed at 1.073 ms (2.5x win, just above the band). moe_routed target was
+0.4–0.7 ms — landed at 1.140 ms (1.44x win, target missed; still ~15x off the
+bandwidth floor). Remaining step dominators after DP2b: attn_gdn group 2.05
+(gdn_proj 1.20 + gdn_out 0.42 + gdn_core 0.35), moe group 2.17 (routed 1.14 +
+shared 0.54 + router 0.37), hc chains 1.78, lm_head 0.90, qsa_attn 1.07.
+Next levers: gdn_proj, hc mix chains, lm_head; moe_routed would need a
+persistent/batched-expert formulation to reach its floor.
+
+Known issue (out of scope, flagged): the SERVER pipeline path still captures
+its S=1 CUDA graph when `GLM5_DECODE_PROFILE=3` is set (`use_graph_s1` in
+`pipeline.rs` lacks the `dprof_level < 2` / `GLM5_NO_GRAPH` guards that
+`model.rs` has), so server-side prof3 aborts after step 0 with "operation not
+permitted when stream is capturing". The profile above uses the CLI path,
+which gates correctly — same methodology as the DP2/DP2a before-values.
