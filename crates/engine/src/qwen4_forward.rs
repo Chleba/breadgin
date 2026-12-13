@@ -686,17 +686,38 @@ fn run_qsa_forward(
     p3_end!();
 
     // Sparse attention over the selected indices.
+    // Default: the warp-per-index restructured kernel (same one the MTP
+    // drafter uses; identical signature/shapes, real KV-cache layout).
+    // Pass-1 scores + softmax are computed with the same per-index warp
+    // reduction; pass-2 accumulates 8-dim lane slices with a cross-warp
+    // partial sum, so outputs are NOT bitwise vs the old serial kernel —
+    // parity <=1e-2 (bf16 output rounding dominates), re-baselined.
+    // GLM5_QSA_ATTN_FAST=0 opts out (legacy serial kernel).
     p3_begin!("qsa_attn");
-    check(
-        unsafe {
-            glm5_kernels::glm5_qsa_attn(
-                q4.qsa_q.as_ptr(), qst.k_cache.as_ptr(), qst.v_cache.as_ptr(),
-                q4.qsa_indices.as_i32_ptr(), q4.qsa_attn.as_mut_ptr(),
-                s as i32, 1, qst.max_seq as i32, hq as i32, hkv as i32,
-            )
-        },
-        "q4_qsa_attn",
-    )?;
+    let qsa_fast = std::env::var("GLM5_QSA_ATTN_FAST").map_or(true, |v| v != "0");
+    if qsa_fast {
+        check(
+            unsafe {
+                glm5_kernels::glm5_qsa_attn_mtp(
+                    q4.qsa_q.as_ptr(), qst.k_cache.as_ptr(), qst.v_cache.as_ptr(),
+                    q4.qsa_indices.as_i32_ptr(), q4.qsa_attn.as_mut_ptr(),
+                    s as i32, 1, qst.max_seq as i32, hq as i32, hkv as i32,
+                )
+            },
+            "q4_qsa_attn_fast",
+        )?;
+    } else {
+        check(
+            unsafe {
+                glm5_kernels::glm5_qsa_attn(
+                    q4.qsa_q.as_ptr(), qst.k_cache.as_ptr(), qst.v_cache.as_ptr(),
+                    q4.qsa_indices.as_i32_ptr(), q4.qsa_attn.as_mut_ptr(),
+                    s as i32, 1, qst.max_seq as i32, hq as i32, hkv as i32,
+                )
+            },
+            "q4_qsa_attn",
+        )?;
+    };
 
     // Output gating: out *= sigmoid(gate) (modeling:1485-1487).
     check(
