@@ -1,0 +1,35 @@
+# Rotary Position Embedding (RoPE): Derivation and Properties
+
+## Setup and Notation
+
+Let me work through the full derivation. We have a query vector $\mathbf{q} \in \mathbb{R}^d$ and a key vector $\mathbf{k}$, each split into pairs of components. The attention score between positions $m$ (query) and $j$ (the key) is the dot product of their embedding vectors.
+
+## The Core Derivation
+
+### Step 1: Define the rotation operator
+
+For a pair of dimensions $(2t, 2t{+}1)$, the rotation operator acting on position $m$ is:
+
+$$R_m(\theta) = \begin{pmatrix} \cos m\theta & -\sin\theta \\ \sin\theta & \cos\theta \end{pmatrix}$$
+
+where $\theta = \theta_j$ is the frequency for the $j$-th pair of dimensions.
+
+### The inner product
+
+Consider the dot product between a query vector $\mathbf{q}$ at position $m$ and a key vector at position $n$. After applying the rotation operator, the inner product between query vector $\mathbf{q}$ at position $m$ and key vector $\mathbf{k}$ at position $s$ involves the inner product:
+
+$$\langle \mathbf{q}_m, \mathbf{k}_j \rangle = \sum_{d} q_d \cdot k_j$$
+
+The critical quantity is the **relative position** $m - n$ that emerges. Let me show this explicitly.
+
+### Derivation
+
+Consider the dot product between the query at position $m$ and the key at position $p$:
+
+$$\langle \mathbf{q}_m, \mathbf{k}_j \rangle = \sum_{d} x_{q_i} \cdot x_{j}$$
+
+The key structural property: if we define the rotation matrix for position $t$ as
+
+$$R(\theta) = \begin{pmatrix} \cos\theta & -\sin\theta \\ \sin\theta & \cos\theta \end{aligned}$$
+
+then the inner product between position $m$ and position $n$ depends only on the **difference** $t_1 - t$. Specifically, the inner product between the embedding at position $t_1$ and position $t'$ depends only on the **

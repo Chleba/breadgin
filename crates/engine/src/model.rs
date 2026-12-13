@@ -1,5 +1,6 @@
 use crate::config::{RootConfig, TextConfig, VisionConfig};
 use crate::dflash2::{DFlash2Cache, DFlash2Config, DFlash2Model};
+use crate::mtp::{MtpDrafter, MtpSlotState};
 use crate::models::{AttnKind, LayerPlan, MlpKind, ModelFamily};
 use crate::safetensors::ModelShards;
 use crate::vision::VisionEncoder;
@@ -1765,6 +1766,9 @@ pub struct Glm5Engine {
     pub family: Box<dyn ModelFamily>,
     pub stages: Vec<StageRunner>,
     pub dflash2: Option<DFlash2Model>,
+    /// Qwen4 native MTP drafter (alternative to DFlash2; GLM never loads it).
+    /// Owns the ~1.7 GiB BF16 weights; per-request state lives in MtpSlotState.
+    pub mtp: Option<MtpDrafter>,
     pub vision: Option<VisionEncoder>,
     pub max_chunk_tokens: usize,
     pub max_seq_len: usize,
@@ -2066,7 +2070,7 @@ impl Glm5Engine {
         };
 
         eprintln!("[glm5-engine] All {} loaded in {:.2}s!", done_desc, t0.elapsed().as_secs_f64());
-        Ok(Self { config, family, stages, dflash2, vision, max_chunk_tokens, max_seq_len })
+        Ok(Self { config, family, stages, dflash2, mtp: None, vision, max_chunk_tokens, max_seq_len })
     }
 
     /// Compute exact max context length per slot and total KV pool capacity from actual free VRAM across all 4 GPUs.
@@ -3376,6 +3380,192 @@ impl Glm5Engine {
             );
         }
 
+        Ok((emitted, accepted_drafts))
+    }
+
+    /// Load the qwen4 native MTP drafter from the MAIN checkpoint dir (no
+    /// separate drafter dir). qwen4 is single-stage: embed_tokens + lm_head
+    /// live on the drafter's GPU and the stage keeps ownership (only device
+    /// pointers are captured). GLM never calls this.
+    pub fn load_mtp_drafter(&mut self, model_dir: &Path, max_seq: usize) -> Result<(), String> {
+        if self.family.id() != "qwen4" {
+            return Err("mtp drafter is qwen4-only".to_string());
+        }
+        let st = self.stages.first().ok_or("no stages")?;
+        let embed = st.embed_tokens.as_ref().ok_or("stage embed_tokens missing")?;
+        let lm_head = st.lm_head.as_ref().ok_or("stage lm_head missing")?;
+        let drafter = MtpDrafter::load(
+            model_dir,
+            st.dev,
+            &self.config.text_config,
+            max_seq,
+            embed,
+            lm_head,
+        )?;
+        self.mtp = Some(drafter);
+        Ok(())
+    }
+
+    /// (Re-)initialize the per-request MTP state for a new generation: reset
+    /// the QSA state, ingest the prompt via self-recursion (zero h_prev at
+    /// sequence start; the target's hiddens are only available at the prefill
+    /// junction), then prime the first draft's stream from the prefill's LAST
+    /// pre-mixer row (target hidden at the last prompt position — the hidden
+    /// that produced first_tok). Call AFTER the prefill forward.
+    pub fn mtp_begin_spec(&self, slot: &mut MtpSlotState, prompt_ids: &[i32]) -> Result<(), String> {
+        let mtp = self.mtp.as_ref().ok_or("MTP drafter not loaded")?;
+        mtp.reset_slot(slot)?;
+        mtp.ingest_tokens(slot, prompt_ids)?;
+        let last_st = self.stages.last().unwrap();
+        let total = prompt_ids.len();
+        let mct = self.max_chunk_tokens;
+        let s_last = if total == 0 {
+            0
+        } else if total % mct == 0 {
+            mct
+        } else {
+            total % mct
+        };
+        if s_last == 0 {
+            return Err("mtp: empty prompt".to_string());
+        }
+        mtp.prime_stream(slot, &last_st.scratch.streams_a, s_last - 1, 1)?;
+        last_st.stream.sync()?;
+        Ok(())
+    }
+
+    /// Execute ONE MTP speculative step (qwen4-only alternative to
+    /// step_dflash2_greedy): draft k tokens recursively with the MTP drafter,
+    /// verify [anchor] + drafts with the target, commit with the SAME deferred
+    /// protocol, then realign the MTP state to the committed prefix using the
+    /// verify pass's pre-mixer streams (streams_a[row] = target hidden at
+    /// block position p+row):
+    /// - full accept: MTP already ingested anchor+drafts (all committed);
+    ///   prime the next draft's stream from row k (hidden at the last draft's
+    ///   position, i.e. one before the bonus token).
+    /// - partial accept: restore the pre-draft QSA snapshot (rolls back the
+    ///   uncommitted draft ingests; KV/pool rows are position-indexed and get
+    ///   overwritten), replay the accepted drafts with TARGET hiddens
+    ///   (rows 0..acc-1), prime row acc for the corrected token.
+    /// - reject: only the anchor was ingested (committed); prime row 0.
+    /// Returns `(emitted_tokens, accepted_draft_count)` — identical contract
+    /// to step_dflash2_greedy.
+    pub fn step_mtp_greedy(
+        &self,
+        anchor_token: i32,
+        cache: &mut SeqCache,
+        mtp_slot: &mut MtpSlotState,
+        k_draft: usize,
+        step_id: u64,
+        mut profiler: Option<&mut Profiler>,
+    ) -> Result<(Vec<i32>, usize), String> {
+        let mtp = self.mtp.as_ref().ok_or("MTP drafter not loaded")?;
+        let last_st = self.stages.last().unwrap();
+        let is_q4 = self.family.id() == "qwen4";
+        let prof_on = std::env::var("GLM5_SPEC_PROFILE").is_ok();
+        let t_step = std::time::Instant::now();
+
+        // 1. Pre-draft QSA snapshot for K>=2 rollback (~1.5 KiB D2D).
+        let snap = mtp.snapshot_state(mtp_slot)?;
+        // 2. Draft k tokens recursively (anchor ingest consumes the primed
+        //    stream; recursion self-recycles per ASSUMPTION A2).
+        let t_draft = std::time::Instant::now();
+        let drafts = mtp.draft_k(mtp_slot, anchor_token, k_draft)?;
+        let draft_ms = t_draft.elapsed().as_secs_f64() * 1e3;
+
+        // 3. Target parallel verification on k+1 rows (same machinery as
+        //    DFlash2: deferred commit, argmax at every row).
+        let b = k_draft + 1;
+        let mut verify_block = Vec::with_capacity(b);
+        verify_block.push(anchor_token);
+        verify_block.extend_from_slice(&drafts[..k_draft]);
+        let t_verify = std::time::Instant::now();
+        self.forward_chunk_pipeline(
+            &verify_block,
+            cache,
+            None,
+            step_id,
+            Phase::Decode,
+            true,
+            false,
+            Some(b),
+            profiler.as_deref_mut(),
+        )?;
+        let mut target_preds = vec![0i32; b];
+        last_st.stream.activate()?;
+        let pred_bytes =
+            unsafe { std::slice::from_raw_parts_mut(target_preds.as_mut_ptr() as *mut u8, b * 4) };
+        last_st.d_argmax_ids.as_ref().unwrap().copy_to_host_async(pred_bytes)?;
+        last_st.stream.sync()?;
+        let verify_ms = t_verify.elapsed().as_secs_f64() * 1e3;
+
+        // 4. Accept loop (identical to DFlash2).
+        let mut accepted_drafts = 0usize;
+        let mut emitted = Vec::with_capacity(b);
+        for i in 0..k_draft {
+            if target_preds[i] == drafts[i] {
+                emitted.push(drafts[i]);
+                accepted_drafts += 1;
+            } else {
+                emitted.push(target_preds[i]);
+                break;
+            }
+        }
+        if accepted_drafts == k_draft {
+            emitted.push(target_preds[k_draft]);
+        }
+        let dbg = std::env::var("GLM5_SPEC_DEBUG").is_ok();
+        if dbg {
+            eprintln!(
+                "[mtpdbg] step={} k={} acc={} accept_len={} drafts={:?} preds={:?} emitted={:?}",
+                step_id, k_draft, accepted_drafts, accepted_drafts + 1, drafts, target_preds, emitted
+            );
+        }
+
+        // 5. Commit (deferred, qwen4 protocol — identical to DFlash2).
+        let accept_len = accepted_drafts + 1;
+        cache.seq_len += accept_len;
+        cache.pending_accept = accept_len;
+        if is_q4 {
+            let n_layers = last_st.layers.len();
+            if let Some(crate::model::LayerState::Qwen4Ple(p)) = cache.stage_states[0].get_mut(n_layers) {
+                let eos = self.config.text_config.eos_token_id.first().copied().unwrap_or(0);
+                crate::qwen4_forward::update_ple_host(p, &verify_block[..accept_len], eos);
+            }
+        }
+
+        // 6. MTP realignment to the committed prefix (see doc comment).
+        let t_align = std::time::Instant::now();
+        if accepted_drafts == k_draft {
+            mtp.prime_stream(mtp_slot, &last_st.scratch.streams_a, k_draft, 1)?;
+        } else if accepted_drafts > 0 {
+            mtp.restore_state(mtp_slot, &snap)?;
+            let acc = accepted_drafts;
+            let mut off = 0usize;
+            while off < acc {
+                let n = (acc - off).min(2);
+                mtp.prime_stream(mtp_slot, &last_st.scratch.streams_a, off, n)?;
+                mtp.ingest_tokens(mtp_slot, &drafts[off..off + n])?;
+                off += n;
+            }
+            mtp.prime_stream(mtp_slot, &last_st.scratch.streams_a, acc, 1)?;
+        } else {
+            mtp.prime_stream(mtp_slot, &last_st.scratch.streams_a, 0, 1)?;
+        }
+        last_st.stream.sync()?;
+        let align_ms = t_align.elapsed().as_secs_f64() * 1e3;
+        if prof_on {
+            eprintln!(
+                "[specprof] mtp step={} k={} acc={} draft_ms={:.2} verify_ms={:.2} align_ms={:.2} step_ms={:.2}",
+                step_id,
+                k_draft,
+                accepted_drafts,
+                draft_ms,
+                verify_ms,
+                align_ms,
+                t_step.elapsed().as_secs_f64() * 1e3
+            );
+        }
         Ok((emitted, accepted_drafts))
     }
 }

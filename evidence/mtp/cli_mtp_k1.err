@@ -1,0 +1,582 @@
+[glm5-engine] Loading Qwen4-35B-A3B W4A16 (Marlin-repacked sm_80, vision=false) across 1 GPU (splits=[(0, 40)])...
+[glm5-engine] qwen4 PLE n-gram table: 160003584 rows x 128 FP8 = 19.07 GiB in PINNED HOST RAM (zero-copy gather, not VRAM)
+[glm5-engine] GPU 0 ready: layers 0..39 | fixed=5.28 GiB experts=15.47 GiB free=7.63 GiB
+[glm5-engine] All 1 GPU loaded in 14.07s!
+[generate] qwen4 MTP drafter loaded (K=1)
+[mtpdbg] step=1 k=1 acc=0 accept_len=1 drafts=[26475] preds=[72308, 1605] emitted=[72308]
+[specdbg] gen_idx=1 emitted=[72308] acc=0
+[mtpdbg] step=2 k=1 acc=1 accept_len=2 drafts=[12026] preds=[12026, 35838] emitted=[12026, 35838]
+[specdbg] gen_idx=2 emitted=[12026, 35838] acc=1
+[mtpdbg] step=3 k=1 acc=1 accept_len=2 drafts=[6751] preds=[6751, 318] emitted=[6751, 318]
+[specdbg] gen_idx=4 emitted=[6751, 318] acc=1
+[mtpdbg] step=4 k=1 acc=1 accept_len=2 drafts=[37586] preds=[37586, 1679] emitted=[37586, 1679]
+[specdbg] gen_idx=6 emitted=[37586, 1679] acc=1
+[mtpdbg] step=5 k=1 acc=0 accept_len=1 drafts=[8] preds=[1590, 321] emitted=[1590]
+[specdbg] gen_idx=8 emitted=[1590] acc=0
+[mtpdbg] step=6 k=1 acc=0 accept_len=1 drafts=[8169] preds=[12376, 1049] emitted=[12376]
+[specdbg] gen_idx=9 emitted=[12376] acc=0
+[mtpdbg] step=7 k=1 acc=1 accept_len=2 drafts=[37831] preds=[37831, 321] emitted=[37831, 321]
+[specdbg] gen_idx=10 emitted=[37831, 321] acc=1
+[mtpdbg] step=8 k=1 acc=0 accept_len=1 drafts=[279] preds=[11492, 36783] emitted=[11492]
+[specdbg] gen_idx=12 emitted=[11492] acc=0
+[mtpdbg] step=9 k=1 acc=1 accept_len=2 drafts=[271] preds=[271, 550] emitted=[271, 550]
+[specdbg] gen_idx=13 emitted=[271, 550] acc=1
+[mtpdbg] step=10 k=1 acc=0 accept_len=1 drafts=[220] preds=[18065, 16] emitted=[18065]
+[specdbg] gen_idx=15 emitted=[18065] acc=0
+[mtpdbg] step=11 k=1 acc=1 accept_len=2 drafts=[321] preds=[321, 2717] emitted=[321, 2717]
+[specdbg] gen_idx=16 emitted=[321, 2717] acc=1
+[mtpdbg] step=12 k=1 acc=1 accept_len=2 drafts=[362] preds=[362, 271] emitted=[362, 271]
+[specdbg] gen_idx=18 emitted=[362, 271] acc=1
+[mtpdbg] step=13 k=1 acc=1 accept_len=2 drafts=[9764] preds=[9764, 728] emitted=[9764, 728]
+[specdbg] gen_idx=20 emitted=[9764, 728] acc=1
+[mtpdbg] step=14 k=1 acc=0 accept_len=1 drafts=[6762] preds=[944, 279] emitted=[944]
+[specdbg] gen_idx=22 emitted=[944] acc=0
+[mtpdbg] step=15 k=1 acc=1 accept_len=2 drafts=[1472] preds=[1472, 279] emitted=[1472, 279]
+[specdbg] gen_idx=23 emitted=[1472, 279] acc=1
+[mtpdbg] step=16 k=1 acc=0 accept_len=1 drafts=[91967] preds=[2400, 15060] emitted=[2400]
+[specdbg] gen_idx=25 emitted=[2400] acc=0
+[mtpdbg] step=17 k=1 acc=1 accept_len=2 drafts=[91967] preds=[91967, 13] emitted=[91967, 13]
+[specdbg] gen_idx=26 emitted=[91967, 13] acc=1
+[mtpdbg] step=18 k=1 acc=0 accept_len=1 drafts=[353] preds=[1165, 3172] emitted=[1165]
+[specdbg] gen_idx=28 emitted=[1165] acc=0
+[mtpdbg] step=19 k=1 acc=0 accept_len=1 drafts=[1151] preds=[599, 440] emitted=[599]
+[specdbg] gen_idx=29 emitted=[599] acc=0
+[mtpdbg] step=20 k=1 acc=1 accept_len=2 drafts=[264] preds=[264, 3134] emitted=[264, 3134]
+[specdbg] gen_idx=30 emitted=[264, 3134] acc=1
+[mtpdbg] step=21 k=1 acc=1 accept_len=2 drafts=[4471] preds=[4471, 56014] emitted=[4471, 56014]
+[specdbg] gen_idx=32 emitted=[4471, 56014] acc=1
+[mtpdbg] step=22 k=1 acc=1 accept_len=2 drafts=[10065] preds=[10065, 12849] emitted=[10065, 12849]
+[specdbg] gen_idx=34 emitted=[10065, 12849] acc=1
+[mtpdbg] step=23 k=1 acc=1 accept_len=2 drafts=[90] preds=[90, 80] emitted=[90, 80]
+[specdbg] gen_idx=36 emitted=[90, 80] acc=1
+[mtpdbg] step=24 k=1 acc=0 accept_len=1 drafts=[30675] preds=[92, 321] emitted=[92]
+[specdbg] gen_idx=38 emitted=[92] acc=0
+[mtpdbg] step=25 k=1 acc=1 accept_len=2 drafts=[1088] preds=[1088, 258] emitted=[1088, 258]
+[specdbg] gen_idx=39 emitted=[1088, 258] acc=1
+[mtpdbg] step=26 k=1 acc=1 accept_len=2 drafts=[1088] preds=[1088, 10065] emitted=[1088, 10065]
+[specdbg] gen_idx=41 emitted=[1088, 10065] acc=1
+[mtpdbg] step=27 k=1 acc=1 accept_len=2 drafts=[5876] preds=[5876, 90] emitted=[5876, 90]
+[specdbg] gen_idx=43 emitted=[5876, 90] acc=1
+[mtpdbg] step=28 k=1 acc=1 accept_len=2 drafts=[49] preds=[49, 92] emitted=[49, 92]
+[specdbg] gen_idx=45 emitted=[49, 92] acc=1
+[mtpdbg] step=29 k=1 acc=1 accept_len=2 drafts=[61] preds=[61, 67] emitted=[61, 67]
+[specdbg] gen_idx=47 emitted=[61, 67] acc=1
+[mtpdbg] step=30 k=1 acc=1 accept_len=2 drafts=[3] preds=[3, 321] emitted=[3, 321]
+[specdbg] gen_idx=49 emitted=[3, 321] acc=1
+[mtpdbg] step=31 k=1 acc=0 accept_len=1 drafts=[3134] preds=[264, 2234] emitted=[264]
+[specdbg] gen_idx=51 emitted=[264] acc=0
+[mtpdbg] step=32 k=1 acc=1 accept_len=2 drafts=[1328] preds=[1328, 4471] emitted=[1328, 4471]
+[specdbg] gen_idx=52 emitted=[1328, 4471] acc=1
+[mtpdbg] step=33 k=1 acc=1 accept_len=2 drafts=[56014] preds=[56014, 10065] emitted=[56014, 10065]
+[specdbg] gen_idx=54 emitted=[56014, 10065] acc=1
+[mtpdbg] step=34 k=1 acc=1 accept_len=2 drafts=[12849] preds=[12849, 66755] emitted=[12849, 66755]
+[specdbg] gen_idx=56 emitted=[12849, 66755] acc=1
+[mtpdbg] step=35 k=1 acc=1 accept_len=2 drafts=[30675] preds=[30675, 11] emitted=[30675, 11]
+[specdbg] gen_idx=58 emitted=[30675, 11] acc=1
+[mtpdbg] step=36 k=1 acc=0 accept_len=1 drafts=[2107] preds=[1754, 303] emitted=[1754]
+[specdbg] gen_idx=60 emitted=[1754] acc=0
+[mtpdbg] step=37 k=1 acc=1 accept_len=2 drafts=[6507] preds=[6507, 1083] emitted=[6507, 1083]
+[specdbg] gen_idx=61 emitted=[6507, 1083] acc=1
+[mtpdbg] step=38 k=1 acc=0 accept_len=1 drafts=[1330] preds=[13139, 71592] emitted=[13139]
+[specdbg] gen_idx=63 emitted=[13139] acc=0
+[mtpdbg] step=39 k=1 acc=0 accept_len=1 drafts=[13] preds=[314, 561] emitted=[314]
+[specdbg] gen_idx=64 emitted=[314] acc=0
+[mtpdbg] step=40 k=1 acc=0 accept_len=1 drafts=[14890] preds=[6599, 13] emitted=[6599]
+[specdbg] gen_idx=65 emitted=[6599] acc=0
+[mtpdbg] step=41 k=1 acc=1 accept_len=2 drafts=[13] preds=[13, 561] emitted=[13, 561]
+[specdbg] gen_idx=66 emitted=[13, 561] acc=1
+[mtpdbg] step=42 k=1 acc=0 accept_len=1 drafts=[1328] preds=[6326, 19407] emitted=[6326]
+[specdbg] gen_idx=68 emitted=[6326] acc=0
+[mtpdbg] step=43 k=1 acc=0 accept_len=1 drafts=[16456] preds=[5284, 55288] emitted=[5284]
+[specdbg] gen_idx=69 emitted=[5284] acc=0
+[mtpdbg] step=44 k=1 acc=0 accept_len=1 drafts=[13402] preds=[1881, 383] emitted=[1881]
+[specdbg] gen_idx=70 emitted=[1881] acc=0
+[mtpdbg] step=45 k=1 acc=0 accept_len=1 drafts=[1330] preds=[9599, 10885] emitted=[9599]
+[specdbg] gen_idx=71 emitted=[9599] acc=0
+[mtpdbg] step=46 k=1 acc=1 accept_len=2 drafts=[393] preds=[393, 76] emitted=[393, 76]
+[specdbg] gen_idx=72 emitted=[393, 76] acc=1
+[mtpdbg] step=47 k=1 acc=1 accept_len=2 drafts=[3] preds=[3, 318] emitted=[3, 318]
+[specdbg] gen_idx=74 emitted=[3, 318] acc=1
+[mtpdbg] step=48 k=1 acc=1 accept_len=2 drafts=[1574] preds=[1574, 8] emitted=[1574, 8]
+[specdbg] gen_idx=76 emitted=[1574, 8] acc=1
+[mtpdbg] step=49 k=1 acc=1 accept_len=2 drafts=[321] preds=[321, 393] emitted=[321, 393]
+[specdbg] gen_idx=78 emitted=[321, 393] acc=1
+[mtpdbg] step=50 k=1 acc=1 accept_len=2 drafts=[73] preds=[73, 3] emitted=[73, 3]
+[specdbg] gen_idx=80 emitted=[73, 3] acc=1
+[mtpdbg] step=51 k=1 acc=1 accept_len=2 drafts=[318] preds=[318, 1719] emitted=[318, 1719]
+[specdbg] gen_idx=82 emitted=[318, 1719] acc=1
+[mtpdbg] step=52 k=1 acc=1 accept_len=2 drafts=[1328] preds=[1328, 8] emitted=[1328, 8]
+[specdbg] gen_idx=84 emitted=[1328, 8] acc=1
+[mtpdbg] step=53 k=1 acc=1 accept_len=2 drafts=[369] preds=[369, 279] emitted=[369, 279]
+[specdbg] gen_idx=86 emitted=[369, 279] acc=1
+[mtpdbg] step=54 k=1 acc=1 accept_len=2 drafts=[12391] preds=[12391, 1918] emitted=[12391, 1918]
+[specdbg] gen_idx=88 emitted=[12391, 1918] acc=1
+[mtpdbg] step=55 k=1 acc=1 accept_len=2 drafts=[314] preds=[314, 836] emitted=[314, 836]
+[specdbg] gen_idx=90 emitted=[314, 836] acc=1
+[mtpdbg] step=56 k=1 acc=1 accept_len=2 drafts=[37794] preds=[37794, 22166] emitted=[37794, 22166]
+[specdbg] gen_idx=92 emitted=[37794, 22166] acc=1
+[mtpdbg] step=57 k=1 acc=1 accept_len=2 drafts=[13] preds=[13, 271] emitted=[13, 271]
+[specdbg] gen_idx=94 emitted=[13, 271] acc=1
+[mtpdbg] step=58 k=1 acc=1 accept_len=2 drafts=[550] preds=[550, 561] emitted=[550, 561]
+[specdbg] gen_idx=96 emitted=[550, 561] acc=1
+[mtpdbg] step=59 k=1 acc=1 accept_len=2 drafts=[9237] preds=[9237, 12376] emitted=[9237, 12376]
+[specdbg] gen_idx=98 emitted=[9237, 12376] acc=1
+[mtpdbg] step=60 k=1 acc=1 accept_len=2 drafts=[37831] preds=[37831, 271] emitted=[37831, 271]
+[specdbg] gen_idx=100 emitted=[37831, 271] acc=1
+[mtpdbg] step=61 k=1 acc=0 accept_len=1 drafts=[760] preds=[13962, 6326] emitted=[13962]
+[specdbg] gen_idx=102 emitted=[13962] acc=0
+[mtpdbg] step=62 k=1 acc=0 accept_len=1 drafts=[561] preds=[14392, 45944] emitted=[14392]
+[specdbg] gen_idx=103 emitted=[14392] acc=0
+[mtpdbg] step=63 k=1 acc=1 accept_len=2 drafts=[220] preds=[220, 16] emitted=[220, 16]
+[specdbg] gen_idx=104 emitted=[220, 16] acc=1
+[mtpdbg] step=64 k=1 acc=1 accept_len=2 drafts=[25] preds=[25, 18053] emitted=[25, 18053]
+[specdbg] gen_idx=106 emitted=[25, 18053] acc=1
+[mtpdbg] step=65 k=1 acc=1 accept_len=2 drafts=[279] preds=[279, 12331] emitted=[279, 12331]
+[specdbg] gen_idx=108 emitted=[279, 12331] acc=1
+[mtpdbg] step=66 k=1 acc=0 accept_len=1 drafts=[271] preds=[5497, 2381] emitted=[5497]
+[specdbg] gen_idx=110 emitted=[5497] acc=0
+[mtpdbg] step=67 k=1 acc=1 accept_len=2 drafts=[271] preds=[271, 2381] emitted=[271, 2381]
+[specdbg] gen_idx=111 emitted=[271, 2381] acc=1
+[mtpdbg] step=68 k=1 acc=1 accept_len=2 drafts=[264] preds=[264, 6505] emitted=[264, 6505]
+[specdbg] gen_idx=113 emitted=[264, 6505] acc=1
+[mtpdbg] step=69 k=1 acc=1 accept_len=2 drafts=[314] preds=[314, 14890] emitted=[314, 14890]
+[specdbg] gen_idx=115 emitted=[314, 14890] acc=1
+[mtpdbg] step=70 k=1 acc=0 accept_len=1 drafts=[393] preds=[4771, 17] emitted=[4771]
+[specdbg] gen_idx=117 emitted=[4771] acc=0
+[mtpdbg] step=71 k=1 acc=1 accept_len=2 drafts=[17] preds=[17, 83] emitted=[17, 83]
+[specdbg] gen_idx=118 emitted=[17, 83] acc=1
+[mtpdbg] step=72 k=1 acc=1 accept_len=2 drafts=[11] preds=[11, 220] emitted=[11, 220]
+[specdbg] gen_idx=120 emitted=[11, 220] acc=1
+[mtpdbg] step=73 k=1 acc=1 accept_len=2 drafts=[17] preds=[17, 83] emitted=[17, 83]
+[specdbg] gen_idx=122 emitted=[17, 83] acc=1
+[mtpdbg] step=74 k=1 acc=0 accept_len=1 drafts=[10] preds=[90, 16] emitted=[90]
+[specdbg] gen_idx=124 emitted=[90] acc=0
+[mtpdbg] step=75 k=1 acc=1 accept_len=2 drafts=[10] preds=[10, 92] emitted=[10, 92]
+[specdbg] gen_idx=125 emitted=[10, 92] acc=1
+[mtpdbg] step=76 k=1 acc=1 accept_len=2 drafts=[16] preds=[16, 14646] emitted=[16, 14646]
+[specdbg] gen_idx=127 emitted=[16, 14646] acc=1
+[mtpdbg] step=77 k=1 acc=1 accept_len=2 drafts=[11] preds=[11, 279] emitted=[11, 279]
+[specdbg] gen_idx=129 emitted=[11, 279] acc=1
+[mtpdbg] step=78 k=1 acc=1 accept_len=2 drafts=[12331] preds=[12331, 5497] emitted=[12331, 5497]
+[specdbg] gen_idx=131 emitted=[12331, 5497] acc=1
+[mtpdbg] step=79 k=1 acc=0 accept_len=1 drafts=[369] preds=[14912, 25] emitted=[14912]
+[specdbg] gen_idx=133 emitted=[14912] acc=0
+[mtpdbg] step=80 k=1 acc=1 accept_len=2 drafts=[383] preds=[383, 2234] emitted=[383, 2234]
+[specdbg] gen_idx=134 emitted=[383, 2234] acc=1
+[mtpdbg] step=81 k=1 acc=1 accept_len=2 drafts=[393] preds=[393, 76] emitted=[393, 76]
+[specdbg] gen_idx=136 emitted=[393, 76] acc=1
+[mtpdbg] step=82 k=1 acc=1 accept_len=2 drafts=[3] preds=[3, 369] emitted=[3, 369]
+[specdbg] gen_idx=138 emitted=[3, 369] acc=1
+[mtpdbg] step=83 k=1 acc=1 accept_len=2 drafts=[25] preds=[25, 271] emitted=[25, 271]
+[specdbg] gen_idx=140 emitted=[25, 271] acc=1
+[mtpdbg] step=84 k=1 acc=1 accept_len=2 drafts=[13682] preds=[13682, 49] emitted=[13682, 49]
+[specdbg] gen_idx=142 emitted=[13682, 49] acc=1
+[mtpdbg] step=85 k=1 acc=0 accept_len=1 drafts=[11189] preds=[697, 15504] emitted=[697]
+[specdbg] gen_idx=144 emitted=[697] acc=0
+[mtpdbg] step=86 k=1 acc=0 accept_len=1 drafts=[283] preds=[11189, 1088] emitted=[11189]
+[specdbg] gen_idx=145 emitted=[11189] acc=0
+[mtpdbg] step=87 k=1 acc=1 accept_len=2 drafts=[15504] preds=[15504, 8] emitted=[15504, 8]
+[specdbg] gen_idx=146 emitted=[15504, 8] acc=1
+[mtpdbg] step=88 k=1 acc=1 accept_len=2 drafts=[283] preds=[283, 1088] emitted=[283, 1088]
+[specdbg] gen_idx=148 emitted=[283, 1088] acc=1
+[mtpdbg] step=89 k=1 acc=1 accept_len=2 drafts=[7038] preds=[7038, 90] emitted=[7038, 90]
+[specdbg] gen_idx=150 emitted=[7038, 90] acc=1
+[mtpdbg] step=90 k=1 acc=1 accept_len=2 drafts=[5022] preds=[5022, 2472] emitted=[5022, 2472]
+[specdbg] gen_idx=152 emitted=[5022, 2472] acc=1
+[mtpdbg] step=91 k=1 acc=1 accept_len=2 drafts=[92] preds=[92, 1088] emitted=[92, 1088]
+[specdbg] gen_idx=154 emitted=[92, 1088] acc=1
+[mtpdbg] step=92 k=1 acc=1 accept_len=2 drafts=[9128] preds=[9128, 295] emitted=[9128, 295]
+[specdbg] gen_idx=156 emitted=[9128, 295] acc=1
+[mtpdbg] step=93 k=1 acc=1 accept_len=2 drafts=[59] preds=[59, 15504] emitted=[59, 15504]
+[specdbg] gen_idx=158 emitted=[59, 15504] acc=1
+[mtpdbg] step=94 k=1 acc=1 accept_len=2 drafts=[594] preds=[594, 471] emitted=[594, 471]
+[specdbg] gen_idx=160 emitted=[594, 471] acc=1
+[mtpdbg] step=95 k=1 acc=1 accept_len=2 drafts=[59] preds=[59, 15470] emitted=[59, 15470]
+[specdbg] gen_idx=162 emitted=[59, 15470] acc=1
+[mtpdbg] step=96 k=1 acc=1 accept_len=2 drafts=[59] preds=[59, 15504] emitted=[59, 15504]
+[specdbg] gen_idx=164 emitted=[59, 15504] acc=1
+[mtpdbg] step=97 k=1 acc=1 accept_len=2 drafts=[24193] preds=[24193, 1088] emitted=[24193, 1088]
+[specdbg] gen_idx=166 emitted=[24193, 1088] acc=1
+[mtpdbg] step=98 k=1 acc=1 accept_len=2 drafts=[15470] preds=[15470, 59] emitted=[15470, 59]
+[specdbg] gen_idx=168 emitted=[15470, 59] acc=1
+[mtpdbg] step=99 k=1 acc=1 accept_len=2 drafts=[15504] preds=[15504, 594] emitted=[15504, 594]
+[specdbg] gen_idx=170 emitted=[15504, 594] acc=1
+[mtpdbg] step=100 k=1 acc=1 accept_len=2 drafts=[1088] preds=[1088, 9128] emitted=[1088, 9128]
+[specdbg] gen_idx=172 emitted=[1088, 9128] acc=1
+[mtpdbg] step=101 k=1 acc=1 accept_len=2 drafts=[59] preds=[59, 15504] emitted=[59, 15504]
+[specdbg] gen_idx=174 emitted=[59, 15504] acc=1
+[mtpdbg] step=102 k=1 acc=1 accept_len=2 drafts=[1088] preds=[1088, 400] emitted=[1088, 400]
+[specdbg] gen_idx=176 emitted=[1088, 400] acc=1
+[mtpdbg] step=103 k=1 acc=1 accept_len=2 drafts=[90] preds=[90, 5022] emitted=[90, 5022]
+[specdbg] gen_idx=178 emitted=[90, 5022] acc=1
+[mtpdbg] step=104 k=1 acc=1 accept_len=2 drafts=[2472] preds=[2472, 92] emitted=[2472, 92]
+[specdbg] gen_idx=180 emitted=[2472, 92] acc=1
+[mtpdbg] step=105 k=1 acc=1 accept_len=2 drafts=[13682] preds=[13682, 271] emitted=[13682, 271]
+[specdbg] gen_idx=182 emitted=[13682, 271] acc=1
+[mtpdbg] step=106 k=1 acc=1 accept_len=2 drafts=[2777] preds=[2777, 56014] emitted=[2777, 56014]
+[specdbg] gen_idx=184 emitted=[2777, 56014] acc=1
+[mtpdbg] step=107 k=1 acc=1 accept_len=2 drafts=[15504] preds=[15504, 283] emitted=[15504, 283]
+[specdbg] gen_idx=186 emitted=[15504, 283] acc=1
+[mtpdbg] step=108 k=1 acc=1 accept_len=2 drafts=[1088] preds=[1088, 15504] emitted=[1088, 15504]
+[specdbg] gen_idx=188 emitted=[1088, 15504] acc=1
+[mtpdbg] step=109 k=1 acc=0 accept_len=1 drafts=[593] preds=[5206, 1088] emitted=[5206]
+[specdbg] gen_idx=190 emitted=[5206] acc=0
+[mtpdbg] step=110 k=1 acc=1 accept_len=2 drafts=[3] preds=[3, 369] emitted=[3, 369]
+[specdbg] gen_idx=191 emitted=[3, 369] acc=1
+[mtpdbg] step=111 k=1 acc=1 accept_len=2 drafts=[279] preds=[279, 11304] emitted=[279, 11304]
+[specdbg] gen_idx=193 emitted=[279, 11304] acc=1
+[mtpdbg] step=112 k=1 acc=1 accept_len=2 drafts=[364] preds=[364, 279] emitted=[364, 279]
+[specdbg] gen_idx=195 emitted=[364, 279] acc=1
+[mtpdbg] step=113 k=1 acc=1 accept_len=2 drafts=[393] preds=[393, 73] emitted=[393, 73]
+[specdbg] gen_idx=197 emitted=[393, 73] acc=1
+[mtpdbg] step=114 k=1 acc=1 accept_len=2 drafts=[3] preds=[3, 12] emitted=[3, 12]
+[specdbg] gen_idx=199 emitted=[3, 12] acc=1
+[mtpdbg] step=115 k=1 acc=1 accept_len=2 drafts=[337] preds=[337, 6505] emitted=[337, 6505]
+[specdbg] gen_idx=201 emitted=[337, 6505] acc=1
+[mtpdbg] step=116 k=1 acc=1 accept_len=2 drafts=[314] preds=[314, 14890] emitted=[314, 14890]
+[specdbg] gen_idx=203 emitted=[314, 14890] acc=1
+[mtpdbg] step=117 k=1 acc=1 accept_len=2 drafts=[13] preds=[13, 271] emitted=[13, 271]
+[specdbg] gen_idx=205 emitted=[13, 271] acc=1
+[mtpdbg] step=118 k=1 acc=1 accept_len=2 drafts=[13962] preds=[13962, 561] emitted=[13962, 561]
+[specdbg] gen_idx=207 emitted=[13962, 561] acc=1
+[mtpdbg] step=119 k=1 acc=0 accept_len=1 drafts=[1328] preds=[8906, 11846] emitted=[8906]
+[specdbg] gen_idx=209 emitted=[8906] acc=0
+[mtpdbg] step=120 k=1 acc=1 accept_len=2 drafts=[1918] preds=[1918, 271] emitted=[1918, 271]
+[specdbg] gen_idx=210 emitted=[1918, 271] acc=1
+[mtpdbg] step=121 k=1 acc=0 accept_len=1 drafts=[760] preds=[35944, 12391] emitted=[35944]
+[specdbg] gen_idx=212 emitted=[35944] acc=0
+[mtpdbg] step=122 k=1 acc=1 accept_len=2 drafts=[279] preds=[279, 12391] emitted=[279, 12391]
+[specdbg] gen_idx=213 emitted=[279, 12391] acc=1
+[mtpdbg] step=123 k=1 acc=1 accept_len=2 drafts=[1918] preds=[1918, 1881] emitted=[1918, 1881]
+[specdbg] gen_idx=215 emitted=[1918, 1881] acc=1
+[mtpdbg] step=124 k=1 acc=0 accept_len=1 drafts=[279] preds=[264, 3134] emitted=[264]
+[specdbg] gen_idx=217 emitted=[264] acc=0
+[mtpdbg] step=125 k=1 acc=1 accept_len=2 drafts=[3134] preds=[3134, 4471] emitted=[3134, 4471]
+[specdbg] gen_idx=218 emitted=[3134, 4471] acc=1
+[mtpdbg] step=126 k=1 acc=0 accept_len=1 drafts=[506] preds=[56014, 2234] emitted=[56014]
+[specdbg] gen_idx=220 emitted=[56014] acc=0
+[mtpdbg] step=127 k=1 acc=1 accept_len=2 drafts=[10065] preds=[10065, 12849] emitted=[10065, 12849]
+[specdbg] gen_idx=221 emitted=[10065, 12849] acc=1
+[mtpdbg] step=128 k=1 acc=1 accept_len=2 drafts=[90] preds=[90, 80] emitted=[90, 80]
+[specdbg] gen_idx=223 emitted=[90, 80] acc=1
+[mtpdbg] step=129 k=1 acc=0 accept_len=1 drafts=[18854] preds=[30675, 76] emitted=[30675]
+[specdbg] gen_idx=225 emitted=[30675] acc=0
+[mtpdbg] step=130 k=1 acc=1 accept_len=2 drafts=[506] preds=[506, 2234] emitted=[506, 2234]
+[specdbg] gen_idx=226 emitted=[506, 2234] acc=1
+[mtpdbg] step=131 k=1 acc=1 accept_len=2 drafts=[393] preds=[393, 76] emitted=[393, 76]
+[specdbg] gen_idx=228 emitted=[393, 76] acc=1
+[mtpdbg] step=132 k=1 acc=1 accept_len=2 drafts=[3] preds=[3, 321] emitted=[3, 321]
+[specdbg] gen_idx=230 emitted=[3, 321] acc=1
+[mtpdbg] step=133 k=1 acc=1 accept_len=2 drafts=[264] preds=[264, 1328] emitted=[264, 1328]
+[specdbg] gen_idx=232 emitted=[264, 1328] acc=1
+[mtpdbg] step=134 k=1 acc=0 accept_len=1 drafts=[869] preds=[4471, 506] emitted=[4471]
+[specdbg] gen_idx=234 emitted=[4471] acc=0
+[mtpdbg] step=135 k=1 acc=1 accept_len=2 drafts=[506] preds=[506, 2234] emitted=[506, 2234]
+[specdbg] gen_idx=235 emitted=[506, 2234] acc=1
+[mtpdbg] step=136 k=1 acc=1 accept_len=2 drafts=[393] preds=[393, 77] emitted=[393, 77]
+[specdbg] gen_idx=237 emitted=[393, 77] acc=1
+[mtpdbg] step=137 k=1 acc=0 accept_len=1 drafts=[478] preds=[12576, 1088] emitted=[12576]
+[specdbg] gen_idx=239 emitted=[12576] acc=0
+[mtpdbg] step=138 k=1 acc=0 accept_len=1 drafts=[561] preds=[4486, 17973] emitted=[4486]
+[specdbg] gen_idx=240 emitted=[4486] acc=0
+[mtpdbg] step=139 k=1 acc=1 accept_len=2 drafts=[18377] preds=[18377, 279] emitted=[18377, 279]
+[specdbg] gen_idx=241 emitted=[18377, 279] acc=1
+[mtpdbg] step=140 k=1 acc=1 accept_len=2 drafts=[12331] preds=[12331, 5497] emitted=[12331, 5497]
+[specdbg] gen_idx=243 emitted=[12331, 5497] acc=1
+[mtpdbg] step=141 k=1 acc=1 accept_len=2 drafts=[11] preds=[11, 279] emitted=[11, 279]
+[specdbg] gen_idx=245 emitted=[11, 279] acc=1
+[mtpdbg] step=142 k=1 acc=1 accept_len=2 drafts=[8906] preds=[8906, 1918] emitted=[8906, 1918]
+[specdbg] gen_idx=247 emitted=[8906, 1918] acc=1
+[mtpdbg] step=143 k=1 acc=1 accept_len=2 drafts=[1881] preds=[1881, 3134] emitted=[1881, 3134]
+[specdbg] gen_idx=249 emitted=[1881, 3134] acc=1
+[mtpdbg] step=144 k=1 acc=0 accept_len=1 drafts=[506] preds=[4471, 2234] emitted=[4471]
+[specdbg] gen_idx=251 emitted=[4471] acc=0
+[mtpdbg] step=145 k=1 acc=0 accept_len=1 drafts=[506] preds=[56014, 2234] emitted=[56014]
+[specdbg] gen_idx=252 emitted=[56014] acc=0
+[mtpdbg] step=146 k=1 acc=1 accept_len=2 drafts=[10065] preds=[10065, 12849] emitted=[10065, 12849]
+[specdbg] gen_idx=253 emitted=[10065, 12849] acc=1
+[mtpdbg] step=147 k=1 acc=1 accept_len=2 drafts=[90] preds=[90, 80] emitted=[90, 80]
+[specdbg] gen_idx=255 emitted=[90, 80] acc=1
+[mtpdbg] step=148 k=1 acc=0 accept_len=1 drafts=[18854] preds=[30675, 83] emitted=[30675]
+[specdbg] gen_idx=257 emitted=[30675] acc=0
+[mtpdbg] step=149 k=1 acc=1 accept_len=2 drafts=[506] preds=[506, 2234] emitted=[506, 2234]
+[specdbg] gen_idx=258 emitted=[506, 2234] acc=1
+[mtpdbg] step=150 k=1 acc=1 accept_len=2 drafts=[393] preds=[393, 76] emitted=[393, 76]
+[specdbg] gen_idx=260 emitted=[393, 76] acc=1
+[mtpdbg] step=151 k=1 acc=1 accept_len=2 drafts=[3] preds=[3, 321] emitted=[3, 321]
+[specdbg] gen_idx=262 emitted=[3, 321] acc=1
+[mtpdbg] step=152 k=1 acc=1 accept_len=2 drafts=[1328] preds=[1328, 4471] emitted=[1328, 4471]
+[specdbg] gen_idx=264 emitted=[1328, 4471] acc=1
+[mtpdbg] step=153 k=1 acc=1 accept_len=2 drafts=[56014] preds=[56014, 10065] emitted=[56014, 10065]
+[specdbg] gen_idx=266 emitted=[56014, 10065] acc=1
+[mtpdbg] step=154 k=1 acc=1 accept_len=2 drafts=[12849] preds=[12849, 66755] emitted=[12849, 66755]
+[specdbg] gen_idx=268 emitted=[12849, 66755] acc=1
+[mtpdbg] step=155 k=1 acc=1 accept_len=2 drafts=[30675] preds=[30675, 506] emitted=[30675, 506]
+[specdbg] gen_idx=270 emitted=[30675, 506] acc=1
+[mtpdbg] step=156 k=1 acc=1 accept_len=2 drafts=[2234] preds=[2234, 393] emitted=[2234, 393]
+[specdbg] gen_idx=272 emitted=[2234, 393] acc=1
+[mtpdbg] step=157 k=1 acc=1 accept_len=2 drafts=[82] preds=[82, 3] emitted=[82, 3]
+[specdbg] gen_idx=274 emitted=[82, 3] acc=1
+[mtpdbg] step=158 k=1 acc=0 accept_len=1 drafts=[369] preds=[17077, 25] emitted=[17077]
+[specdbg] gen_idx=276 emitted=[17077] acc=0
+[mtpdbg] step=159 k=1 acc=1 accept_len=2 drafts=[279] preds=[279, 8906] emitted=[279, 8906]
+[specdbg] gen_idx=277 emitted=[279, 8906] acc=1
+[mtpdbg] step=160 k=1 acc=1 accept_len=2 drafts=[1918] preds=[1918, 25] emitted=[1918, 25]
+[specdbg] gen_idx=279 emitted=[1918, 25] acc=1
+[mtpdbg] step=161 k=1 acc=1 accept_len=2 drafts=[271] preds=[271, 13682] emitted=[271, 13682]
+[specdbg] gen_idx=281 emitted=[271, 13682] acc=1
+[mtpdbg] step=162 k=1 acc=1 accept_len=2 drafts=[59] preds=[59, 68402] emitted=[59, 68402]
+[specdbg] gen_idx=283 emitted=[59, 68402] acc=1
+[mtpdbg] step=163 k=1 acc=1 accept_len=2 drafts=[1088] preds=[1088, 10065] emitted=[1088, 10065]
+[specdbg] gen_idx=285 emitted=[1088, 10065] acc=1
+[mtpdbg] step=164 k=1 acc=1 accept_len=2 drafts=[12849] preds=[12849, 90] emitted=[12849, 90]
+[specdbg] gen_idx=287 emitted=[12849, 90] acc=1
+[mtpdbg] step=165 k=1 acc=1 accept_len=2 drafts=[80] preds=[80, 18854] emitted=[80, 18854]
+[specdbg] gen_idx=289 emitted=[80, 18854] acc=1
+[mtpdbg] step=166 k=1 acc=1 accept_len=2 drafts=[76] preds=[76, 11] emitted=[76, 11]
+[specdbg] gen_idx=291 emitted=[76, 11] acc=1
+[mtpdbg] step=167 k=1 acc=1 accept_len=2 drafts=[1088] preds=[1088, 10065] emitted=[1088, 10065]
+[specdbg] gen_idx=293 emitted=[1088, 10065] acc=1
+[mtpdbg] step=168 k=1 acc=1 accept_len=2 drafts=[12849] preds=[12849, 66755] emitted=[12849, 66755]
+[specdbg] gen_idx=295 emitted=[12849, 66755] acc=1
+[mtpdbg] step=169 k=1 acc=1 accept_len=2 drafts=[18854] preds=[18854, 73] emitted=[18854, 73]
+[specdbg] gen_idx=297 emitted=[18854, 73] acc=1
+[mtpdbg] step=170 k=1 acc=1 accept_len=2 drafts=[1088] preds=[1088, 68765] emitted=[1088, 68765]
+[specdbg] gen_idx=299 emitted=[1088, 68765] acc=1
+[mtpdbg] step=171 k=1 acc=1 accept_len=2 drafts=[283] preds=[283, 1088] emitted=[283, 1088]
+[specdbg] gen_idx=301 emitted=[283, 1088] acc=1
+[mtpdbg] step=172 k=1 acc=1 accept_len=2 drafts=[1200] preds=[1200, 14717] emitted=[1200, 14717]
+[specdbg] gen_idx=303 emitted=[1200, 14717] acc=1
+[mtpdbg] step=173 k=1 acc=1 accept_len=2 drafts=[67] preds=[67, 92] emitted=[67, 92]
+[specdbg] gen_idx=305 emitted=[67, 92] acc=1
+[mtpdbg] step=174 k=1 acc=0 accept_len=1 drafts=[1088] preds=[2715, 9128] emitted=[2715]
+[specdbg] gen_idx=307 emitted=[2715] acc=0
+[mtpdbg] step=175 k=1 acc=0 accept_len=1 drafts=[5150] preds=[788, 1088] emitted=[788]
+[specdbg] gen_idx=308 emitted=[788] acc=0
+[mtpdbg] step=176 k=1 acc=1 accept_len=2 drafts=[1088] preds=[1088, 49142] emitted=[1088, 49142]
+[specdbg] gen_idx=309 emitted=[1088, 49142] acc=1
+[mtpdbg] step=177 k=1 acc=1 accept_len=2 drafts=[580] preds=[580, 5206] emitted=[580, 5206]
+[specdbg] gen_idx=311 emitted=[580, 5206] acc=1
+[mtpdbg] step=178 k=1 acc=1 accept_len=2 drafts=[13682] preds=[13682, 271] emitted=[13682, 271]
+[specdbg] gen_idx=313 emitted=[13682, 271] acc=1
+[mtpdbg] step=179 k=1 acc=1 accept_len=2 drafts=[760] preds=[760, 8751] emitted=[760, 8751]
+[specdbg] gen_idx=315 emitted=[760, 8751] acc=1
+[mtpdbg] step=180 k=1 acc=1 accept_len=2 drafts=[11846] preds=[11846, 369] emitted=[11846, 369]
+[specdbg] gen_idx=317 emitted=[11846, 369] acc=1
+[mtpdbg] step=181 k=1 acc=1 accept_len=2 drafts=[279] preds=[279, 2972] emitted=[279, 2972]
+[specdbg] gen_idx=319 emitted=[279, 2972] acc=1
+[mtpdbg] step=182 k=1 acc=0 accept_len=1 drafts=[15644] preds=[19809, 1918] emitted=[19809]
+[specdbg] gen_idx=321 emitted=[19809] acc=0
+[mtpdbg] step=183 k=1 acc=0 accept_len=1 drafts=[12331] preds=[2234, 332] emitted=[2234]
+[specdbg] gen_idx=322 emitted=[2234] acc=0
+[mtpdbg] step=184 k=1 acc=1 accept_len=2 drafts=[332] preds=[332, 393] emitted=[332, 393]
+[specdbg] gen_idx=323 emitted=[332, 393] acc=1
+[mtpdbg] step=185 k=1 acc=1 accept_len=2 drafts=[76] preds=[76, 471] emitted=[76, 471]
+[specdbg] gen_idx=325 emitted=[76, 471] acc=1
+[mtpdbg] step=186 k=1 acc=1 accept_len=2 drafts=[307] preds=[307, 3] emitted=[307, 3]
+[specdbg] gen_idx=327 emitted=[307, 3] acc=1
+[mtpdbg] step=187 k=1 acc=0 accept_len=1 drafts=[318] preds=[421, 1719] emitted=[421]
+[specdbg] gen_idx=329 emitted=[421] acc=0
+[mtpdbg] step=188 k=1 acc=0 accept_len=1 drafts=[7701] preds=[56617, 303] emitted=[56617]
+[specdbg] gen_idx=330 emitted=[56617] acc=0
+[mtpdbg] step=189 k=1 acc=1 accept_len=2 drafts=[13] preds=[13, 6558] emitted=[13, 6558]
+[specdbg] gen_idx=331 emitted=[13, 6558] acc=1
+[mtpdbg] step=190 k=1 acc=1 accept_len=2 drafts=[728] preds=[728, 1420] emitted=[728, 1420]
+[specdbg] gen_idx=333 emitted=[728, 1420] acc=1
+[mtpdbg] step=191 k=1 acc=1 accept_len=2 drafts=[411] preds=[411, 20335] emitted=[411, 20335]
+[specdbg] gen_idx=335 emitted=[411, 20335] acc=1
+[mtpdbg] step=192 k=1 acc=1 accept_len=2 drafts=[13] preds=[13, 271] emitted=[13, 271]
+[specdbg] gen_idx=337 emitted=[13, 271] acc=1
+[mtpdbg] step=193 k=1 acc=1 accept_len=2 drafts=[13962] preds=[13962, 12376] emitted=[13962, 12376]
+[specdbg] gen_idx=339 emitted=[13962, 12376] acc=1
+[mtpdbg] step=194 k=1 acc=1 accept_len=2 drafts=[37831] preds=[37831, 271] emitted=[37831, 271]
+[specdbg] gen_idx=341 emitted=[37831, 271] acc=1
+[mtpdbg] step=195 k=1 acc=0 accept_len=1 drafts=[760] preds=[35944, 6326] emitted=[35944]
+[specdbg] gen_idx=343 emitted=[35944] acc=0
+[mtpdbg] step=196 k=1 acc=1 accept_len=2 drafts=[279] preds=[279, 12391] emitted=[279, 12391]
+[specdbg] gen_idx=344 emitted=[279, 12391] acc=1
+[mtpdbg] step=197 k=1 acc=1 accept_len=2 drafts=[1918] preds=[1918, 1881] emitted=[1918, 1881]
+[specdbg] gen_idx=346 emitted=[1918, 1881] acc=1
+[mtpdbg] step=198 k=1 acc=0 accept_len=1 drafts=[1330] preds=[279, 44102] emitted=[279]
+[specdbg] gen_idx=348 emitted=[279] acc=0
+[mtpdbg] step=199 k=1 acc=1 accept_len=2 drafts=[3134] preds=[3134, 506] emitted=[3134, 506]
+[specdbg] gen_idx=349 emitted=[3134, 506] acc=1
+[mtpdbg] step=200 k=1 acc=1 accept_len=2 drafts=[2234] preds=[2234, 393] emitted=[2234, 393]
+[specdbg] gen_idx=351 emitted=[2234, 393] acc=1
+[mtpdbg] step=201 k=1 acc=1 accept_len=2 drafts=[76] preds=[76, 3] emitted=[76, 3]
+[specdbg] gen_idx=353 emitted=[76, 3] acc=1
+[mtpdbg] step=202 k=1 acc=1 accept_len=2 drafts=[321] preds=[321, 279] emitted=[321, 279]
+[specdbg] gen_idx=355 emitted=[321, 279] acc=1
+[mtpdbg] step=203 k=1 acc=1 accept_len=2 drafts=[1328] preds=[1328, 506] emitted=[1328, 506]
+[specdbg] gen_idx=357 emitted=[1328, 506] acc=1
+[mtpdbg] step=204 k=1 acc=1 accept_len=2 drafts=[2234] preds=[2234, 393] emitted=[2234, 393]
+[specdbg] gen_idx=359 emitted=[2234, 393] acc=1
+[mtpdbg] step=205 k=1 acc=1 accept_len=2 drafts=[79] preds=[79, 60439] emitted=[79, 60439]
+[specdbg] gen_idx=361 emitted=[79, 60439] acc=1
+[mtpdbg] step=206 k=1 acc=1 accept_len=2 drafts=[271] preds=[271, 13682] emitted=[271, 13682]
+[specdbg] gen_idx=363 emitted=[271, 13682] acc=1
+[mtpdbg] step=207 k=1 acc=1 accept_len=2 drafts=[59] preds=[59, 68402] emitted=[59, 68402]
+[specdbg] gen_idx=365 emitted=[59, 68402] acc=1
+[mtpdbg] step=208 k=1 acc=1 accept_len=2 drafts=[1088] preds=[1088, 10065] emitted=[1088, 10065]
+[specdbg] gen_idx=367 emitted=[1088, 10065] acc=1
+[mtpdbg] step=209 k=1 acc=1 accept_len=2 drafts=[12849] preds=[12849, 90] emitted=[12849, 90]
+[specdbg] gen_idx=369 emitted=[12849, 90] acc=1
+[mtpdbg] step=210 k=1 acc=1 accept_len=2 drafts=[80] preds=[80, 18854] emitted=[80, 18854]
+[specdbg] gen_idx=371 emitted=[80, 18854] acc=1
+[mtpdbg] step=211 k=1 acc=1 accept_len=2 drafts=[76] preds=[76, 11] emitted=[76, 11]
+[specdbg] gen_idx=373 emitted=[76, 11] acc=1
+[mtpdbg] step=212 k=1 acc=1 accept_len=2 drafts=[1088] preds=[1088, 10065] emitted=[1088, 10065]
+[specdbg] gen_idx=375 emitted=[1088, 10065] acc=1
+[mtpdbg] step=213 k=1 acc=1 accept_len=2 drafts=[12849] preds=[12849, 66755] emitted=[12849, 66755]
+[specdbg] gen_idx=377 emitted=[12849, 66755] acc=1
+[mtpdbg] step=214 k=1 acc=1 accept_len=2 drafts=[18854] preds=[18854, 73] emitted=[18854, 73]
+[specdbg] gen_idx=379 emitted=[18854, 73] acc=1
+[mtpdbg] step=215 k=1 acc=1 accept_len=2 drafts=[1088] preds=[1088, 68765] emitted=[1088, 68765]
+[specdbg] gen_idx=381 emitted=[1088, 68765] acc=1
+[mtpdbg] step=216 k=1 acc=1 accept_len=2 drafts=[283] preds=[283, 1088] emitted=[283, 1088]
+[specdbg] gen_idx=383 emitted=[283, 1088] acc=1
+[mtpdbg] step=217 k=1 acc=1 accept_len=2 drafts=[1200] preds=[1200, 14717] emitted=[1200, 14717]
+[specdbg] gen_idx=385 emitted=[1200, 14717] acc=1
+[mtpdbg] step=218 k=1 acc=1 accept_len=2 drafts=[67] preds=[67, 92] emitted=[67, 92]
+[specdbg] gen_idx=387 emitted=[67, 92] acc=1
+[mtpdbg] step=219 k=1 acc=0 accept_len=1 drafts=[1088] preds=[830, 2282] emitted=[830]
+[specdbg] gen_idx=389 emitted=[830] acc=0
+[mtpdbg] step=220 k=1 acc=1 accept_len=2 drafts=[14717] preds=[14717, 80] emitted=[14717, 80]
+[specdbg] gen_idx=390 emitted=[14717, 80] acc=1
+[mtpdbg] step=221 k=1 acc=0 accept_len=1 drafts=[92] preds=[5150, 46227] emitted=[5150]
+[specdbg] gen_idx=392 emitted=[5150] acc=0
+[mtpdbg] step=222 k=1 acc=1 accept_len=2 drafts=[92] preds=[92, 1088] emitted=[92, 1088]
+[specdbg] gen_idx=393 emitted=[92, 1088] acc=1
+[mtpdbg] step=223 k=1 acc=1 accept_len=2 drafts=[49142] preds=[49142, 830] emitted=[49142, 830]
+[specdbg] gen_idx=395 emitted=[49142, 830] acc=1
+[mtpdbg] step=224 k=1 acc=0 accept_len=1 drafts=[5206] preds=[14717, 13682] emitted=[14717]
+[specdbg] gen_idx=397 emitted=[14717] acc=0
+[mtpdbg] step=225 k=1 acc=1 accept_len=2 drafts=[73] preds=[73, 92] emitted=[73, 92]
+[specdbg] gen_idx=398 emitted=[73, 92] acc=1
+[mtpdbg] step=226 k=1 acc=1 accept_len=2 drafts=[13682] preds=[13682, 271] emitted=[13682, 271]
+[specdbg] gen_idx=400 emitted=[13682, 271] acc=1
+[mtpdbg] step=227 k=1 acc=1 accept_len=2 drafts=[760] preds=[760, 1328] emitted=[760, 1328]
+[specdbg] gen_idx=402 emitted=[760, 1328] acc=1
+[mtpdbg] step=228 k=1 acc=0 accept_len=1 drafts=[19407] preds=[23016, 25] emitted=[23016]
+[specdbg] gen_idx=404 emitted=[23016] acc=0
+[mtpdbg] step=229 k=1 acc=1 accept_len=2 drafts=[3234] preds=[3234, 25] emitted=[3234, 25]
+[specdbg] gen_idx=405 emitted=[3234, 25] acc=1
+[mtpdbg] step=230 k=1 acc=0 accept_len=1 drafts=[279] preds=[413, 2972] emitted=[413]
+[specdbg] gen_idx=407 emitted=[413] acc=0
+[mtpdbg] step=231 k=1 acc=1 accept_len=2 drafts=[567] preds=[567, 6762] emitted=[567, 6762]
+[specdbg] gen_idx=408 emitted=[567, 6762] acc=1
+[mtpdbg] step=232 k=1 acc=1 accept_len=2 drafts=[279] preds=[279, 12331] emitted=[279, 12331]
+[specdbg] gen_idx=410 emitted=[279, 12331] acc=1
+[mtpdbg] step=233 k=1 acc=0 accept_len=1 drafts=[8937] preds=[5979, 364] emitted=[5979]
+[specdbg] gen_idx=412 emitted=[5979] acc=0
+[mtpdbg] step=234 k=1 acc=1 accept_len=2 drafts=[364] preds=[364, 2234] emitted=[364, 2234]
+[specdbg] gen_idx=413 emitted=[364, 2234] acc=1
+[mtpdbg] step=235 k=1 acc=1 accept_len=2 drafts=[393] preds=[393, 83] emitted=[393, 83]
+[specdbg] gen_idx=415 emitted=[393, 83] acc=1
+[mtpdbg] step=236 k=1 acc=1 accept_len=2 drafts=[3] preds=[3, 430] emitted=[3, 430]
+[specdbg] gen_idx=417 emitted=[3, 430] acc=1
+[mtpdbg] step=237 k=1 acc=0 accept_len=1 drafts=[393] preds=[271, 49] emitted=[271]
+[specdbg] gen_idx=419 emitted=[271] acc=0
+[mtpdbg] step=238 k=1 acc=1 accept_len=2 drafts=[13682] preds=[13682, 49] emitted=[13682, 49]
+[specdbg] gen_idx=420 emitted=[13682, 49] acc=1
+[mtpdbg] step=239 k=1 acc=1 accept_len=2 drafts=[11189] preds=[11189, 15504] emitted=[11189, 15504]
+[specdbg] gen_idx=422 emitted=[11189, 15504] acc=1
+[mtpdbg] step=240 k=1 acc=1 accept_len=2 drafts=[8] preds=[8, 283] emitted=[8, 283]
+[specdbg] gen_idx=424 emitted=[8, 283] acc=1
+[mtpdbg] step=241 k=1 acc=1 accept_len=2 drafts=[1088] preds=[1088, 7038] emitted=[1088, 7038]
+[specdbg] gen_idx=426 emitted=[1088, 7038] acc=1
+[mtpdbg] step=242 k=1 acc=1 accept_len=2 drafts=[90] preds=[90, 5022] emitted=[90, 5022]
+[specdbg] gen_idx=428 emitted=[90, 5022] acc=1
+[mtpdbg] step=243 k=1 acc=1 accept_len=2 drafts=[2472] preds=[2472, 92] emitted=[2472, 92]
+[specdbg] gen_idx=430 emitted=[2472, 92] acc=1
+[mtpdbg] step=244 k=1 acc=1 accept_len=2 drafts=[1088] preds=[1088, 9128] emitted=[1088, 9128]
+[specdbg] gen_idx=432 emitted=[1088, 9128] acc=1
+[mtpdbg] step=245 k=1 acc=1 accept_len=2 drafts=[59] preds=[59, 15504] emitted=[59, 15504]
+[specdbg] gen_idx=434 emitted=[59, 15504] acc=1
+[mtpdbg] step=246 k=1 acc=1 accept_len=2 drafts=[594] preds=[594, 471] emitted=[594, 471]
+[specdbg] gen_idx=436 emitted=[594, 471] acc=1
+[mtpdbg] step=247 k=1 acc=1 accept_len=2 drafts=[59] preds=[59, 15470] emitted=[59, 15470]
+[specdbg] gen_idx=438 emitted=[59, 15470] acc=1
+[mtpdbg] step=248 k=1 acc=1 accept_len=2 drafts=[59] preds=[59, 15504] emitted=[59, 15504]
+[specdbg] gen_idx=440 emitted=[59, 15504] acc=1
+[mtpdbg] step=249 k=1 acc=1 accept_len=2 drafts=[24193] preds=[24193, 1088] emitted=[24193, 1088]
+[specdbg] gen_idx=442 emitted=[24193, 1088] acc=1
+[mtpdbg] step=250 k=1 acc=1 accept_len=2 drafts=[15470] preds=[15470, 59] emitted=[15470, 59]
+[specdbg] gen_idx=444 emitted=[15470, 59] acc=1
+[mtpdbg] step=251 k=1 acc=1 accept_len=2 drafts=[15504] preds=[15504, 594] emitted=[15504, 594]
+[specdbg] gen_idx=446 emitted=[15504, 594] acc=1
+[mtpdbg] step=252 k=1 acc=1 accept_len=2 drafts=[1088] preds=[1088, 9128] emitted=[1088, 9128]
+[specdbg] gen_idx=448 emitted=[1088, 9128] acc=1
+[mtpdbg] step=253 k=1 acc=1 accept_len=2 drafts=[59] preds=[59, 15504] emitted=[59, 15504]
+[specdbg] gen_idx=450 emitted=[59, 15504] acc=1
+[mtpdbg] step=254 k=1 acc=1 accept_len=2 drafts=[1088] preds=[1088, 400] emitted=[1088, 400]
+[specdbg] gen_idx=452 emitted=[1088, 400] acc=1
+[mtpdbg] step=255 k=1 acc=1 accept_len=2 drafts=[90] preds=[90, 45569] emitted=[90, 45569]
+[specdbg] gen_idx=454 emitted=[90, 45569] acc=1
+[mtpdbg] step=256 k=1 acc=1 accept_len=2 drafts=[92] preds=[92, 13682] emitted=[92, 13682]
+[specdbg] gen_idx=456 emitted=[92, 13682] acc=1
+[mtpdbg] step=257 k=1 acc=1 accept_len=2 drafts=[271] preds=[271, 3282] emitted=[271, 3282]
+[specdbg] gen_idx=458 emitted=[271, 3282] acc=1
+[mtpdbg] step=258 k=1 acc=1 accept_len=2 drafts=[279] preds=[279, 8906] emitted=[279, 8906]
+[specdbg] gen_idx=460 emitted=[279, 8906] acc=1
+[mtpdbg] step=259 k=1 acc=1 accept_len=2 drafts=[1918] preds=[1918, 1881] emitted=[1918, 1881]
+[specdbg] gen_idx=462 emitted=[1918, 1881] acc=1
+[mtpdbg] step=260 k=1 acc=0 accept_len=1 drafts=[1330] preds=[2234, 44102] emitted=[2234]
+[specdbg] gen_idx=464 emitted=[2234] acc=0
+[mtpdbg] step=261 k=1 acc=1 accept_len=2 drafts=[393] preds=[393, 76] emitted=[393, 76]
+[specdbg] gen_idx=465 emitted=[393, 76] acc=1
+[mtpdbg] step=262 k=1 acc=1 accept_len=2 drafts=[3] preds=[3, 321] emitted=[3, 321]
+[specdbg] gen_idx=467 emitted=[3, 321] acc=1
+[mtpdbg] step=263 k=1 acc=0 accept_len=1 drafts=[393] preds=[2234, 77] emitted=[2234]
+[specdbg] gen_idx=469 emitted=[2234] acc=0
+[mtpdbg] step=264 k=1 acc=1 accept_len=2 drafts=[393] preds=[393, 77] emitted=[393, 77]
+[specdbg] gen_idx=470 emitted=[393, 77] acc=1
+[mtpdbg] step=265 k=1 acc=1 accept_len=2 drafts=[3] preds=[3, 13402] emitted=[3, 13402]
+[specdbg] gen_idx=472 emitted=[3, 13402] acc=1
+[mtpdbg] step=266 k=1 acc=1 accept_len=2 drafts=[1132] preds=[1132, 383] emitted=[1132, 383]
+[specdbg] gen_idx=474 emitted=[1132, 383] acc=1
+[mtpdbg] step=267 k=1 acc=1 accept_len=2 drafts=[279] preds=[279, 2972] emitted=[279, 2972]
+[specdbg] gen_idx=476 emitted=[279, 2972] acc=1
+[mtpdbg] step=268 k=1 acc=1 accept_len=2 drafts=[57248] preds=[57248, 332] emitted=[57248, 332]
+[specdbg] gen_idx=478 emitted=[57248, 332] acc=1
+[mtpdbg] step=269 k=1 acc=1 accept_len=2 drafts=[393] preds=[393, 83] emitted=[393, 83]
+[specdbg] gen_idx=480 emitted=[393, 83] acc=1
+[mtpdbg] step=270 k=1 acc=0 accept_len=1 drafts=[471] preds=[62, 259] emitted=[62]
+[specdbg] gen_idx=482 emitted=[62] acc=0
+[mtpdbg] step=271 k=1 acc=1 accept_len=2 drafts=[16] preds=[16, 471] emitted=[16, 471]
+[specdbg] gen_idx=483 emitted=[16, 471] acc=1
+[mtpdbg] step=272 k=1 acc=1 accept_len=2 drafts=[259] preds=[259, 12576] emitted=[259, 12576]
+[specdbg] gen_idx=485 emitted=[259, 12576] acc=1
+[mtpdbg] step=273 k=1 acc=0 accept_len=1 drafts=[271] preds=[43274, 13962] emitted=[43274]
+[specdbg] gen_idx=487 emitted=[43274] acc=0
+[mtpdbg] step=274 k=1 acc=0 accept_len=1 drafts=[25] preds=[11, 271] emitted=[11]
+[specdbg] gen_idx=488 emitted=[11] acc=0
+[mtpdbg] step=275 k=1 acc=1 accept_len=2 drafts=[279] preds=[279, 8906] emitted=[279, 8906]
+[specdbg] gen_idx=489 emitted=[279, 8906] acc=1
+[mtpdbg] step=276 k=1 acc=1 accept_len=2 drafts=[1918] preds=[1918, 1881] emitted=[1918, 1881]
+[specdbg] gen_idx=491 emitted=[1918, 1881] acc=1
+[mtpdbg] step=277 k=1 acc=0 accept_len=1 drafts=[1330] preds=[279, 44102] emitted=[279]
+[specdbg] gen_idx=493 emitted=[279] acc=0
+[mtpdbg] step=278 k=1 acc=0 accept_len=1 drafts=[3134] preds=[37794, 506] emitted=[37794]
+[specdbg] gen_idx=494 emitted=[37794] acc=0
+[mtpdbg] step=279 k=1 acc=1 accept_len=2 drafts=[506] preds=[506, 2234] emitted=[506, 2234]
+[specdbg] gen_idx=495 emitted=[506, 2234] acc=1
+[mtpdbg] step=280 k=1 acc=1 accept_len=2 drafts=[393] preds=[393, 83] emitted=[393, 83]
+[specdbg] gen_idx=497 emitted=[393, 83] acc=1
+[mtpdbg] step=281 k=1 acc=0 accept_len=1 drafts=[3] preds=[62, 321] emitted=[62]
+[specdbg] gen_idx=499 emitted=[62] acc=0
+[mtpdbg] step=282 k=1 acc=1 accept_len=2 drafts=[16] preds=[16, 3] emitted=[16, 3]
+[specdbg] gen_idx=500 emitted=[16, 3] acc=1
+[mtpdbg] step=283 k=1 acc=1 accept_len=2 drafts=[321] preds=[321, 2234] emitted=[321, 2234]
+[specdbg] gen_idx=502 emitted=[321, 2234] acc=1
+[mtpdbg] step=284 k=1 acc=1 accept_len=2 drafts=[393] preds=[393, 83] emitted=[393, 83]
+[specdbg] gen_idx=504 emitted=[393, 83] acc=1
+[mtpdbg] step=285 k=1 acc=0 accept_len=1 drafts=[3] preds=[43219, 369] emitted=[43219]
+[specdbg] gen_idx=506 emitted=[43219] acc=0
+[mtpdbg] step=286 k=1 acc=0 accept_len=1 drafts=[369] preds=[13402, 25] emitted=[13402]
+[specdbg] gen_idx=507 emitted=[13402] acc=0
+[mtpdbg] step=287 k=1 acc=1 accept_len=2 drafts=[1132] preds=[1132, 383] emitted=[1132, 383]
+[specdbg] gen_idx=508 emitted=[1132, 383] acc=1
+[mtpdbg] step=288 k=1 acc=1 accept_len=2 drafts=[279] preds=[279, 2972] emitted=[279, 2972]
+[specdbg] gen_idx=510 emitted=[279, 2972] acc=1
+[generate] prefill=275.6 ms | decode=512 toks in 4.77s (107.23 tok/s) | dflash2=false steps=288 mean_tok_per_step=1.77 (acc_drafts=223)

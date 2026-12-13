@@ -254,6 +254,7 @@ struct MtpScratch {
     moe_out: DeviceBuf,       // [S, D]
     // head
     logits: DeviceBuf,        // [S, vocab] f32
+    arg_ids: DeviceBuf,       // [S] i32 device argmax output
     d_toks: DeviceBuf,        // [S] i32
 }
 
@@ -299,6 +300,7 @@ impl MtpScratch {
             sgate: DeviceBuf::alloc(dev, bf(t * 16))?,
             moe_out: DeviceBuf::alloc(dev, bf(t * D))?,
             logits: DeviceBuf::alloc(dev, t * vocab * 4)?,
+            arg_ids: DeviceBuf::alloc(dev, t * 4)?,
             d_toks: DeviceBuf::alloc(dev, t * 4)?,
         })
     }
@@ -308,78 +310,173 @@ impl MtpScratch {
 // Drafter
 // ---------------------------------------------------------------------------
 
-/// The native MTP drafter. Borrows the target's shared `embed_tokens` and
-/// `lm_head` buffers (mtp_use_dedicated_embeddings: false); the caller must
-/// keep them alive for the drafter's lifetime (the engine owns them for the
-/// process lifetime).
-pub struct MtpDrafter<'a> {
+/// QSA-state snapshot for MTP K>=2 draft rollback (tiny: ~1.5 KiB device).
+pub struct MtpStateSnap {
+    tail_k: DeviceBuf,
+    tail_cs: DeviceBuf,
+    d_past: DeviceBuf,
+    past: usize,
+}
+
+/// The native MTP drafter. Holds RAW DEVICE POINTERS to the shared target
+/// `embed_tokens` / `lm_head` buffers (mtp_use_dedicated_embeddings: false)./// Device allocations are stable for the process lifetime; the CALLER must
+/// keep the owning buffers alive for the drafter's lifetime (engine stages own
+/// them; the parity tests leak them). In the engine path the drafter runs on
+/// the LAST stage's GPU and loads its OWN embed_tokens copy (embed lives on
+/// stage 0; P2P is disabled so a kernel cannot read cross-device); lm_head is
+/// borrowed from the last stage (same GPU, pointer captured).
+///
+/// Per-slot mutable state lives in [`MtpSlotState`] (QSA KV/pool/tails + the
+/// recycled stream + `past`), so the ~1.7 GiB weights are shared across all
+/// server slots while each request keeps its own drafter state.
+///
+/// Spec-loop state discipline (M2b, design doc §4/§6):
+/// - `slot.past` = number of tokens ingested into the MTP QSA state. The
+///   drafter only ever ingests COMMITTED tokens; K>=2 rollback restores a
+///   `MtpStateSnap` (tail_k/tail_cs/d_past — KV/pool rows are position-indexed
+///   and simply get overwritten by later ingests at the same positions).
+/// - `slot.stream` = the input stream for the NEXT ingestion (slot 0), primed
+///   from the target's verify-block pre-mixer stream or recycled from the last
+///   layer output (ASSUMPTION A2 self-recursion).
+pub struct MtpDrafter {
     dev: i32,
     cublas: CublasHandle,
     w: MtpWeights,
-    qsa: QsaLayerState,
     max_seq: usize,
-    past: usize,
-    /// Token count of the last forward_step (for the last_topk debug hook).
-    last_s: usize,
+    sc: MtpScratch,
+    embed_ptr: *const c_void,
+    lm_head_ptr: *const c_void,
+    vocab: usize,
+}
+
+/// Per-request mutable MTP drafter state (one per server slot / SeqCache).
+pub struct MtpSlotState {
+    qsa: QsaLayerState,
     /// Recycled hidden stream [2, HC*D] bf16 (ASSUMPTION A2: the layer output
     /// stream pre-mixer; primed from the target's final pre-mixer stream).
     /// Two slots: an s=2 ingest consumes TWO input streams (the target's
     /// stashed pre-mixer streams at the two ingested positions).
     stream: DeviceBuf,
-    sc: MtpScratch,
-    embed_tokens: &'a DeviceBuf,
-    lm_head: &'a DeviceBuf,
-    vocab: usize,
+    past: usize,
+    /// Token count of the last forward_step (for the last_topk debug hook).
+    last_s: usize,
+    max_seq: usize,
+    /// Pre-draft QSA snapshot (server fused path): taken after each realignment
+    /// / begin, consumed by the NEXT verify's rollback (K>=2 partial accept).
+    pub snap: Option<MtpStateSnap>,
 }
 
-impl<'a> MtpDrafter<'a> {
+// Safety: all fields are owned device resources (DeviceBuf/CublasHandle are
+// Send — StageRunner moves the same types across worker threads). The raw
+// pointers target device allocations owned by the engine's stages (or leaked
+// test buffers), which outlive the drafter by contract; device addresses are
+// unaffected by Rust struct moves.
+unsafe impl Send for MtpDrafter {}
+unsafe impl Send for MtpSlotState {}
+
+impl MtpDrafter {
     pub fn new(
         dev: i32,
         w: MtpWeights,
         tc: &TextConfig,
         max_seq: usize,
-        embed_tokens: &'a DeviceBuf,
-        lm_head: &'a DeviceBuf,
+        embed_tokens: &DeviceBuf,
+        lm_head: &DeviceBuf,
+    ) -> Result<Self, String> {
+        set_device(dev)?;
+        if tc.hidden_size != D || tc.hc_mult != HC || tc.n_routed_experts != N_EXP {
+            return Err("mtp: config dims mismatch (want 2048/4/256)".to_string());
+        }
+        let embed_ptr = embed_tokens.as_ptr();
+        let lm_head_ptr = lm_head.as_ptr();
+        Self::with_pointers(dev, w, tc, max_seq, embed_ptr, lm_head_ptr)
+    }
+
+    /// Engine-path constructor: load the 31 mtp tensors from the MAIN
+    /// checkpoint dir onto `dev` and capture device pointers to the stage's
+    /// shared `embed_tokens` / `lm_head` buffers (qwen4 is single-stage: both
+    /// live on the drafter's GPU; the stage keeps ownership).
+    pub fn load(
+        model_dir: &Path,
+        dev: i32,
+        tc: &TextConfig,
+        max_seq: usize,
+        embed_tokens: &DeviceBuf,
+        lm_head: &DeviceBuf,
+    ) -> Result<Self, String> {
+        set_device(dev)?;
+        let w = MtpWeights::load(model_dir, dev)?;
+        let shards = ModelShards::open(model_dir, None)?;
+        let (_, emb_meta) = shards.get_bytes("model.language_model.embed_tokens.weight")?;
+        if emb_meta.shape != [tc.vocab_size, D] {
+            return Err(format!(
+                "mtp: embed shape {:?} != [{}, {}]",
+                emb_meta.shape, tc.vocab_size, D
+            ));
+        }
+        let embed_ptr = embed_tokens.as_ptr();
+        let lm_head_ptr = lm_head.as_ptr();
+        MtpDrafter::with_pointers(dev, w, tc, max_seq, embed_ptr, lm_head_ptr)
+    }
+
+    fn with_pointers(
+        dev: i32,
+        w: MtpWeights,
+        tc: &TextConfig,
+        max_seq: usize,
+        embed_ptr: *const c_void,
+        lm_head_ptr: *const c_void,
     ) -> Result<Self, String> {
         set_device(dev)?;
         if tc.hidden_size != D || tc.hc_mult != HC || tc.n_routed_experts != N_EXP {
             return Err("mtp: config dims mismatch (want 2048/4/256)".to_string());
         }
         let vocab = tc.vocab_size;
-        let qsa = QsaLayerState::new(dev, max_seq, tc)?;
         Ok(Self {
             dev,
             cublas: CublasHandle::new(dev)?,
             w,
-            qsa,
             max_seq,
-            past: 0,
-            last_s: 1,
-            stream: DeviceBuf::alloc_zeroed(dev, 2 * HC_D * 2)?,
             sc: MtpScratch::new(dev, 2, vocab)?,
-            embed_tokens,
-            lm_head,
+            embed_ptr,
+            lm_head_ptr,
             vocab,
         })
     }
 
-    pub fn reset_state(&mut self) -> Result<(), String> {
-        self.qsa.reset()?;
-        self.past = 0;
-        self.stream.zero()?;
-        Ok(())
+    /// Allocate the per-request mutable state (QSA KV/pool/tails + recycled
+    /// stream). One per server slot / SeqCache.
+    pub fn new_slot(&self, tc: &TextConfig) -> Result<MtpSlotState, String> {
+        set_device(self.dev)?;
+        Ok(MtpSlotState {
+            qsa: QsaLayerState::new(self.dev, self.max_seq, tc)?,
+            stream: DeviceBuf::alloc_zeroed(self.dev, 2 * HC_D * 2)?,
+            past: 0,
+            last_s: 1,
+            max_seq: self.max_seq,
+            snap: None,
+        })
+    }
+
+    pub fn reset_slot(&self, slot: &mut MtpSlotState) -> Result<(), String> {
+        set_device(self.dev)?;
+        slot.qsa.reset()?;
+        slot.past = 0;
+        slot.last_s = 1;
+        slot.snap = None;
+        slot.stream.zero()
     }
 
     /// Prime the recycled hidden from the target's final pre-mixer stream.
     /// Copies `count` consecutive token streams ([count, HC*D] bf16 rows of a
     /// [S, HC*D] buffer starting at token `idx`) into slots 0..count — an
     /// s-token ingest needs s input streams (count == s, count <= 2).
-    pub fn prime_stream(&mut self, src: &DeviceBuf, idx: usize, count: usize) -> Result<(), String> {
+    pub fn prime_stream(&self, slot: &mut MtpSlotState, src: &DeviceBuf, idx: usize, count: usize) -> Result<(), String> {
         assert!(count >= 1 && count <= 2, "count 1..=2");
         check(
             unsafe {
                 glm5_kernels::glm5_memcpy_d2d(
-                    self.stream.as_mut_ptr(),
+                    slot.stream.as_mut_ptr(),
                     (src.as_ptr() as *const u8).add(idx * HC_D * 2) as *const c_void,
                     count * HC_D * 2,
                 )
@@ -390,30 +487,30 @@ impl<'a> MtpDrafter<'a> {
 
     /// TEST/DEBUG: prime the recycled stream from a host f32 (bf16-rounded)
     /// slice [s, HC*D], s in 1..=2.
-    pub fn prime_stream_from_host(&mut self, stream: &[f32]) -> Result<(), String> {
+    pub fn prime_stream_from_host(&self, slot: &mut MtpSlotState, stream: &[f32]) -> Result<(), String> {
         assert!(stream.len() == HC_D || stream.len() == 2 * HC_D, "stream len");
         set_device(self.dev)?;
-        self.stream.copy_from_host(&f32_slice_to_bf16_bytes(stream))
+        slot.stream.copy_from_host(&f32_slice_to_bf16_bytes(stream))
     }
 
     /// TEST/DEBUG: download the current recycled stream slot 0 [HC*D] as f32
     /// (bf16 values).
-    pub fn current_stream(&self) -> Result<Vec<f32>, String> {
+    pub fn current_stream(&self, slot: &MtpSlotState) -> Result<Vec<f32>, String> {
         set_device(self.dev)?;
         let mut raw = vec![0u8; HC_D * 2];
-        self.stream.copy_to_host(&mut raw)?;
+        slot.stream.copy_to_host(&mut raw)?;
         Ok(bf16_bytes_to_f32_vec(&raw))
     }
 
-    pub fn past_len(&self) -> usize {
-        self.past
+    pub fn past_len(&self, slot: &MtpSlotState) -> usize {
+        slot.past
     }
 
     /// TEST/DEBUG: the top-8 expert indices + weights from the LAST
     /// forward_step/moe_forward (router flip diagnostics in the parity tests).
-    pub fn last_topk(&self) -> Result<(Vec<i32>, Vec<f32>), String> {
+    pub fn last_topk(&self, slot: &MtpSlotState) -> Result<(Vec<i32>, Vec<f32>), String> {
         set_device(self.dev)?;
-        let s = self.last_s;
+        let s = slot.last_s;
         let mut ib = vec![0u8; s * TOPK * 4];
         let mut wb = vec![0u8; s * TOPK * 4];
         self.sc.topk_idx.copy_to_host(&mut ib)?;
@@ -432,7 +529,7 @@ impl<'a> MtpDrafter<'a> {
     /// TEST/DEBUG HOOK (a): run ONLY the input construction (embed + pre_fc
     /// norms + fc projections + expand + add) from the current recycled stream
     /// and return x_stream [s, HC*D] as f32 (bf16 values). No state advance.
-    pub fn build_input_stream(&mut self, tokens: &[i32]) -> Result<Vec<f32>, String> {
+    pub fn build_input_stream(&self, slot: &mut MtpSlotState, tokens: &[i32]) -> Result<Vec<f32>, String> {
         let s = tokens.len();
         if s == 0 || s > 2 {
             return Err(format!("mtp: batch {} must be 1..=2", s));
@@ -441,7 +538,7 @@ impl<'a> MtpDrafter<'a> {
         self.sc
             .d_toks
             .copy_from_host(unsafe { std::slice::from_raw_parts(tokens.as_ptr() as *const u8, s * 4) })?;
-        self.build_input(s)?;
+        self.build_input(slot, s)?;
         sync_device()?;
         let mut raw = vec![0u8; s * HC_D * 2];
         self.sc.x_stream.copy_to_host(&mut raw)?;
@@ -465,9 +562,9 @@ impl<'a> MtpDrafter<'a> {
     }
 
     /// Input construction (shared by forward_step and build_input_stream):
-    /// writes x_stream [s, HC*D] into sc.x_stream. Reads self.stream; the
+    /// writes x_stream [s, HC*D] into sc.x_stream. Reads slot.stream; the
     /// token ids must already be staged in sc.d_toks.
-    fn build_input(&self, s: usize) -> Result<(), String> {
+    fn build_input(&self, slot: &MtpSlotState, s: usize) -> Result<(), String> {
         let sc = &self.sc;
         let w = &self.w;
         let s_i = s as i32;
@@ -478,7 +575,7 @@ impl<'a> MtpDrafter<'a> {
         check(
             unsafe {
                 glm5_kernels::glm5_embedding_bf16(
-                    self.embed_tokens.as_ptr(),
+                    self.embed_ptr,
                     sc.d_toks.as_i32_ptr(),
                     sc.emb.as_mut_ptr(),
                     s_i,
@@ -491,7 +588,7 @@ impl<'a> MtpDrafter<'a> {
         check(
             unsafe {
                 glm5_kernels::glm5_qhc_norm(
-                    self.stream.as_ptr(),
+                    slot.stream.as_ptr(),
                     w.pre_fc_norm_hidden.as_ptr(),
                     sc.normed_h.as_mut_ptr(),
                     s_i,
@@ -574,12 +671,32 @@ impl<'a> MtpDrafter<'a> {
     /// positions past..past+s, return draft logits [s, vocab] f32 (row-major;
     /// argmax of the LAST row = the draft token for the next position).
     /// Advances the internal QSA state and recycles the output stream.
-    pub fn forward_step(&mut self, tokens: &[i32]) -> Result<Vec<f32>, String> {
+    /// (Full-logits variant — parity tests / debug. The spec loop uses
+    /// `draft_k`/`ingest_tokens` which never download logits.)
+    pub fn forward_step(&self, slot: &mut MtpSlotState, tokens: &[i32]) -> Result<Vec<f32>, String> {
+        let s = tokens.len();
+        self.run_layer(slot, tokens)?;
+        // ---- head mixer chain -> lm_head ----
+        self.head_mixer(s)?;
+        let sc = &self.sc;
+        sync_device()?;
+        let mut out = vec![0u8; s * self.vocab * 4];
+        sc.logits.copy_to_host(&mut out)?;
+        let logits: Vec<f32> = out
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        Ok(logits)
+    }
+
+    /// Layer body only: input construction + attn HC + QSA + ffn HC + MoE +
+    /// injects + stream recycle. NO head. Advances the QSA state by s tokens.
+    fn run_layer(&self, slot: &mut MtpSlotState, tokens: &[i32]) -> Result<(), String> {
         let s = tokens.len();
         if s == 0 || s > 2 {
             return Err(format!("mtp: batch {} must be 1..=2", s));
         }
-        if self.past + s > self.max_seq {
+        if slot.past + s > slot.max_seq {
             return Err("mtp: past + s exceeds max_seq".to_string());
         }
         set_device(self.dev)?;
@@ -589,18 +706,18 @@ impl<'a> MtpDrafter<'a> {
         let d_i = D as i32;
 
         // d_past for the QSA kernels (device, graph-safe convention).
-        self.qsa.d_past.copy_from_host(&(self.past as i32).to_le_bytes())?;
+        slot.qsa.d_past.copy_from_host(&(slot.past as i32).to_le_bytes())?;
         sc.d_toks.copy_from_host(unsafe {
             std::slice::from_raw_parts(tokens.as_ptr() as *const u8, s * 4)
         })?;
 
         // ---- input construction ----
-        self.build_input(s)?;
+        self.build_input(slot, s)?;
 
         // ---- attn HC mix chain (block_inject) ----
         self.hc_mix_chain(&w.hc_attn, sc.x_stream.as_ptr(), s)?;
         // ---- QSA attention (own state) ----
-        self.qsa_forward(s)?;
+        self.qsa_forward(slot, s)?;
         check(
             unsafe {
                 glm5_kernels::glm5_linear_bf16_q4(
@@ -630,41 +747,123 @@ impl<'a> MtpDrafter<'a> {
         check(
             unsafe {
                 glm5_kernels::glm5_memcpy_d2d(
-                    self.stream.as_mut_ptr(),
+                    slot.stream.as_mut_ptr(),
                     (sc.x_stream.as_ptr() as *const u8).add((s - 1) * HC_D * 2) as *const c_void,
                     HC_D * 2,
                 )
             },
             "mtp_recycle",
         )?;
+        slot.past += s;
+        slot.last_s = s;
+        Ok(())
+    }
 
-        // ---- head mixer chain -> lm_head ----
-        self.hc_mix_chain(&w.mixer, sc.x_stream.as_ptr(), s)?;
+    /// Head mixer chain + shared lm_head into sc.logits [s, vocab] f32.
+    fn head_mixer(&self, s: usize) -> Result<(), String> {
+        set_device(self.dev)?;
+        let s_i = s as i32;
+        self.hc_mix_chain(&self.w.mixer, self.sc.x_stream.as_ptr(), s)?;
         // hc_mixed now holds the head's mixed hidden [S, D].
         check(
             unsafe {
                 glm5_kernels::glm5_linear_bf16_to_f32_sinv(
                     self.cublas.raw,
-                    sc.hc_mixed.as_ptr(),
-                    self.lm_head.as_ptr(),
-                    sc.logits.as_f32_mut_ptr(),
+                    self.sc.hc_mixed.as_ptr(),
+                    self.lm_head_ptr,
+                    self.sc.logits.as_f32_mut_ptr(),
                     s_i,
                     self.vocab as i32,
-                    d_i,
+                    D as i32,
                 )
             },
             "mtp_lm_head",
+        )
+    }
+
+    /// Draft k tokens recursively: ingest `anchor` (the last committed token;
+    /// `stream` must already be primed for its position) -> device argmax ->
+    /// feed back. Advances the QSA state by k tokens. Never downloads logits
+    /// (device argmax, 4 B/token D2H).
+    pub fn draft_k(&self, slot: &mut MtpSlotState, anchor: i32, k: usize) -> Result<Vec<i32>, String> {
+        let mut drafts = Vec::with_capacity(k);
+        let mut tok = anchor;
+        for _ in 0..k {
+            self.run_layer(slot, &[tok])?;
+            self.head_mixer(1)?;
+            check(
+                unsafe {
+                    glm5_kernels::glm5_argmax_batch_f32_dev(
+                        self.sc.logits.as_f32_ptr(),
+                        1,
+                        self.vocab as i32,
+                        self.sc.arg_ids.as_i32_mut_ptr(),
+                    )
+                },
+                "mtp_argmax",
+            )?;
+            let mut b = [0u8; 4];
+            self.sc.arg_ids.copy_to_host(&mut b)?;
+            tok = i32::from_le_bytes(b);
+            drafts.push(tok);
+        }
+        Ok(drafts)
+    }
+
+    /// Realignment ingest: run the layer body over already-COMMITTED tokens
+    /// (no head, no logits). Used after a verify pass to fold accepted draft
+    /// tokens into the MTP QSA state; `stream` must be primed for the first
+    /// token's position. Tokens are processed in chunks of <=2 (s=2 ingests
+    /// consume two primed stream slots).
+    pub fn ingest_tokens(&self, slot: &mut MtpSlotState, tokens: &[i32]) -> Result<(), String> {
+        for ch in tokens.chunks(2) {
+            self.run_layer(slot, ch)?;
+        }
+        Ok(())
+    }
+
+    /// QSA-state snapshot for K>=2 rollback (design doc §6): tail_k/tail_cs/
+    /// d_past are the only position-ORDERED state; KV/pool rows are
+    /// position-indexed and simply get overwritten by later ingests at the
+    /// same positions (stale rows beyond the committed prefix are never READ:
+    /// attention only reads positions < the current one).
+    pub fn snapshot_state(&self, slot: &MtpSlotState) -> Result<MtpStateSnap, String> {
+        set_device(self.dev)?;
+        let tail_k = DeviceBuf::alloc(self.dev, slot.qsa.tail_k.bytes)?;
+        let tail_cs = DeviceBuf::alloc(self.dev, slot.qsa.tail_cs.bytes)?;
+        let d_past = DeviceBuf::alloc(self.dev, slot.qsa.d_past.bytes)?;
+        check(
+            unsafe { glm5_kernels::glm5_memcpy_d2d(tail_k.as_mut_ptr(), slot.qsa.tail_k.as_ptr(), tail_k.bytes) },
+            "mtp_snap_k",
+        )?;
+        check(
+            unsafe { glm5_kernels::glm5_memcpy_d2d(tail_cs.as_mut_ptr(), slot.qsa.tail_cs.as_ptr(), tail_cs.bytes) },
+            "mtp_snap_cs",
+        )?;
+        check(
+            unsafe { glm5_kernels::glm5_memcpy_d2d(d_past.as_mut_ptr(), slot.qsa.d_past.as_ptr(), d_past.bytes) },
+            "mtp_snap_past",
         )?;
         sync_device()?;
-        let mut out = vec![0u8; s * self.vocab * 4];
-        sc.logits.copy_to_host(&mut out)?;
-        let logits: Vec<f32> = out
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect();
-        self.past += s;
-        self.last_s = s;
-        Ok(logits)
+        Ok(MtpStateSnap { tail_k, tail_cs, d_past, past: slot.past })
+    }
+
+    pub fn restore_state(&self, slot: &mut MtpSlotState, snap: &MtpStateSnap) -> Result<(), String> {
+        set_device(self.dev)?;
+        check(
+            unsafe { glm5_kernels::glm5_memcpy_d2d(slot.qsa.tail_k.as_mut_ptr(), snap.tail_k.as_ptr(), snap.tail_k.bytes) },
+            "mtp_rest_k",
+        )?;
+        check(
+            unsafe { glm5_kernels::glm5_memcpy_d2d(slot.qsa.tail_cs.as_mut_ptr(), snap.tail_cs.as_ptr(), snap.tail_cs.bytes) },
+            "mtp_rest_cs",
+        )?;
+        check(
+            unsafe { glm5_kernels::glm5_memcpy_d2d(slot.qsa.d_past.as_mut_ptr(), snap.d_past.as_ptr(), snap.d_past.bytes) },
+            "mtp_rest_past",
+        )?;
+        slot.past = snap.past;
+        Ok(())
     }
 
     /// Qwen4 gated-residual HC mix chain (hc_norm -> down/silu -> up/sigmoid ->
@@ -801,10 +1000,10 @@ impl<'a> MtpDrafter<'a> {
     /// QSA attention forward: sc.hc_mixed [S, D] -> sc.attn_out [S, HQ*HD]
     /// (pre-o_proj). Mirrors run_qsa_forward's eager (non-speculative) path
     /// with the drafter's OWN state; d_past = self.qsa.d_past.
-    fn qsa_forward(&self, s: usize) -> Result<(), String> {
+    fn qsa_forward(&self, slot: &MtpSlotState, s: usize) -> Result<(), String> {
         let sc = &self.sc;
         let w = &self.w.attn;
-        let qst = &self.qsa;
+        let qst = &slot.qsa;
         let s_i = s as i32;
         let d_past = qst.d_past.as_i32_ptr();
         let max_blocks = qst.max_seq.div_ceil(4);
@@ -936,7 +1135,7 @@ impl<'a> MtpDrafter<'a> {
             "mtp_qsa_idxqnorm",
         )?;
         // Partial RoPE tables (host) + rope on q/k and indexer q.
-        let (cos, sin) = qsa_rope_tables(s, self.past, THETA);
+        let (cos, sin) = qsa_rope_tables(s, slot.past, THETA);
         sc.cos.copy_from_host(unsafe {
             std::slice::from_raw_parts(cos.as_ptr() as *const u8, cos.len() * 4)
         })?;

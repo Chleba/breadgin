@@ -22,7 +22,7 @@
 //! (e) real-checkpoint loader test (all 31 mtp tensors, shape-validated).
 
 use glm5_engine::config::TextConfig;
-use glm5_engine::mtp::{MtpDrafter, MtpWeights};
+use glm5_engine::mtp::{MtpDrafter, MtpSlotState, MtpWeights};
 use glm5_engine::safetensors::{bf16_bytes_to_f32_vec, f32_slice_to_bf16_bytes, round_bf16};
 use glm5_kernels::{device_count, set_device, sync_device, DeviceBuf};
 use std::path::Path;
@@ -914,11 +914,13 @@ fn test_config() -> TextConfig {
 
 struct DrafterEnv {
     cpu: CpuW,
-    drafter: MtpDrafter<'static>,
+    drafter: MtpDrafter,
+    slot: MtpSlotState,
 }
 
 /// Build the synthetic fixture and the drafter. The embed/lm_head buffers are
-/// leaked so the drafter's 'a borrows are 'static (test-process lifetime).
+/// leaked so the device pointers the drafter captures stay valid for the
+/// test-process lifetime.
 fn make_drafter(dev: i32) -> Result<DrafterEnv, String> {
     let SynthW { cpu, dev: dev_w } = build_synthetic(dev)?;
     let embed = upload_bf16(dev, &cpu.embed)?;
@@ -926,7 +928,8 @@ fn make_drafter(dev: i32) -> Result<DrafterEnv, String> {
     let embed: &'static DeviceBuf = Box::leak(Box::new(embed));
     let lm_head: &'static DeviceBuf = Box::leak(Box::new(lm_head));
     let drafter = MtpDrafter::new(dev, dev_w, &test_config(), MAX_SEQ, embed, lm_head)?;
-    Ok(DrafterEnv { cpu, drafter })
+    let slot = drafter.new_slot(&test_config())?;
+    Ok(DrafterEnv { cpu, drafter, slot })
 }
 
 // ---------------------------------------------------------------------------
@@ -947,10 +950,10 @@ fn mtp_input_construction_parity() {
         let mut rng = Rng::state();
         // s=2 ingest consumes TWO input streams ([2, HCD]).
         let stream: Vec<f32> = rng.bf16_vec(2 * HCD, 1.0);
-        env.drafter.prime_stream_from_host(&stream).unwrap();
+        env.drafter.prime_stream_from_host(&mut env.slot, &stream).unwrap();
         let tokens = vec![7i32, 42];
 
-        let gpu = env.drafter.build_input_stream(&tokens).unwrap();
+        let gpu = env.drafter.build_input_stream(&mut env.slot, &tokens).unwrap();
 
         // CPU reference of the same construction.
         let w = &env.cpu;
@@ -1141,15 +1144,15 @@ fn mtp_end_to_end_parity() {
         let mut rng = Rng::state();
         // Step 1 ingests s=2 tokens -> needs TWO input streams ([2, HCD]).
         let stream: Vec<f32> = rng.bf16_vec(2 * HCD, 1.0);
-        env.drafter.prime_stream_from_host(&stream).unwrap();
+        env.drafter.prime_stream_from_host(&mut env.slot, &stream).unwrap();
 
         let mut cst = CpuQsaState::new();
         let mut cur_stream = stream;
 
         for (step, tokens) in [vec![7i32, 42], vec![1337i32]].into_iter().enumerate() {
             let s = tokens.len();
-            let gpu_in = env.drafter.current_stream().unwrap();
-            let gpu_logits = env.drafter.forward_step(&tokens).unwrap();
+            let gpu_in = env.drafter.current_stream(&env.slot).unwrap();
+            let gpu_logits = env.drafter.forward_step(&mut env.slot, &tokens).unwrap();
             // GPU-exact-input CPU reference (state cloned BEFORE the pure run
             // advances it): isolates path parity from the recycled-stream
             // input diff. Step 0's input is the shared primed stream, so the
@@ -1170,7 +1173,7 @@ fn mtp_end_to_end_parity() {
                 gin_stream = gstream;
                 // Flip verification against the GPU's ACTUAL input.
                 let cpu_logits_ffn = cpu_gemm_f32(&gin_mixed_f, &env.cpu.router, s, N_EXP, D);
-                let (gpu_idx, _) = env.drafter.last_topk().unwrap();
+                let (gpu_idx, _) = env.drafter.last_topk(&env.slot).unwrap();
                 for t in 0..s {
                     let (_, cpu_idx) = cpu_router(&cpu_logits_ffn[t * N_EXP..(t + 1) * N_EXP], N_EXP, TOPK);
                     let mut g = gpu_idx[t * TOPK..(t + 1) * TOPK].to_vec();
@@ -1222,7 +1225,7 @@ fn mtp_end_to_end_parity() {
             // Recycle: the drafter keeps the LAST ingested token's output
             // stream row (the K>=2 self-recursion input). Compared against the
             // GPU-exact-input reference (same input + same experts => strict).
-            let gpu_stream = env.drafter.current_stream().unwrap();
+            let gpu_stream = env.drafter.current_stream(&env.slot).unwrap();
             let gin_last = &gin_stream[(s - 1) * HCD..s * HCD];
             let serr = max_abs_err(&gpu_stream, gin_last);
             let stol = if flip { 0.5 } else { 2e-2 };

@@ -14,6 +14,8 @@
 # Modes:
 #   k3       - fixed verify depth K=3 (GLM5_DFLASH2_K=3)
 #   adaptive - EMA-driven adaptive depth (default heuristic)
+#   mtp1|mtp2|mtp3 - qwen4 native MTP drafter, fixed draft depth K (1..3);
+#                    baseline side uses --drafter none
 #
 # Usage: tools/spec_losslessness_server.sh [modes...]   (default: k3 adaptive)
 #
@@ -100,17 +102,21 @@ run_mode() { # $1 = mode name
   local spec_out="$TMPDIR_G/spec_${mode}.txt"
   local base_out="$TMPDIR_G/base_${mode}.txt"
   echo "=== [$mode] starting server WITH drafter (port $PORT) ==="
-  if [ "$mode" = "k3" ]; then
-    GLM5_DFLASH2_K=3 start_server "$TMPDIR_G/serve_spec_${mode}.log" --dflash2-dir "$DFLASH2_DIR"
-  else
-    start_server "$TMPDIR_G/serve_spec_${mode}.log" --dflash2-dir "$DFLASH2_DIR"
-  fi
+  case "$mode" in
+    k3)       GLM5_DFLASH2_K=3 start_server "$TMPDIR_G/serve_spec_${mode}.log" --dflash2-dir "$DFLASH2_DIR" ;;
+    adaptive) start_server "$TMPDIR_G/serve_spec_${mode}.log" --dflash2-dir "$DFLASH2_DIR" ;;
+    mtp*)
+      local k="${mode#mtp}"
+      start_server "$TMPDIR_G/serve_spec_${mode}.log" --drafter mtp --mtp-k "$k"
+      ;;
+    *) echo "unknown mode: $mode" >&2; exit 1 ;;
+  esac
   wait_up "$TMPDIR_G/serve_spec_${mode}.log"
   gen_once "$spec_out"
   stop_server
 
-  echo "=== [$mode] starting baseline (--no-dflash2) ==="
-  start_server "$TMPDIR_G/serve_base_${mode}.log" --no-dflash2
+  echo "=== [$mode] starting baseline (--drafter none) ==="
+  start_server "$TMPDIR_G/serve_base_${mode}.log" --drafter none
   wait_up "$TMPDIR_G/serve_base_${mode}.log"
   gen_once "$base_out"
   stop_server

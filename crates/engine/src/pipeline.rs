@@ -12,6 +12,7 @@
 
 use crate::config::{TextConfig, VisionConfig};
 use crate::dflash2::{DFlash2Cache, DFlash2Model, DFlash2Snapshot};
+use crate::mtp::{MtpDrafter, MtpSlotState};
 use crate::model::{
     sample_token_with_params, AttnWeights, BatchSlice, DsaLayerState, GdnLayerState, Glm5Engine,
     KdaLayerState, KdaStateSnapshot, LayerState, MlpWeights, QsaLayerState, SamplingParams,
@@ -256,6 +257,18 @@ enum StageMsg {
         slot_id: usize,
         accept_len: usize,
         next_anchor: Option<i32>,
+        reply: SyncSender<Result<Vec<i32>, String>>,
+    },
+    /// Sent directly to the last stage: (re)init the per-slot qwen4 MTP drafter
+    /// state (reset + ingest the full prompt via self-recursion), prime the
+    /// recycled stream from the prefill's final pre-mixer row, and draft the
+    /// first K tokens — 1 GPU round-trip.
+    MtpBeginAndDraft {
+        slot_id: usize,
+        prompt_ids: Vec<i32>,
+        prime_row: usize,
+        anchor: i32,
+        k: usize,
         reply: SyncSender<Result<Vec<i32>, String>>,
     },
     ReadExpertHist {
@@ -639,6 +652,9 @@ pub struct PrefillReady {
     pub cached_tokens: usize,
     pub has_images: bool,
     pub has_dflash: bool,
+    /// Scratch row of the LAST prefill chunk's final pre-mixer stream (the
+    /// hidden that produced first_tok) — the qwen4 MTP drafter junction prime.
+    pub mtp_prime_row: usize,
 }
 
 pub struct PipelineEngine {
@@ -654,6 +670,11 @@ pub struct PipelineEngine {
     pub num_slots: usize,
     pub has_dflash2: bool,
     pub dflash2_sliding_window: usize,
+    /// qwen4 native MTP drafter wired into the last-stage worker (alternative
+    /// to DFlash2; GLM never sets this).
+    pub has_mtp: bool,
+    /// MTP draft depth K (fixed per request; no adaptive shortening).
+    pub mtp_k: usize,
     stage0_tx: SyncSender<StageMsg>,
     stage3_tx: SyncSender<StageMsg>,
     pool: Arc<SlotPool>,
@@ -685,6 +706,8 @@ impl PipelineEngine {
         let dflash2_sliding_window = engine.dflash2.as_ref().map(|d| d.cfg.sliding_window).unwrap_or(0);
         let tap_layers: Option<Vec<usize>> = engine.dflash2.as_ref().map(|d| d.tap_layers_0based.clone());
         let dflash_dev = engine.dflash2.as_ref().map(|d| d.dev).unwrap_or(0);
+        let mtp_opt = engine.mtp;
+        let has_mtp = mtp_opt.is_some();
 
         // Snapshot static layer & GPU topology for live dashboard telemetry before moving stages into workers
         let mut layers_meta: Vec<LayerMeta> = Vec::with_capacity(tc.num_hidden_layers);
@@ -741,6 +764,17 @@ impl PipelineEngine {
                 slot_df_caches.push(None);
                 slot_df_snaps.push([None, None]);
             }
+        }
+
+        // Per-slot qwen4 MTP drafter states (last-stage device; ~1.5 KiB tails
+        // + QSA KV pool per slot). Allocated here so the worker owns them like
+        // the DFlash2 caches.
+        let mut slot_mtp_states: Vec<MtpSlotState> = Vec::new();
+        if let Some(ref m) = mtp_opt {
+            for _ in 0..num_slots {
+                slot_mtp_states.push(m.new_slot(&tc)?);
+            }
+            sync_device()?;
         }
 
         // Pre-compute per-stage aux tap destination pointers for every slot
@@ -877,6 +911,7 @@ impl PipelineEngine {
         let mut recv_iter = all_stage_recv_bufs.into_iter();
         let mut aux_iter = stage_aux_targets.into_iter();
         let mut dflash2_opt = engine.dflash2;
+        let mut mtp_take = mtp_opt;
         let mut vision_opt = engine.vision;
         let mut df_caches_opt = Some(slot_df_caches);
         let mut df_snaps_opt = Some(slot_df_snaps);
@@ -1117,6 +1152,8 @@ impl PipelineEngine {
             let tc_w = tc.clone();
             let taps_w = tap_layers.clone();
             let df_model = if is_last { dflash2_opt.take() } else { None };
+            let mtp_model = if is_last { mtp_take.take() } else { None };
+            let mtp_slots = if is_last { std::mem::take(&mut slot_mtp_states) } else { Vec::new() };
             let vis_model = if is_first { vision_opt.take() } else { None };
             let df_caches = if is_last { df_caches_opt.take().unwrap() } else { Vec::new() };
             let df_snaps = if is_last { df_snaps_opt.take().unwrap() } else { Vec::new() };
@@ -1148,6 +1185,8 @@ impl PipelineEngine {
                         df_model,
                         df_caches,
                         df_snaps,
+                        mtp_model,
+                        mtp_slots,
                         active_w,
                         aux_ready_w,
                         tel_w,
@@ -1174,6 +1213,8 @@ impl PipelineEngine {
             num_slots,
             has_dflash2,
             dflash2_sliding_window,
+            has_mtp,
+            mtp_k: 2,
             stage0_tx,
             stage3_tx,
             pool: Arc::new(SlotPool::new(num_slots)),
@@ -1607,6 +1648,31 @@ impl PipelineEngine {
         rx.recv().map_err(|_| "dflash2 reply dropped".to_string())?
     }
 
+    /// qwen4 MTP junction: reset the slot's drafter state, ingest the full
+    /// prompt (self-recursion), prime the recycled stream from the prefill's
+    /// final pre-mixer row, and draft the first K tokens (1 GPU round-trip).
+    pub fn mtp_begin_and_draft(
+        &self,
+        slot_id: usize,
+        prompt_ids: &[i32],
+        prime_row: usize,
+        anchor: i32,
+        k: usize,
+    ) -> Result<Vec<i32>, String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.stage3_tx
+            .send(StageMsg::MtpBeginAndDraft {
+                slot_id,
+                prompt_ids: prompt_ids.to_vec(),
+                prime_row,
+                anchor,
+                k,
+                reply: tx,
+            })
+            .map_err(|_| "stage3 closed".to_string())?;
+        rx.recv().map_err(|_| "mtp begin reply dropped".to_string())?
+    }
+
     /// Unified pipelined generation for one request on an acquired `SlotLease` (text-only convenience wrapper).
     #[allow(clippy::too_many_arguments)]
     pub fn generate_slot<F, EosF>(
@@ -1832,6 +1898,21 @@ impl PipelineEngine {
             lease.cache_state.ckpt_has_dflash[0] = use_dflash;
         }
         let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+        // qwen4 MTP junction prime row: the LAST prefill chunk's final pre-mixer
+        // stream row (the hidden that produced first_tok). The last segment is
+        // prompt_ids[se..] (system-preamble split) or prompt_ids[matched..]; its
+        // final chunk has s_last = seg_len % max_chunk (or max_chunk) rows.
+        let mtp_seg = if let Some(se) = sys_end { &prompt_ids[se..] } else { &prompt_ids[matched..] };
+        let mtp_prime_row = if self.has_mtp && !mtp_seg.is_empty() {
+            let s_last = if mtp_seg.len() % self.max_chunk_tokens == 0 {
+                self.max_chunk_tokens
+            } else {
+                mtp_seg.len() % self.max_chunk_tokens
+            };
+            s_last - 1
+        } else {
+            0
+        };
         let prefilled_cnt = (prompt_ids.len() - matched).max(1) as f64;
         self.telemetry.last_ttft_ms_x10.store((prefill_ms * 10.0) as u64, Ordering::Relaxed);
         let prefill_tps = prefilled_cnt / (prefill_ms / 1000.0).max(1e-4);
@@ -1862,6 +1943,7 @@ impl PipelineEngine {
             cached_tokens: matched,
             has_images,
             has_dflash: use_dflash,
+            mtp_prime_row,
         })
     }
 
@@ -1900,6 +1982,7 @@ impl PipelineEngine {
         let has_images = pre.has_images;
         let rep_active = (params.repetition_penalty - 1.0).abs() > 1e-4;
         let use_dflash = params.is_greedy() && !rep_active && pre.has_dflash && self.has_dflash2;
+        let use_mtp = params.is_greedy() && !rep_active && self.has_mtp && self.mtp_k > 0;
         let greedy_no_rep = params.is_greedy() && !rep_active;
         let mut rng_state = params.seed.unwrap_or(0x517cc1b727220a95u64);
 
@@ -1938,7 +2021,198 @@ impl PipelineEngine {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|k| (1..=7).contains(k));
 
-        if use_dflash {
+        if use_mtp {
+            // qwen4 native MTP drafter (alternative to DFlash2): the last-stage
+            // worker owns the MtpDrafter + per-slot state; drafting is FUSED into
+            // the verify round-trip (realign + draft in the Argmax reply path),
+            // exactly like the DFlash2 fused path. Fixed K (no adaptive
+            // shortening) so the MTP state's draft ingests always match the
+            // verify block.
+            let first_tok = pre.first_argmax.ok_or("missing first argmax")?;
+            if is_eos(first_tok) {
+                finish_reason = "stop";
+            } else {
+                if first_tok == END_THINK_TOKEN_ID {
+                    in_think = false;
+                }
+                gen_ids.push(first_tok);
+                self.telemetry.total_generated_tokens.fetch_add(1, Ordering::Relaxed);
+                let should_continue = on_new_tokens(&[first_tok]) && gen_ids.len() < max_new;
+                if !should_continue {
+                    finish_reason = if gen_ids.len() >= max_new { "length" } else { "stop" };
+                } else {
+                    let k_draft = self.mtp_k.max(1);
+                    let mut anchor = first_tok;
+                    let t_mb0 = std::time::Instant::now();
+                    let mut drafts = self.mtp_begin_and_draft(
+                        lease.meta.slot_id,
+                        prompt_ids,
+                        pre.mtp_prime_row,
+                        anchor,
+                        k_draft,
+                    )?;
+                    let mut last_draft_ms = t_mb0.elapsed().as_secs_f64() * 1e3;
+
+                    while gen_ids.len() < max_new {
+                        spec_steps += 1;
+                        let t_step = std::time::Instant::now();
+                        let draft_ms = last_draft_ms;
+                        // Debug hook: force every draft to be rejected so every
+                        // step takes the rollback/replay realignment path.
+                        if std::env::var("GLM5_SPEC_REJECT_ALL").is_ok() {
+                            for d in drafts.iter_mut() {
+                                *d = -1;
+                            }
+                        }
+                        let k_ver = k_draft.min(drafts.len());
+                        let b = k_ver + 1;
+                        if lease.meta.seq_len + b > lease.meta.max_seq {
+                            finish_reason = "length";
+                            break;
+                        }
+                        let mut verify_block = Vec::with_capacity(b);
+                        verify_block.push(anchor);
+                        verify_block.extend_from_slice(&drafts[..k_ver]);
+
+                        let aux_seq = self.next_aux_seq.fetch_add(1, Ordering::Relaxed);
+                        lease.meta.aux_seq = aux_seq;
+                        let (tx, rx) = mpsc::sync_channel(1);
+                        let t_verify = std::time::Instant::now();
+                        let job = ForwardJob {
+                            slot_id: lease.meta.slot_id,
+                            tokens: verify_block.clone(),
+                            s: b,
+                            past_len: lease.meta.seq_len,
+                            pending_accept: lease.meta.pending_accept,
+                            speculative_mode: true,
+                            capture_aux: false,
+                            ingest_aux_prefill: false,
+                            advance_df_ctx_only: false,
+                            aux_seq,
+                            spec_verify_drafts: Some(drafts[..k_ver].to_vec()),
+                            visual_buf: None,
+                            visual_splices: Vec::new(),
+                            head_mode: HeadMode::Argmax(b),
+                            reply: Some(tx),
+                        };
+                        self.stage0_tx
+                            .send(StageMsg::Forward { job, in_ping: 0 })
+                            .map_err(|_| "pipeline closed".to_string())?;
+                        let (target_preds, pre_drafted) = match rx
+                            .recv()
+                            .map_err(|_| "verify reply dropped".to_string())??
+                        {
+                            ForwardReply::SpecVerifyAndDraft { target_preds, next_drafts } => {
+                                (target_preds, Some(next_drafts))
+                            }
+                            ForwardReply::Argmax(v) => (v, None),
+                            _ => return Err("unexpected mtp verify reply".to_string()),
+                        };
+                        let verify_ms = t_verify.elapsed().as_secs_f64() * 1e3;
+
+                        let mut accepted_drafts = 0usize;
+                        let mut emitted = Vec::with_capacity(b);
+                        for i in 0..k_ver {
+                            if target_preds[i] == drafts[i] {
+                                emitted.push(drafts[i]);
+                                accepted_drafts += 1;
+                            } else {
+                                emitted.push(target_preds[i]);
+                                break;
+                            }
+                        }
+                        if accepted_drafts == k_ver {
+                            emitted.push(target_preds[k_ver]);
+                        }
+                        total_accepted_drafts += accepted_drafts;
+                        if std::env::var("GLM5_SPEC_DEBUG").is_ok() {
+                            eprintln!(
+                                "[mtpdbg] step={} k_ver={} acc={} accept_len={} drafts={:?} preds={:?} emitted={:?}",
+                                spec_steps, k_ver, accepted_drafts, accepted_drafts + 1,
+                                &drafts[..k_ver], &target_preds, emitted
+                            );
+                        }
+
+                        let rej = if accepted_drafts < k_ver { 1.0f32 } else { 0.0f32 };
+                        lease.meta.ema_acc = 0.80 * lease.meta.ema_acc + 0.20 * (accepted_drafts as f32);
+                        lease.meta.ema_rej = 0.80 * lease.meta.ema_rej + 0.20 * rej;
+
+                        let accept_len = accepted_drafts + 1;
+                        lease.meta.seq_len += accept_len;
+                        // Deferred spec commit (identical protocol to DFlash2).
+                        lease.meta.pending_accept = accept_len;
+                        if !has_images {
+                            fed_tokens.extend_from_slice(&verify_block[..accept_len]);
+                        }
+                        self.telemetry.dflash2_steps.fetch_add(1, Ordering::Relaxed);
+                        self.telemetry.dflash2_accepted_drafts.fetch_add(accepted_drafts as u64, Ordering::Relaxed);
+                        self.telemetry.dflash2_last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
+                        slot_tel.seq_len.store(lease.meta.seq_len, Ordering::Relaxed);
+                        slot_tel.cur_k.store(k_ver, Ordering::Relaxed);
+                        slot_tel.last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
+
+                        let mut chunk_emit = Vec::new();
+                        let mut hit_stop = false;
+                        for &t in &emitted {
+                            if is_eos(t) {
+                                finish_reason = "stop";
+                                hit_stop = true;
+                                break;
+                            }
+                            if t == END_THINK_TOKEN_ID {
+                                in_think = false;
+                            }
+                            gen_ids.push(t);
+                            chunk_emit.push(t);
+                            if gen_ids.len() >= max_new {
+                                hit_stop = true;
+                                break;
+                            }
+                        }
+                        if !chunk_emit.is_empty() {
+                            self.telemetry.total_generated_tokens.fetch_add(chunk_emit.len() as u64, Ordering::Relaxed);
+                            let dec_s = t_dec.elapsed().as_secs_f64().max(1e-3);
+                            let tps10 = ((gen_ids.len() as f64 / dec_s) * 10.0) as u64;
+                            slot_tel.decode_tps_x10.store(tps10, Ordering::Relaxed);
+                            self.telemetry.last_decode_tps_x10.store(tps10, Ordering::Relaxed);
+                            if !on_new_tokens(&chunk_emit) {
+                                hit_stop = true;
+                            }
+                        }
+                        if hit_stop {
+                            break;
+                        }
+                        if let Some(cap) = think_cap {
+                            if in_think && (gen_ids.len() >= cap || has_thinking_loop(&gen_ids)) {
+                                forced_close_think = true;
+                                break;
+                            }
+                        }
+                        anchor = *emitted.last().unwrap();
+                        let t_redraft = std::time::Instant::now();
+                        drafts = match pre_drafted {
+                            // The MTP realign + next-K draft was fused into the
+                            // verify round-trip on the last stage (full AND partial
+                            // acceptance; the deferred-commit protocol needs no
+                            // repair re-run). Its cost is inside verify_ms.
+                            Some(nd) => {
+                                last_draft_ms = 0.0;
+                                nd
+                            }
+                            None => return Err("mtp verify reply missing fused drafts".to_string()),
+                        };
+                        let redraft_ms = t_redraft.elapsed().as_secs_f64() * 1e3;
+                        if spec_prof {
+                            let step_ms = t_step.elapsed().as_secs_f64() * 1e3;
+                            eprintln!(
+                                "[specprof] mtp step={} k_ver={} acc={} draft_ms={:.2} verify_ms={:.2} redraft_ms={:.2} step_ms={:.2}",
+                                spec_steps, k_ver, accepted_drafts, draft_ms, verify_ms, redraft_ms, step_ms
+                            );
+                        }
+                    }
+                }
+            }
+        } else if use_dflash {
             let first_tok = pre.first_argmax.ok_or("missing first argmax")?;
             if is_eos(first_tok) {
                 finish_reason = "stop";
@@ -2294,6 +2568,8 @@ impl PipelineEngine {
                     cached_tokens: pre.cached_tokens,
                     has_images,
                     has_dflash: use_dflash,
+                    // The bridge segment IS the last prefill chunk (<=4 tokens).
+                    mtp_prime_row: bridge_tokens.len() - 1,
                 };
                 let mut params2 = *params;
                 params2.think_budget = None;
@@ -2371,6 +2647,8 @@ fn stage_worker_loop(
     dflash2: Option<DFlash2Model>,
     mut slot_df_caches: Vec<Option<DFlash2Cache>>,
     mut slot_df_snaps: Vec<[Option<DFlash2Snapshot>; 2]>,
+    mtp: Option<MtpDrafter>,
+    mut slot_mtp_states: Vec<MtpSlotState>,
     active_requests: Arc<AtomicUsize>,
     aux_ready_seq: Arc<Vec<[AtomicU64; 3]>>,
     telemetry: Arc<LiveTelemetry>,
@@ -2561,6 +2839,11 @@ fn stage_worker_loop(
                 if is_last {
                     if let Some(ref mut dfc) = slot_df_caches[slot_id] {
                         dfc.reset();
+                    }
+                    if let (Some(ref m), Some(slot)) = (&mtp, slot_mtp_states.get_mut(slot_id)) {
+                        if let Err(e) = m.reset_slot(slot) {
+                            res = Err(e);
+                        }
                     }
                     if let Some(tx) = ack {
                         let _ = tx.send(res);
@@ -2995,6 +3278,31 @@ fn stage_worker_loop(
                 })();
                 let _ = reply.send(res);
             }
+            StageMsg::MtpBeginAndDraft {
+                slot_id,
+                prompt_ids,
+                prime_row,
+                anchor,
+                k,
+                reply,
+            } => {
+                let res = (|| -> Result<Vec<i32>, String> {
+                    let m = mtp.as_ref().ok_or("MTP drafter not loaded")?;
+                    let slot = slot_mtp_states.get_mut(slot_id).ok_or("MTP slot state missing")?;
+                    st.stream.activate()?;
+                    m.reset_slot(slot)?;
+                    m.ingest_tokens(slot, &prompt_ids)?;
+                    m.prime_stream(slot, &st.scratch.streams_a, prime_row, 1)?;
+                    st.stream.sync()?;
+                    // Snapshot the post-begin state (pre-draft) so the FIRST
+                    // fused verify can roll back the uncommitted draft ingests.
+                    let snap = m.snapshot_state(slot)?;
+                    let drafts = m.draft_k(slot, anchor, k)?;
+                    slot.snap = Some(snap);
+                    Ok(drafts)
+                })();
+                let _ = reply.send(res);
+            }
             StageMsg::Forward { job, in_ping } => {
                 let t_stage = std::time::Instant::now();
                 let phase_code = if job.s > 8 { 1 } else { 2 };
@@ -3306,10 +3614,8 @@ fn stage_worker_loop(
                                 };
                                 st.d_argmax_ids.as_ref().unwrap().copy_to_host_async(b)?;
                                 st.stream.sync()?;
-                                // Fused GPU-3 Verify + DFlash2 Ingest + Draft (eliminates 1 CPU round-trip & queue wait!)
-                                if let (Some(ref ver_drafts), Some(ref df), Some(ref mut dfc)) =
-                                    (&job.spec_verify_drafts, &dflash2, &mut slot_df_caches[sid])
-                                {
+                                // Fused GPU-3 Verify + Drafter Ingest + Draft (eliminates 1 CPU round-trip & queue wait!)
+                                if let Some(ref ver_drafts) = job.spec_verify_drafts {
                                     let k_ver = ver_drafts.len();
                                     let mut acc = 0usize;
                                     let mut anchor = ids[0];
@@ -3345,25 +3651,87 @@ fn stage_worker_loop(
                                             );
                                         }
                                     }
-                                    if job.aux_seq > 0 {
-                                        for st_i in 0..stage_idx.min(3) {
-                                            while aux_ready_seq[sid][st_i].load(Ordering::Acquire) < job.aux_seq {
-                                                std::hint::spin_loop();
+                                    let next_drafts = if let (Some(ref m), Some(mslot)) =
+                                        (mtp.as_ref(), slot_mtp_states.get_mut(sid))
+                                    {
+                                        // qwen4 MTP: realign the drafter state to the
+                                        // committed prefix using the verify pass's
+                                        // pre-mixer streams (streams_a[row] = target
+                                        // hidden that predicted row's successor), then
+                                        // draft the next K tokens. The pre-draft QSA
+                                        // snapshot (slot.snap) enables K>=2 rollback.
+                                        (|| -> Result<Vec<i32>, String> {
+                                            let snap = mslot
+                                                .snap
+                                                .take()
+                                                .ok_or("MTP slot snapshot missing")?;
+                                            if acc == k_ver {
+                                                // Full accept: anchor+drafts already
+                                                // ingested (all committed except the
+                                                // bonus); prime the next stream from row
+                                                // k_ver (the hidden that predicted the
+                                                // bonus anchor).
+                                                m.prime_stream(
+                                                    mslot,
+                                                    &st.scratch.streams_a,
+                                                    k_ver,
+                                                    1,
+                                                )?;
+                                            } else {
+                                                // Partial/reject: roll back the
+                                                // uncommitted draft ingests, replay the
+                                                // accepted drafts with TARGET streams,
+                                                // prime row acc for the corrected token.
+                                                m.restore_state(mslot, &snap)?;
+                                                let mut off = 0usize;
+                                                while off < acc {
+                                                    let n = (acc - off).min(2);
+                                                    m.prime_stream(
+                                                        mslot,
+                                                        &st.scratch.streams_a,
+                                                        off,
+                                                        n,
+                                                    )?;
+                                                    m.ingest_tokens(
+                                                        mslot,
+                                                        &ver_drafts[off..off + n],
+                                                    )?;
+                                                    off += n;
+                                                }
+                                                m.prime_stream(mslot, &st.scratch.streams_a, acc, 1)?;
+                                            }
+                                            let new_snap = m.snapshot_state(mslot)?;
+                                            let nd = m.draft_k(mslot, anchor, k_ver)?;
+                                            mslot.snap = Some(new_snap);
+                                            Ok(nd)
+                                        })()?
+                                    } else if let (Some(ref df), Some(ref mut dfc)) =
+                                        (&dflash2, slot_df_caches[sid].as_mut())
+                                    {
+                                        if job.aux_seq > 0 {
+                                            for st_i in 0..stage_idx.min(3) {
+                                                while aux_ready_seq[sid][st_i].load(Ordering::Acquire) < job.aux_seq {
+                                                    std::hint::spin_loop();
+                                                }
                                             }
                                         }
-                                    }
-                                    // Both full and partial acceptance ingest the
-                                    // FIRST accept_len aux rows (row-exact: the
-                                    // verify pass captured rows 0..b-1) and re-draft
-                                    // from the new anchor — no repair re-run.
-                                    df.pack_and_ingest_context_kv(&st.stream, &st.cublas, dfc, accept_len)?;
-                                    let next_drafts = df.draft_block(
-                                        &st.stream,
-                                        &st.cublas,
-                                        st.lm_head.as_ref().unwrap(),
-                                        dfc,
-                                        anchor,
-                                    )?;
+                                        // Both full and partial acceptance ingest the
+                                        // FIRST accept_len aux rows (row-exact: the
+                                        // verify pass captured rows 0..b-1) and re-draft
+                                        // from the new anchor — no repair re-run.
+                                        df.pack_and_ingest_context_kv(&st.stream, &st.cublas, dfc, accept_len)?;
+                                        df.draft_block(
+                                            &st.stream,
+                                            &st.cublas,
+                                            st.lm_head.as_ref().unwrap(),
+                                            dfc,
+                                            anchor,
+                                        )?
+                                    } else {
+                                        return Err(
+                                            "spec verify drafts but no drafter loaded".to_string(),
+                                        );
+                                    };
                                     ForwardReply::SpecVerifyAndDraft {
                                         target_preds: ids,
                                         next_drafts,
@@ -3664,11 +4032,9 @@ fn stage_worker_loop(
                         for j in jobs {
                             let slice = all_ids[off..off + j.s].to_vec();
                             off += j.s;
-                            // Fused GPU-3 Verify + DFlash2 Ingest + Draft per user in ForwardBatch,
+                            // Fused GPU-3 Verify + Drafter Ingest + Draft per user in ForwardBatch,
                             // replying to user 0 IMMEDIATELY before drafting user 1 (pipelining GPU 0 with GPU 3)!
-                            let rep = if let (Some(ref ver_drafts), Some(ref df), Some(ref mut dfc)) =
-                                (&j.spec_verify_drafts, &dflash2, &mut slot_df_caches[j.slot_id])
-                            {
+                            let rep = if let Some(ref ver_drafts) = j.spec_verify_drafts {
                                 let k_ver = ver_drafts.len();
                                 let mut acc = 0usize;
                                 let mut anchor = slice[0];
@@ -3685,28 +4051,73 @@ fn stage_worker_loop(
                                     anchor = slice[k_ver];
                                 }
                                 let accept_len = acc + 1;
-                                if j.aux_seq > 0 {
-                                    for st_i in 0..stage_idx.min(3) {
-                                        while aux_ready_seq[j.slot_id][st_i].load(Ordering::Acquire) < j.aux_seq {
-                                            std::hint::spin_loop();
-                                        }
+                                // qwen4 deferred commit: fold the PLE host mirror
+                                // over the accepted prefix (MTP arm; the DFlash2
+                                // batch arm predates qwen4 batch verify and does not
+                                // fold — the single-job verify path is the qwen4 one).
+                                if st.family_id == "qwen4" {
+                                    if let Some(LayerState::Qwen4Ple(p)) =
+                                        slot_states[j.slot_id].get_mut(st.layers.len())
+                                    {
+                                        let eos = tc.eos_token_id.first().copied().unwrap_or(0);
+                                        crate::qwen4_forward::update_ple_host(
+                                            p,
+                                            &j.tokens[..accept_len],
+                                            eos,
+                                        );
                                     }
                                 }
-                                (|| -> Result<ForwardReply, String> {
-                                    st.stream.activate()?;
-                                    df.pack_and_ingest_context_kv(&st.stream, &st.cublas, dfc, accept_len)?;
-                                    let next_drafts = df.draft_block(
-                                        &st.stream,
-                                        &st.cublas,
-                                        st.lm_head.as_ref().unwrap(),
-                                        dfc,
-                                        anchor,
-                                    )?;
-                                    Ok(ForwardReply::SpecVerifyAndDraft {
-                                        target_preds: slice,
-                                        next_drafts,
-                                    })
-                                })()
+                                let next_drafts = (|| -> Result<Vec<i32>, String> {
+                                    if let (Some(ref m), Some(mslot)) =
+                                        (mtp.as_ref(), slot_mtp_states.get_mut(j.slot_id))
+                                    {
+                                        // qwen4 MTP realign + draft (see the single-job
+                                        // Forward handler for the full state discipline).
+                                        let snap = mslot.snap.take().ok_or("MTP slot snapshot missing")?;
+                                        if acc == k_ver {
+                                            m.prime_stream(mslot, &st.scratch.streams_a, k_ver, 1)?;
+                                        } else {
+                                            m.restore_state(mslot, &snap)?;
+                                            let mut off = 0usize;
+                                            while off < acc {
+                                                let n = (acc - off).min(2);
+                                                m.prime_stream(mslot, &st.scratch.streams_a, off, n)?;
+                                                m.ingest_tokens(mslot, &ver_drafts[off..off + n])?;
+                                                off += n;
+                                            }
+                                            m.prime_stream(mslot, &st.scratch.streams_a, acc, 1)?;
+                                        }
+                                        let new_snap = m.snapshot_state(mslot)?;
+                                        let nd = m.draft_k(mslot, anchor, k_ver)?;
+                                        mslot.snap = Some(new_snap);
+                                        Ok(nd)
+                                    } else if let (Some(ref df), Some(ref mut dfc)) =
+                                        (&dflash2, slot_df_caches[j.slot_id].as_mut())
+                                    {
+                                        if j.aux_seq > 0 {
+                                            for st_i in 0..stage_idx.min(3) {
+                                                while aux_ready_seq[j.slot_id][st_i].load(Ordering::Acquire) < j.aux_seq {
+                                                    std::hint::spin_loop();
+                                                }
+                                            }
+                                        }
+                                        st.stream.activate()?;
+                                        df.pack_and_ingest_context_kv(&st.stream, &st.cublas, dfc, accept_len)?;
+                                        df.draft_block(
+                                            &st.stream,
+                                            &st.cublas,
+                                            st.lm_head.as_ref().unwrap(),
+                                            dfc,
+                                            anchor,
+                                        )
+                                    } else {
+                                        Err("spec verify drafts but no drafter loaded".to_string())
+                                    }
+                                })();
+                                next_drafts.map(|nd| ForwardReply::SpecVerifyAndDraft {
+                                    target_preds: slice,
+                                    next_drafts: nd,
+                                })
                             } else {
                                 Ok(ForwardReply::Argmax(slice))
                             };

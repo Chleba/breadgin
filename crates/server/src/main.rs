@@ -66,6 +66,13 @@ enum Cmd {
         dflash2_dir: PathBuf,
         #[arg(long, default_value_t = false)]
         no_dflash2: bool,
+        /// Draft source for greedy decode: dflash2 (default) | mtp (qwen4 native MTP layer 45) | none.
+        /// GLM ignores anything but dflash2/none (its DFlash2 path is unchanged).
+        #[arg(long, default_value = "dflash2")]
+        drafter: String,
+        /// MTP draft depth K (1..=3, only with --drafter mtp)
+        #[arg(long, default_value_t = 2)]
+        mtp_k: usize,
         #[arg(long, default_value_t = false)]
         no_vision: bool,
         /// Optional image path(s) or data URI(s) for multimodal generation (implies --chat)
@@ -119,6 +126,12 @@ enum Cmd {
         dflash2_dir: PathBuf,
         #[arg(long, default_value_t = false)]
         no_dflash2: bool,
+        /// Draft source for greedy decode: dflash2 (default) | mtp (qwen4 native MTP layer 45) | none
+        #[arg(long, default_value = "dflash2")]
+        drafter: String,
+        /// MTP draft depth K (1..=3, only with --drafter mtp)
+        #[arg(long, default_value_t = 2)]
+        mtp_k: usize,
         /// Disable loading the 1.05 GiB BF16 vision encoder on GPU 0 (text-only mode)
         #[arg(long, default_value_t = false)]
         no_vision: bool,
@@ -181,6 +194,26 @@ fn load_engine_auto(
         n => Err(format!(
             "expected 1 or 4 CUDA devices, found {} (supported topologies: single-GPU, 4-GPU pipeline)",
             n
+        )),
+    }
+}
+
+/// Draft source selection for greedy speculative decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Drafter {
+    Dflash2,
+    Mtp,
+    None,
+}
+
+fn parse_drafter(s: &str) -> Result<Drafter, String> {
+    match s {
+        "dflash2" => Ok(Drafter::Dflash2),
+        "mtp" => Ok(Drafter::Mtp),
+        "none" => Ok(Drafter::None),
+        other => Err(format!(
+            "invalid --drafter '{}' (want mtp|dflash2|none)",
+            other
         )),
     }
 }
@@ -390,6 +423,7 @@ fn generate_tokens_sync<F>(
     tok: &ModelTokenizer,
     cache: &mut SeqCache,
     mut df_cache: Option<&mut DFlash2Cache>,
+    mtp_k: Option<usize>,
     prof: &mut Profiler,
     prompt_ids: &[i32],
     max_new: usize,
@@ -402,6 +436,7 @@ where
 {
     cache.reset()?;
     let use_dflash = temperature <= 1e-5 && engine.dflash2.is_some() && df_cache.is_some();
+    let use_mtp = temperature <= 1e-5 && engine.mtp.is_some() && mtp_k.is_some();
     if let Some(ref mut dfc) = df_cache {
         dfc.reset();
     }
@@ -412,7 +447,60 @@ where
     let mut spec_steps = 0usize;
     let mut total_accepted_drafts = 0usize;
 
-    if use_dflash {
+    if use_mtp {
+        // qwen4 native MTP drafter (alternative to DFlash2): stash the
+        // prefill's final pre-mixer stream, draft K tokens recursively with
+        // the MTP layer, verify with the SAME target machinery (deferred
+        // commit, bonus from row-m argmax). Lossless: acceptance is decided
+        // by the target's argmax only.
+        let k_draft = mtp_k.unwrap().max(1);
+        let mtp = engine.mtp.as_ref().unwrap();
+        let mut mtp_slot = mtp.new_slot(&engine.config.text_config)?;
+        let first_tok = engine.forward_tokens_greedy(prompt_ids, cache, None, 0, Phase::Prefill, Some(prof))?;
+        engine.mtp_begin_spec(&mut mtp_slot, prompt_ids)?;
+        let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+
+        if tok.is_eos(first_tok) {
+            return Ok((gen_ids, "stop", prefill_ms, 0, 0));
+        }
+        gen_ids.push(first_tok);
+        if !on_new_tokens(&[first_tok]) {
+            return Ok((gen_ids, "stop", prefill_ms, 0, 0));
+        }
+
+        let mut anchor = first_tok;
+        let spec_dbg = std::env::var("GLM5_SPEC_DEBUG").is_ok();
+        while gen_ids.len() < max_new {
+            spec_steps += 1;
+            let (emitted, acc) = engine.step_mtp_greedy(anchor, cache, &mut mtp_slot, k_draft, spec_steps as u64, Some(prof))?;
+            total_accepted_drafts += acc;
+            if spec_dbg { eprintln!("[specdbg] gen_idx={} emitted={:?} acc={}", gen_ids.len(), emitted, acc); }
+
+            let mut chunk_emit = Vec::new();
+            let mut hit_stop = false;
+            for &t in &emitted {
+                if tok.is_eos(t) {
+                    finish_reason = "stop";
+                    hit_stop = true;
+                    break;
+                }
+                gen_ids.push(t);
+                chunk_emit.push(t);
+                if gen_ids.len() >= max_new {
+                    hit_stop = true;
+                    break;
+                }
+            }
+            if !chunk_emit.is_empty() && !on_new_tokens(&chunk_emit) {
+                break;
+            }
+            if hit_stop {
+                break;
+            }
+            anchor = *emitted.last().unwrap();
+        }
+        Ok((gen_ids, finish_reason, prefill_ms, spec_steps, total_accepted_drafts))
+    } else if use_dflash {
         let dfc = df_cache.unwrap();
         let first_tok = engine.forward_tokens_greedy(prompt_ids, cache, Some(dfc), 0, Phase::Prefill, Some(prof))?;
         let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
@@ -1635,13 +1723,22 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
         }
         Cmd::Generate {
             model_dir, dflash2_dir, no_dflash2, no_vision, images, prompt, chat, thinking, max_tokens,
-            temperature, top_p, max_seq_len, profiler, report_html, report_jsonl,
+            temperature, top_p, max_seq_len, profiler, report_html, report_jsonl, drafter, mtp_k,
         } => {
             let level = ProfilerLevel::from_str_opt(&profiler)?;
-            let df_path = resolve_dflash2_dir(&model_dir, &dflash2_dir, no_dflash2);
+            let drafter = parse_drafter(&drafter)?;
+            let df_path = match drafter {
+                Drafter::Dflash2 => resolve_dflash2_dir(&model_dir, &dflash2_dir, no_dflash2),
+                _ => None,
+            };
             let df_opt = df_path.as_deref();
             let enable_vision = !no_vision && !images.is_empty();
-            let engine = load_engine_auto(&model_dir, df_opt, enable_vision, 2048, max_seq_len)?;
+            let mut engine = load_engine_auto(&model_dir, df_opt, enable_vision, 2048, max_seq_len)?;
+            if drafter == Drafter::Mtp {
+                engine.load_mtp_drafter(&model_dir, max_seq_len)?;
+                eprintln!("[generate] qwen4 MTP drafter loaded (K={})", mtp_k);
+            }
+            let engine = engine;
             let tok = ModelTokenizer::load(&model_dir, engine.eos_token_ids())?;
             if !images.is_empty() {
                 let mut parts: Vec<serde_json::Value> = images
@@ -1733,8 +1830,9 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 tok.encode(&input_text)?
             };
             let t_all = Instant::now();
+            let mtp_k_opt = if drafter == Drafter::Mtp { Some(mtp_k.max(1)) } else { None };
             let (gen_ids, _, prefill_ms, spec_steps, acc_drafts) = generate_tokens_sync(
-                &engine, &tok, &mut cache, df_cache.as_mut(), &mut prof,
+                &engine, &tok, &mut cache, df_cache.as_mut(), mtp_k_opt, &mut prof,
                 &prompt_ids, max_tokens, temperature, top_p, |_| true,
             )?;
             let dec_s = (t_all.elapsed().as_secs_f64() - prefill_ms / 1000.0).max(1e-6);
@@ -1813,9 +1911,9 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             eprintln!("[bench] Warmup pass (capturing S=1 and S=8 CUDA Graphs)...");
             {
                 let mut p0 = Profiler::new(ProfilerLevel::Off, "warmup", 64, engine.profiler_dims()?);
-                let _ = generate_tokens_sync(&engine, &tok, &mut cache, None, &mut p0, &prose_ids, 8, 0.0, 1.0, |_| true)?;
+                let _ = generate_tokens_sync(&engine, &tok, &mut cache, None, None, &mut p0, &prose_ids, 8, 0.0, 1.0, |_| true)?;
                 if engine.dflash2.is_some() {
-                    let _ = generate_tokens_sync(&engine, &tok, &mut cache, df_cache.as_mut(), &mut p0, &prose_ids, 16, 0.0, 1.0, |_| true)?;
+                    let _ = generate_tokens_sync(&engine, &tok, &mut cache, df_cache.as_mut(), None, &mut p0, &prose_ids, 16, 0.0, 1.0, |_| true)?;
                 }
             }
 
@@ -1875,7 +1973,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 let mut p = Profiler::new(ProfilerLevel::Off, "dflash2-prose", 64, engine.profiler_dims()?);
                 let t0 = Instant::now();
                 let (ids_df_p, _, pre_df_p, steps_p, acc_p) = generate_tokens_sync(
-                    &engine, &tok, &mut cache, df_cache.as_mut(), &mut p,
+                    &engine, &tok, &mut cache, df_cache.as_mut(), None, &mut p,
                     &prose_ids, decode_tokens, 0.0, 1.0, |_| true,
                 )?;
                 let dec_df_p_s = (t0.elapsed().as_secs_f64() - pre_df_p / 1000.0).max(1e-6);
@@ -1898,7 +1996,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 eprintln!("[bench] 4/5 Running DFlash2 K=7 on CODE ({} toks)...", decode_tokens);
                 let t1 = Instant::now();
                 let (ids_df_c, _, pre_df_c, steps_c, acc_c) = generate_tokens_sync(
-                    &engine, &tok, &mut cache, df_cache.as_mut(), &mut p,
+                    &engine, &tok, &mut cache, df_cache.as_mut(), None, &mut p,
                     &code_ids, decode_tokens, 0.0, 1.0, |_| true,
                 )?;
                 let dec_df_c_s = (t1.elapsed().as_secs_f64() - pre_df_c / 1000.0).max(1e-6);
@@ -1918,7 +2016,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 eprintln!("[bench] 5/5 Running DFlash2 K=7 on STRUCTURED JSON ({} toks)...", decode_tokens);
                 let t2 = Instant::now();
                 let (ids_df_s, _, pre_df_s, steps_s, acc_s) = generate_tokens_sync(
-                    &engine, &tok, &mut cache, df_cache.as_mut(), &mut p,
+                    &engine, &tok, &mut cache, df_cache.as_mut(), None, &mut p,
                     &structured_ids, decode_tokens, 0.0, 1.0, |_| true,
                 )?;
                 let dec_df_s_s = (t2.elapsed().as_secs_f64() - pre_df_s / 1000.0).max(1e-6);
@@ -1976,8 +2074,11 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
         Cmd::Serve {
             model_dir, dflash2_dir, no_dflash2, no_vision, host, port, served_model_name,
             max_seq_len, gpu_memory_utilization, max_num_seqs, max_chunk_tokens, profiler, sandbox,
+            drafter, mtp_k,
         } => {
             let level = ProfilerLevel::from_str_opt(&profiler)?;
+            let drafter = parse_drafter(&drafter)?;
+            let mtp_k = mtp_k.max(1);
             let sandbox_mode = SandboxMode::from_str_opt(&sandbox)?;
             let sb_status = detect_sandbox_status(sandbox_mode);
             if sandbox_mode == SandboxMode::Strict && (sb_status.landlock_abi <= 0 || !sb_status.seccomp_bpf) {
@@ -1991,9 +2092,15 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 sandbox_mode.label(),
                 sb_status.label
             );
-            let df_path = resolve_dflash2_dir(&model_dir, &dflash2_dir, no_dflash2);
+            let df_path = match drafter {
+                Drafter::Dflash2 => resolve_dflash2_dir(&model_dir, &dflash2_dir, no_dflash2),
+                _ => None,
+            };
             let df_opt = df_path.as_deref();
-            let engine = load_engine_auto(&model_dir, df_opt, !no_vision, max_chunk_tokens, max_seq_len)?;
+            let mut engine = load_engine_auto(&model_dir, df_opt, !no_vision, max_chunk_tokens, max_seq_len)?;
+            if drafter == Drafter::Mtp {
+                eprintln!("[glm53f-sm80] qwen4 MTP drafter (K={}) — loading after KV sizing", mtp_k);
+            }
             let tokenizer = Arc::new(ModelTokenizer::load(&model_dir, engine.eos_token_ids())?);
             let num_slots = max_num_seqs.max(1);
             let (eff_max_seq, total_kv_tokens) =
@@ -2002,9 +2109,16 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 "[glm53f-sm80] Auto VRAM KV sizing (util={:.2}): max_seq_len={} per slot x {} concurrent slots = {} total KV tokens!",
                 gpu_memory_utilization, eff_max_seq, num_slots, total_kv_tokens
             );
+            if drafter == Drafter::Mtp {
+                engine.load_mtp_drafter(&model_dir, eff_max_seq)?;
+                eprintln!("[glm53f-sm80] qwen4 MTP drafter loaded from main checkpoint (K={}, max_seq={})", mtp_k, eff_max_seq);
+            }
             let prof_dims = engine.profiler_dims()?;
             let prof = Profiler::new(level, model_dir.display().to_string(), 65536, prof_dims);
-            let pipeline = Arc::new(PipelineEngine::from_engine(engine, num_slots, eff_max_seq)?);
+            let mut pipeline = PipelineEngine::from_engine(engine, num_slots, eff_max_seq)?;
+            pipeline.has_mtp = drafter == Drafter::Mtp;
+            pipeline.mtp_k = mtp_k;
+            let pipeline = Arc::new(pipeline);
             // Family-aware advertised id: honor an explicit --served-model-name,
             // otherwise derive from the loaded family so a qwen4 checkpoint does
             // not advertise GLM ids (GLM default unchanged: "glm-5.3-flash").
