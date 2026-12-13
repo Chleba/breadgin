@@ -76,3 +76,30 @@ mtp K=2 and K=3 (512-token RoPE-prompt generations). Server-path gate
 bytes each). Reject path (`GLM5_SPEC_REJECT_ALL=1`, CLI K=2): rc=0, no
 drift/abort, byte-identical output, all 512 steps rejected
 (mean_tok_per_step=1.00).
+
+## Post-doorbell re-sweep (2026-12-13, sync-free decode loop)
+
+The pinned-doorbell decode loop (qwen4 DP1: mapped pinned {seq,token,eos}
+publish instead of cudaStreamSynchronize + per-step D2H; self-fed input token)
+was re-swept in full — same harness, same prompt, 3 reps per mode:
+
+| mode          | tok/s (doorbell) | tok/s (before) | delta |
+|---------------|------------------|----------------|-------|
+| plain         |  67.6            | 67.5           | ~0    |
+| dflash2 K=3   | 110.9            | 110.9          | ~0    |
+| mtp K=1       | 102.5            | 102.5          | ~0    |
+| mtp K=2       | 112.5            | 112.4          | ~0    |
+| mtp K=3       | 111.6            | 111.5          | ~0    |
+
+Throughput is UNCHANGED across all modes: the decode step is GPU-bound, not
+sync-bound. `GLM5_DECODE_PROFILE=1` on the CLI plain path (511 steps, doorbell
+active on every step, db=1): host staging 0.009 ms + launch 0.017 ms +
+stream sync 0.000 ms per step — the remaining ~14.2 ms is pure GPU forward
+time (`GLM5_SPEC_PROFILE` mean fwd_ms 14.31 vs 13.6 ms fixed pre-doorbell).
+The doorbell win is structural (no per-step sync/D2H/H2D in the host loop,
+~0.03 ms/step host overhead) and matters for concurrency, not for single-
+stream batch-1 latency, which is now exactly the GPU kernel time.
+
+Determinism gate (CLI, 512-token RoPE prompt, temp 0, post-doorbell binary):
+3x plain + 3x mtp K=2 all byte-identical to the pre-doorbell baseline
+(md5 305a77d4…). Server losslessness (mtp2 + k3): PASS byte-identical.
