@@ -3534,16 +3534,30 @@ fn stage_worker_loop(
                         _ => None,
                     };
 
+                    // GLM5_DECODE_PROFILE=2/3 records CUDA events inside the stage
+                    // body — event-record nodes must never be captured into the
+                    // replayed graph ("operation not permitted when stream is
+                    // capturing"), so profiling forces eager, mirroring the
+                    // forward_chunk guards in model.rs. GLM5_NO_GRAPH likewise.
+                    let dprof_level = std::env::var("GLM5_DECODE_PROFILE")
+                        .ok()
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(0);
+                    let no_graph = std::env::var("GLM5_NO_GRAPH").is_ok();
                     let use_graph_s1 = !job.speculative_mode
                         && !job.capture_aux
                         && job.visual_buf.is_none()
                         && job.s == 1
-                        && include_head_argmax == Some(1);
+                        && include_head_argmax == Some(1)
+                        && !no_graph
+                        && dprof_level < 2;
                     let use_graph_s1_body = !job.speculative_mode
                         && !job.capture_aux
                         && job.visual_buf.is_none()
                         && job.s == 1
-                        && matches!(job.head_mode, HeadMode::FullLogitsLast);
+                        && matches!(job.head_mode, HeadMode::FullLogitsLast)
+                        && !no_graph
+                        && dprof_level < 2;
                     let spec_slot = if job.speculative_mode
                         && job.capture_aux
                         && job.visual_buf.is_none()
