@@ -825,11 +825,41 @@ fn run_qwen4_moe_forward(
     )?;
     p3_end!();
 
-    // Routed experts via the existing Marlin W4A16 path (swiglu_limit 0 = no clamp).
-    // Deterministic variant: decode-size batches (S <= 8) take the prefill16
-    // partials+reduce path — the default decode path reduces via FP32 atomicAdd
-    // whose order is warp-scheduling dependent (run-to-run token jitter).
+    // Routed experts. Default: the existing Marlin W4A16 path (swiglu_limit 0
+    // = no clamp), deterministic variant (decode-size batches take the
+    // prefill16 partials+reduce path — the default decode path reduces via
+    // FP32 atomicAdd whose order is warp-scheduling dependent).
+    // GLM5_MOE_GEMV=1: qwen4-only M<=2 GEMV path — W4A16 group-128
+    // dequant-in-register dot-product GEMV on the SAME Marlin-repacked layout,
+    // deterministic fixed-order FP32 accumulation. Decode-only (S <= 2);
+    // verify passes (S > 2) keep Marlin. Numerics differ from the Marlin mma
+    // path (FP32 products vs FP16 mma) -> outputs re-baselined when enabled.
     p3_begin!("moe_routed");
+    let moe_gemv = s <= 2
+        && std::env::var("GLM5_MOE_GEMV").map_or(false, |v| v == "1");
+    if moe_gemv {
+        check(
+            unsafe {
+                glm5_kernels::glm5_qwen4_moe_gemv(
+                    x.as_ptr(),
+                    sc.moe_topk_idx.as_i32_ptr(),
+                    sc.moe_topk_w.as_f32_ptr(),
+                    moe.d_gate_p_ptrs.as_ptr_array(),
+                    moe.d_gate_s_ptrs.as_ptr_array(),
+                    moe.d_up_p_ptrs.as_ptr_array(),
+                    moe.d_up_s_ptrs.as_ptr_array(),
+                    moe.d_down_p_ptrs.as_ptr_array(),
+                    moe.d_down_s_ptrs.as_ptr_array(),
+                    sc.moe_inter_f16.as_mut_ptr(),
+                    sc.moe_partials_f32.as_f32_mut_ptr(),
+                    sc.moe_acc_f32.as_f32_mut_ptr(),
+                    s as i32, k as i32, d as i32, tc.moe_intermediate_size as i32,
+                    tc.swiglu_limit,
+                )
+            },
+            "q4_moe_gemv",
+        )?;
+    } else {
     check(
         unsafe {
             glm5_kernels::glm5_moe_w4a16_marlin_gpu_deterministic(
@@ -854,6 +884,7 @@ fn run_qwen4_moe_forward(
         },
         "q4_moe_marlin",
     )?;
+    }
     p3_end!();
 
     // Shared expert (BF16 MLP) + sigmoid gate combine (modeling:735-741).

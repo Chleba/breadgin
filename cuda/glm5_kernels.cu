@@ -4475,6 +4475,232 @@ extern "C" int glm5_moe_w4a16_marlin_gpu_deterministic(
         scratch_partials_f32, Y_f32, S, topk, hidden_size, moe_inter_size, swiglu_limit, true);
 }
 
+
+// ===========================================================================
+// QWEN4-ONLY MoE M<=2 GEMV (env GLM5_MOE_GEMV=1). W4A16 group-128
+// dequant-in-register dot-product GEMV consuming the SAME Marlin-repacked
+// weight layout (no requantization): per (warp_tile, grp) tile of 64 uint4,
+// lane l covers rows r0 = tile*16 + (l>>2), r1 = r0 + 8 at k offsets
+//   c*16 + (l&3)*2 + {0,1}     (even words: u0/u2) and
+//   c*16 + 8 + (l&3)*2 + {0,1} (odd words:  u1/u3), c = half*4 + ks.
+// One warp per 16-row tile -> each tile is read exactly once. FP32
+// accumulation in a fixed order (k ascending within each 128-group, groups
+// ascending, fixed xor-shuffle lane reduction) -> run-to-run deterministic.
+// Numerics differ from the Marlin mma path (FP32 products vs FP16 mma) ->
+// outputs are re-baselined when this path is enabled.
+// ===========================================================================
+
+static __device__ __forceinline__ float qwen4_gemv_nibble(uint32_t w, int shift) {
+    return (float)((w >> shift) & 0xFu) - 8.0f;
+}
+
+// Gate+Up GEMV + clamped SwiGLU for one (token, topk-slot) assignment.
+// grid: (ceil(N/16 / WARPS), S*topk), block: WARPS*32. inter: [S*topk, N] fp16.
+template<int WARPS>
+__global__ void qwen4_moe_gemv_gate_up_kernel(
+    const __nv_bfloat16* __restrict__ X,      // [S, K]
+    const int32_t* __restrict__ topk_idx,     // [S, topk]
+    const void* const* __restrict__ gp_ptrs,
+    const void* const* __restrict__ gs_ptrs,
+    const void* const* __restrict__ up_ptrs,
+    const void* const* __restrict__ us_ptrs,
+    __half* __restrict__ inter,               // [S*topk, N]
+    int topk, int K, int N, float swiglu_limit)
+{
+    int slot = blockIdx.y;                    // s*topk + j
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int warp_tile = blockIdx.x * WARPS + warp;
+    int row_base = warp_tile * 16;
+    if (row_base >= N) return;
+    int s = slot / topk;
+    int eid = topk_idx[slot];
+
+    int groupID = lane >> 2;
+    int tid_g = lane & 3;
+    int K_groups = K >> 7;
+    const uint4* g_tile = reinterpret_cast<const uint4*>(gp_ptrs[eid]) + (size_t)warp_tile * K_groups * 64;
+    const uint4* u_tile = reinterpret_cast<const uint4*>(up_ptrs[eid]) + (size_t)warp_tile * K_groups * 64;
+    const __nv_bfloat16* g_sc = reinterpret_cast<const __nv_bfloat16*>(gs_ptrs[eid]) + (size_t)warp_tile * K_groups * 16;
+    const __nv_bfloat16* u_sc = reinterpret_cast<const __nv_bfloat16*>(us_ptrs[eid]) + (size_t)warp_tile * K_groups * 16;
+    const __nv_bfloat16* x_row = X + (size_t)s * K;
+
+    float acc_g0 = 0.0f, acc_g1 = 0.0f, acc_u0 = 0.0f, acc_u1 = 0.0f;
+    for (int grp = 0; grp < K_groups; ++grp) {
+        uint4 gw0 = ld_cs_u4(g_tile + (size_t)grp * 64 + lane);       // half 0
+        uint4 gw1 = ld_cs_u4(g_tile + (size_t)grp * 64 + 32 + lane);  // half 1
+        uint4 uw0 = ld_cs_u4(u_tile + (size_t)grp * 64 + lane);
+        uint4 uw1 = ld_cs_u4(u_tile + (size_t)grp * 64 + 32 + lane);
+        uint32_t gw[8] = {gw0.x, gw0.y, gw0.z, gw0.w, gw1.x, gw1.y, gw1.z, gw1.w};
+        uint32_t uw[8] = {uw0.x, uw0.y, uw0.z, uw0.w, uw1.x, uw1.y, uw1.z, uw1.w};
+        float pg0 = 0.0f, pg1 = 0.0f, pu0 = 0.0f, pu1 = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            // Word base within the flat 8-word array: half h = c>>2 occupies
+            // words [h*4, h*4+4); within it: x=even/row0, y=odd/row0,
+            // z=even/row1, w=odd/row1. Nibble ks at bits ks*4 -> k+0,
+            // nibble 16+ks -> k+1 (ks = c&3).
+            int wi = (c >> 2) * 4;
+            int sh = (c & 3) * 4;
+            int base = grp * 128 + c * 16 + tid_g * 2;
+            float2 x0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(x_row + base));
+            float2 x8 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(x_row + base + 8));
+            pg0 = fmaf(qwen4_gemv_nibble(gw[wi + 0], sh),     x0.x, pg0);
+            pg0 = fmaf(qwen4_gemv_nibble(gw[wi + 0], sh + 16), x0.y, pg0);
+            pg0 = fmaf(qwen4_gemv_nibble(gw[wi + 1], sh),     x8.x, pg0);
+            pg0 = fmaf(qwen4_gemv_nibble(gw[wi + 1], sh + 16), x8.y, pg0);
+            pu0 = fmaf(qwen4_gemv_nibble(uw[wi + 0], sh),     x0.x, pu0);
+            pu0 = fmaf(qwen4_gemv_nibble(uw[wi + 0], sh + 16), x0.y, pu0);
+            pu0 = fmaf(qwen4_gemv_nibble(uw[wi + 1], sh),     x8.x, pu0);
+            pu0 = fmaf(qwen4_gemv_nibble(uw[wi + 1], sh + 16), x8.y, pu0);
+            pg1 = fmaf(qwen4_gemv_nibble(gw[wi + 2], sh),     x0.x, pg1);
+            pg1 = fmaf(qwen4_gemv_nibble(gw[wi + 2], sh + 16), x0.y, pg1);
+            pg1 = fmaf(qwen4_gemv_nibble(gw[wi + 3], sh),     x8.x, pg1);
+            pg1 = fmaf(qwen4_gemv_nibble(gw[wi + 3], sh + 16), x8.y, pg1);
+            pu1 = fmaf(qwen4_gemv_nibble(uw[wi + 2], sh),     x0.x, pu1);
+            pu1 = fmaf(qwen4_gemv_nibble(uw[wi + 2], sh + 16), x0.y, pu1);
+            pu1 = fmaf(qwen4_gemv_nibble(uw[wi + 3], sh),     x8.x, pu1);
+            pu1 = fmaf(qwen4_gemv_nibble(uw[wi + 3], sh + 16), x8.y, pu1);
+        }
+        // Per-group scale applied once per 128-group (Marlin semantics).
+        acc_g0 = fmaf(pg0, __bfloat162float(__ldg(g_sc + (size_t)grp * 16 + groupID)), acc_g0);
+        acc_g1 = fmaf(pg1, __bfloat162float(__ldg(g_sc + (size_t)grp * 16 + groupID + 8)), acc_g1);
+        acc_u0 = fmaf(pu0, __bfloat162float(__ldg(u_sc + (size_t)grp * 16 + groupID)), acc_u0);
+        acc_u1 = fmaf(pu1, __bfloat162float(__ldg(u_sc + (size_t)grp * 16 + groupID + 8)), acc_u1);
+    }
+
+    // Combine the 4 lanes of each row group (fixed xor order -> bitwise
+    // deterministic; FP add is commutative so all 4 lanes agree bitwise).
+    #pragma unroll
+    for (int off = 2; off > 0; off >>= 1) {
+        acc_g0 += __shfl_xor_sync(0xffffffff, acc_g0, off);
+        acc_g1 += __shfl_xor_sync(0xffffffff, acc_g1, off);
+        acc_u0 += __shfl_xor_sync(0xffffffff, acc_u0, off);
+        acc_u1 += __shfl_xor_sync(0xffffffff, acc_u1, off);
+    }
+    if (tid_g == 0) {
+        int r0 = row_base + groupID, r1 = r0 + 8;
+        float g0 = acc_g0, u0 = acc_u0, g1 = acc_g1, u1 = acc_u1;
+        if (swiglu_limit > 0.0f) {
+            g0 = fminf(g0, swiglu_limit); u0 = fminf(fmaxf(u0, -swiglu_limit), swiglu_limit);
+            g1 = fminf(g1, swiglu_limit); u1 = fminf(fmaxf(u1, -swiglu_limit), swiglu_limit);
+        }
+        inter[(size_t)slot * N + r0] = __float2half(fast_silu(g0) * u0);
+        inter[(size_t)slot * N + r1] = __float2half(fast_silu(g1) * u1);
+    }
+}
+
+// Down GEMV for one assignment: partials[slot, :] = topk_w * (inter[slot] @ W_d^T).
+// Same tile mapping as the gate_up kernel; deterministic fixed-order FP32
+// accumulation; the [S, topk, N] partials are reduced by the existing
+// moe_reduce_partials_vec_kernel (fixed k order -> deterministic).
+template<int WARPS>
+__global__ void qwen4_moe_gemv_down_kernel(
+    const __half* __restrict__ inter,         // [S*topk, K]
+    const int32_t* __restrict__ topk_idx,
+    const float* __restrict__ topk_w,
+    const void* const* __restrict__ dp_ptrs,
+    const void* const* __restrict__ ds_ptrs,
+    float* __restrict__ partials,             // [S*topk, N]
+    int topk, int K, int N)
+{
+    int slot = blockIdx.y;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int warp_tile = blockIdx.x * WARPS + warp;
+    int row_base = warp_tile * 16;
+    if (row_base >= N) return;
+    int eid = topk_idx[slot];
+    float wt = topk_w[slot];
+
+    int groupID = lane >> 2;
+    int tid_g = lane & 3;
+    int K_groups = K >> 7;
+    const uint4* d_tile = reinterpret_cast<const uint4*>(dp_ptrs[eid]) + (size_t)warp_tile * K_groups * 64;
+    const __nv_bfloat16* d_sc = reinterpret_cast<const __nv_bfloat16*>(ds_ptrs[eid]) + (size_t)warp_tile * K_groups * 16;
+    const __half* x_row = inter + (size_t)slot * K;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int grp = 0; grp < K_groups; ++grp) {
+        uint4 dw0 = ld_cs_u4(d_tile + (size_t)grp * 64 + lane);
+        uint4 dw1 = ld_cs_u4(d_tile + (size_t)grp * 64 + 32 + lane);
+        uint32_t dw[8] = {dw0.x, dw0.y, dw0.z, dw0.w, dw1.x, dw1.y, dw1.z, dw1.w};
+        float p0 = 0.0f, p1 = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            int wi = (c >> 2) * 4;
+            int sh = (c & 3) * 4;
+            int base = grp * 128 + c * 16 + tid_g * 2;
+            float2 x0 = __half22float2(*reinterpret_cast<const __half2*>(x_row + base));
+            float2 x8 = __half22float2(*reinterpret_cast<const __half2*>(x_row + base + 8));
+            p0 = fmaf(qwen4_gemv_nibble(dw[wi + 0], sh),     x0.x, p0);
+            p0 = fmaf(qwen4_gemv_nibble(dw[wi + 0], sh + 16), x0.y, p0);
+            p0 = fmaf(qwen4_gemv_nibble(dw[wi + 1], sh),     x8.x, p0);
+            p0 = fmaf(qwen4_gemv_nibble(dw[wi + 1], sh + 16), x8.y, p0);
+            p1 = fmaf(qwen4_gemv_nibble(dw[wi + 2], sh),     x0.x, p1);
+            p1 = fmaf(qwen4_gemv_nibble(dw[wi + 2], sh + 16), x0.y, p1);
+            p1 = fmaf(qwen4_gemv_nibble(dw[wi + 3], sh),     x8.x, p1);
+            p1 = fmaf(qwen4_gemv_nibble(dw[wi + 3], sh + 16), x8.y, p1);
+        }
+        acc0 = fmaf(p0, __bfloat162float(__ldg(d_sc + (size_t)grp * 16 + groupID)), acc0);
+        acc1 = fmaf(p1, __bfloat162float(__ldg(d_sc + (size_t)grp * 16 + groupID + 8)), acc1);
+    }
+    #pragma unroll
+    for (int off = 2; off > 0; off >>= 1) {
+        acc0 += __shfl_xor_sync(0xffffffff, acc0, off);
+        acc1 += __shfl_xor_sync(0xffffffff, acc1, off);
+    }
+    if (tid_g == 0) {
+        int r0 = row_base + groupID, r1 = r0 + 8;
+        partials[(size_t)slot * N + r0] = wt * acc0;
+        partials[(size_t)slot * N + r1] = wt * acc1;
+    }
+}
+
+// Qwen4-only M<=2 GEMV MoE entry (GLM5_MOE_GEMV=1). Same argument contract as
+// glm5_moe_w4a16_marlin_gpu_deterministic, but scratch_inter_f16 is used as
+// [S*topk, moe_inter_size] fp16 (the Marlin [64,8,N] layout is NOT reused) and
+// scratch_x_f16 / dedup scratch are unused. Y_f32 = sum_j w_j * down_out via
+// the deterministic partials reduce.
+extern "C" int glm5_qwen4_moe_gemv(
+    const void* X_bf16,
+    const int32_t* d_topk_idx,
+    const float* d_topk_w,
+    const void* const* d_gate_p_ptrs,
+    const void* const* d_gate_s_ptrs,
+    const void* const* d_up_p_ptrs,
+    const void* const* d_up_s_ptrs,
+    const void* const* d_down_p_ptrs,
+    const void* const* d_down_s_ptrs,
+    void* scratch_inter_f16,
+    float* scratch_partials_f32,
+    float* Y_f32,
+    int S, int topk, int hidden_size, int moe_inter_size, float swiglu_limit)
+{
+    if (S <= 0) return 0;
+    int slots = S * topk;
+    dim3 g1((moe_inter_size + 15) / 16, slots);
+    qwen4_moe_gemv_gate_up_kernel<4><<<g1, 128, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(X_bf16), d_topk_idx,
+        d_gate_p_ptrs, d_gate_s_ptrs, d_up_p_ptrs, d_up_s_ptrs,
+        reinterpret_cast<__half*>(scratch_inter_f16),
+        topk, hidden_size, moe_inter_size, swiglu_limit);
+    CHECK_RET(cudaGetLastError());
+
+    dim3 g2((hidden_size + 15) / 16, slots);
+    qwen4_moe_gemv_down_kernel<4><<<g2, 128, 0, g_glm5_stream>>>(
+        reinterpret_cast<__half*>(scratch_inter_f16), d_topk_idx, d_topk_w,
+        d_down_p_ptrs, d_down_s_ptrs, scratch_partials_f32,
+        topk, moe_inter_size, hidden_size);
+    CHECK_RET(cudaGetLastError());
+
+    dim3 g3(((hidden_size >> 2) + 255) / 256, S);
+    moe_reduce_partials_vec_kernel<<<g3, 256, 0, g_glm5_stream>>>(
+        scratch_partials_f32, Y_f32, S, topk, hidden_size);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
 extern "C" int glm5_moe_w4a16_gpu_all(
     const void* X_bf16,
     const int32_t* d_topk_idx,

@@ -149,6 +149,26 @@ int glm5_moe_w4a16_marlin_gpu_deterministic(
     float* Y_f32,
     int S, int topk, int hidden_size, int moe_inter_size, float swiglu_limit);
 
+// Qwen4-only M<=2 GEMV MoE (env GLM5_MOE_GEMV=1 in the engine call site).
+// Same Marlin-repacked weight layout; scratch_inter_f16 is used as
+// [S*topk, moe_inter_size] fp16 (NOT the Marlin [64,8,N] layout);
+// scratch_x_f16 / dedup scratch unused. Deterministic fixed-order FP32
+// accumulation; Y_f32 = sum_j w_j * down_out via the partials reduce.
+int glm5_qwen4_moe_gemv(
+    const void* X_bf16,
+    const int32_t* d_topk_idx,
+    const float* d_topk_w,
+    const void* const* d_gate_p_ptrs,
+    const void* const* d_gate_s_ptrs,
+    const void* const* d_up_p_ptrs,
+    const void* const* d_up_s_ptrs,
+    const void* const* d_down_p_ptrs,
+    const void* const* d_down_s_ptrs,
+    void* scratch_inter_f16,
+    float* scratch_partials_f32,
+    float* Y_f32,
+    int S, int topk, int hidden_size, int moe_inter_size, float swiglu_limit);
+
 // Legacy non-repacked W4A16 GPU-all (kept for reference/fallback)
 int glm5_moe_w4a16_gpu_all(
     const void* X_bf16,                // [S, hidden_size]

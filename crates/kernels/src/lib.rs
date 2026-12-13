@@ -143,6 +143,32 @@ extern "C" {
         swiglu_limit: f32,
     ) -> i32;
 
+    /// Qwen4-only M<=2 GEMV MoE (env GLM5_MOE_GEMV=1 in the engine call site).
+    /// Same Marlin-repacked weight layout; scratch_inter_f16 is used as
+    /// [S*topk, moe_inter_size] fp16 (NOT the Marlin [64,8,N] layout);
+    /// scratch_x_f16 / dedup scratch unused. Deterministic fixed-order FP32
+    /// accumulation; Y_f32 = sum_j w_j * down_out via the partials reduce.
+    #[allow(clippy::too_many_arguments)]
+    pub fn glm5_qwen4_moe_gemv(
+        x_bf16: *const c_void,
+        d_topk_idx: *const i32,
+        d_topk_w: *const f32,
+        d_gate_p_ptrs: *const *const c_void,
+        d_gate_s_ptrs: *const *const c_void,
+        d_up_p_ptrs: *const *const c_void,
+        d_up_s_ptrs: *const *const c_void,
+        d_down_p_ptrs: *const *const c_void,
+        d_down_s_ptrs: *const *const c_void,
+        scratch_inter_f16: *mut c_void,
+        scratch_partials_f32: *mut f32,
+        y_f32: *mut f32,
+        s: i32,
+        topk: i32,
+        hidden_size: i32,
+        moe_inter_size: i32,
+        swiglu_limit: f32,
+    ) -> i32;
+
     pub fn glm5_moe_w4a16_gpu_all(
         x_bf16: *const c_void,
         d_topk_idx: *const i32,
