@@ -1,0 +1,83 @@
+# qwen4 decode-step per-phase profile (DP2, 2026-12-13)
+
+Question: where do the 14.3 ms/step of qwen4 plain decode (67.5 tok/s) go?
+Method: `GLM5_DECODE_PROFILE=3` — CUDA event pairs around named kernel groups
+in the qwen4 stage body (eager mode; level >= 2 disables graph capture since
+event-record nodes cannot be captured). Events are read after the body-final
+sync. 127 decode steps, real Qwen4-35B-A3B checkpoint, temp 0, ~215-token
+sequence (87-token prompt + 128 generated). Eager total 14.9 ms vs 14.3 ms
+graph-mode step time — event overhead ~0.6 ms; relative shares are valid.
+
+## Per-segment means (ms per decode step, 40 layers = 30 GDN + 10 QSA)
+
+| segment                | ms/step | % of step | per-layer µs |
+|------------------------|---------|-----------|--------------|
+| qsa_attn (attn+gate+o) | 2.730   | 18.3%     | 273 (QSA)    |
+| qsa_topk (indexer)     | 2.360   | 15.8%     | 236 (QSA)    |
+| moe_routed (marlin)    | 2.067   | 13.9%     | 52           |
+| gdn_proj (4 in_proj)   | 1.213   | 8.1%      | 40 (GDN)     |
+| head_lmhead + argmax   | 0.904   | 6.1%      | —           |
+| hc_attn (mix chain)    | 0.891   | 6.0%      | 22           |
+| hc_ffn (mix chain)     | 0.889   | 6.0%      | 22           |
+| qsa_proj (q/k/v+norms) | 0.670   | 4.5%      | 67 (QSA)     |
+| moe_shared (BF16 MLP)  | 0.547   | 3.7%      | 14           |
+| gdn_out (out_proj)     | 0.421   | 2.8%      | 14 (GDN)     |
+| moe_router (logits+topk)| 0.375  | 2.5%      | 9            |
+| gdn_core (conv+recurrent) | 0.356 | 2.4%     | 12 (GDN)    |
+| qsa_idxproj            | 0.159   | 1.1%      | 16 (QSA)     |
+| inj_ffn / inj_attn     | 0.127 / 0.124 | 1.7% | 3 each     |
+| ple (layer 1)          | 0.082   | 0.6%      | —           |
+| qsa_pool + qsa_append  | 0.114   | 0.8%      | —           |
+| head_mixer + embed     | 0.027   | 0.2%      | —           |
+
+Grouped:
+- **QSA attention internals: 6.07 ms (41%)** — topk 2.36 + attn 2.73 + proj 0.83 + pool/append 0.11
+- **MoE: 3.08 ms (21%)** — routed marlin 2.07 + shared 0.55 + router 0.37
+- **GDN: 2.07 ms (14%)** — proj 1.21 + out 0.42 + core 0.36
+- **lm_head: 0.90 ms (6%)**
+- **HC mixes: 1.78 ms (12%)**
+- other: ~0.5 ms
+
+## Verdict on the int8-dense hypothesis (REPORTED — NOT IMPLEMENTED)
+
+The hypothesis (halving dense-projection weight bytes → big win) is NOT
+confirmed as the dominant lever:
+
+- All int8-targetable segments (gdn_proj 1.21 + gdn_out 0.42 + qsa_proj 0.67 +
+  qsa_idxproj 0.16 + lm_head 0.90 + moe_shared 0.55) sum to **3.91 ms**; at
+  best int8 recovers ~half of the bandwidth-bound fraction → **~1.5 ms
+  (~10%)**, and part of these small GEMMs is launch/occupancy-bound, not
+  bandwidth-bound, so the real win is smaller.
+- The actual dominators are NOT weight reads:
+  1. **QSA indexer topk + sparse attention = 5.09 ms (34%)** — compute/
+     latency-bound kernels over the KV cache and the block-score table (the
+     indexer's serial block scan), not projection GEMMs. Cost also GROWS with
+     sequence length.
+  2. **MoE routed marlin = 2.07 ms** — already W4A16 int4; ~12 MB/token of
+     expert weights should stream in ~10 µs at peak BW, so the kernel is ~50x
+     off the bandwidth floor at M=1 (tile/occupancy fixed overheads).
+  3. **HC mix chains = 1.78 ms** for tiny per-token streams — occupancy-bound
+     elementwise work, not weight bandwidth.
+
+Per the DP2 plan gate ("if the distribution says something else is dominant,
+REPORT and STOP"), int8 dense projections are SHELVED. The highest-leverage
+follow-ups, in order:
+1. QSA indexer topk kernel (236 µs/layer at ~215 ctx; serial scan) — algorithmic
+   work, grows with context.
+2. QSA sparse attention kernel (273 µs/layer).
+3. MoE marlin M=1 path (52 µs/layer vs ~0.3 µs bandwidth floor).
+4. HC mix chain fusion (22 µs/layer × 2/layer).
+5. int8 dense projections + lm_head (~1.5 ms ceiling) — only after 1-4.
+
+## Tooling notes
+
+- `GLM5_DECODE_PROFILE=3` (new): nesting-safe named-segment event profiler in
+  `run_qwen4_stage_body_raw` / `run_qwen4_moe_forward` / `run_gdn_forward` /
+  `run_qsa_forward`; prints one `[decodeprof3]` line per step (name=ms(count),
+  sorted desc). Level 2 (pre-existing) has a pairing bug: its mod-4 pair
+  classification assumes 4 marks/layer but the body emits 5 (loop-start mark
+  included), so its attn/moe/other split is cyclically shifted — superseded by
+  level 3; left in place untouched.
+- Default path unchanged (env-gated); 62/62 engine+kernels tests pass; plain
+  decode output byte-identical to baseline (md5 305a77d4…) after the
+  instrumentation.

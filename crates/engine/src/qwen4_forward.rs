@@ -345,11 +345,31 @@ fn run_gdn_forward(
     let qkv = tc.linear_num_heads * hd;
     let key_dim = hk * hd;
     let val_dim = hv * hd;
+    let prof3 = s == 1
+        && std::env::var("GLM5_DECODE_PROFILE").map_or(false, |v| v == "3");
+    macro_rules! p3_begin {
+        ($name:expr) => {
+            if prof3 {
+                PROF3.with(|p| p.borrow_mut().begin(st.dev, &st.stream, $name))?;
+            }
+        };
+    }
+    macro_rules! p3_end {
+        () => {
+            if prof3 {
+                PROF3.with(|p| p.borrow_mut().end(st.dev, &st.stream))?;
+            }
+        };
+    }
 
+    p3_begin!("gdn_proj");
     lin(cublas, x, &g.in_proj_qkv, &q4.gdn_qkv, s, qkv, d, "q4_gdn_qkv")?;
     lin(cublas, x, &g.in_proj_a, &q4.gdn_a, s, hv, d, "q4_gdn_a")?;
     lin(cublas, x, &g.in_proj_b, &q4.gdn_b, s, hv, d, "q4_gdn_b")?;
     lin(cublas, x, &g.in_proj_z, &q4.gdn_z, s, val_dim, d, "q4_gdn_z")?;
+    p3_end!();
+
+    p3_begin!("gdn_core");
 
     // Depthwise causal conv + SiLU (state packed [C, K-1]). Eager: state
     // updated in place. Speculative: per-row hist + deferred commit (the next
@@ -470,7 +490,10 @@ fn run_gdn_forward(
         },
         "q4_gdn_norm_gate",
     )?;
+    p3_end!();
+    p3_begin!("gdn_out");
     lin(cublas, &q4.gdn_ng, &g.out_proj, out, s, d, val_dim, "q4_gdn_out")?;
+    p3_end!();
     Ok(())
 }
 
@@ -497,8 +520,25 @@ fn run_qsa_forward(
     let eps = tc.rms_norm_eps;
     let max_blocks = qst.max_seq.div_ceil(tc.index_compress_ratio.max(1));
     let d_past = st.scratch.d_step_params.as_i32_ptr(); // [0] = past_len
+    let prof3 = s == 1
+        && std::env::var("GLM5_DECODE_PROFILE").map_or(false, |v| v == "3");
+    macro_rules! p3_begin {
+        ($name:expr) => {
+            if prof3 {
+                PROF3.with(|p| p.borrow_mut().begin(st.dev, &st.stream, $name))?;
+            }
+        };
+    }
+    macro_rules! p3_end {
+        () => {
+            if prof3 {
+                PROF3.with(|p| p.borrow_mut().end(st.dev, &st.stream))?;
+            }
+        };
+    }
 
     // q_proj -> de-interleave -> per-head RMSNorm (weight-multiply).
+    p3_begin!("qsa_proj");
     lin(cublas, x, &q.q_proj, &q4.qsa_qg, s, 2 * hq * hd, d, "q4_qsa_qproj")?;
     check(
         unsafe { glm5_kernels::glm5_qsa_split_qgate(q4.qsa_qg.as_ptr(), q4.qsa_q.as_mut_ptr(), q4.qsa_gate.as_mut_ptr(), s as i32, hq as i32, hd as i32) },
@@ -514,8 +554,10 @@ fn run_qsa_forward(
         unsafe { glm5_kernels::glm5_qsa_head_norm(q4.qsa_k.as_ptr(), q.k_norm.as_ptr(), q4.qsa_k.as_mut_ptr(), s as i32, hkv as i32, hd as i32, eps) },
         "q4_qsa_knorm",
     )?;
+    p3_end!();
 
     // Indexer: q/k split, q norm (k stays RAW), rope on q.
+    p3_begin!("qsa_idxproj");
     lin(cublas, x, &q.idx_qk_proj, &q4.qsa_idxqk, s, (ih + 1) * id, d, "q4_qsa_idxproj")?;
     check(
         unsafe { glm5_kernels::glm5_split_2d_bf16(q4.qsa_idxqk.as_ptr(), q4.qsa_idx_q.as_mut_ptr(), q4.qsa_idx_kraw.as_mut_ptr(), s as i32, (ih * id) as i32, id as i32) },
@@ -525,8 +567,10 @@ fn run_qsa_forward(
         unsafe { glm5_kernels::glm5_qsa_head_norm(q4.qsa_idx_q.as_ptr(), q.idx_q_norm.as_ptr(), q4.qsa_idx_q.as_mut_ptr(), s as i32, ih as i32, id as i32, eps) },
         "q4_qsa_idxqnorm",
     )?;
+    p3_end!();
 
     // Partial RoPE (first 64 dims, half-split) on q/k and indexer q.
+    p3_begin!("qsa_pool");
     check(
         unsafe {
             glm5_kernels::glm5_qsa_rope(
@@ -591,8 +635,10 @@ fn run_qsa_forward(
         },
         "q4_qsa_pool",
     )?;
+    p3_end!();
 
     // Block top-k (relu-sum scores, stable, 2051 indices with -1 padding).
+    p3_begin!("qsa_topk");
     check(
         unsafe {
             glm5_kernels::glm5_qsa_indexer_topk(
@@ -603,8 +649,10 @@ fn run_qsa_forward(
         },
         "q4_qsa_topk",
     )?;
+    p3_end!();
 
     // Append roped K + V to the head-major caches.
+    p3_begin!("qsa_append");
     check(
         unsafe {
             glm5_kernels::glm5_qsa_cache_append(
@@ -615,8 +663,10 @@ fn run_qsa_forward(
         },
         "q4_qsa_append",
     )?;
+    p3_end!();
 
     // Sparse attention over the selected indices.
+    p3_begin!("qsa_attn");
     check(
         unsafe {
             glm5_kernels::glm5_qsa_attn(
@@ -634,6 +684,7 @@ fn run_qsa_forward(
         "q4_qsa_gate",
     )?;
     lin(cublas, &q4.qsa_attn, &q.o_proj, out, s, d, hq * hd, "q4_qsa_o")?;
+    p3_end!();
     Ok(())
 }
 
@@ -642,6 +693,72 @@ fn run_qsa_forward(
 /// (modeling:732-741). RouterKind dispatch: the GLM sigmoid router kernel is
 /// NOT called on this path.
 #[allow(clippy::too_many_arguments)]
+// GLM5_DECODE_PROFILE=3 fine-grained phase accumulator (qwen4 decode, eager
+// mode — level >= 2 disables graph capture in forward_chunk_pipeline). Named
+// segments record CUDA-event pairs from a reusable pool; elapsed times are
+// accumulated per name and printed as one [decodeprof3] line per step after
+// the body's final sync. Debug-only; no behavior change when the env is unset
+// or a different level.
+#[derive(Default)]
+struct Prof3State {
+    evs: Vec<glm5_kernels::CudaEvent>,
+    /// LIFO stack of open segments (name, begin event index) — nesting-safe.
+    stack: Vec<(&'static str, usize)>,
+    /// Closed segments (name, begin, end) — elapsed read at flush, after the
+    /// body-final stream sync (events must be complete before elapsed_ms).
+    done: Vec<(&'static str, usize, usize)>,
+    acc: Vec<(&'static str, f32, u64)>,
+    pos: usize,
+}
+
+impl Prof3State {
+    fn record_ev(&mut self, dev: i32, stream: &glm5_kernels::CudaStream) -> Result<usize, String> {
+        if self.pos >= self.evs.len() {
+            self.evs.push(glm5_kernels::CudaEvent::new_timing(dev)?);
+        }
+        self.evs[self.pos].record(stream)?;
+        self.pos += 1;
+        Ok(self.pos - 1)
+    }
+    fn begin(&mut self, dev: i32, stream: &glm5_kernels::CudaStream, name: &'static str) -> Result<(), String> {
+        let b = self.record_ev(dev, stream)?;
+        self.stack.push((name, b));
+        Ok(())
+    }
+    fn end(&mut self, dev: i32, stream: &glm5_kernels::CudaStream) -> Result<(), String> {
+        let e = self.record_ev(dev, stream)?;
+        let (name, b) = self.stack.pop().ok_or("prof3: end without begin")?;
+        self.done.push((name, b, e));
+        Ok(())
+    }
+    fn flush(&mut self, step_id: u64) {
+        for (name, b, e) in &self.done {
+            let ms = self.evs[*b].elapsed_ms(&self.evs[*e]).unwrap_or(0.0);
+            match self.acc.iter_mut().find(|(n, _, _)| *n == *name) {
+                Some((_, total, cnt)) => {
+                    *total += ms;
+                    *cnt += 1;
+                }
+                None => self.acc.push((name, ms, 1)),
+            }
+        }
+        self.done.clear();
+        let mut acc = std::mem::take(&mut self.acc);
+        acc.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let line: String = acc
+            .iter()
+            .map(|(n, ms, cnt)| format!("{}={:.3}({}) ", n, ms, cnt))
+            .collect();
+        eprintln!("[decodeprof3] step={} {}", step_id, line.trim_end());
+        self.stack.clear();
+        self.pos = 0;
+    }
+}
+
+thread_local! {
+    static PROF3: std::cell::RefCell<Prof3State> = std::cell::RefCell::new(Prof3State::default());
+}
+
 fn run_qwen4_moe_forward(
     st: &StageRunner, q4: &Qwen4Scratch, tc: &TextConfig, moe: &crate::model::MoeWeights,
     x: &DeviceBuf, out: &DeviceBuf, s: usize, layer_idx: usize, step_id: u64,
@@ -654,8 +771,25 @@ fn run_qwen4_moe_forward(
     let k = tc.num_experts_per_tok;
     let prof_on = profiler.as_ref().map(|p| p.is_enabled()).unwrap_or(false);
     let t0 = if prof_on { Some(std::time::Instant::now()) } else { None };
+    let prof3 = s == 1
+        && std::env::var("GLM5_DECODE_PROFILE").map_or(false, |v| v == "3");
+    macro_rules! p3_begin {
+        ($name:expr) => {
+            if prof3 {
+                PROF3.with(|p| p.borrow_mut().begin(st.dev, &st.stream, $name))?;
+            }
+        };
+    }
+    macro_rules! p3_end {
+        () => {
+            if prof3 {
+                PROF3.with(|p| p.borrow_mut().end(st.dev, &st.stream))?;
+            }
+        };
+    }
 
     // Router logits (FP32) + qwen4 softmax-top8-renorm (with expert telemetry).
+    p3_begin!("moe_router");
     check(
         unsafe { glm5_kernels::glm5_linear_bf16_to_f32_sinv(cublas.raw, x.as_ptr(), moe.router_weight.as_ptr(), sc.router_logits.as_f32_mut_ptr(), s as i32, e as i32, d as i32) },
         "q4_router_logits",
@@ -671,11 +805,13 @@ fn run_qwen4_moe_forward(
         },
         "q4_router_topk",
     )?;
+    p3_end!();
 
     // Routed experts via the existing Marlin W4A16 path (swiglu_limit 0 = no clamp).
     // Deterministic variant: decode-size batches (S <= 8) take the prefill16
     // partials+reduce path — the default decode path reduces via FP32 atomicAdd
     // whose order is warp-scheduling dependent (run-to-run token jitter).
+    p3_begin!("moe_routed");
     check(
         unsafe {
             glm5_kernels::glm5_moe_w4a16_marlin_gpu_deterministic(
@@ -700,8 +836,10 @@ fn run_qwen4_moe_forward(
         },
         "q4_moe_marlin",
     )?;
+    p3_end!();
 
     // Shared expert (BF16 MLP) + sigmoid gate combine (modeling:735-741).
+    p3_begin!("moe_shared");
     lin(cublas, x, &moe.shared.gate_up_proj, &sc.mlp_gate_up, s, 2 * tc.intermediate_size, d, "q4_shared_gu")?;
     check(
         unsafe { glm5_kernels::glm5_clamped_swiglu_fused_bf16(sc.mlp_gate_up.as_ptr(), sc.mlp_inter.as_mut_ptr(), s as i32, tc.intermediate_size as i32, tc.swiglu_limit) },
@@ -723,6 +861,7 @@ fn run_qwen4_moe_forward(
         },
         "q4_shared_gate",
     )?;
+    p3_end!();
 
     if let (Some(prof), Some(start)) = (profiler, t0) {
         if prof.is_enabled() {
@@ -864,6 +1003,23 @@ pub fn run_qwen4_stage_body_raw(
         && !speculative_mode
         && std::env::var("GLM5_DECODE_PROFILE").map_or(false, |v| v == "2");
     let mut prof_evs: Vec<glm5_kernels::CudaEvent> = Vec::new();
+    let prof3 = s == 1
+        && !speculative_mode
+        && std::env::var("GLM5_DECODE_PROFILE").map_or(false, |v| v == "3");
+    macro_rules! p3_begin {
+        ($name:expr) => {
+            if prof3 {
+                PROF3.with(|p| p.borrow_mut().begin(st.dev, &st.stream, $name))?;
+            }
+        };
+    }
+    macro_rules! p3_end {
+        () => {
+            if prof3 {
+                PROF3.with(|p| p.borrow_mut().end(st.dev, &st.stream))?;
+            }
+        };
+    }
     macro_rules! prof_mark {
         () => {
             if prof2 {
@@ -885,6 +1041,7 @@ pub fn run_qwen4_stage_body_raw(
 
     // Embedding + branch-major expansion (hidden.repeat(1,1,hc_count),
     // modeling:1662) into the hyper stream.
+    p3_begin!("embed");
     let d_toks = st.d_tokens.as_ref().unwrap();
     check(
         unsafe { glm5_kernels::glm5_embedding_bf16(st.embed_tokens.as_ref().unwrap().as_ptr(), d_toks.as_i32_ptr(), sc.collapsed.as_mut_ptr(), s_i, d_i) },
@@ -894,17 +1051,20 @@ pub fn run_qwen4_stage_body_raw(
         unsafe { glm5_kernels::glm5_mhc_expand_bf16(sc.collapsed.as_ptr(), sc.streams_a.as_mut_ptr(), s_i, hc_i, d_i) },
         "q4_expand",
     )?;
+    p3_end!();
 
     for (li, lw) in st.layers.iter().enumerate() {
         prof_mark!();
         // PLE n-gram inject (layer index 1 only) into the hyper stream.
         let is_tapped = capture_aux && tap_layers_0based.map_or(false, |t| t.contains(&lw.layer_idx));
         if lw.qwen4_ple.is_some() {
+            p3_begin!("ple");
             let ple_state = match &stage_states[n_layers] {
                 LayerState::Qwen4Ple(p) => p,
                 _ => return Err("qwen4: PLE state missing".to_string()),
             };
             run_ple_forward(st, q4, tc, lw.qwen4_ple.as_ref().unwrap(), ple_state, &sc.streams_a, s, speculative_mode, d_prev_accept)?;
+            p3_end!();
         }
         if intra_trace && is_tapped {
             tap_raw(local_tap_slot, &sc.streams_a, s * tc.hc_mult * d * 2)?;
@@ -913,7 +1073,9 @@ pub fn run_qwen4_stage_body_raw(
 
         // ---- attn hyper-connection: mix chain + block inject ----
         let hc_a = lw.qwen4_hc_attn.as_ref().ok_or("qwen4: missing attn HC")?;
+        p3_begin!("hc_attn");
         hc_mix_chain(st, tc, &HcW::from(hc_a), &sc.streams_a, &q4.hc_normed, &q4.hc_low, &q4.hc_mixw, &q4.hc_mixed, Some(&q4.hc_inj), s)?;
+        p3_end!();
         if intra_trace && is_tapped {
             tap_raw(local_tap_slot, &q4.hc_mixed, s * d * 2)?;
             local_tap_slot += 1;
@@ -921,6 +1083,8 @@ pub fn run_qwen4_stage_body_raw(
 
         // ---- attention ----
         prof_mark!();
+        let attn_name: &'static str = if matches!(lw.attn, AttnWeights::Gdn(_)) { "attn_gdn" } else { "attn_qsa" };
+        p3_begin!(attn_name);
         match (&lw.attn, &stage_states[li]) {
             (AttnWeights::Gdn(g), LayerState::Gdn(gst)) => {
                 run_gdn_forward(st, q4, tc, g, gst, &q4.hc_mixed, &sc.sublayer_out, s, speculative_mode, d_prev_accept)?;
@@ -930,9 +1094,11 @@ pub fn run_qwen4_stage_body_raw(
             }
             _ => return Err(format!("qwen4: layer {} state mismatch", lw.layer_idx)),
         }
+        p3_end!();
         prof_mark!();
 
         // ---- residual inject: hyper + attn_out * inj_w (branch-wise) ----
+        p3_begin!("inj_attn");
         if intra_trace && is_tapped {
             tap_raw(local_tap_slot, &sc.sublayer_out, s * d * 2)?;
             local_tap_slot += 1;
@@ -946,6 +1112,7 @@ pub fn run_qwen4_stage_body_raw(
             },
             "q4_inject_attn",
         )?;
+        p3_end!();
         if intra_trace && is_tapped {
             tap_raw(local_tap_slot, &sc.streams_a, s * tc.hc_mult * d * 2)?;
             local_tap_slot += 1;
@@ -953,7 +1120,9 @@ pub fn run_qwen4_stage_body_raw(
 
         // ---- ffn hyper-connection ----
         let hc_f = lw.qwen4_hc_ffn.as_ref().ok_or("qwen4: missing ffn HC")?;
+        p3_begin!("hc_ffn");
         hc_mix_chain(st, tc, &HcW::from(hc_f), &sc.streams_a, &q4.hc_normed, &q4.hc_low, &q4.hc_mixw, &q4.hc_mixed, Some(&q4.hc_inj), s)?;
+        p3_end!();
         if intra_trace && is_tapped {
             tap_raw(local_tap_slot, &q4.hc_mixed, s * d * 2)?;
             local_tap_slot += 1;
@@ -961,14 +1130,17 @@ pub fn run_qwen4_stage_body_raw(
 
         // ---- MoE ----
         prof_mark!();
+        p3_begin!("moe");
         match &lw.mlp {
             MlpWeights::Moe(moe) => {
                 run_qwen4_moe_forward(st, q4, tc, moe, &q4.hc_mixed, &sc.sublayer_out, s, lw.layer_idx, step_id, phase, profiler.as_deref_mut())?;
             }
             _ => return Err(format!("qwen4: layer {} expected MoE", lw.layer_idx)),
         }
+        p3_end!();
         prof_mark!();
 
+        p3_begin!("inj_ffn");
         if intra_trace && is_tapped {
             tap_raw(local_tap_slot, &sc.sublayer_out, s * d * 2)?;
             local_tap_slot += 1;
@@ -982,6 +1154,7 @@ pub fn run_qwen4_stage_body_raw(
             },
             "q4_inject_ffn",
         )?;
+        p3_end!();
 
         // DFlash2 aux tap: post-layer HC-head mean into the shared aux slot
         // (same semantics as the GLM body; transfer_stage_aux_taps reads it).
@@ -1017,9 +1190,12 @@ pub fn run_qwen4_stage_body_raw(
     // argmax goes to st.d_logits/st.d_argmax_ids (graph-safe fixed addresses,
     // read back by forward_tokens_greedy).
     let mixer = qwen4_mixer_weights(st)?;
+    p3_begin!("head_mixer");
     hc_mix_chain(st, tc, &mixer, &sc.streams_a, &q4.hc_normed, &q4.hc_low, &q4.hc_mixw, &sc.normed, None, s)?;
+    p3_end!();
 
     if let Some(n_logits) = include_head_argmax {
+        p3_begin!("head_lmhead");
         let n = n_logits.min(s).max(1);
         let src = if n == 1 {
             unsafe { (sc.normed.as_ptr() as *const u8).add((s - 1) * d * 2) as *const c_void }
@@ -1046,6 +1222,11 @@ pub fn run_qwen4_stage_body_raw(
             },
             "q4_argmax",
         )?;
+        p3_end!();
+    }
+    if prof3 {
+        st.stream.sync()?;
+        PROF3.with(|p| p.borrow_mut().flush(step_id));
     }
     if prof2 {
         prof_mark!();
