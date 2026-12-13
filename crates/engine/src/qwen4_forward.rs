@@ -17,7 +17,7 @@ use crate::model::{
     AttnWeights, GdnLayerState, GdnWeights, LayerState, MlpWeights, QsaLayerState, QsaWeights,
     Qwen4HcWeights, Qwen4PleWeights, StageRunner,
 };
-use glm5_kernels::{check, CublasHandle, DeviceBuf};
+use glm5_kernels::{check, CudaEvent, CublasHandle, DeviceBuf};
 use glm5_profiler::{Phase, Profiler};
 use std::ffi::c_void;
 
@@ -855,6 +855,24 @@ pub fn run_qwen4_stage_body_raw(
     let n_layers = st.layers.len();
     let d_prev_accept = unsafe { sc.d_step_params.as_i32_ptr().add(1) };
     let mut local_tap_slot = 0usize;
+    // GLM5_DECODE_PROFILE=2: per-phase GPU-time decomposition (attention vs
+    // MoE vs other) via CUDA event pairs at phase boundaries. Eager mode only
+    // (forward_chunk_pipeline disables graph capture at level 2 — event record
+    // nodes must NOT be captured into the replayed graph); env-gated, no
+    // behavior change. Events are read after a final sync at the end of the body.
+    let prof2 = s == 1
+        && !speculative_mode
+        && std::env::var("GLM5_DECODE_PROFILE").map_or(false, |v| v == "2");
+    let mut prof_evs: Vec<glm5_kernels::CudaEvent> = Vec::new();
+    macro_rules! prof_mark {
+        () => {
+            if prof2 {
+                let ev = glm5_kernels::CudaEvent::new_timing(st.dev)?;
+                ev.record(&st.stream)?;
+                prof_evs.push(ev);
+            }
+        };
+    }
     // Intra-layer raw bisect taps (qwen4-only tooling): GLM5_Q4_TRACE_INTRA
     // swaps each tapped layer's single post-layer tap for 7 raw d2d copies
     // (post-PLE, post-attn-HC, post-attn, post-attn-inject, post-ffn-HC,
@@ -878,6 +896,7 @@ pub fn run_qwen4_stage_body_raw(
     )?;
 
     for (li, lw) in st.layers.iter().enumerate() {
+        prof_mark!();
         // PLE n-gram inject (layer index 1 only) into the hyper stream.
         let is_tapped = capture_aux && tap_layers_0based.map_or(false, |t| t.contains(&lw.layer_idx));
         if lw.qwen4_ple.is_some() {
@@ -901,6 +920,7 @@ pub fn run_qwen4_stage_body_raw(
         }
 
         // ---- attention ----
+        prof_mark!();
         match (&lw.attn, &stage_states[li]) {
             (AttnWeights::Gdn(g), LayerState::Gdn(gst)) => {
                 run_gdn_forward(st, q4, tc, g, gst, &q4.hc_mixed, &sc.sublayer_out, s, speculative_mode, d_prev_accept)?;
@@ -910,6 +930,7 @@ pub fn run_qwen4_stage_body_raw(
             }
             _ => return Err(format!("qwen4: layer {} state mismatch", lw.layer_idx)),
         }
+        prof_mark!();
 
         // ---- residual inject: hyper + attn_out * inj_w (branch-wise) ----
         if intra_trace && is_tapped {
@@ -939,12 +960,14 @@ pub fn run_qwen4_stage_body_raw(
         }
 
         // ---- MoE ----
+        prof_mark!();
         match &lw.mlp {
             MlpWeights::Moe(moe) => {
                 run_qwen4_moe_forward(st, q4, tc, moe, &q4.hc_mixed, &sc.sublayer_out, s, lw.layer_idx, step_id, phase, profiler.as_deref_mut())?;
             }
             _ => return Err(format!("qwen4: layer {} expected MoE", lw.layer_idx)),
         }
+        prof_mark!();
 
         if intra_trace && is_tapped {
             tap_raw(local_tap_slot, &sc.sublayer_out, s * d * 2)?;
@@ -1023,6 +1046,36 @@ pub fn run_qwen4_stage_body_raw(
             },
             "q4_argmax",
         )?;
+    }
+    if prof2 {
+        prof_mark!();
+        st.stream.sync()?;
+        // Segment classification: marks are [t0, (a0,a1,m0,m1) x n_layers, t_end].
+        // Pair 0 = pre-attn (PLE+HC), pairs (1+4l,2+4l)=attn, (2+4l,3+4l)=mid
+        // (attn inject + ffn HC), (3+4l,4+4l)=moe, (4+4l,5+4l)=post (ffn
+        // inject + aux tap); final pair = head (mixer + lm_head + argmax).
+        let n = prof_evs.len();
+        let mut attn = 0.0f32;
+        let mut moe = 0.0f32;
+        let mut other = 0.0f32;
+        // Marks: [t0, (a0,a1,m0,m1) x n_layers, t_end]. Pair i (0-based):
+        // i=0 -> pre-attn other; per layer l: (1+4l)=attn, (2+4l)=mid other,
+        // (3+4l)=moe, (4+4l)=post other; final pair = head.
+        let npairs = n - 1;
+        for i in 0..npairs {
+            let ms = prof_evs[i].elapsed_ms(&prof_evs[i + 1]).unwrap_or(0.0);
+            if i >= 1 && (i - 1) % 4 == 1 {
+                attn += ms;
+            } else if i >= 1 && (i - 1) % 4 == 3 {
+                moe += ms;
+            } else {
+                other += ms;
+            }
+        }
+        eprintln!(
+            "[decodeprof2] step={} attn_ms={:.3} moe_ms={:.3} other_ms={:.3} total_ms={:.3}",
+            step_id, attn, moe, other, attn + moe + other
+        );
     }
     Ok(())
 }

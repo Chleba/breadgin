@@ -31,9 +31,15 @@ extern "C" {
     pub fn glm5_set_stream(stream: CudaStreamRaw) -> i32;
 
     pub fn glm5_event_create(ev: *mut CudaEventRaw) -> i32;
+    pub fn glm5_event_create_timing(ev: *mut CudaEventRaw) -> i32;
     pub fn glm5_event_destroy(ev: CudaEventRaw) -> i32;
     pub fn glm5_event_record(ev: CudaEventRaw, stream: CudaStreamRaw) -> i32;
+    pub fn glm5_event_elapsed_ms(a: CudaEventRaw, b: CudaEventRaw, ms_out: *mut f32) -> i32;
     pub fn glm5_stream_wait_event(stream: CudaStreamRaw, ev: CudaEventRaw) -> i32;
+    pub fn glm5_doorbell_write(d_argmax: *const c_void, d_tokens: *mut c_void, eos: i32,
+                               d_ctr: *mut c_void, host_doorbell: *mut c_void) -> i32;
+    pub fn glm5_doorbell_write_b(d_argmax: *const c_void, b: i32,
+                                 d_ctr: *mut c_void, host_doorbell: *mut c_void) -> i32;
 
     pub fn glm5_graph_begin_capture(stream: CudaStreamRaw) -> i32;
     pub fn glm5_graph_end_capture_instantiate(stream: CudaStreamRaw, exec_out: *mut CudaGraphExecRaw) -> i32;
@@ -887,6 +893,69 @@ impl Drop for HostPinnedBuf {
     }
 }
 
+/// Sync-free decode doorbell (qwen4 DP1): mapped pinned host buffer written by
+/// `glm5_doorbell_write[_b]` from inside the decode graph. Layout is
+/// binary-fixed and must match `glm5_doorbell_t` in glm5_kernels.cu:
+/// `{u64 seq, i32 token, i32 eos}` header + optional trailing i32 tokens
+/// (multi-row spec-verify variant). The host spins on `seq` (written LAST by
+/// the kernel, after __threadfence_system) — no cudaStreamSynchronize.
+pub struct DoorbellBuf {
+    inner: HostPinnedBuf,
+}
+
+unsafe impl Send for DoorbellBuf {}
+unsafe impl Sync for DoorbellBuf {}
+
+impl DoorbellBuf {
+    /// `b` = trailing token slots (0 for the single-token s=1 doorbell).
+    pub fn alloc(b: usize) -> Result<Self, String> {
+        Ok(Self { inner: HostPinnedBuf::alloc(16 + 4 * b)? })
+    }
+
+    #[inline]
+    pub fn as_mut_ptr(&self) -> *mut c_void { self.inner.as_mut_ptr() }
+
+    #[inline]
+    pub fn seq(&self) -> u64 {
+        unsafe { std::ptr::read_volatile(self.inner.ptr as *const u64) }
+    }
+
+    #[inline]
+    pub fn token(&self) -> i32 {
+        unsafe { std::ptr::read_volatile((self.inner.ptr as *const u8).add(8) as *const i32) }
+    }
+
+    #[inline]
+    pub fn eos(&self) -> i32 {
+        unsafe { std::ptr::read_volatile((self.inner.ptr as *const u8).add(12) as *const i32) }
+    }
+
+    /// Trailing multi-row tokens (spec-verify variant). Call AFTER `spin_until`.
+    pub fn tokens(&self, b: usize) -> Vec<i32> {
+        (0..b)
+            .map(|i| unsafe {
+                std::ptr::read_volatile((self.inner.ptr as *const u8).add(16 + 4 * i) as *const i32)
+            })
+            .collect()
+    }
+
+    /// Spin until `seq >= expected` (monotonic counter; never wraps in practice).
+    /// Returns Err on a 120 s timeout (dead GPU / lost doorbell) instead of
+    /// hanging forever.
+    pub fn spin_until(&self, expected: u64) -> Result<(), String> {
+        let t0 = std::time::Instant::now();
+        loop {
+            if self.seq() >= expected {
+                return Ok(());
+            }
+            if t0.elapsed().as_secs() > 120 {
+                return Err(format!("doorbell timeout waiting for seq={expected} (have seq={})", self.seq()));
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
+
 pub struct CudaEvent {
     pub dev: i32,
     pub raw: CudaEventRaw,
@@ -903,6 +972,15 @@ impl CudaEvent {
         Ok(Self { dev, raw })
     }
 
+    /// Timing-enabled event (cudaEventDefault) — required for `elapsed_ms`.
+    /// Slightly higher record cost than the DisableTiming default; profiling only.
+    pub fn new_timing(dev: i32) -> Result<Self, String> {
+        set_device(dev)?;
+        let mut raw: CudaEventRaw = ptr::null_mut();
+        check(unsafe { glm5_event_create_timing(&mut raw) }, "event_create_timing")?;
+        Ok(Self { dev, raw })
+    }
+
     pub fn record(&self, stream: &CudaStream) -> Result<(), String> {
         set_device(self.dev)?;
         check(unsafe { glm5_event_record(self.raw, stream.raw) }, "event_record")
@@ -911,6 +989,15 @@ impl CudaEvent {
     pub fn wait_on(&self, stream: &CudaStream) -> Result<(), String> {
         set_device(stream.dev)?;
         check(unsafe { glm5_stream_wait_event(stream.raw, self.raw) }, "stream_wait_event")
+    }
+
+    /// GPU-side elapsed milliseconds between two recorded events (both must have
+    /// completed). Used by the GLM5_DECODE_PROFILE instrumentation.
+    pub fn elapsed_ms(&self, later: &CudaEvent) -> Result<f32, String> {
+        let mut ms = 0.0f32;
+        set_device(self.dev)?;
+        check(unsafe { glm5_event_elapsed_ms(self.raw, later.raw, &mut ms) }, "event_elapsed_ms")?;
+        Ok(ms)
     }
 }
 

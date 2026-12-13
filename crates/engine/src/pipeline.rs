@@ -21,13 +21,13 @@ use crate::model::{
 use crate::vision::{PreparedImage, VisionEncoder};
 use glm5_kernels::{
     capture_graph, check, set_device, set_stream, sync_device, CudaEvent, CudaGraphExec, CudaStream,
-    DeviceBuf,
+    DeviceBuf, DoorbellBuf,
 };
 use glm5_profiler::Phase;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -186,11 +186,35 @@ pub enum HeadMode {
 pub enum ForwardReply {
     Ack,
     Argmax(Vec<i32>),
+    /// Sync-free doorbell decode (qwen4 DP1): the worker launched the graph +
+    /// doorbell kernel and replied WITHOUT syncing; the payload is the seq the
+    /// host must spin for on the slot's pinned doorbell (token + eos read
+    /// zero-copy once the GPU publishes it).
+    DoorbellSeq(u64),
     SpecVerifyAndDraft {
         target_preds: Vec<i32>,
         next_drafts: Vec<i32>,
     },
     Logits(Vec<f32>),
+}
+
+/// Per-slot sync-free decode doorbell (qwen4 DP1, server pipeline path). The
+/// device writes {seq, token, eos} (or b argmax rows) into mapped pinned host
+/// memory at the end of each doorbell job; consumers spin on `seq` instead of
+/// cudaStreamSynchronize. Per-SLOT (not global): concurrent slots' jobs
+/// interleave on the stage worker, so each slot needs its own counter +
+/// doorbell to avoid cross-talk.
+pub struct SlotDoorbell {
+    pub host: DoorbellBuf,
+    /// Device u64 execution counter (incremented by the doorbell kernel).
+    pub d_ctr: DeviceBuf,
+    /// Host-side count of doorbell executions for this slot (worker increments
+    /// at launch; the reply carries the expected seq to the spinner).
+    pub execs: AtomicU64,
+    /// True while the slot's next input token is already in d_tokens[0]
+    /// (self-fed by the previous doorbell kernel) — the worker skips the
+    /// per-job token write. Cleared by any non-doorbell job (prefill etc.).
+    pub self_fed: AtomicBool,
 }
 
 struct ForwardJob {
@@ -208,6 +232,12 @@ struct ForwardJob {
     visual_buf: Option<Arc<DeviceBuf>>,
     visual_splices: Vec<(usize, usize, usize)>,
     head_mode: HeadMode,
+    /// Doorbell mode (qwen4 DP1): Some(1) = self-feed decode step (worker
+    /// skips the token write when self_fed, publishes {seq,token,eos}, replies
+    /// DoorbellSeq WITHOUT syncing). Some(b>1) = spec verify readout (worker
+    /// publishes b argmax rows and spins itself before the fused drafter
+    /// realign). None = legacy copy+sync reply.
+    doorbell: Option<usize>,
     reply: Option<SyncSender<Result<ForwardReply, String>>>,
 }
 
@@ -662,6 +692,10 @@ pub struct PipelineEngine {
     /// Family id of the loaded model ("glm5" / "qwen4"); forward entry points
     /// reject non-GLM families with a clean error.
     pub family_id: String,
+    /// Sync-free decode doorbell available (qwen4 single-stage only).
+    pub doorbell_enabled: bool,
+    /// Per-slot doorbells (empty for GLM / multi-stage pipelines).
+    pub slot_doorbells: Vec<Arc<SlotDoorbell>>,
     pub vision_cfg: Option<VisionConfig>,
     pub image_token_id: i32,
     pub max_chunk_tokens: usize,
@@ -773,6 +807,26 @@ impl PipelineEngine {
         if let Some(ref m) = mtp_opt {
             for _ in 0..num_slots {
                 slot_mtp_states.push(m.new_slot(&tc)?);
+            }
+            sync_device()?;
+        }
+
+        // Per-slot sync-free decode doorbells (qwen4 DP1, single-stage only):
+        // mapped pinned {seq,token,eos} + device u64 counter per slot. The
+        // last-stage worker launches the doorbell kernel after each doorbell
+        // job's body; the host spins on seq (zero-copy) instead of syncing.
+        let doorbell_enabled = engine_family_id == "qwen4" && num_stages == 1;
+        let mut slot_doorbells: Vec<Arc<SlotDoorbell>> = Vec::new();
+        if doorbell_enabled {
+            let dev = engine.stages.last().unwrap().dev;
+            set_device(dev)?;
+            for _ in 0..num_slots {
+                slot_doorbells.push(Arc::new(SlotDoorbell {
+                    host: DoorbellBuf::alloc(0)?,
+                    d_ctr: DeviceBuf::alloc_zeroed(dev, 8)?,
+                    execs: AtomicU64::new(0),
+                    self_fed: AtomicBool::new(false),
+                }));
             }
             sync_device()?;
         }
@@ -1154,6 +1208,7 @@ impl PipelineEngine {
             let df_model = if is_last { dflash2_opt.take() } else { None };
             let mtp_model = if is_last { mtp_take.take() } else { None };
             let mtp_slots = if is_last { std::mem::take(&mut slot_mtp_states) } else { Vec::new() };
+            let db_slots = if is_last { slot_doorbells.clone() } else { Vec::new() };
             let vis_model = if is_first { vision_opt.take() } else { None };
             let df_caches = if is_last { df_caches_opt.take().unwrap() } else { Vec::new() };
             let df_snaps = if is_last { df_snaps_opt.take().unwrap() } else { Vec::new() };
@@ -1187,6 +1242,7 @@ impl PipelineEngine {
                         df_snaps,
                         mtp_model,
                         mtp_slots,
+                        db_slots,
                         active_w,
                         aux_ready_w,
                         tel_w,
@@ -1205,6 +1261,8 @@ impl PipelineEngine {
         Ok(Self {
             tc,
             family_id: engine_family_id,
+            doorbell_enabled,
+            slot_doorbells,
             vision_cfg,
             image_token_id,
             max_chunk_tokens,
@@ -1559,6 +1617,7 @@ impl PipelineEngine {
                 visual_buf: chunk_vis_buf,
                 visual_splices: chunk_splices,
                 head_mode,
+                doorbell: None,
                 reply: Some(tx),
             };
             self.stage0_tx
@@ -1619,6 +1678,10 @@ impl PipelineEngine {
             } else {
                 HeadMode::FullLogitsLast
             },
+            // Sync-free doorbell decode (qwen4 DP1): the worker replies
+            // DoorbellSeq immediately after launching; the host spins on the
+            // slot's pinned doorbell instead of the worker syncing per job.
+            doorbell: if greedy && self.doorbell_enabled { Some(1) } else { None },
             reply: Some(tx),
         };
         self.stage0_tx
@@ -1627,6 +1690,17 @@ impl PipelineEngine {
         let rep = rx.recv().map_err(|_| "pipeline reply dropped".to_string())??;
         slot.seq_len += 1;
         Ok(rep)
+    }
+
+    /// Spin-wait on a slot's pinned doorbell until `seq` is published, then
+    /// read the argmax token (zero-copy — no cudaStreamSynchronize, no D2H).
+    fn doorbell_wait_token(&self, slot_id: usize, seq: u64) -> Result<i32, String> {
+        let db = self
+            .slot_doorbells
+            .get(slot_id)
+            .ok_or("doorbell wait without slot doorbell")?;
+        db.host.spin_until(seq)?;
+        Ok(db.host.token())
     }
 
     /// Direct DFlash2 context ingest (on the DFlash2 device) + draft next 7 candidate tokens in 1 round-trip!
@@ -2093,6 +2167,10 @@ impl PipelineEngine {
                             visual_buf: None,
                             visual_splices: Vec::new(),
                             head_mode: HeadMode::Argmax(b),
+                            // Doorbell verify readout: the worker spins on the
+                            // slot doorbell itself before the fused drafter
+                            // realign (replaces copy_to_host + stream.sync).
+                            doorbell: if self.doorbell_enabled { Some(b) } else { None },
                             reply: Some(tx),
                         };
                         self.stage0_tx
@@ -2281,6 +2359,8 @@ impl PipelineEngine {
                             visual_buf: None,
                             visual_splices: Vec::new(),
                             head_mode: HeadMode::Argmax(b),
+                            // Doorbell verify readout (see the MTP site above).
+                            doorbell: if self.doorbell_enabled { Some(b) } else { None },
                             reply: Some(tx),
                         };
                         self.stage0_tx
@@ -2449,6 +2529,15 @@ impl PipelineEngine {
                                 fed_tokens.push(next_tok);
                             }
                             v[0]
+                        }
+                        ForwardReply::DoorbellSeq(seq) => {
+                            // Sync-free doorbell decode: spin on the slot's
+                            // pinned doorbell for the GPU-published token
+                            // (zero-copy read — no stream sync, no D2H).
+                            if !has_images {
+                                fed_tokens.push(next_tok);
+                            }
+                            self.doorbell_wait_token(lease.meta.slot_id, seq)?
                         }
                         _ => return Err("unexpected greedy decode reply".to_string()),
                     };
@@ -2649,6 +2738,7 @@ fn stage_worker_loop(
     mut slot_df_snaps: Vec<[Option<DFlash2Snapshot>; 2]>,
     mtp: Option<MtpDrafter>,
     mut slot_mtp_states: Vec<MtpSlotState>,
+    slot_doorbells: Vec<Arc<SlotDoorbell>>,
     active_requests: Arc<AtomicUsize>,
     aux_ready_seq: Arc<Vec<[AtomicU64; 3]>>,
     telemetry: Arc<LiveTelemetry>,
@@ -3314,6 +3404,15 @@ fn stage_worker_loop(
                 let res = (|| -> Result<Option<ForwardReply>, String> {
                     st.stream.activate()?;
 
+                    // Doorbell bookkeeping: a non-doorbell job (prefill, sampling,
+                    // bridge) stages its own tokens, so the self-feed flag must
+                    // reset. GLM has no slot doorbells (empty vec -> no-op).
+                    if job.doorbell.is_none() {
+                        if let Some(d) = slot_doorbells.get(job.slot_id) {
+                            d.self_fed.store(false, Ordering::Release);
+                        }
+                    }
+
                     // 1. Wait on GPU peer event -> async D2D copy from recv_bufs -> record recv_done_ev -> release ping (ZERO host sync!)
                     if !is_first {
                         if let Some(ref pevs) = prev_peer_ready_ev {
@@ -3337,20 +3436,29 @@ fn stage_worker_loop(
                             let _ = ptx[in_ping].send(());
                         }
                     } else if job.s <= 8 {
-                        let mut v = [0i32; 8];
-                        for (idx, &t) in job.tokens.iter().take(8).enumerate() {
-                            v[idx] = t;
+                        // Doorbell self-feed (qwen4 DP1): the previous pass's
+                        // doorbell kernel already wrote the next input token into
+                        // d_tokens[0] — skip the per-job token write entirely.
+                        let db_self = job.doorbell == Some(1)
+                            && slot_doorbells
+                                .get(job.slot_id)
+                                .map_or(false, |d| d.self_fed.load(Ordering::Acquire));
+                        if !db_self {
+                            let mut v = [0i32; 8];
+                            for (idx, &t) in job.tokens.iter().take(8).enumerate() {
+                                v[idx] = t;
+                            }
+                            check(
+                                unsafe {
+                                    glm5_kernels::glm5_write_i32_8(
+                                        st.d_tokens.as_ref().unwrap().as_i32_mut_ptr(),
+                                        job.s as i32,
+                                        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+                                    )
+                                },
+                                "pipe_write_tokens",
+                            )?;
                         }
-                        check(
-                            unsafe {
-                                glm5_kernels::glm5_write_i32_8(
-                                    st.d_tokens.as_ref().unwrap().as_i32_mut_ptr(),
-                                    job.s as i32,
-                                    v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
-                                )
-                            },
-                            "pipe_write_tokens",
-                        )?;
                     } else {
                         let tok_bytes = unsafe {
                             std::slice::from_raw_parts(job.tokens.as_ptr() as *const u8, job.s * 4)
@@ -3605,15 +3713,66 @@ fn stage_worker_loop(
                                 ForwardReply::Ack
                             }
                             HeadMode::Argmax(n) => {
-                                let mut ids = vec![0i32; n];
-                                let b = unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        ids.as_mut_ptr() as *mut u8,
-                                        n * 4,
-                                    )
+                                // Doorbell readout (qwen4 DP1) or legacy D2H+sync.
+                                let ids: Vec<i32> = if let Some(rows) = job.doorbell {
+                                    let db = slot_doorbells
+                                        .get(job.slot_id)
+                                        .ok_or("doorbell job without slot doorbell")?;
+                                    let expected = db.execs.fetch_add(1, Ordering::AcqRel) + 1;
+                                    let d_argmax = st.d_argmax_ids.as_ref().unwrap();
+                                    if rows == 1 {
+                                        let d_toks = st.d_tokens.as_ref().unwrap();
+                                        check(
+                                            unsafe {
+                                                glm5_kernels::glm5_doorbell_write(
+                                                    d_argmax.as_ptr(),
+                                                    d_toks.as_i32_mut_ptr() as *mut c_void,
+                                                    tc.eos_token_id.first().copied().unwrap_or(0),
+                                                    db.d_ctr.as_mut_ptr(),
+                                                    db.host.as_mut_ptr(),
+                                                )
+                                            },
+                                            "pipe_doorbell_write",
+                                        )?;
+                                        db.self_fed.store(true, Ordering::Release);
+                                        // Sync-free reply: the host spins on the slot
+                                        // doorbell (zero-copy) instead of this worker
+                                        // blocking in cudaStreamSynchronize. The next
+                                        // job for this slot can be staged + launched
+                                        // while the GPU finishes (stream-ordered).
+                                        return Ok(Some(ForwardReply::DoorbellSeq(expected)));
+                                    } else {
+                                        check(
+                                            unsafe {
+                                                glm5_kernels::glm5_doorbell_write_b(
+                                                    d_argmax.as_ptr(),
+                                                    rows as i32,
+                                                    db.d_ctr.as_mut_ptr(),
+                                                    db.host.as_mut_ptr(),
+                                                )
+                                            },
+                                            "pipe_doorbell_write_b",
+                                        )?;
+                                        // The fused drafter realign below needs the
+                                        // argmax rows NOW — the worker spins on the
+                                        // doorbell itself (replaces copy_to_host +
+                                        // stream.sync; wakes when the verify graph's
+                                        // doorbell kernel publishes the rows).
+                                        db.host.spin_until(expected)?;
+                                        db.host.tokens(rows)
+                                    }
+                                } else {
+                                    let mut ids = vec![0i32; n];
+                                    let b = unsafe {
+                                        std::slice::from_raw_parts_mut(
+                                            ids.as_mut_ptr() as *mut u8,
+                                            n * 4,
+                                        )
+                                    };
+                                    st.d_argmax_ids.as_ref().unwrap().copy_to_host_async(b)?;
+                                    st.stream.sync()?;
+                                    ids
                                 };
-                                st.d_argmax_ids.as_ref().unwrap().copy_to_host_async(b)?;
-                                st.stream.sync()?;
                                 // Fused GPU-3 Verify + Drafter Ingest + Draft (eliminates 1 CPU round-trip & queue wait!)
                                 if let Some(ref ver_drafts) = job.spec_verify_drafts {
                                     let k_ver = ver_drafts.len();

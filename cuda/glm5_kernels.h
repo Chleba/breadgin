@@ -38,8 +38,10 @@ int glm5_stream_sync(glm5_stream_t stream);
 int glm5_set_stream(glm5_stream_t stream);
 
 int glm5_event_create(glm5_event_t* ev);
+int glm5_event_create_timing(glm5_event_t* ev);
 int glm5_event_destroy(glm5_event_t ev);
 int glm5_event_record(glm5_event_t ev, glm5_stream_t stream);
+int glm5_event_elapsed_ms(glm5_event_t a, glm5_event_t b, float* ms_out);
 int glm5_stream_wait_event(glm5_stream_t stream, glm5_event_t ev);
 
 int glm5_graph_begin_capture(glm5_stream_t stream);
@@ -464,6 +466,13 @@ int glm5_moe_router_topk_hist(
 
 // Batch GPU argmax: logits [S, V] F32 -> GPU d_out_ids [S] i32 (graph-captureable!)
 int glm5_argmax_batch_f32_dev(const float* logits_f32, int S, int V, int32_t* d_out_ids);
+
+// Sync-free decode doorbell (qwen4 DP1): device writes {seq,token,eos} to mapped
+// pinned host memory + self-feeds the token into d_tokens[0]. Host spins on seq.
+int glm5_doorbell_write(const int* d_argmax, int* d_tokens, int eos,
+                        unsigned long long* d_ctr, void* host_doorbell);
+int glm5_doorbell_write_b(const int* d_argmax, int b,
+                          unsigned long long* d_ctr, void* host_doorbell);
 // Batch GPU argmax + D2H copy
 int glm5_argmax_batch_f32(const float* logits_f32, int S, int V, int32_t* d_scratch_ids, int32_t* out_ids_host);
 int glm5_argmax_f32(const float* logits_f32, int V, int32_t* out_id_host);

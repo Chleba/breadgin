@@ -561,7 +561,11 @@ where
             }
             if step + 1 < max_new {
                 let t_fwd = std::time::Instant::now();
-                next_tok = engine.forward_tokens_greedy(&[next_tok], cache, None, (step + 1) as u64, Phase::Decode, Some(prof))?;
+                // Sync-free doorbell decode (qwen4 DP1): no per-step stream
+                // sync, no per-step D2H — the argmax token + EOS flag come
+                // from mapped pinned host memory. GLM keeps the legacy path.
+                let (t, _eos) = engine.decode_step_doorbell(next_tok, cache, (step + 1) as u64, Some(prof))?;
+                next_tok = t;
                 if std::env::var("GLM5_SPEC_PROFILE").is_ok() {
                     eprintln!(
                         "[specprof] plain step={} fwd_ms={:.2}",

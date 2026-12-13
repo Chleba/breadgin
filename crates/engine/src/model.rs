@@ -1723,6 +1723,27 @@ pub struct StageRunner {
     pub total_hbm_bytes: u64,
 }
 
+/// Sync-free decode doorbell state (qwen4 DP1). The device writes
+/// {seq, token, eos} into mapped pinned host memory at the end of each
+/// doorbell-mode decode pass; the host spins on `seq` (zero-copy read) instead
+/// of cudaStreamSynchronize. Allocated lazily on the first doorbell decode
+/// step of a SeqCache; qwen4-only (single stage, single stream).
+pub struct Qwen4Doorbell {
+    pub host: std::sync::Arc<glm5_kernels::DoorbellBuf>,
+    /// Device u64 execution counter (incremented by the doorbell kernel).
+    pub d_ctr: DeviceBuf,
+    pub eos_id: i32,
+    /// Host-side count of doorbell kernel executions (1 per doorbell-mode
+    /// forward pass). After pass N, spin_until(N) wakes exactly when that
+    /// pass's doorbell kernel has published its token.
+    pub execs: u64,
+    /// True after a self-feed pass (rows==1): the next decode step's input
+    /// token is already in d_tokens[0] (written by the doorbell kernel), so
+    /// the per-step 4-byte H2D is skipped. Reset by the host whenever it
+    /// stages a token itself.
+    pub self_fed: bool,
+}
+
 pub struct SeqCache {
     pub max_seq: usize,
     pub seq_len: usize,
@@ -1738,6 +1759,9 @@ pub struct SeqCache {
     /// Qwen4 speculative-decode state snapshots (lazily allocated on the first
     /// spec step when the DFlash2 drafter is loaded; None otherwise).
     pub qwen4_spec_snap: Option<crate::qwen4_forward::Qwen4SpecSnap>,
+    /// Sync-free decode doorbell (qwen4 DP1; None until the first doorbell
+    /// decode step — GLM never allocates it).
+    pub doorbell: Option<Qwen4Doorbell>,
 }
 
 impl SeqCache {
@@ -2247,6 +2271,7 @@ impl Glm5Engine {
             warmed_s1: false,
             warmed_spec: [false, false, false],
             graphs_s1: None,
+            doorbell: None,
             graphs_spec: [None, None, None],
             qwen4_spec_snap: None,
         })
@@ -2851,6 +2876,13 @@ impl Glm5Engine {
         speculative_mode: bool,
         capture_aux: bool,
         include_head_argmax: Option<usize>,
+        // Doorbell mode (qwen4 DP1): Some(1) = single-token self-feed decode
+        // step (skips the d_tokens H2D — the previous pass's doorbell kernel
+        // already wrote the token — and the per-stage sync; publishes
+        // {seq, token, eos} to mapped pinned host memory). Some(b>1) = spec
+        // verify readout (publishes b argmax rows; tokens are H2D'd
+        // normally). None = legacy sync path. GLM never passes Some(_).
+        doorbell: Option<usize>,
         mut profiler: Option<&mut Profiler>,
     ) -> Result<(), String> {
         let tc = &self.config.text_config;
@@ -2874,7 +2906,26 @@ impl Glm5Engine {
         // so the parity checker's temp DeviceBuf allocs are legal and every
         // M in 2..8 op is checked on the exact dispatch the spec path uses.
         let parity_dbg = std::env::var("GLM5_SPEC_PARITY_DBG").is_ok() || std::env::var("GLM5_SPEC_TRACE").is_ok();
-        let use_graph_s1 = !prof_on && !speculative_mode && !capture_aux && s == 1 && include_head_argmax == Some(1) && std::env::var("GLM5_NO_GRAPH").is_err() && !parity_dbg;
+        // GLM5_DECODE_PROFILE=2 records CUDA events inside the stage body —
+        // event-record nodes must never be captured into the replayed graph,
+        // so level 2 forces eager (profiling-only; default path unaffected).
+        let dprof_level = std::env::var("GLM5_DECODE_PROFILE")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0);
+        let use_graph_s1 = !prof_on && !speculative_mode && !capture_aux && s == 1 && include_head_argmax == Some(1) && std::env::var("GLM5_NO_GRAPH").is_err() && !parity_dbg && dprof_level < 2;
+        // Doorbell mode requires: explicit request + qwen4 (single-GPU
+        // single-stage single-stream — cross-stage syncs stay mandatory for
+        // GLM) + profiler off. The doorbell kernel is launched EAGERLY after
+        // the graph/body launch on the same stream (identical ordering to an
+        // in-capture node, without baking it into the captured graph — so
+        // graphs stay doorbell-free and shared with the legacy path).
+        let db_mode = doorbell.filter(|_| {
+            self.family.id() == "qwen4"
+                && self.stages.len() == 1
+                && !prof_on
+                && cache.doorbell.is_some()
+        });
         let spec_slot = if !prof_on && !parity_dbg && speculative_mode && capture_aux && include_head_argmax == Some(s) {
             match s {
                 4 => Some(0usize),
@@ -2917,11 +2968,21 @@ impl Glm5Engine {
             }
         }
 
+        let dprof_on = std::env::var("GLM5_DECODE_PROFILE").is_ok();
         for stage_idx in 0..self.stages.len() {
             let st = &self.stages[stage_idx];
             st.stream.activate()?;
+            // GLM5_DECODE_PROFILE: per-phase wall-time decomposition of the
+            // decode step (staging H2D / graph-or-eager launch / stream sync /
+            // GPU-side forward via CUDA events). Env-gated; behavior unchanged.
+            let dprof = dprof_on && s == 1 && !speculative_mode;
+            let t_stage = if dprof { Some(Instant::now()) } else { None };
+            let db_active = db_mode.is_some();
+            let db_self_feed = db_mode == Some(1);
             if stage_idx == 0 {
-                st.d_tokens.as_ref().unwrap().copy_from_host_async(tok_bytes)?;
+                if !db_self_feed {
+                    st.d_tokens.as_ref().unwrap().copy_from_host_async(tok_bytes)?;
+                }
             }
             st.scratch.d_step_params.copy_from_host_async(p_bytes)?;
 
@@ -2968,6 +3029,10 @@ impl Glm5Engine {
                     q4.qsa_sin.copy_from_host_async(sb2)?;
                 }
             }
+            let t_launch = if dprof { Some(Instant::now()) } else { None };
+            let ev0 = if dprof { Some(CudaEvent::new_timing(st.dev)?) } else { None };
+            let ev1 = if dprof { Some(CudaEvent::new_timing(st.dev)?) } else { None };
+            if let Some(ev) = ev0.as_ref() { ev.record(&st.stream)?; }
 
             if use_graph_s1 && cache.graphs_s1.is_some() {
                 cache.graphs_s1.as_ref().unwrap()[stage_idx].launch(&st.stream)?;
@@ -2986,7 +3051,68 @@ impl Glm5Engine {
                     profiler.as_deref_mut(),
                 )?;
             }
-            st.stream.sync()?;
+            if let Some(ev) = ev1.as_ref() { ev.record(&st.stream)?; }
+            let t_sync = if dprof { Some(Instant::now()) } else { None };
+            if !db_active {
+                st.stream.sync()?;
+            }
+            if dprof {
+                let t_end = Instant::now();
+                let gpu_ms = match (&ev0, &ev1) {
+                    (Some(a), Some(b)) => a.elapsed_ms(b).unwrap_or(-1.0),
+                    _ => -1.0,
+                };
+                eprintln!(
+                    "[decodeprof] step={} stage={} stage_ms={:.3} launch_ms={:.3} sync_ms={:.3} gpu_ms={:.3} db={}",
+                    step_id, stage_idx,
+                    t_launch.unwrap().duration_since(t_stage.unwrap()).as_secs_f64() * 1e3,
+                    t_sync.unwrap().duration_since(t_launch.unwrap()).as_secs_f64() * 1e3,
+                    t_end.duration_since(t_sync.unwrap()).as_secs_f64() * 1e3,
+                    gpu_ms,
+                    db_active as u8
+                );
+            }
+
+            // Doorbell publish (last stage only, after the graph/body launch —
+            // stream-ordered behind the argmax kernel). rows==1 self-feeds the
+            // argmax token into d_tokens[0] for the next pass; rows==b>1
+            // publishes the whole verify block's argmax rows.
+            if let Some(rows) = db_mode {
+                if stage_idx + 1 == self.stages.len() {
+                    let db = cache.doorbell.as_mut().ok_or("doorbell mode without doorbell state")?;
+                    let d_argmax = st.d_argmax_ids.as_ref().unwrap();
+                    let d_ctr = db.d_ctr.as_mut_ptr();
+                    let host_ptr = db.host.as_mut_ptr();
+                    if rows == 1 {
+                        let d_toks = st.d_tokens.as_ref().unwrap();
+                        check(
+                            unsafe {
+                                glm5_kernels::glm5_doorbell_write(
+                                    d_argmax.as_ptr(),
+                                    d_toks.as_i32_mut_ptr() as *mut c_void,
+                                    db.eos_id,
+                                    d_ctr,
+                                    host_ptr,
+                                )
+                            },
+                            "doorbell_write",
+                        )?;
+                    } else {
+                        check(
+                            unsafe {
+                                glm5_kernels::glm5_doorbell_write_b(
+                                    d_argmax.as_ptr(),
+                                    rows as i32,
+                                    d_ctr,
+                                    host_ptr,
+                                )
+                            },
+                            "doorbell_write_b",
+                        )?;
+                    }
+                    db.execs += 1;
+                }
+            }
 
             if capture_aux {
                 self.transfer_stage_aux_taps(stage_idx, s, df_cache)?;
@@ -3037,7 +3163,7 @@ impl Glm5Engine {
         for (ci, chunk) in tokens.chunks(self.max_chunk_tokens).enumerate() {
             let s = chunk.len();
             let is_last = (ci + 1) * self.max_chunk_tokens >= tokens.len();
-            self.forward_chunk_pipeline(chunk, cache, None, step_id, phase, false, q4_trace_on, None, profiler.as_deref_mut())?;
+            self.forward_chunk_pipeline(chunk, cache, None, step_id, phase, false, q4_trace_on, None, None, profiler.as_deref_mut())?;
             if is_last {
                 let last_st = self.stages.last().unwrap();
                 last_st.stream.activate()?;
@@ -3087,7 +3213,7 @@ impl Glm5Engine {
                         Some(df) => chunk_end + df.cfg.sliding_window >= total_len,
                         None => false,
                     });
-            self.forward_chunk_pipeline(chunk, cache, dflash_cache.as_deref(), step_id, phase, false, need_aux, head_opt, profiler.as_deref_mut())?;
+            self.forward_chunk_pipeline(chunk, cache, dflash_cache.as_deref(), step_id, phase, false, need_aux, head_opt, None, profiler.as_deref_mut())?;
             if let (Some(ref df), Some(df_c)) = (&self.dflash2, dflash_cache.as_deref_mut()) {
                 if need_aux {
                     let last_st = self.stages.last().unwrap();
@@ -3100,9 +3226,14 @@ impl Glm5Engine {
             if is_last {
                 let last_st = self.stages.last().unwrap();
                 last_st.stream.activate()?;
+                let dprof = std::env::var("GLM5_DECODE_PROFILE").is_ok();
+                let t_ro = if dprof && tokens.len() == 1 { Some(Instant::now()) } else { None };
                 let out_b = unsafe { std::slice::from_raw_parts_mut(&mut next_tok as *mut i32 as *mut u8, 4) };
                 last_st.d_argmax_ids.as_ref().unwrap().copy_to_host_async(out_b)?;
                 last_st.stream.sync()?;
+                if let Some(t0) = t_ro {
+                    eprintln!("[decodeprof] step={} readout_ms={:.3}", step_id, t0.elapsed().as_secs_f64() * 1e3);
+                }
                 // GLM5_DUMP_LOGITS debug env: on the FIRST forward, dump the
                 // last-position logits (f32 LE, [vocab_size]) plus the input
                 // token ids (i32 LE sidecar `<path>.tokens`) for offline logit
@@ -3138,6 +3269,102 @@ impl Glm5Engine {
         Ok(next_tok)
     }
 
+    /// ONE sync-free qwen4 decode step (qwen4 DP1 doorbell path): feeds `tok`,
+    /// runs the s=1 decode pass, and reads the argmax token + EOS flag from the
+    /// mapped pinned doorbell (host spin on seq — NO cudaStreamSynchronize, NO
+    /// per-step D2H). From the second call onward the input token is already
+    /// on-device (the previous pass's doorbell kernel self-fed d_tokens[0]), so
+    /// the 4-byte H2D is skipped too. Returns (next_token, is_eos).
+    /// GLM never calls this (single-stage qwen4 only).
+    pub fn decode_step_doorbell(
+        &self,
+        tok: i32,
+        cache: &mut SeqCache,
+        step_id: u64,
+        mut profiler: Option<&mut Profiler>,
+    ) -> Result<(i32, bool), String> {
+        self.ensure_forward_supported()?;
+        // GLM (or any non-single-stage pipeline): no doorbell — fall back to
+        // the legacy sync+D2H readout so shared callers stay family-agnostic.
+        // Same when the profiler is enabled: forward_chunk_pipeline only arms
+        // the doorbell kernel when !prof_on (db_mode filter), so spinning here
+        // would read a never-published doorbell — use the legacy readout.
+        let prof_on = profiler.as_ref().map(|p| p.is_enabled()).unwrap_or(false);
+        if self.family.id() != "qwen4" || self.stages.len() != 1 || prof_on {
+            let t = self.forward_tokens_greedy(&[tok], cache, None, step_id, Phase::Decode, profiler.as_deref_mut())?;
+            let eos_id = self.config.text_config.eos_token_id.first().copied().unwrap_or(0);
+            return Ok((t, t == eos_id));
+        }
+        // Lazily allocate the doorbell state on the first doorbell decode step
+        // of this cache (device counter zeroed; host doorbell starts at seq 0).
+        self.ensure_doorbell(cache)?;
+        let self_fed = cache.doorbell.as_ref().unwrap().self_fed;
+        if !self_fed {
+            // First doorbell step after a prefill (or after any host-staged
+            // token): stage the input token into d_tokens[0] ourselves.
+            let st = self.stages.last().unwrap();
+            st.stream.activate()?;
+            let tb = unsafe { std::slice::from_raw_parts(&tok as *const i32 as *const u8, 4) };
+            st.d_tokens.as_ref().unwrap().copy_from_host_async(tb)?;
+        }
+        self.forward_chunk_pipeline(
+            &[tok], cache, None, step_id, Phase::Decode,
+            false, false, Some(1), Some(1), profiler.as_deref_mut(),
+        )?;
+        let (tok_out, eos) = {
+            let db = cache.doorbell.as_ref().unwrap();
+            let expected = db.execs;
+            db.host.spin_until(expected)?;
+            (db.host.token(), db.host.eos() != 0)
+        };
+        cache.doorbell.as_mut().unwrap().self_fed = true;
+        Ok((tok_out, eos))
+    }
+
+    /// Lazily allocate the SeqCache's doorbell state (qwen4 single-stage only;
+    /// no-op if it already exists or the family is GLM).
+    fn ensure_doorbell(&self, cache: &mut SeqCache) -> Result<(), String> {
+        if cache.doorbell.is_some() || self.family.id() != "qwen4" || self.stages.len() != 1 {
+            return Ok(());
+        }
+        let st = self.stages.last().unwrap();
+        st.stream.activate()?;
+        let host = std::sync::Arc::new(glm5_kernels::DoorbellBuf::alloc(0)?);
+        let d_ctr = DeviceBuf::alloc_zeroed(st.dev, 8)?;
+        let eos_id = self.config.text_config.eos_token_id.first().copied().unwrap_or(0);
+        cache.doorbell = Some(Qwen4Doorbell { host, d_ctr, eos_id, execs: 0, self_fed: false });
+        Ok(())
+    }
+
+    /// Spin-wait on the doorbell for the LAST pass's b argmax rows (spec verify
+    /// readout). The verify forward_chunk_pipeline call must have run with
+    /// doorbell = Some(b) so the doorbell kernel published the rows.
+    fn doorbell_read_rows(&self, cache: &mut SeqCache, b: usize) -> Result<Vec<i32>, String> {
+        if cache.doorbell.is_none() {
+            // Legacy readout (GLM spec paths, or any run where the doorbell
+            // kernel did not launch — db_mode requires qwen4 + single stage +
+            // !prof_on + allocated doorbell state): D2H copy + stream sync,
+            // identical contract to the pre-doorbell code.
+            let last_st = self.stages.last().unwrap();
+            last_st.stream.activate()?;
+            let mut target_preds = vec![0i32; b];
+            let pred_bytes = unsafe {
+                std::slice::from_raw_parts_mut(target_preds.as_mut_ptr() as *mut u8, b * 4)
+            };
+            last_st
+                .d_argmax_ids
+                .as_ref()
+                .unwrap()
+                .copy_to_host_async(pred_bytes)?;
+            last_st.stream.sync()?;
+            return Ok(target_preds);
+        }
+        let db = cache.doorbell.as_ref().ok_or("doorbell readout without doorbell state")?;
+        let expected = db.execs;
+        db.host.spin_until(expected)?;
+        Ok(db.host.tokens(b))
+    }
+
     /// Run one s=1 plain-decode pass with argmax readout (GLM5_SPEC_ROWTEST
     /// helper). speculative_mode=false so seq_len advances (normal decode
     /// commit); the pass's aux tap is ingested immediately (normal decode
@@ -3153,7 +3380,7 @@ impl Glm5Engine {
         let last_st = self.stages.last().unwrap();
         self.forward_chunk_pipeline(
             &[tok], cache, df_cache.as_deref(), step_id, Phase::Decode,
-            false, df_cache.is_some(), Some(1), profiler.as_deref_mut(),
+            false, df_cache.is_some(), Some(1), None, profiler.as_deref_mut(),
         )?;
         let mut t = [0i32; 1];
         last_st.stream.activate()?;
@@ -3179,6 +3406,9 @@ impl Glm5Engine {
     ) -> Result<(Vec<i32>, usize), String> {
         let df = self.dflash2.as_ref().ok_or("DFlash2 model not loaded")?;
         let last_st = self.stages.last().unwrap();
+        // Doorbell verify readout needs the doorbell state before the verify
+        // pass runs (the pass publishes the rows only if the state exists).
+        self.ensure_doorbell(cache)?;
 
         // GLM5_SPEC_PROFILE: per-phase wall-time instrumentation (drafter
         // forward / verify pass / repair / commit+ingest). Env-gated; behavior
@@ -3237,14 +3467,11 @@ impl Glm5Engine {
 
         // 2. Target parallel verification on B in {4, 6, 8} tokens (4 CUDA Graph launches incl. lm_head + argmax!)
         let t_verify = std::time::Instant::now();
-        self.forward_chunk_pipeline(&verify_block, cache, Some(df_cache), step_id, Phase::Decode, true, true, Some(b), profiler.as_deref_mut())?;
+        self.forward_chunk_pipeline(&verify_block, cache, Some(df_cache), step_id, Phase::Decode, true, true, Some(b), Some(b), profiler.as_deref_mut())?;
 
-        // 3. Copy just 4*B bytes (4..8 greedy token IDs) from GPU 3 to host!
-        let mut target_preds = vec![0i32; b];
-        last_st.stream.activate()?;
-        let pred_bytes = unsafe { std::slice::from_raw_parts_mut(target_preds.as_mut_ptr() as *mut u8, b * 4) };
-        last_st.d_argmax_ids.as_ref().unwrap().copy_to_host_async(pred_bytes)?;
-        last_st.stream.sync()?;
+        // 3. Read the b argmax rows via the sync-free doorbell (zero-copy
+        //    pinned read + spin on seq — no cudaStreamSynchronize, no D2H).
+        let target_preds = self.doorbell_read_rows(cache, b)?;
         let verify_ms = t_verify.elapsed().as_secs_f64() * 1e3;
         let mut accepted_drafts = 0usize;
         let mut emitted = Vec::with_capacity(b);
@@ -3316,7 +3543,7 @@ impl Glm5Engine {
             block.extend_from_slice(&true_toks[..n - 1]);
             self.forward_chunk_pipeline(
                 &block, cache, Some(df_cache), step_id, Phase::Decode,
-                true, true, Some(n), profiler.as_deref_mut(),
+                true, true, Some(n), None, profiler.as_deref_mut(),
             )?;
             let mut rp = vec![0i32; n];
             last_st.stream.activate()?;
@@ -3472,6 +3699,9 @@ impl Glm5Engine {
     ) -> Result<(Vec<i32>, usize), String> {
         let mtp = self.mtp.as_ref().ok_or("MTP drafter not loaded")?;
         let last_st = self.stages.last().unwrap();
+        // Doorbell verify readout needs the doorbell state before the verify
+        // pass runs (see step_dflash2_greedy).
+        self.ensure_doorbell(cache)?;
         let is_q4 = self.family.id() == "qwen4";
         let prof_on = std::env::var("GLM5_SPEC_PROFILE").is_ok();
         let t_step = std::time::Instant::now();
@@ -3509,14 +3739,12 @@ impl Glm5Engine {
             true,
             false,
             Some(b),
+            Some(b),
             profiler.as_deref_mut(),
         )?;
-        let mut target_preds = vec![0i32; b];
-        last_st.stream.activate()?;
-        let pred_bytes =
-            unsafe { std::slice::from_raw_parts_mut(target_preds.as_mut_ptr() as *mut u8, b * 4) };
-        last_st.d_argmax_ids.as_ref().unwrap().copy_to_host_async(pred_bytes)?;
-        last_st.stream.sync()?;
+        // Sync-free doorbell readout of the b verify argmax rows (no D2H, no
+        // stream sync — identical contract to the legacy copy_to_host path).
+        let target_preds = self.doorbell_read_rows(cache, b)?;
         let verify_ms = t_verify.elapsed().as_secs_f64() * 1e3;
 
         // 4. Accept loop (identical to DFlash2).

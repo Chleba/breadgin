@@ -193,6 +193,12 @@ extern "C" int glm5_event_create(glm5_event_t* ev) {
     *ev = reinterpret_cast<glm5_event_t>(e);
     return 0;
 }
+extern "C" int glm5_event_create_timing(glm5_event_t* ev) {
+    cudaEvent_t e = nullptr;
+    CHECK_RET(cudaEventCreateWithFlags(&e, cudaEventDefault));
+    *ev = reinterpret_cast<glm5_event_t>(e);
+    return 0;
+}
 extern "C" int glm5_event_destroy(glm5_event_t ev) {
     if (!ev) return 0;
     CHECK_RET(cudaEventDestroy(reinterpret_cast<cudaEvent_t>(ev)));
@@ -204,6 +210,10 @@ extern "C" int glm5_event_record(glm5_event_t ev, glm5_stream_t stream) {
 }
 extern "C" int glm5_stream_wait_event(glm5_stream_t stream, glm5_event_t ev) {
     CHECK_RET(cudaStreamWaitEvent(reinterpret_cast<cudaStream_t>(stream), reinterpret_cast<cudaEvent_t>(ev), 0));
+    return 0;
+}
+extern "C" int glm5_event_elapsed_ms(glm5_event_t a, glm5_event_t b, float* ms_out) {
+    CHECK_RET(cudaEventElapsedTime(ms_out, reinterpret_cast<cudaEvent_t>(a), reinterpret_cast<cudaEvent_t>(b)));
     return 0;
 }
 
@@ -10340,6 +10350,71 @@ extern "C" int glm5_argmax_f32(const float* logits_f32, int V, int32_t* out_id_h
     int rc = glm5_argmax_batch_f32(logits_f32, 1, V, d_id, out_id_host);
     cudaFree(d_id);
     return rc;
+}
+
+// ============================================================================
+// Sync-free decode doorbell (qwen4 DP1)
+// ============================================================================
+// Published to MAPPED PINNED HOST memory (cudaMallocHost, UVA: the host pointer
+// is directly writable from a kernel as a device pointer). The host spins on
+// `seq` (written LAST, after __threadfence_system) instead of calling
+// cudaStreamSynchronize — the per-step driver sync leaves the decode critical
+// path. Layout is binary-fixed: {u64 seq, i32 token, i32 eos} = 16 bytes.
+struct glm5_doorbell_t {
+    unsigned long long seq;
+    int token;
+    int eos;
+};
+
+__global__ void glm5_doorbell_write_kernel(
+    const int* __restrict__ argmax,        // device argmax ids (row 0 consumed)
+    int* __restrict__ d_tokens,            // device next-input token buffer (self-feed)
+    int eos,                               // EOS token id (flag only; never suppresses)
+    unsigned long long* __restrict__ ctr,  // device monotonic execution counter
+    glm5_doorbell_t* __restrict__ out)     // mapped pinned host doorbell
+{
+    int tok = *argmax;
+    // Self-feed: the next graph replay's embedding reads d_tokens[0].
+    d_tokens[0] = tok;
+    out->token = tok;
+    out->eos = (tok == eos) ? 1 : 0;
+    __threadfence_system();               // token/eos visible before seq
+    unsigned long long seq = (*ctr) + 1;  // single stream => no concurrency
+    *ctr = seq;
+    out->seq = seq;                       // release: host wakes on this
+}
+
+extern "C" int glm5_doorbell_write(const int* d_argmax, int* d_tokens, int eos,
+                                   unsigned long long* d_ctr, void* host_doorbell) {
+    glm5_doorbell_write_kernel<<<1, 1, 0, g_glm5_stream>>>(
+        d_argmax, d_tokens, eos, d_ctr, reinterpret_cast<glm5_doorbell_t*>(host_doorbell));
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// Multi-row variant for spec-verify readout: publishes b argmax ids + seq to
+// the pinned doorbell (tokens[] trailing the 16-byte header). No self-feed.
+__global__ void glm5_doorbell_write_b_kernel(
+    const int* __restrict__ argmax,
+    int b,
+    unsigned long long* __restrict__ ctr,
+    glm5_doorbell_t* __restrict__ out)
+{
+    for (int i = 0; i < b; ++i) {
+        reinterpret_cast<int*>(out + 1)[i] = argmax[i];
+    }
+    __threadfence_system();
+    unsigned long long seq = (*ctr) + 1;
+    *ctr = seq;
+    out->seq = seq;
+}
+
+extern "C" int glm5_doorbell_write_b(const int* d_argmax, int b,
+                                     unsigned long long* d_ctr, void* host_doorbell) {
+    glm5_doorbell_write_b_kernel<<<1, 1, 0, g_glm5_stream>>>(
+        d_argmax, b, d_ctr, reinterpret_cast<glm5_doorbell_t*>(host_doorbell));
+    CHECK_RET(cudaGetLastError());
+    return 0;
 }
 
 // ============================================================================
