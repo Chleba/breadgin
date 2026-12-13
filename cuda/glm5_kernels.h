@@ -641,6 +641,14 @@ int glm5_qsa_indexer_topk_mtp(
     const void* q_idx_bf16, const void* pool_bf16,
     const int* d_past, int* indices_out,
     int S, int B, int max_blocks);
+
+// MAIN-MODEL-PATH parallel variant of glm5_qsa_indexer_topk (env
+// GLM5_QSA_TOPK_PAR=1): MTP-variant rank-count selection, BITWISE-identical
+// output (same blocks, same order, ties -> lowest index).
+int glm5_qsa_indexer_topk_par(
+    const void* q_idx_bf16, const void* pool_bf16,
+    const int* d_past, int* indices_out,
+    int S, int B, int max_blocks);
 int glm5_qsa_attn_mtp(
     const void* q_bf16, const void* k_cache_bf16, const void* v_cache_bf16,
     const int* indices_i32, void* out_bf16,

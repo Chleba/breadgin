@@ -388,6 +388,15 @@ extern "C" {
         d_past: *const i32, indices_out: *mut i32,
         s: i32, b: i32, max_blocks: i32,
     ) -> i32;
+
+    /// MAIN-MODEL-PATH parallel variant of `glm5_qsa_indexer_topk` (env
+    /// GLM5_QSA_TOPK_PAR=1): MTP-variant rank-count selection, BITWISE-identical
+    /// output (same blocks, same order, ties -> lowest index).
+    pub fn glm5_qsa_indexer_topk_par(
+        q_idx_bf16: *const c_void, pool_bf16: *const c_void,
+        d_past: *const i32, indices_out: *mut i32,
+        s: i32, b: i32, max_blocks: i32,
+    ) -> i32;
     pub fn glm5_qsa_attn_mtp(
         q_bf16: *const c_void, k_cache_bf16: *const c_void, v_cache_bf16: *const c_void,
         indices_i32: *const i32, out_bf16: *mut c_void,

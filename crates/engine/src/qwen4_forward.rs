@@ -638,17 +638,35 @@ fn run_qsa_forward(
     p3_end!();
 
     // Block top-k (relu-sum scores, stable, 2051 indices with -1 padding).
+    // GLM5_QSA_TOPK_PAR=1: parallel rank-count variant (BITWISE-identical
+    // selection — same blocks, same order, ties -> lowest index; see the
+    // kernel comment). Default stays the shared serial-argmax kernel.
     p3_begin!("qsa_topk");
-    check(
-        unsafe {
-            glm5_kernels::glm5_qsa_indexer_topk(
-                q4.qsa_idx_q.as_ptr(), qst.pool.as_ptr(),
-                d_past, q4.qsa_indices.as_i32_mut_ptr(),
-                s as i32, 1, max_blocks as i32,
-            )
-        },
-        "q4_qsa_topk",
-    )?;
+    let topk_par = s == 1
+        && std::env::var("GLM5_QSA_TOPK_PAR").map_or(false, |v| v == "1");
+    if topk_par {
+        check(
+            unsafe {
+                glm5_kernels::glm5_qsa_indexer_topk_par(
+                    q4.qsa_idx_q.as_ptr(), qst.pool.as_ptr(),
+                    d_past, q4.qsa_indices.as_i32_mut_ptr(),
+                    s as i32, 1, max_blocks as i32,
+                )
+            },
+            "q4_qsa_topk_par",
+        )?;
+    } else {
+        check(
+            unsafe {
+                glm5_kernels::glm5_qsa_indexer_topk(
+                    q4.qsa_idx_q.as_ptr(), qst.pool.as_ptr(),
+                    d_past, q4.qsa_indices.as_i32_mut_ptr(),
+                    s as i32, 1, max_blocks as i32,
+                )
+            },
+            "q4_qsa_topk",
+        )?;
+    }
     p3_end!();
 
     // Append roped K + V to the head-major caches.

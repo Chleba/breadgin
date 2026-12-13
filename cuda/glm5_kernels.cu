@@ -13687,6 +13687,112 @@ extern "C" int glm5_qsa_indexer_topk_mtp(
     return 0;
 }
 
+
+// ---------------------------------------------------------------------------
+// glm5_qsa_indexer_topk_par: MAIN-MODEL-PATH variant of the shared QSA indexer
+// topk (env GLM5_QSA_TOPK_PAR=1). Identical score computation and identical
+// output contract ([B,S,2051] i32, -1 = unselected); the shared kernel's
+// 512-iteration serial block-wide argmax is replaced by the MTP variant's
+// parallel stable rank-count:
+//   rank(g) = #{h < n_vis : score[h] > score[g] || (== && h < g)}
+// which reproduces the stable top-512 selection (ties -> lowest block index)
+// BITWISE; each selected block writes its own 4 output ranks. O(n_vis^2)
+// compares but fully parallel over 256 threads with no per-rank barriers.
+// ---------------------------------------------------------------------------
+__global__ void qsa_indexer_topk_par_kernel(
+    const __nv_bfloat16* q_idx, const __nv_bfloat16* pool,
+    const int* d_past, int* out,
+    int S, int max_blocks)
+{
+    const int DI = QSA_IDX_DIM;
+    const int H = QSA_IDX_HEADS;
+    const int GB = QSA_GROUP_BUDGET;
+    int b = blockIdx.y;
+    int t = blockIdx.x;
+    int past = d_past[b];
+    int c = past + t + 1;                // valid count for this query
+    int n_vis = c / QSA_GROUP;           // visible complete blocks
+
+    __shared__ float s_score[QSA_MAX_BLOCKS];
+    __shared__ float s_q[H * DI];
+
+    // Load the 4 indexer query heads into shared (fp32) — identical to the
+    // shared kernel so the scores are bitwise identical.
+    for (int i = threadIdx.x; i < H * DI; i += blockDim.x) {
+        s_q[i] = __bfloat162float(q_idx[((long)(b * S + t) * H + i / DI) * DI + i % DI]);
+    }
+    __syncthreads();
+
+    // Scores over visible blocks; -inf beyond (bounded by pool capacity).
+    // One thread per block g, same serial dot loop as the shared kernel.
+    for (int g = threadIdx.x; g < max_blocks; g += blockDim.x) {
+        float sc = -INFINITY;
+        if (g < n_vis) {
+            const __nv_bfloat16* kp = pool + ((long)b * max_blocks + g) * DI;
+            float sum = 0.0f;
+            #pragma unroll
+            for (int hh = 0; hh < H; ++hh) {
+                float dot = 0.0f;
+                const float* qp = s_q + hh * DI;
+                #pragma unroll 4
+                for (int d = 0; d < DI; ++d) {
+                    dot += qp[d] * __bfloat162float(kp[d]);
+                }
+                sum += fmaxf(dot, 0.0f); // relu per head
+            }
+            sc = sum / sqrtf((float)DI);
+        }
+        s_score[g] = sc;
+    }
+    __syncthreads();
+
+    int out_base = (b * S + t) * QSA_NUM_INDICES;
+    // Default everything to unselected, then selected blocks punch their slots.
+    for (int j = threadIdx.x; j < QSA_NUM_INDICES; j += blockDim.x)
+        out[out_base + j] = -1;
+    __syncthreads();
+
+    // Parallel stable rank (see block comment). Bitwise identical to the
+    // shared kernel's iterative-argmax selection (ties -> lowest index).
+    for (int g = threadIdx.x; g < n_vis; g += blockDim.x) {
+        float sg = s_score[g];
+        int rank = 0;
+        for (int h = 0; h < n_vis; ++h) {
+            float sh = s_score[h];
+            if (sh > sg || (sh == sg && h < g)) ++rank;
+        }
+        if (rank < GB) {
+            int base = out_base + rank * QSA_GROUP;
+            out[base] = g * QSA_GROUP;
+            out[base + 1] = g * QSA_GROUP + 1;
+            out[base + 2] = g * QSA_GROUP + 2;
+            out[base + 3] = g * QSA_GROUP + 3;
+        }
+    }
+    // Tail: up to 3 ranks of the query's own partial block (same as shared).
+    if (threadIdx.x < QSA_TAIL) {
+        int cg = c / QSA_GROUP;
+        int rank = cg * QSA_GROUP + threadIdx.x;
+        out[out_base + GB * QSA_GROUP + threadIdx.x] = (rank < c) ? rank : -1;
+    }
+}
+
+extern "C" int glm5_qsa_indexer_topk_par(
+    const void* q_idx_bf16, const void* pool_bf16,
+    const int* d_past, int* indices_out,
+    int S, int B, int max_blocks)
+{
+    if (S <= 0 || B <= 0) return 0;
+    if (max_blocks > QSA_MAX_BLOCKS) return -1;
+    dim3 grid(S, B);
+    qsa_indexer_topk_par_kernel<<<grid, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(q_idx_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(pool_bf16),
+        d_past, indices_out, S, max_blocks);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
 #define QSA_ATTN_MTP_CHUNK 8
 
 __global__ void qsa_attn_mtp_kernel(
