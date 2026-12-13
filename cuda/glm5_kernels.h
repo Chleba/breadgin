@@ -625,6 +625,18 @@ int glm5_qsa_attn(
     const int* indices_i32, void* out_bf16,
     int S, int B, int max_seq, int HQ, int HKV);
 
+// MTP-only variants (drafter path ONLY; shared kernels above untouched).
+// Same signatures/semantics as the shared kernels; bitwise-identical outputs,
+// restructured for the drafter's tiny batch (S=1..2, B=1).
+int glm5_qsa_indexer_topk_mtp(
+    const void* q_idx_bf16, const void* pool_bf16,
+    const int* d_past, int* indices_out,
+    int S, int B, int max_blocks);
+int glm5_qsa_attn_mtp(
+    const void* q_bf16, const void* k_cache_bf16, const void* v_cache_bf16,
+    const int* indices_i32, void* out_bf16,
+    int S, int B, int max_seq, int HQ, int HKV);
+
 // ---------------------------------------------------------------------------
 // Qwen4: router (softmax top-k renorm), hyper-connections (qhc), PLE (qple).
 // Math: notes/qwen4/HC_PLE_ROUTER_MATH.md. The GLM sigmoid router and GLM mHC

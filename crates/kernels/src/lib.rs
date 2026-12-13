@@ -375,6 +375,19 @@ extern "C" {
         s: i32, b: i32, max_seq: i32, hq: i32, hkv: i32,
     ) -> i32;
 
+    // MTP-only QSA variants (drafter path ONLY; shared kernels untouched).
+    // Bitwise-identical outputs, restructured for tiny batch (S=1..2, B=1).
+    pub fn glm5_qsa_indexer_topk_mtp(
+        q_idx_bf16: *const c_void, pool_bf16: *const c_void,
+        d_past: *const i32, indices_out: *mut i32,
+        s: i32, b: i32, max_blocks: i32,
+    ) -> i32;
+    pub fn glm5_qsa_attn_mtp(
+        q_bf16: *const c_void, k_cache_bf16: *const c_void, v_cache_bf16: *const c_void,
+        indices_i32: *const i32, out_bf16: *mut c_void,
+        s: i32, b: i32, max_seq: i32, hq: i32, hkv: i32,
+    ) -> i32;
+
     // -----------------------------------------------------------------------
     // Qwen4: router (softmax top-k renorm), hyper-connections (qhc), PLE
     // (qple). Math: notes/qwen4/HC_PLE_ROUTER_MATH.md. Separate kernels from

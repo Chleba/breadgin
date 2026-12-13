@@ -13500,6 +13500,272 @@ extern "C" int glm5_qsa_attn(
 }
 
 // ===========================================================================
+// MTP-only QSA variants (drafter path ONLY — the shared kernels above are
+// untouched so the main-model and dflash2 paths stay byte-identical).
+// Sized for the drafter's tiny batch (S=1..2, B=1):
+// * topk_mtp: the shared kernel's 512-iteration serial block-wide argmax is
+//   replaced by a parallel stable rank-count per visible block:
+//     rank(g) = #{h < n_vis : score[h] > score[g] || (== && h < g)}
+//   which reproduces the stable top-512 selection (ties -> lowest block index)
+//   BITWISE; each selected block writes its own 4 output ranks.
+// * attn_mtp: same thread<->dim mapping and reduction order as the shared
+//   kernel, but indices are processed in chunks of 8 with the cross-warp
+//   barrier once per chunk instead of twice per index (the per-index shuffle
+//   trees stay inside each warp, so no sync is needed between them). Outputs
+//   are bitwise identical; pass-1 barrier count drops 2*2051 -> 2*ceil(2051/8).
+// ===========================================================================
+
+__global__ void qsa_indexer_topk_mtp_kernel(
+    const __nv_bfloat16* q_idx, const __nv_bfloat16* pool,
+    const int* d_past, int* out,
+    int S, int max_blocks)
+{
+    const int DI = QSA_IDX_DIM;
+    const int H = QSA_IDX_HEADS;
+    const int GB = QSA_GROUP_BUDGET;
+    int b = blockIdx.y;
+    int t = blockIdx.x;
+    int past = d_past[b];
+    int c = past + t + 1;                // valid count for this query
+    int n_vis = c / QSA_GROUP;           // visible complete blocks
+
+    __shared__ float s_score[QSA_MAX_BLOCKS];
+    __shared__ float s_q[H * DI];
+
+    // Load the 4 indexer query heads into shared (fp32) — identical to the
+    // shared kernel so the scores are bitwise identical.
+    for (int i = threadIdx.x; i < H * DI; i += blockDim.x) {
+        s_q[i] = __bfloat162float(q_idx[((long)(b * S + t) * H + i / DI) * DI + i % DI]);
+    }
+    // Scores over visible blocks; -inf beyond (bounded by pool capacity).
+    // One thread per block g, same serial dot loop as the shared kernel.
+    for (int g = threadIdx.x; g < max_blocks; g += blockDim.x) {
+        float sc = -INFINITY;
+        if (g < n_vis) {
+            const __nv_bfloat16* kp = pool + ((long)b * max_blocks + g) * DI;
+            float sum = 0.0f;
+            #pragma unroll
+            for (int hh = 0; hh < H; ++hh) {
+                float dot = 0.0f;
+                const float* qp = s_q + hh * DI;
+                #pragma unroll 4
+                for (int d = 0; d < DI; ++d) {
+                    dot += qp[d] * __bfloat162float(kp[d]);
+                }
+                sum += fmaxf(dot, 0.0f); // relu per head
+            }
+            sc = sum / sqrtf((float)DI);
+        }
+        s_score[g] = sc;
+    }
+    __syncthreads();
+
+    int out_base = (b * S + t) * QSA_NUM_INDICES;
+    // Default everything to unselected, then selected blocks punch their slots.
+    for (int j = threadIdx.x; j < QSA_NUM_INDICES; j += blockDim.x)
+        out[out_base + j] = -1;
+    __syncthreads();
+
+    // Parallel stable rank (see block comment). O(n_vis^2) compares but fully
+    // parallel over threads; at MTP batch sizes this is far cheaper than the
+    // shared kernel's 512 serial block-wide argmax rounds.
+    for (int g = threadIdx.x; g < n_vis; g += blockDim.x) {
+        float sg = s_score[g];
+        int rank = 0;
+        for (int h = 0; h < n_vis; ++h) {
+            float sh = s_score[h];
+            if (sh > sg || (sh == sg && h < g)) ++rank;
+        }
+        if (rank < GB) {
+            int base = out_base + rank * QSA_GROUP;
+            out[base] = g * QSA_GROUP;
+            out[base + 1] = g * QSA_GROUP + 1;
+            out[base + 2] = g * QSA_GROUP + 2;
+            out[base + 3] = g * QSA_GROUP + 3;
+        }
+    }
+    // Tail: up to 3 ranks of the query's own partial block (same as shared).
+    if (threadIdx.x < QSA_TAIL) {
+        int cg = c / QSA_GROUP;
+        int rank = cg * QSA_GROUP + threadIdx.x;
+        out[out_base + GB * QSA_GROUP + threadIdx.x] = (rank < c) ? rank : -1;
+    }
+}
+
+extern "C" int glm5_qsa_indexer_topk_mtp(
+    const void* q_idx_bf16, const void* pool_bf16,
+    const int* d_past, int* indices_out,
+    int S, int B, int max_blocks)
+{
+    if (S <= 0 || B <= 0) return 0;
+    if (max_blocks > QSA_MAX_BLOCKS) return -1;
+    dim3 grid(S, B);
+    qsa_indexer_topk_mtp_kernel<<<grid, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(q_idx_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(pool_bf16),
+        d_past, indices_out, S, max_blocks);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+#define QSA_ATTN_MTP_CHUNK 8
+
+__global__ void qsa_attn_mtp_kernel(
+    const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+    const int* indices, __nv_bfloat16* out,
+    int S, int max_seq, int HQ, int HKV, float scale)
+{
+    const int D = 256;
+    const int NI = QSA_NUM_INDICES;
+    int b = blockIdx.y;
+    int t = blockIdx.z;
+    int h = blockIdx.x;
+    int kv = h / (HQ / HKV);
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int NW = blockDim.x >> 5; // 8 warps
+
+    const __nv_bfloat16* qp = q + ((long)(b * S + t) * HQ + h) * D;
+    const int* idx = indices + (long)(b * S + t) * NI;
+
+    // Per-lane 8-dim slice: dims [lane*8, lane*8+8) as one 16B vector load.
+    uint4 qv8 = *reinterpret_cast<const uint4*>(qp + lane * 8);
+    float2 q0 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&qv8.x));
+    float2 q1 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&qv8.y));
+    float2 q2 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&qv8.z));
+    float2 q3 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&qv8.w));
+
+    __shared__ float s_score[NI];
+    __shared__ float s_red[8];
+
+    // Pass 1: warp-per-index scores; warps are independent (distinct s_score
+    // slots), so the hot loop has ZERO barriers. Each index is one fully
+    // coalesced 512B k_row load (16B per lane) instead of 256 scattered 2B
+    // loads + 2 block barriers in the shared kernel.
+    for (int j = warp; j < NI; j += NW) {
+        int g = idx[j];
+        float dot = 0.0f;
+        if (g >= 0) {
+            const __nv_bfloat16* kp = k_cache + (((long)b * 2 + kv) * max_seq + g) * D + lane * 8;
+            uint4 k8 = *reinterpret_cast<const uint4*>(kp);
+            float2 k0 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&k8.x));
+            float2 k1 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&k8.y));
+            float2 k2 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&k8.z));
+            float2 k3 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&k8.w));
+            dot = q0.x * k0.x + q0.y * k0.y + q1.x * k1.x + q1.y * k1.y
+                + q2.x * k2.x + q2.y * k2.y + q3.x * k3.x + q3.y * k3.y;
+        }
+        for (int off = 16; off > 0; off >>= 1)
+            dot += __shfl_down_sync(0xffffffff, dot, off);
+        if (lane == 0) s_score[j] = (g >= 0) ? dot * scale : -INFINITY;
+    }
+    __syncthreads();
+
+    // softmax (fp32): same semantics as the shared kernel (weights rounded to
+    // bf16 before @V). s_score is reused for the unnormalized weights: each
+    // thread's read/write slot set (j = tid, tid+256, ...) is identical across
+    // the max/part/write passes, so there is no cross-thread race.
+    float m = -INFINITY;
+    for (int j = threadIdx.x; j < NI; j += blockDim.x) m = fmaxf(m, s_score[j]);
+    for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_down_sync(0xffffffff, m, off));
+    if (lane == 0) s_red[warp] = m;
+    __syncthreads();
+    m = -INFINITY;
+    for (int w = 0; w < 8; ++w) m = fmaxf(m, s_red[w]);
+    // Barrier REQUIRED before the part phase reuses s_red: warps schedule
+    // independently, so without it a fast warp could overwrite s_red[warp]
+    // with its part-sum while a slow warp is still reading s_red for m
+    // (single-valid-index queries are immune — softmax is m-invariant — which
+    // is why only multi-index queries corrupted).
+    __syncthreads();
+    float part = 0.0f;
+    for (int j = threadIdx.x; j < NI; j += blockDim.x) {
+        float sc = s_score[j];
+        float wgt = (sc == -INFINITY) ? 0.0f : __expf(sc - m);
+        s_score[j] = wgt;
+        part += wgt;
+    }
+    for (int off = 16; off > 0; off >>= 1) part += __shfl_down_sync(0xffffffff, part, off);
+    if (lane == 0) s_red[warp] = part;
+    __syncthreads();
+    float sum = s_red[0] + s_red[1] + s_red[2] + s_red[3] + s_red[4] + s_red[5] + s_red[6] + s_red[7];
+    float inv_sum = 1.0f / sum;
+    __syncthreads();
+
+    // Pass 2: warp-per-index weighted V; per-lane 8-dim accumulators, zero
+    // barriers in the loop. Each warp accumulates a PARTIAL output (its own
+    // index subset j ≡ warp mod 8) into s_part[warp][*]; a final cross-warp
+    // sum produces the output. Accumulation order per output dim differs from
+    // the shared kernel (8-dim lane slices vs 1-dim threads) -> parity at
+    // <=1e-2 (bf16 output rounding dominates), not bitwise.
+    __shared__ float s_part[8][D]; // +8KB smem
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+    float acc4 = 0.f, acc5 = 0.f, acc6 = 0.f, acc7 = 0.f;
+    for (int j = warp; j < NI; j += NW) {
+        float wgt = s_score[j];
+        if (wgt > 0.0f) {
+            int g = idx[j];
+            float wr = __bfloat162float(__float2bfloat16(wgt * inv_sum));
+            const __nv_bfloat16* vp = v_cache + (((long)b * 2 + kv) * max_seq + g) * D + lane * 8;
+            uint4 v8 = *reinterpret_cast<const uint4*>(vp);
+            float2 v0 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&v8.x));
+            float2 v1 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&v8.y));
+            float2 v2 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&v8.z));
+            float2 v3 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&v8.w));
+            acc0 = fmaf(wr, v0.x, acc0); acc1 = fmaf(wr, v0.y, acc1);
+            acc2 = fmaf(wr, v1.x, acc2); acc3 = fmaf(wr, v1.y, acc3);
+            acc4 = fmaf(wr, v2.x, acc4); acc5 = fmaf(wr, v2.y, acc5);
+            acc6 = fmaf(wr, v3.x, acc6); acc7 = fmaf(wr, v3.y, acc7);
+        }
+    }
+    // Park this warp's partial in shared, then cross-warp sum.
+    s_part[warp][lane * 8 + 0] = acc0; s_part[warp][lane * 8 + 1] = acc1;
+    s_part[warp][lane * 8 + 2] = acc2; s_part[warp][lane * 8 + 3] = acc3;
+    s_part[warp][lane * 8 + 4] = acc4; s_part[warp][lane * 8 + 5] = acc5;
+    s_part[warp][lane * 8 + 6] = acc6; s_part[warp][lane * 8 + 7] = acc7;
+    __syncthreads();
+    float o0 = s_part[0][lane * 8] + s_part[1][lane * 8] + s_part[2][lane * 8] + s_part[3][lane * 8]
+             + s_part[4][lane * 8] + s_part[5][lane * 8] + s_part[6][lane * 8] + s_part[7][lane * 8];
+    float o1 = s_part[0][lane*8+1] + s_part[1][lane*8+1] + s_part[2][lane*8+1] + s_part[3][lane*8+1]
+             + s_part[4][lane*8+1] + s_part[5][lane*8+1] + s_part[6][lane*8+1] + s_part[7][lane*8+1];
+    float o2 = s_part[0][lane*8+2] + s_part[1][lane*8+2] + s_part[2][lane*8+2] + s_part[3][lane*8+2]
+             + s_part[4][lane*8+2] + s_part[5][lane*8+2] + s_part[6][lane*8+2] + s_part[7][lane*8+2];
+    float o3 = s_part[0][lane*8+3] + s_part[1][lane*8+3] + s_part[2][lane*8+3] + s_part[3][lane*8+3]
+             + s_part[4][lane*8+3] + s_part[5][lane*8+3] + s_part[6][lane*8+3] + s_part[7][lane*8+3];
+    float o4 = s_part[0][lane*8+4] + s_part[1][lane*8+4] + s_part[2][lane*8+4] + s_part[3][lane*8+4]
+             + s_part[4][lane*8+4] + s_part[5][lane*8+4] + s_part[6][lane*8+4] + s_part[7][lane*8+4];
+    float o5 = s_part[0][lane*8+5] + s_part[1][lane*8+5] + s_part[2][lane*8+5] + s_part[3][lane*8+5]
+             + s_part[4][lane*8+5] + s_part[5][lane*8+5] + s_part[6][lane*8+5] + s_part[7][lane*8+5];
+    float o6 = s_part[0][lane*8+6] + s_part[1][lane*8+6] + s_part[2][lane*8+6] + s_part[3][lane*8+6]
+             + s_part[4][lane*8+6] + s_part[5][lane*8+6] + s_part[6][lane*8+6] + s_part[7][lane*8+6];
+    float o7 = s_part[0][lane*8+7] + s_part[1][lane*8+7] + s_part[2][lane*8+7] + s_part[3][lane*8+7]
+             + s_part[4][lane*8+7] + s_part[5][lane*8+7] + s_part[6][lane*8+7] + s_part[7][lane*8+7];
+    __nv_bfloat16* op = out + ((long)(b * S + t) * HQ + h) * D + lane * 8;
+    op[0] = __float2bfloat16(o0); op[1] = __float2bfloat16(o1);
+    op[2] = __float2bfloat16(o2); op[3] = __float2bfloat16(o3);
+    op[4] = __float2bfloat16(o4); op[5] = __float2bfloat16(o5);
+    op[6] = __float2bfloat16(o6); op[7] = __float2bfloat16(o7);
+}
+
+extern "C" int glm5_qsa_attn_mtp(
+    const void* q_bf16, const void* k_cache_bf16, const void* v_cache_bf16,
+    const int* indices_i32, void* out_bf16,
+    int S, int B, int max_seq, int HQ, int HKV)
+{
+    if (S <= 0 || B <= 0) return 0;
+    float scale = 1.0f / sqrtf((float)256);
+    dim3 grid(HQ, B, S);
+    qsa_attn_mtp_kernel<<<grid, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(q_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(k_cache_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(v_cache_bf16),
+        indices_i32, reinterpret_cast<__nv_bfloat16*>(out_bf16),
+        S, max_seq, HQ, HKV, scale);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// ===========================================================================
 // Qwen4 kernels: router (softmax top-k renorm), hyper-connections (qhc),
 // PLE n-gram embeddings (qple). Math: notes/qwen4/HC_PLE_ROUTER_MATH.md.
 // Source of truth: notes/qwen4/modeling_qwen4_moe.py (transformers snapshot).

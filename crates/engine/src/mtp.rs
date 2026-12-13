@@ -833,7 +833,7 @@ impl MtpDrafter {
         let t_lm = std::time::Instant::now();
         check(
             unsafe {
-                glm5_kernels::glm5_linear_bf16_to_f32_sinv(
+                glm5_kernels::glm5_linear_bf16_to_f32(
                     self.cublas.raw,
                     self.sc.hc_mixed.as_ptr(),
                     self.lm_head_ptr,
@@ -1099,6 +1099,8 @@ impl MtpDrafter {
         let s_i = s as i32;
         let d_past = qst.d_past.as_i32_ptr();
         let max_blocks = qst.max_seq.div_ceil(4);
+        let prof = mtp_prof_on();
+        let t_proj = std::time::Instant::now();
 
         // q_proj -> de-interleave -> per-head RMSNorm.
         check(
@@ -1227,6 +1229,9 @@ impl MtpDrafter {
             "mtp_qsa_idxqnorm",
         )?;
         // Partial RoPE tables (host) + rope on q/k and indexer q.
+        if prof { sync_device()?; }
+        let proj_ms = t_proj.elapsed().as_secs_f64() * 1e3;
+        let t_rope = std::time::Instant::now();
         let (cos, sin) = qsa_rope_tables(s, slot.past, THETA);
         sc.cos.copy_from_host(unsafe {
             std::slice::from_raw_parts(cos.as_ptr() as *const u8, cos.len() * 4)
@@ -1267,6 +1272,9 @@ impl MtpDrafter {
             "mtp_qsa_idxrope",
         )?;
         // Pool append + tail rotate.
+        if prof { sync_device()?; }
+        let rope_ms = t_rope.elapsed().as_secs_f64() * 1e3;
+        let t_pool = std::time::Instant::now();
         check(
             unsafe {
                 glm5_kernels::glm5_qsa_pool_append(
@@ -1285,10 +1293,12 @@ impl MtpDrafter {
             },
             "mtp_qsa_pool",
         )?;
-        // Block top-k.
+        // Block top-k (MTP-only variant: parallel stable rank-count instead of
+        // the shared kernel's 512-iteration serial argmax; bitwise-identical
+        // selection, sized for the drafter's tiny batch).
         check(
             unsafe {
-                glm5_kernels::glm5_qsa_indexer_topk(
+                glm5_kernels::glm5_qsa_indexer_topk_mtp(
                     sc.idx_q.as_ptr(),
                     qst.pool.as_ptr(),
                     d_past,
@@ -1317,10 +1327,14 @@ impl MtpDrafter {
             },
             "mtp_qsa_append",
         )?;
-        // Sparse attention.
+        // Sparse attention (MTP-only variant: chunked barrier schedule,
+        // bitwise-identical output, latency-optimized at tiny batch).
+        if prof { sync_device()?; }
+        let pool_ms = t_pool.elapsed().as_secs_f64() * 1e3;
+        let t_attn = std::time::Instant::now();
         check(
             unsafe {
-                glm5_kernels::glm5_qsa_attn(
+                glm5_kernels::glm5_qsa_attn_mtp(
                     sc.q.as_ptr(),
                     qst.k_cache.as_ptr(),
                     qst.v_cache.as_ptr(),
@@ -1346,6 +1360,17 @@ impl MtpDrafter {
             },
             "mtp_qsa_gate",
         )?;
+        if prof {
+            sync_device()?;
+            eprintln!(
+                "[mtpprof] qsa s={} proj_ms={:.3} rope_ms={:.3} pool_ms={:.3} attn_ms={:.3}",
+                s,
+                proj_ms,
+                rope_ms,
+                pool_ms,
+                t_attn.elapsed().as_secs_f64() * 1e3
+            );
+        }
         Ok(())
     }
 

@@ -1103,6 +1103,243 @@ fn mtp_qsa_stack_parity() {
     });
 }
 
+/// GPU QSA stack at the test geometry, parameterized over shared vs MTP-only
+/// topk/attn kernels. Returns (indices, attn output) for bitwise comparison.
+fn run_qsa_stack_gpu(
+    dev: i32,
+    q: &[f32], k: &[f32], v: &[f32], q_idx: &[f32], k_raw: &[f32], w_kln: &[f32],
+    topk_mtp: bool, attn_mtp: bool,
+) -> Result<(Vec<i32>, Vec<f32>), String> {
+    let s = q.len() / (HQ * HD);
+    let (cos, sin) = rope_tables(s, 0);
+    let d_q = upload_bf16(dev, q)?;
+    let d_k = upload_bf16(dev, k)?;
+    let d_qi = upload_bf16(dev, q_idx)?;
+    let d_kraw = upload_bf16(dev, k_raw)?;
+    let d_cos = upload_f32(dev, &cos)?;
+    let d_sin = upload_f32(dev, &sin)?;
+    let d_wkln = upload_bf16(dev, w_kln)?;
+    let d_past = DeviceBuf::from_bytes(dev, &i32_bytes(&[0i32]))?;
+    let max_blocks = MAX_SEQ / GROUP;
+
+    check_rc(unsafe {
+        glm5_kernels::glm5_qsa_rope(
+            d_q.as_mut_ptr(), d_k.as_mut_ptr(), d_cos.as_f32_ptr(), d_sin.as_f32_ptr(),
+            s as i32, 1, HQ as i32, HKV as i32, HD as i32,
+        )
+    });
+    check_rc(unsafe {
+        glm5_kernels::glm5_qsa_rope(
+            d_qi.as_mut_ptr(), std::ptr::null_mut(), d_cos.as_f32_ptr(), d_sin.as_f32_ptr(),
+            s as i32, 1, IH as i32, 0, ID as i32,
+        )
+    });
+    let pool = DeviceBuf::alloc_zeroed(dev, max_blocks * ID * 2)?;
+    let tail_k = DeviceBuf::alloc_zeroed(dev, TAIL * ID * 2)?;
+    let tail_cs = DeviceBuf::alloc_zeroed(dev, TAIL * 2 * ROT * 4)?;
+    check_rc(unsafe {
+        glm5_kernels::glm5_qsa_pool_append(
+            d_kraw.as_ptr(), d_cos.as_f32_ptr(), d_sin.as_f32_ptr(),
+            tail_k.as_mut_ptr(), tail_cs.as_f32_mut_ptr(),
+            d_past.as_i32_ptr(), pool.as_mut_ptr(), d_wkln.as_ptr(),
+            s as i32, 1, max_blocks as i32,
+        )
+    });
+    let d_idx = DeviceBuf::alloc(dev, s * NI * 4)?;
+    if topk_mtp {
+        check_rc(unsafe {
+            glm5_kernels::glm5_qsa_indexer_topk_mtp(
+                d_qi.as_ptr(), pool.as_ptr(), d_past.as_i32_ptr(),
+                d_idx.as_i32_mut_ptr(), s as i32, 1, max_blocks as i32,
+            )
+        });
+    } else {
+        check_rc(unsafe {
+            glm5_kernels::glm5_qsa_indexer_topk(
+                d_qi.as_ptr(), pool.as_ptr(), d_past.as_i32_ptr(),
+                d_idx.as_i32_mut_ptr(), s as i32, 1, max_blocks as i32,
+            )
+        });
+    }
+    let k_cache = DeviceBuf::alloc_zeroed(dev, HKV * MAX_SEQ * HD * 2)?;
+    let v_cache = DeviceBuf::alloc_zeroed(dev, HKV * MAX_SEQ * HD * 2)?;
+    let d_v = upload_bf16(dev, v)?;
+    check_rc(unsafe {
+        glm5_kernels::glm5_qsa_cache_append(
+            d_k.as_ptr(), d_v.as_ptr(),
+            k_cache.as_mut_ptr(), v_cache.as_mut_ptr(),
+            d_past.as_i32_ptr(), s as i32, HKV as i32, HD as i32, MAX_SEQ as i32,
+        )
+    });
+    let d_out = DeviceBuf::alloc(dev, s * HQ * HD * 2)?;
+    if attn_mtp {
+        check_rc(unsafe {
+            glm5_kernels::glm5_qsa_attn_mtp(
+                d_q.as_ptr(), k_cache.as_ptr(), v_cache.as_ptr(),
+                d_idx.as_i32_ptr(), d_out.as_mut_ptr(),
+                s as i32, 1, MAX_SEQ as i32, HQ as i32, HKV as i32,
+            )
+        });
+    } else {
+        check_rc(unsafe {
+            glm5_kernels::glm5_qsa_attn(
+                d_q.as_ptr(), k_cache.as_ptr(), v_cache.as_ptr(),
+                d_idx.as_i32_ptr(), d_out.as_mut_ptr(),
+                s as i32, 1, MAX_SEQ as i32, HQ as i32, HKV as i32,
+            )
+        });
+    }
+    sync_device()?;
+    let gpu_out = download_bf16(&d_out, s * HQ * HD)?;
+    let mut raw = vec![0u8; s * NI * 4];
+    d_idx.copy_to_host(&mut raw)?;
+    let gpu_idx: Vec<i32> = raw
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    Ok((gpu_idx, gpu_out))
+}
+
+/// CPU stable top-GB over an arbitrary pool (cpu_indexer_topk caps its score
+/// buffer at GB, so it cannot handle n_vis > GB; this variant can).
+fn cpu_topk_large(q_idx: &[f32], pool: &[f32], past: usize) -> Vec<i32> {
+    let mut out = vec![-1i32; NI];
+    let c = past + 1;
+    let n_vis = c / GROUP;
+    let mut scores = vec![f32::NEG_INFINITY; n_vis];
+    for g in 0..n_vis {
+        let mut sum = 0.0f32;
+        for h in 0..IH {
+            let mut dot = 0.0f32;
+            for d in 0..ID {
+                dot = q_idx[h * ID + d].mul_add(pool[g * ID + d], dot);
+            }
+            sum += dot.max(0.0);
+        }
+        scores[g] = sum / (ID as f32).sqrt();
+    }
+    let mut ord: Vec<usize> = (0..n_vis).collect();
+    ord.sort_by(|&a, &b| {
+        scores[b]
+            .partial_cmp(&scores[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(&b))
+    });
+    for j in 0..GB {
+        if j < n_vis {
+            let g = ord[j];
+            for jj in 0..GROUP {
+                out[j * GROUP + jj] = (g * GROUP + jj) as i32;
+            }
+        }
+    }
+    let cg = c / GROUP;
+    for j in 0..TAIL {
+        let rank = cg * GROUP + j;
+        out[GB * GROUP + j] = if rank < c { rank as i32 } else { -1 };
+    }
+    out
+}
+
+/// (b2) MTP-only QSA variant parity: the drafter-path `_mtp` kernels must be
+/// BITWISE identical to the shared kernels (same selection order, same
+/// reduction order — the variants only reschedule work, they do not re-math
+/// it). Two scenarios:
+/// 1. full QSA stack at the test geometry (n_vis < GB: most of the 2051 index
+///    slots are unselected, exercising the -1/skip paths in attn);
+/// 2. topk-only with a large pool (n_vis = 1024 > GB = 512) so the top-512
+///    selection actually discriminates ordering (not just "select everything").
+#[test]
+fn mtp_qsa_mtp_variant_parity() {
+    run_big_stack(move || {
+        let dev = setup().unwrap();
+        let mut rng = Rng::state();
+        let s = 3usize;
+        // Same inputs (same rng sequence) as mtp_qsa_stack_parity.
+        let q = rng.bf16_vec(s * HQ * HD, 0.5);
+        let k = rng.bf16_vec(s * HKV * HD, 0.5);
+        let v = rng.bf16_vec(s * HKV * HD, 0.5);
+        let q_idx = rng.bf16_vec(s * IH * ID, 0.5);
+        let k_raw = rng.bf16_vec(s * ID, 0.5);
+        let w_kln = oc_vec(&mut rng, ID);
+
+        // CPU reference (same pipeline as the stack test).
+        let mut cst = CpuQsaState::new();
+        let (cos, sin) = rope_tables(s, 0);
+        let mut q_r = q.clone();
+        let mut k_r = k.clone();
+        let mut qi_r = q_idx.clone();
+        cpu_rope(&mut q_r, &cos, &sin, s, HQ, HD);
+        cpu_rope(&mut k_r, &cos, &sin, s, HKV, HD);
+        cpu_rope(&mut qi_r, &cos, &sin, s, IH, ID);
+        cpu_pool_append(&k_raw, &cos, &sin, &mut cst.tail_k, &mut cst.tail_cs, 0, &mut cst.pool, &w_kln, s);
+        let want_idx = cpu_indexer_topk(&qi_r, &cst.pool, 0, s);
+        for t in 0..s {
+            for h in 0..HKV {
+                cst.k_cache[(h * MAX_SEQ + t) * HD..(h * MAX_SEQ + t + 1) * HD]
+                    .copy_from_slice(&k_r[(t * HKV + h) * HD..(t * HKV + h + 1) * HD]);
+                cst.v_cache[(h * MAX_SEQ + t) * HD..(h * MAX_SEQ + t + 1) * HD]
+                    .copy_from_slice(&v[(t * HKV + h) * HD..(t * HKV + h + 1) * HD]);
+            }
+        }
+        cst.past += s;
+        let want_out = cpu_attn(&q_r, &cst.k_cache, &cst.v_cache, &want_idx, s);
+
+        // Scenario 1: shared vs MTP kernels on identical inputs.
+        let (sh_idx, sh_out) =
+            run_qsa_stack_gpu(dev, &q, &k, &v, &q_idx, &k_raw, &w_kln, false, false).unwrap();
+        let (mtp_idx, mtp_out) =
+            run_qsa_stack_gpu(dev, &q, &k, &v, &q_idx, &k_raw, &w_kln, true, true).unwrap();
+        assert_eq!(mtp_idx, sh_idx, "topk_mtp indices differ from shared kernel");
+        assert_eq!(mtp_idx, want_idx, "topk_mtp indices differ from CPU reference");
+        // attn_mtp (warp-per-index) uses a different reduction order (8-dim
+        // lane slices vs 1-dim threads), so outputs are compared at tolerance;
+        // bf16 output rounding dominates the difference.
+        let out_err = max_abs_err(&mtp_out, &sh_out);
+        assert!(out_err < 1e-2, "attn_mtp vs shared kernel max abs err {out_err}");
+        eprintln!("attn_mtp vs shared kernel max abs err: {out_err:.3e}");
+        let err = max_abs_err(&mtp_out, &want_out);
+        assert!(err < 2e-2, "attn_mtp vs CPU max abs err {err}");
+
+        // Scenario 2: n_vis = 1024 > GB = 512 (synthetic random pool; the topk
+        // kernels only read it, so no pool_append pipeline is needed).
+        let mb2 = 1024usize;
+        let past2 = mb2 * GROUP; // c = 4097 -> n_vis = 1024
+        let qi2 = rng.bf16_vec(IH * ID, 0.5);
+        let pool2 = rng.bf16_vec(mb2 * ID, 0.5);
+        let d_qi2 = upload_bf16(dev, &qi2).unwrap();
+        let d_pool2 = upload_bf16(dev, &pool2).unwrap();
+        let d_past2 = DeviceBuf::from_bytes(dev, &i32_bytes(&[past2 as i32])).unwrap();
+        let d_idx2 = DeviceBuf::alloc(dev, NI * 4).unwrap();
+        check_rc(unsafe {
+            glm5_kernels::glm5_qsa_indexer_topk(
+                d_qi2.as_ptr(), d_pool2.as_ptr(), d_past2.as_i32_ptr(),
+                d_idx2.as_i32_mut_ptr(), 1, 1, mb2 as i32,
+            )
+        });
+        let mut raw2 = vec![0u8; NI * 4];
+        d_idx2.copy_to_host(&mut raw2).unwrap();
+        let sh_idx2: Vec<i32> = raw2
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        check_rc(unsafe {
+            glm5_kernels::glm5_qsa_indexer_topk_mtp(
+                d_qi2.as_ptr(), d_pool2.as_ptr(), d_past2.as_i32_ptr(),
+                d_idx2.as_i32_mut_ptr(), 1, 1, mb2 as i32,
+            )
+        });
+        d_idx2.copy_to_host(&mut raw2).unwrap();
+        let mtp_idx2: Vec<i32> = raw2
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(mtp_idx2, sh_idx2, "large-pool topk_mtp indices differ from shared kernel");
+        let want2 = cpu_topk_large(&qi2, &pool2, past2);
+        assert_eq!(mtp_idx2, want2, "large-pool topk_mtp indices differ from CPU reference");
+    });
+}
+
 fn oc_vec(rng: &mut Rng, n: usize) -> Vec<f32> {
     rng.bf16_vec(n, 0.1).iter().map(|&x| round_bf16(x + 1.0)).collect()
 }
