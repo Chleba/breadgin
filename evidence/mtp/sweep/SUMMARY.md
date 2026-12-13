@@ -103,3 +103,60 @@ stream batch-1 latency, which is now exactly the GPU kernel time.
 Determinism gate (CLI, 512-token RoPE prompt, temp 0, post-doorbell binary):
 3x plain + 3x mtp K=2 all byte-identical to the pre-doorbell baseline
 (md5 305a77d4…). Server losslessness (mtp2 + k3): PASS byte-identical.
+
+## DP2a re-sweep (2026-12-13, MoE GEMV S<=8 + QSA indexer topk-par decode defaults)
+
+Full re-run after DP2a landed (qwen4-only, GLM untouched): routed-expert MoE
+switches to the dequant-in-register GEMV for every decode/verify batch size
+S <= 8 (Marlin stays for prefill), and the main-model QSA indexer topk uses the
+parallel stable rank-count at decode S==1 (bitwise-identical selection). Same
+harness, same prompt, 3 reps per mode, r3 reported:
+
+| mode          | tok/s (DP2a) | tok/s (DP1) | delta  |
+|---------------|--------------|-------------|--------|
+| plain         |  83.2         | 67.5         | 1.23x  |
+| dflash2 K=3   | 115.2         | 110.9         | 1.04x  |
+| mtp K=1       | 107.2         | 102.5         | 1.05x  |
+| mtp K=2       | 118.6         | 112.4         | 1.06x  |
+| mtp K=3       | 116.5         | 111.5         | 1.04x  |
+
+Acceptance per position (fresh run; text differs from DP1 because GEMV
+re-baselines MoE numerics): plain 1.000 tok/step at 12.00 ms; dfk3 1.918
+tok/step (P1 0.555 / P2 0.253) at 16.51 ms; mtp1 1.708 (P1 0.708) at 15.83 ms;
+mtp2 2.077 (P1 0.696 / P2 0.381) at 17.35 ms; mtp3 2.216 (P1 0.670 / P2 0.359 /
+P3 0.187) at 18.83 ms.
+
+Segment wins (GLM5_DECODE_PROFILE=3, see evidence/qwen4_decode_profile.md):
+qsa_topk 2.360 → 0.206 ms/step; moe_routed 2.067 → 1.638 ms/step; plain mean
+fwd 14.32 → 11.98 ms.
+
+## DP2a gates (all PASS, current binary)
+
+- **Losslessness (server)**: `tools/spec_losslessness_server.sh mtp2 k3` —
+  PASS, byte-identical vs `--drafter none` (1173 bytes each).
+- **Losslessness (sweep)**: all 15 sweep responses (5 modes × 3 reps)
+  byte-identical text, md5 `88c9e96a…` (3265 chars).
+- **Determinism (CLI)**: 3× 512-token RoPE-prompt generations byte-identical,
+  md5 `7c104e94…` (new baseline; the old `305a77d4…` baseline is superseded by
+  design — GEMV FP32 products differ from Marlin FP16 mma).
+- **M4 transformers parity** (synth-qwen4, GEMV path): max abs 0.019131 @ N=5 /
+  0.016154 @ N=8, both ≤ 2e-2 gate, argmax token 4715 on engine and HF sides.
+- **Test suite**: `cargo test --release -p glm5-engine -p glm5-kernels` —
+  64/64 pass (62 prior + `qwen4_moe_gemv` + `qwen4_qsa_topk_par`).
+- **GLM**: no GLM code paths in the diff (qwen4-only files); GLM golden recipe
+  not re-runnable on this single-GPU sm_120 host (no GLM checkpoint present) —
+  covered by diff inspection + the untouched shared kernels.
+
+## Verdict (DP2a)
+
+- MTP K=2 remains the fastest mode (118.6 tok/s, 1.43x vs plain) and the
+  recommended default drafter.
+- Plain decode gained 1.23x (67.5 → 83.2) from the two segment fixes.
+- **Honest remaining gap: plain 83.2 tok/s is short of the ≥100 tok/s target.**
+  After DP2a the step is ~12.0 ms; dominators are now qsa_attn 2.73 ms,
+  moe_routed 1.64 ms (still ~30x off the bandwidth floor — per-assignment
+  launch/occupancy overhead, not weight streaming), gdn_proj 1.20 ms, lm_head
+  0.90 ms, HC mix chains 1.78 ms. The basalt reference (plain 313 tok/s) would
+  require roughly a 2.6x further step-time reduction — not reachable with the
+  two DP2a levers alone; needs qsa_attn and moe_routed follow-ups (persistent/
+  batched expert GEMV, QSA attention restructure).

@@ -81,3 +81,40 @@ follow-ups, in order:
 - Default path unchanged (env-gated); 62/62 engine+kernels tests pass; plain
   decode output byte-identical to baseline (md5 305a77d4…) after the
   instrumentation.
+
+## DP2a: MoE M=1 GEMV + QSA indexer topk-par (2026-12-13, decode defaults ON)
+
+Same recipe as the DP2 baseline above (127 decode steps, real Qwen4-35B-A3B
+checkpoint, temp 0, ~215-token sequence, `GLM5_DECODE_PROFILE=3`, eager).
+Two segment targets from DP2 were addressed:
+
+- `qsa_topk`: serial 512-iteration block argmax → parallel stable rank-count
+  (`glm5_qsa_indexer_topk_par`, bitwise-identical selection), decode S==1 only.
+- `moe_routed`: Marlin W4A16 mma path → dequant-in-register GEMV
+  (`glm5_qwen4_moe_gemv`) for all decode/verify batch sizes S <= 8; Marlin
+  stays for prefill (S > 8).
+
+| segment     | DP2 before | DP2a after | delta    |
+|-------------|-----------|------------|----------|
+| qsa_topk   | 2.360 ms  | 0.206 ms  | **-2.15 ms** |
+| moe_routed | 2.067 ms  | 1.638 ms  | **-0.43 ms** |
+| attn_qsa (group) | 6.30 ms | 3.92 ms | -2.38 ms |
+
+Full per-segment means (ms/step): attn_qsa 3.922 (group) · qsa_attn 2.726 ·
+moe 2.656 (group) · attn_gdn 2.049 · moe_routed 1.638 · gdn_proj 1.200 ·
+head_lmhead 0.905 · hc_ffn 0.889 · hc_attn 0.888 · qsa_proj 0.672 ·
+moe_shared 0.533 · gdn_out 0.422 · moe_router 0.367 · gdn_core 0.354 ·
+qsa_topk 0.206 · qsa_idxproj 0.158 · inj_ffn 0.123 · inj_attn 0.117 ·
+ple 0.081 · qsa_pool 0.077 · qsa_append 0.036 · head_mixer 0.018 · embed 0.010.
+
+Server-path plain decode: mean fwd_ms 14.32 → 11.98 (`GLM5_SPEC_PROFILE`,
+700-token completions); wall throughput 67.5 → 83.2 tok/s (k_sweep, r3).
+
+Honest accounting vs the DP2 targets: qsa_topk beat its 0.3–0.5 ms target
+(0.206); moe_routed did NOT reach 0.3–0.5 ms — the GEMV lands at 1.64 ms,
+still ~30x off the ~50 µs bandwidth floor for ~12 MB of expert weights per
+token. The remaining moe_routed cost is per-assignment kernel-launch /
+occupancy overhead across 40 layers × 8 experts (320 tiny GEMV launches per
+step), not weight streaming. Next lever would be batching the per-expert GEMVs
+or a persistent-kernel formulation. Remaining step dominators after DP2a:
+qsa_attn 2.73, moe_routed 1.64, gdn_proj 1.20, lm_head 0.90, hc chains 1.78.
