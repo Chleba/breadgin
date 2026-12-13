@@ -1,4 +1,35 @@
-# Status — GLM-5.3-Flash Native SM80 Engine (4× CMP 170HX)
+# Status
+
+## Current State — Qwen4-35B-A3B on RTX 5090 (sm_120) — 2026-12-13
+
+**Status: WORKING — production-quality single-GPU engine with lossless speculative decoding.**
+
+- **What works:** full qwen4-35b-a3b W4A16 inference on 1× RTX 5090 (`sm_120`): 40 layers
+  (30 GDN + 10 QSA interval 4), 256-expert MoE (top-8 + 1 shared), PLE n-gram embedding at
+  layer idx 1 (19.07 GiB pinned host RAM, zero-copy UVA); loads in ~18 s (22.12 GiB VRAM)
+  from `./models/Qwen4-35B-A3B-GPTQ-Int4` (43 GB, `mtp.*` tensors included). OpenAI-compatible
+  server + CLI with family-aware model ids (`qwen4-35b-a3b`), config-driven dashboard dims
+  (40×256), and both speculative drafters wired end-to-end.
+- **Performance (700-token server completions, temp 0, RTX 5090):** plain 67.5 tok/s;
+  DFlash2 K=3 110.9 (1.64x); MTP K=1 102.5 (1.52x); **MTP K=2 112.4 (1.66x) — recommended
+  default** (`--drafter mtp --mtp-k 2`, loads from the main checkpoint, no extra dir);
+  MTP K=3 111.5 (1.65x). Full table + acceptance stats + QSA drafter-phase profile:
+  [mtp/sweep/SUMMARY.md](mtp/sweep/SUMMARY.md).
+- **Validation status:** 62 tests pass (`cargo test --release -p glm5-engine -p
+  glm5-kernels`), incl. per-kernel-family CPU-reference parity suites + 7 MTP parity tests.
+  Losslessness verified: server-path byte-identical outputs across plain/dfk3/mtp1/2/3 at
+  temp 0 (`tools/spec_losslessness_server.sh` PASS), CLI generate cmp byte-identical,
+  forced-reject path (`GLM5_SPEC_REJECT_ALL=1`) byte-identical. M4 transformers logit parity:
+  max diff 0.0091/0.0175 ≤ 2e-2 (`tools/convert_m4.py`, `notes/qwen4/M4_TRANSFORMERS_PARITY.md`).
+- **Known issues (documented, untouched):** qwen4 vision rejected (checkpoint ships no vision
+  weights — serve with `--no-vision`); max_seq capped at 16384 tokens/slot (QSA indexer static
+  shared-memory table, `QSA_MAX_BLOCKS 4096` × compress ratio 4); MTP K≥3 verify cost
+  ~1.5 ms/extra position (chunked-verify is a future option); the two `qwen4_layer_trace`
+  full-checkpoint tests are VRAM-mutex-serialized (concurrent 22 GiB loads OOM a 32 GiB card).
+
+---
+
+## Historical — GLM-5.3-Flash Native SM80 Engine (4× CMP 170HX)
 
 - **Timestamp (UTC):** 2026-12-08T22:10:00Z
 - **Workdir:** `/home/chleba/glm53f-sm80/`

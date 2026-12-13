@@ -1,6 +1,29 @@
-# Qwen4-35B-A3B reference extracts
+# Qwen4-35B-A3B design docs & reference extracts
 
-Snapshots from the REAL checkpoints (downloaded under ./models/, mirrored in
+Design docs, math derivations, and golden artifacts for the `qwen4` family adapter
+(`crates/engine/src/models/qwen4.rs` — see its module doc comment for facts verified
+against the real checkpoint).
+
+## Design docs
+
+- `GDN_MATH.md` — Gated DeltaNet (GDN) linear attention: recurrence, gating math, and
+  kernel-mapping notes for the 30 GDN layers.
+- `QSA_MATH.md` — QSA (sparse attention with indexer) math for the 10 QSA layers
+  (interval 4), incl. the indexer top-k selection.
+- `HC_PLE_ROUTER_MATH.md` — mHC-style router + PLE (n-gram embedding) math: hash,
+  layout, and routing formulas.
+- `PLE_LAYOUT.md` — PLE block memory layout: pinned host RAM + zero-copy UVA mapping
+  (19.07 GiB at layer idx 1).
+- `MTP_DESIGN.md` — native MTP drafter design: the checkpoint's 1-layer QSA draft head
+  (`mtp.*` tensors, BF16, shared embed/lm_head), draft/verify loop, K=1..3.
+- `SPEC_COMMIT_DESIGN.md` — speculative-decode commit design: commit-only-accepted-prefix,
+  no repair path, losslessness argument.
+- `M4_TRANSFORMERS_PARITY.md` — M4 transformers logit-parity recipe: `tools/convert_m4.py`,
+  golden comparisons (max diff 0.0091/0.0175 ≤ 2e-2).
+
+## Golden artifacts (extracts from the REAL checkpoints)
+
+Snapshots from the real checkpoints (downloaded under ./models/, mirrored in
 /tmp/qwen4ref during development) used to build the `qwen4` family adapter:
 
 - `config.json` — asf0/Qwen4-35B-A3B-GPTQ-Int4 config.json (model_type
@@ -14,6 +37,24 @@ Snapshots from the REAL checkpoints (downloaded under ./models/, mirrored in
   exact tensor names/shapes/dtypes for: a GDN layer (0), a QSA layer (3),
   MoE router/shared/per-expert W4 tensors, the PLE n-gram block (layer 1),
   and top-level/MTP tensors.
+- `ple_hash_golden.json` — golden PLE hash values for parity tests.
+- `tokenizer_golden.json` — golden tokenizer outputs for parity tests.
+- `modeling_qwen4_moe.py` / `configuration_qwen4_moe.py` — upstream HF reference
+  implementation snapshots (the CPU oracle mirrors these).
 
-Facts verified against these files are documented in
-`crates/engine/src/models/qwen4.rs` (module doc comment).
+## Related tools
+
+- `tools/k_sweep.sh` — 5-mode drafter perf sweep (plain / dflash2 K=3 / mtp K=1/2/3).
+- `tools/spec_losslessness_server.sh` — spec-decode byte-identity gate
+  (modes: k3, adaptive, mtp1/2/3).
+- `tools/mtp_shapes.py` — MTP drafter tensor-shape reference.
+- `tools/convert_m4.py` — M4 transformers logit-parity converter (see
+  `M4_TRANSFORMERS_PARITY.md` for the recipe).
+
+## Evidence
+
+- `evidence/mtp/sweep/SUMMARY.md` — K-sweep results: throughput table (MTP K=2
+  112.4 tok/s = 1.66x vs plain 67.5 — recommended default), acceptance stats,
+  QSA drafter-phase profile, and losslessness results.
+- `evidence/mtp/` — raw sweep responses (`resp_<mode>_r*.json`), wall times
+  (`wall_<mode>*.txt`), serve logs, and CLI base/mtp outputs.

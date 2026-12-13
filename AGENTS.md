@@ -1,29 +1,48 @@
 # AGENTS.md
 
-Project: `glm53f-sm80` — native Rust + CUDA (sm_80) inference engine for GLM-5.3-Flash
-(W4A16 INT4 MoE + hybrid KDA/DSA + mHC + native vision ViT + DFlash2 block-diffusion
-speculative decoding). Zero-Python. OpenAI-compatible HTTP/SSE server + live web dashboard.
-Tested on 4× NVIDIA CMP 170HX 64 GiB (PCIe Gen2 ×4, P2P disabled).
+Project: `glm53f-sm80` — native Rust + CUDA inference engine for TWO model families. Zero-Python.
+OpenAI-compatible HTTP/SSE server + live web dashboard.
+
+- **GLM-5.3-Flash** (sm_80, 4× CMP 170HX 64 GiB, PCIe Gen2 ×4, P2P disabled): W4A16 INT4 MoE +
+  hybrid KDA/DSA + mHC + native vision ViT + DFlash2 block-diffusion speculative decoding,
+  4-GPU pipeline.
+- **Qwen4-35B-A3B** (sm_120, 1× RTX 5090): W4A16 INT4 MoE + GDN/QSA hybrid attention + PLE
+  n-gram embeddings + native MTP/DFlash2 speculative drafters, single-GPU. Design docs in
+  `notes/qwen4/`.
 
 ## Workspace layout
 
 - `crates/kernels` (`glm5-kernels`): Rust FFI bindings to native CUDA kernels; `build.rs`
-  auto-detects `CUDA_HOME`/`nvcc`, links `cuda/libglm5_sm80.a`.
-- `crates/engine` (`glm5-engine`): model loader (safetensors mmap), 4-GPU pipeline, DFlash2,
-  CPU oracle, vision. Modules: `chat`, `config`, `cpu_oracle`, `dflash2`, `gates`, `model`,
-  `pipeline`, `safetensors`, `vision`.
+  auto-detects `CUDA_HOME`/`nvcc`, links the arch-tagged archive (`cuda/libglm5_sm80.a` or
+  `cuda/libglm5_sm120.a` per `CUDA_ARCH`).
+- `crates/engine` (`glm5-engine`): model loader (safetensors mmap), GLM 4-GPU pipeline +
+  qwen4 single-GPU pipeline, DFlash2 + MTP drafters, CPU oracle, vision. Modules: `chat`,
+  `config`, `cpu_oracle`, `dflash2`, `gates`, `mtp`, `model`, `pipeline`, `safetensors`,
+  `vision`, `models/{glm5,qwen4}.rs` (per-family adapters).
 - `crates/profiler` (`glm5-profiler`): op profiler (`ProfilerLevel` Off/Counters/Sampled/Trace),
   constants `NUM_ROUTED_LAYERS=42`, `NUM_EXPERTS=288`; exports JSONL + offline HTML dashboard.
 - `crates/server` (bin `glm53f-sm80`): clap CLI + Axum server. `main.rs` (routes, handlers),
   `dashboard.rs` — the entire dashboard is ONE Rust string constant `DASHBOARD_HTML`; edit
   JS/CSS there, there are no separate web assets.
-- `cuda/`: `glm5_kernels.cu` (~11.7k lines, all sm_80 kernels), `glm5_kernels.h` (C FFI),
-  `Makefile` (`nvcc -arch=sm_80` → `libglm5_sm80.a`; `verify_elf` target enforces real SASS,
-  no PTX-only fallback).
-- `tools/`: `compare_engines.py` (OpenAI SSE benchmark suite), `gpu_probe`, `profile_ops`.
+- `cuda/`: `glm5_kernels.cu` (~11.7k lines, all kernels), `glm5_kernels.h` (C FFI),
+  `Makefile` (`nvcc -arch=$CUDA_ARCH` → `libglm5_sm80.a` / `libglm5_sm120.a`; `verify_elf`
+  target enforces real SASS, no PTX-only fallback).
+- `tools/`: `compare_engines.py` (OpenAI SSE benchmark suite), `gpu_probe`, `profile_ops`,
+  `k_sweep.sh` (qwen4 5-mode drafter perf sweep: plain/dfk3/mtp1/2/3),
+  `spec_losslessness_server.sh` (spec-decode byte-identity gate: k3/adaptive/mtp1/2/3),
+  `mtp_shapes.py` (MTP tensor-shape reference), `convert_m4.py` (M4 transformers
+  logit-parity converter), plus bench scripts (`bench_aime25.py`, `bench_mbpp_plus.py`, …).
 - `evidence/`: benchmark JSONs, profiler artifacts (`profiler-dashboard.html`,
-  `profiler-trace.jsonl`), hardware reports.
-- `metadata/`, `notes/`: currently empty. `docs/`: only `dashboard.gif`.
+  `profiler-trace.jsonl`), hardware reports; `evidence/mtp/` — qwen4 drafter sweep raw
+  responses/wall-times + `sweep/SUMMARY.md` (K-sweep perf + losslessness results).
+- `notes/qwen4/`: qwen4 design docs — `README.md` (index), `GDN_MATH.md`, `QSA_MATH.md`,
+  `HC_PLE_ROUTER_MATH.md`, `PLE_LAYOUT.md`, `MTP_DESIGN.md`, `SPEC_COMMIT_DESIGN.md`,
+  `M4_TRANSFORMERS_PARITY.md`, plus golden artifacts (`config.json`, `config_gptq.json`,
+  `index_summary.txt`, `ple_hash_golden.json`, `tokenizer_golden.json`, HF reference
+  `modeling_qwen4_moe.py` / `configuration_qwen4_moe.py`).
+- `notes/reference_modeling/`: upstream HF modeling code snapshots for reference.
+- `metadata/`: empty. `docs/`: `dashboard.gif`, `INTELLIGENCE_ROADMAP.md`,
+  `expert-pruning-analysis.md`.
 - `GLM-5.3-Flash-SM80-RUNBOOK.md`: PLAN-ONLY development runbook for a separate host workdir —
   describes gates/stages, NOT the current built state. Don't confuse it with reality.
 
@@ -39,14 +58,37 @@ Tested on 4× NVIDIA CMP 170HX 64 GiB (PCIe Gen2 ×4, P2P disabled).
 - Optional DFlash2 drafter (~2.18 GiB, K=7, block_size=8); BF16 vision ViT on GPU 0
   (~1.05 GiB, ~15 ms per 448×336 image).
 
+### Qwen4-35B-A3B family (sm_120, single GPU)
+
+- `model_type qwen4_moe`: 40 layers (30 GDN linear-attention + 10 QSA at interval 4),
+  hidden 2048, vocab 248320; MoE 256 experts top-8 + 1 shared; PLE n-gram embedding at
+  layer idx 1 (19.07 GiB in pinned host RAM, zero-copy UVA).
+- Checkpoint `./models/Qwen4-35B-A3B-GPTQ-Int4` (43 GB, compressed-tensors W4 group-128,
+  `mtp.*` tensors included); loads on 1 GPU in ~18 s (22.12 GiB VRAM).
+- Drafters (lossless, byte-identical outputs vs no-drafter at temp 0):
+  - `--drafter mtp --mtp-k 2` — RECOMMENDED default, 112.4 tok/s = 1.66x vs plain 67.5 on
+    RTX 5090 (700-token server completions); MTP = the checkpoint's native 1-layer QSA draft
+    head (`mtp.*` tensors, BF16, shared embed/lm_head), loads from the main checkpoint.
+  - `--drafter dflash2` (K=3 via `GLM5_DFLASH2_K=3`) — 110.9 tok/s (1.64x), needs
+    `./models/Qwen4-35B-A3B-Dflash2` (separate 5-layer sliding-attn drafter).
+  - Full table + acceptance stats: `evidence/mtp/sweep/SUMMARY.md`.
+
 ## Build & run
 
+- `CUDA_ARCH=sm_80` (default, 4× CMP 170HX rig) or `CUDA_ARCH=sm_120 CUDA_HOME=/opt/cuda`
+  (RTX 5090). Multi-arch builds produce arch-tagged libs (`libglm5_sm80.a` /
+  `libglm5_sm120.a`); `verify_elf` enforces real SASS.
+- **GOTCHA (stale binary):** after ANY `git checkout`, force-rebuild:
+  `touch cuda/glm5_kernels.cu crates/kernels/src/lib.rs` — build.rs `rerun-if-changed` keys
+  on the archive file, which a checkout may not change (documented in
+  `crates/kernels/build.rs` comment).
 - `./install.sh` — checks toolchain, detects `CUDA_ARCH` (default `sm_80`) + CUDA Toolkit
   12.x/13.x, runs `make -C cuda all` + `cargo build --release --bin glm53f-sm80`, verifies
   embedded SASS via `cuobjdump`. Flags: `--no-install`, `--test`, `--download-models`,
   `--models-dir=`, `--prefix=`.
 - Manual: `make -C cuda all && cargo build --release --bin glm53f-sm80`. Tests:
-  `cargo test --release`.
+  `cargo test --release` (62 tests in `cargo test --release -p glm5-engine -p glm5-kernels`,
+  incl. per-kernel-family CPU-reference parity suites + 7 MTP parity tests).
 - `./serve.sh` — wrapper for `glm53f-sm80 serve`. Env: `MODEL_DIR`
   (default `./models/GLM-5.3-Flash-W4A16-MTP`), `DFLASH2_DIR`, `HOST=0.0.0.0`, `PORT=8000`,
   `GPU_MEMORY_UTILIZATION=0.95`, `MAX_SEQ_LEN=0` (auto-size KV to fill VRAM, up to 1M ctx),
@@ -55,7 +97,19 @@ Tested on 4× NVIDIA CMP 170HX 64 GiB (PCIe Gen2 ×4, P2P disabled).
   `bench`, `verify-gates`. Important serve flags: `--model-dir`, `--dflash2-dir`, `--no-dflash2`,
   `--no-vision`, `--host`, `--port`, `--served-model-name`, `--max-seq-len`,
   `--gpu-memory-utilization`, `--max-num-seqs`, `--max-chunk-tokens`,
-  `--profiler` (off|counters|sampled|trace).
+  `--profiler` (off|counters|sampled|trace), `--drafter` (mtp|dflash2|none),
+  `--mtp-k` (1..=3, only with `--drafter mtp`).
+- Key env vars: `GLM5_DFLASH2_K` (force draft K, qwen4), `GLM5_SPEC_PROFILE` (per-phase
+  `[specprof]` timing), `GLM5_SPEC_REJECT_ALL` (debug: force all drafts rejected),
+  `GLM5_SPEC_DEBUG` (past/seq_len drift log), `GLM5_DUMP_LOGITS` (logit dump for parity
+  testing), `GLM5_MTP_PROFILE`, `GLM5_NO_GRAPH`.
+- Server: family-aware `/v1/models` ids (`qwen4-35b-a3b` / `glm-5.3-flash`;
+  `--served-model-name` overrides), config-driven dashboard dims (40×256 vs 42×288),
+  topology-aware CLI about strings.
+- Validation gates: `cargo test --release -p glm5-engine -p glm5-kernels` (62 tests);
+  losslessness: CLI `generate` cmp + `tools/spec_losslessness_server.sh`; perf sweep:
+  `tools/k_sweep.sh`; GLM golden regression (tok4715 recipe); M4 transformers logit parity
+  (max diff 0.0091/0.0175 ≤ 2e-2; `tools/convert_m4.py` + `notes/qwen4/M4_TRANSFORMERS_PARITY.md`).
 - Endpoints: `/v1/models`, `/v1/chat/completions` (text + `image_url` + tools/tool_calls),
   `/v1/completions`, `/dashboard`, `/api/telemetry` (GET), `/api/telemetry/reset` (POST),
   `/v1/profiler/dashboard`.
@@ -87,19 +141,46 @@ Tested on 4× NVIDIA CMP 170HX 64 GiB (PCIe Gen2 ×4, P2P disabled).
   router/dedup kernels. Config-driven elsewhere.
 - No expert masking/disabling mechanism exists at inference time (verified by grep — no
   `expert_mask`/blacklist anywhere).
-- sm_80 native SASS only — no PTX fallback; CUDA toolkit required at build time.
+- sm_80/sm_120 native SASS only — no PTX fallback; CUDA toolkit required at build time.
+- **Stale-binary checkout trap:** `git checkout` may leave a stale binary (see Build & run
+  above) — always `touch cuda/glm5_kernels.cu crates/kernels/src/lib.rs` after switching
+  commits.
+- **Test serialization:** the two `qwen4_layer_trace` full-checkpoint tests are serialized
+  behind a static `VRAM_MUTEX` (`crates/engine/tests/qwen4_layer_trace.rs`) — concurrent
+  22 GiB loads OOM a 32 GiB card.
+- **qwen4 max_seq cap:** 16384 tokens per slot — `family_max_seq_cap()`
+  (`crates/engine/src/model.rs` ~2082): the QSA indexer kernel keeps its per-block score
+  table in STATIC shared memory (`QSA_MAX_BLOCKS 4096` in `glm5_kernels.cu`); with
+  `indexer_compress_ratio 4` that bounds the addressable sequence at 4096×4 = 16384. GLM:
+  uncapped.
+- **qwen4 Marlin path is deterministic** (unlike GLM's atomic MoE kernel — see below).
+- **Pre-existing GLM spec nondeterminism (documented, untouched):** GLM single-stage spec
+  path (`model.rs`) is nondeterministic with drafter on synth-model; GLM 32-token generate
+  nondeterminism (atomic MoE kernel).
+- **qwen4 vision:** checkpoint ships no vision weights — serve with `--no-vision`.
+- **MTP K≥3 verify cost:** ~1.5 ms/extra position (chunked-verify is a future option).
 - Commit style: short conventional subjects, e.g. "README: add live dashboard screenshot",
   "feat: ...", "chore: ...".
 - `.playwright-cli/` and `target/` are local tooling/build dirs — never commit them.
 
 ## When working in this repo
 
-- Read `README.md` for benchmarks/highlights, RUNBOOK for architecture detail (with the
-  plan-only caveat), `evidence/STATUS.md` for current state.
+- Read `README.md` for benchmarks/highlights, RUNBOOK for GLM architecture detail (with the
+  plan-only caveat), `evidence/STATUS.md` for current state, and `notes/qwen4/` (start at its
+  `README.md` index) for qwen4 design docs (GDN/QSA/PLE/MTP math, spec-commit design, parity
+  recipes).
+- Which gates to run for which change:
+  - Kernel changes → `cargo test --release -p glm5-kernels` (CPU-reference parity suites).
+  - Engine/model changes → `cargo test --release -p glm5-engine` (+ qwen4 layer-trace tests
+    for full-checkpoint paths; they need the real checkpoint and are VRAM-mutex-serialized).
+  - Spec-decode changes → losslessness gates: CLI `generate` cmp +
+    `tools/spec_losslessness_server.sh`; perf changes → `tools/k_sweep.sh`.
+  - Logit/parity changes → `tools/convert_m4.py` recipe (`notes/qwen4/M4_TRANSFORMERS_PARITY.md`).
 - Dashboard UI changes → edit the `DASHBOARD_HTML` string in `crates/server/src/dashboard.rs`
-  (self-contained HTML/CSS/JS, zero CDN deps).
+  (self-contained HTML/CSS/JS, zero CDN deps); dashboard dims are config-driven per family
+  (40×256 qwen4 vs 42×288 GLM).
 - Kernel changes → `cuda/glm5_kernels.cu` + FFI decl in `crates/kernels/src/lib.rs` + header
-  `cuda/glm5_kernels.h`; rebuild with `make -C cuda all`.
+  `cuda/glm5_kernels.h`; rebuild with `make -C cuda all` (remember the checkout trap above).
 
 ---
-Last verified: 2026-12-09 — facts gathered by a repo inspection pass.
+Last verified: 2026-12-13 — facts gathered by a repo inspection pass.

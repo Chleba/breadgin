@@ -1,6 +1,9 @@
-# `glm53f-sm80` — Native Rust + CUDA SM80 Inference Engine for GLM-5.3-Flash
+# `glm53f-sm80` — Native Rust + CUDA Inference Engine (GLM-5.3-Flash · Qwen4-35B-A3B)
 
-A zero-Python, native **Rust + CUDA (`sm_80`)** multimodal inference engine built from scratch for **GLM-5.3-Flash (W4A16 INT4 MoE + Hybrid KDA/DSA + mHC + Native Vision ViT)** with native **DFlash2** block-diffusion speculative decoding on multi-GPU Ampere rigs (tested on **4× NVIDIA CMP 170HX 64 GiB**, PCIe Gen2 ×4, P2P disabled).
+A zero-Python, native **Rust + CUDA** multimodal inference engine built from scratch for two model families:
+
+- **GLM-5.3-Flash** (W4A16 INT4 MoE + Hybrid KDA/DSA + mHC + Native Vision ViT + DFlash2 block-diffusion speculative decoding) on multi-GPU Ampere rigs — `sm_80`, tested on **4× NVIDIA CMP 170HX 64 GiB** (PCIe Gen2 ×4, P2P disabled).
+- **Qwen4-35B-A3B** (W4A16 INT4 MoE + GDN/QSA hybrid attention + PLE n-gram embeddings + native MTP/DFlash2 speculative drafters) on single Blackwell consumer GPUs — `sm_120`, tested on **1× RTX 5090** (see the [Qwen4-35B-A3B section](#qwen4-35b-a3b-sm_120--rtx-5090) below; design docs in [notes/qwen4/](notes/qwen4/README.md)).
 
 <p align="center">
   <a href="docs/dashboard.gif"><img src="docs/dashboard.gif" alt="glm53f-sm80 Live Neural Engine Dashboard — live recording" width="640"></a>
@@ -55,16 +58,63 @@ Measured with the identical OpenAI SSE suite ([tools/compare_engines.py](tools/c
 | **Short Decode (prose / code / JSON)** | 97.6 / 93.0 / 117.0 tok/s | **81.5 / 89.0 / 104.7 tok/s** | `0.84–0.96×` |
 | **Long Decode (16K / 64K / 128K)** | 135.4 / 120.5 / 138.8 tok/s | **112.3 / 104.1 / 118.0 tok/s** | `0.83–0.86×` (`needle=True`) |
 
+## Qwen4-35B-A3B (`sm_120` / RTX 5090)
+
+The same engine also targets **Qwen4-35B-A3B** on Blackwell consumer GPUs (tested on **1× RTX 5090, `sm_120`**): 40 layers (30 GDN linear-attention + 10 QSA at interval 4), hidden 2048, vocab 248320, MoE with 256 experts (top-8 + 1 shared), a PLE n-gram embedding block at layer 1 (19.07 GiB in pinned host RAM, zero-copy UVA), and native **MTP / DFlash2 speculative decoding**. Single-GPU load in ~18 s (22.12 GiB VRAM). Checkpoint: `./models/Qwen4-35B-A3B-GPTQ-Int4` (43 GB, `mtp.*` draft tensors included — no separate drafter download needed for MTP). Deep-dive design docs: [notes/qwen4/README.md](notes/qwen4/README.md).
+
+### Build (`sm_120`)
+
+```bash
+CUDA_ARCH=sm_120 CUDA_HOME=/opt/cuda ./install.sh
+# or manually: CUDA_ARCH=sm_120 CUDA_HOME=/opt/cuda make -C cuda all && cargo build --release --bin glm53f-sm80
+```
+
+Multi-arch builds produce arch-tagged static libs (`libglm5_sm80.a` / `libglm5_sm120.a`); the `verify_elf` make target enforces real SASS (no PTX-only fallback).
+
+### Serve & Generate
+
+```bash
+# Recommended: native MTP speculative decoding (K=2) — 1.66x vs plain decode:
+glm53f-sm80 serve \
+  --model-dir ./models/Qwen4-35B-A3B-GPTQ-Int4 \
+  --drafter mtp --mtp-k 2 \
+  --no-vision --port 8000
+
+# Alternative: DFlash2 drafter (K=3 via GLM5_DFLASH2_K=3), needs ./models/Qwen4-35B-A3B-Dflash2:
+glm53f-sm80 serve --model-dir ./models/Qwen4-35B-A3B-GPTQ-Int4 --drafter dflash2 --no-vision
+
+# CLI generation with the MTP drafter:
+glm53f-sm80 generate --model-dir ./models/Qwen4-35B-A3B-GPTQ-Int4 \
+  --drafter mtp --mtp-k 2 --chat --prompt "Explain GDN linear attention." --max-tokens 512
+```
+
+> Qwen4 checkpoints ship no vision weights — serve with `--no-vision`.
+
+### Drafter throughput (RTX 5090, 700-token server completions, temp 0)
+
+| mode | tok/s | vs plain |
+|---|---:|---:|
+| plain (`--drafter none`) | 67.5 | 1.00x |
+| DFlash2 K=3 (`--drafter dflash2`, `GLM5_DFLASH2_K=3`) | 110.9 | 1.64x |
+| MTP K=1 | 102.5 | 1.52x |
+| **MTP K=2 (`--drafter mtp --mtp-k 2`) — recommended** | **112.4** | **1.66x** |
+| MTP K=3 | 111.5 | 1.65x |
+
+Full table, acceptance stats, and the QSA drafter-phase profile: [evidence/mtp/sweep/SUMMARY.md](evidence/mtp/sweep/SUMMARY.md).
+
+**Losslessness:** speculative decoding is lossless — `choices[0].text` is byte-identical to plain decoding at temp 0 across all drafter modes (server and CLI verified; the forced-reject debug path `GLM5_SPEC_REJECT_ALL=1` is byte-identical too). Verify yourself with [tools/spec_losslessness_server.sh](tools/spec_losslessness_server.sh) (modes: `k3`, `adaptive`, `mtp1/2/3`).
+
 ## Requirements
 
 - Linux x86_64 with NVIDIA GPU driver (`nvidia-smi`)
 - **NVIDIA CUDA Toolkit 12.x or 13.x** (`nvcc`, `cuobjdump`, `libcudart`, `libcublas`)
 - `make`, `g++`, `curl`
 - Rust toolchain (auto-installed via `rustup` by `./install.sh` if not already present)
-- 4× Ampere+ GPUs with ≥44 GiB VRAM each (for full HBM-resident GLM-5.3-Flash W4A16)
+- 4× Ampere+ GPUs with ≥44 GiB VRAM each (for full HBM-resident GLM-5.3-Flash W4A16) — or 1× Blackwell (`sm_120`) GPU with ≥24 GiB VRAM for Qwen4-35B-A3B (22.12 GiB VRAM on an RTX 5090)
 - Local model checkpoints (can be downloaded automatically by `./install.sh`):
   - **Target model (177.7 GiB, W4A16 INT4 + BF16 Vision):** [`canada-quant/GLM-5.3-Flash-W4A16-MTP`](https://huggingface.co/canada-quant/GLM-5.3-Flash-W4A16-MTP) (quantized from [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash))
   - **Speculative drafter (2.18 GiB, optional, strongly recommended):** [`incoai/GLM-5.3-Flash-DFlash2`](https://huggingface.co/incoai/GLM-5.3-Flash-DFlash2) (also compatible with [`canada-quant/GLM-5.3-Flash-DFlash2-G`](https://huggingface.co/canada-quant/GLM-5.3-Flash-DFlash2-G))
+  - **Qwen4-35B-A3B (43 GB, W4A16 INT4, `mtp.*` draft tensors included):** `./models/Qwen4-35B-A3B-GPTQ-Int4` — the native MTP drafter loads from this same checkpoint; the optional DFlash2 drafter lives in `./models/Qwen4-35B-A3B-Dflash2`
 
 ## Quick Install & Model Download
 
@@ -173,7 +223,12 @@ glm53f-sm80/
 │   └── server/             # CLI + Axum OpenAI SSE server + thin InferenceBackend adapter + live dashboard
 ├── tools/
 │   ├── compare_engines.py  # Matched SSE prefill/decode/128K/concurrency benchmark suite
+│   ├── k_sweep.sh          # qwen4 5-mode drafter perf sweep (plain/dfk3/mtp1/2/3)
+│   ├── spec_losslessness_server.sh # Spec-decode byte-identity gate (k3/adaptive/mtp1/2/3)
+│   ├── mtp_shapes.py       # MTP drafter tensor-shape reference
+│   ├── convert_m4.py       # M4 transformers logit-parity converter
 │   ├── gpu_probe.cu        # Hardware HBM & P2P probe
 │   └── profile_ops.cu      # Microbenchmark helper
-└── evidence/               # Verified benchmark JSONs, kernel gate reports & comparison tables
+├── notes/qwen4/            # Qwen4 design docs (GDN/QSA/PLE/MTP math, parity recipes, golden artifacts)
+└── evidence/               # Verified benchmark JSONs, kernel gate reports & comparison tables (incl. evidence/mtp/)
 ```
