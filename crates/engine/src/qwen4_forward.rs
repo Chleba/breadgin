@@ -17,7 +17,7 @@ use crate::model::{
     AttnWeights, GdnLayerState, GdnWeights, LayerState, MlpWeights, QsaLayerState, QsaWeights,
     Qwen4HcWeights, Qwen4PleWeights, StageRunner,
 };
-use glm5_kernels::{check, CudaEvent, CublasHandle, DeviceBuf};
+use glm5_kernels::{check, CublasHandle, DeviceBuf};
 use glm5_profiler::{Phase, Profiler};
 use std::ffi::c_void;
 
@@ -44,6 +44,7 @@ pub struct Qwen4Scratch {
     pub hc_mixw: DeviceBuf,   // [T, HC*D] bf16
     pub hc_mixed: DeviceBuf,  // [T, D] bf16
     pub hc_inj: DeviceBuf,    // [T, 16] bf16 (block_inject GEMM, N=4 padded to 16)
+    pub hc_inv_rms: DeviceBuf, // [T, HC] f32 (fused hc chain scratch)
     // GDN
     pub gdn_qkv: DeviceBuf,   // [T, qkv] bf16 (in_proj_qkv out)
     pub gdn_y: DeviceBuf,     // [T, qkv] bf16 (conv out)
@@ -101,6 +102,7 @@ impl Qwen4Scratch {
             hc_mixw: DeviceBuf::alloc(dev, t * hcd * 2)?,
             hc_mixed: DeviceBuf::alloc(dev, t * d * 2)?,
             hc_inj: DeviceBuf::alloc(dev, t * 16 * 2)?,
+            hc_inv_rms: DeviceBuf::alloc(dev, t * tc.hc_mult * 4)?,
             gdn_qkv: DeviceBuf::alloc(dev, t * qkv * 2)?,
             gdn_y: DeviceBuf::alloc(dev, t * qkv * 2)?,
             gdn_qk: DeviceBuf::alloc(dev, t * 2 * key_dim * 2)?,
@@ -287,16 +289,52 @@ fn lin(
 /// mean over branches), writing `mixed` [S, D] and (when the block has
 /// block_inject) `inj` [S, 16] (2*sigmoid(inj/HC); columns [0,HC) are the
 /// branch weights).
+///
+/// GLM5_HC_FUSED=1 (decode-perf DP2c) dispatches the fused two-kernel chain
+/// (glm5_qhc_fused_down + glm5_qhc_fused_up) instead of the 7-launch chain;
+/// accumulation order differs -> outputs re-baselined by design. Default OFF:
+/// the DP2c perf gate FAILED (fused chain ~1.86 ms/step vs 0.89 unfused — the
+/// custom GEMV is ~2x slower than the cuBLAS dispatch at D=2048/HC=4), so the
+/// path stays opt-in for experimentation.
 #[allow(clippy::too_many_arguments)]
 fn hc_mix_chain(
     st: &StageRunner, tc: &TextConfig, hc: &HcW,
     x: &DeviceBuf, normed: &DeviceBuf, low: &DeviceBuf, mixw: &DeviceBuf,
-    mixed: &DeviceBuf, inj: Option<&DeviceBuf>, s: usize,
+    mixed: &DeviceBuf, inj: Option<&DeviceBuf>, inv_rms: &DeviceBuf, s: usize,
 ) -> Result<(), String> {
     let cublas = &st.cublas;
     let d = tc.hidden_size;
     let hcd = tc.hc_mult * d;
     let eps = tc.rms_norm_eps;
+    let hc_fused = std::env::var("GLM5_HC_FUSED").map_or(false, |v| v == "1")
+        && tc.hc_mult <= 8
+        && hcd % 256 == 0
+        && hcd / 256 <= 32;
+    if hc_fused {
+        check(
+            unsafe {
+                glm5_kernels::glm5_qhc_fused_down(
+                    x.as_ptr(), hc.hc_norm.as_ptr(), hc.mix_down.as_ptr(),
+                    inv_rms.as_f32_mut_ptr(), normed.as_mut_ptr(), low.as_mut_ptr(),
+                    s as i32, d as i32, tc.hc_mult as i32, 256, eps,
+                )
+            },
+            "q4_hc_fused_down",
+        )?;
+        check(
+            unsafe {
+                glm5_kernels::glm5_qhc_fused_up(
+                    normed.as_ptr(), hc.mix_up.as_ptr(),
+                    hc.block_inject.map_or(std::ptr::null(), |w| w.as_ptr()),
+                    low.as_ptr(), mixw.as_mut_ptr(), mixed.as_mut_ptr(),
+                    inj.map_or(std::ptr::null_mut(), |b| b.as_mut_ptr()),
+                    s as i32, d as i32, tc.hc_mult as i32, 256,
+                )
+            },
+            "q4_hc_fused_up",
+        )?;
+        return Ok(());
+    }
     check(
         unsafe { glm5_kernels::glm5_qhc_norm(x.as_ptr(), hc.hc_norm.as_ptr(), normed.as_mut_ptr(), s as i32, hcd as i32, d as i32, eps) },
         "q4_hc_norm",
@@ -363,10 +401,32 @@ fn run_gdn_forward(
     }
 
     p3_begin!("gdn_proj");
-    lin(cublas, x, &g.in_proj_qkv, &q4.gdn_qkv, s, qkv, d, "q4_gdn_qkv")?;
-    lin(cublas, x, &g.in_proj_a, &q4.gdn_a, s, hv, d, "q4_gdn_a")?;
-    lin(cublas, x, &g.in_proj_b, &q4.gdn_b, s, hv, d, "q4_gdn_b")?;
-    lin(cublas, x, &g.in_proj_z, &q4.gdn_z, s, val_dim, d, "q4_gdn_z")?;
+    // GLM5_GDN_PROJ_GROUP (decode-perf DP2c): the four in-projection GEMMs
+    // in ONE launch (bit-identical per-row math; see glm5_qgdn_proj_grouped).
+    // Default ON (CLI gate: byte-identical output vs the 4-launch path;
+    // profile 1.200 -> 1.056 ms/step). GLM5_GDN_PROJ_GROUP=0 opts out.
+    let gdn_grouped = s <= 8
+        && std::env::var("GLM5_GDN_PROJ_GROUP").map_or(true, |v| v != "0");
+    if gdn_grouped {
+        check(
+            unsafe {
+                glm5_kernels::glm5_qgdn_proj_grouped(
+                    x.as_ptr(),
+                    g.in_proj_qkv.as_ptr(), q4.gdn_qkv.as_mut_ptr(), qkv as i32,
+                    g.in_proj_a.as_ptr(), q4.gdn_a.as_mut_ptr(), hv as i32,
+                    g.in_proj_b.as_ptr(), q4.gdn_b.as_mut_ptr(), hv as i32,
+                    g.in_proj_z.as_ptr(), q4.gdn_z.as_mut_ptr(), val_dim as i32,
+                    s as i32, d as i32,
+                )
+            },
+            "q4_gdn_proj_grouped",
+        )?;
+    } else {
+        lin(cublas, x, &g.in_proj_qkv, &q4.gdn_qkv, s, qkv, d, "q4_gdn_qkv")?;
+        lin(cublas, x, &g.in_proj_a, &q4.gdn_a, s, hv, d, "q4_gdn_a")?;
+        lin(cublas, x, &g.in_proj_b, &q4.gdn_b, s, hv, d, "q4_gdn_b")?;
+        lin(cublas, x, &g.in_proj_z, &q4.gdn_z, s, val_dim, d, "q4_gdn_z")?;
+    }
     p3_end!();
 
     p3_begin!("gdn_core");
@@ -1151,7 +1211,7 @@ pub fn run_qwen4_stage_body_raw(
         // ---- attn hyper-connection: mix chain + block inject ----
         let hc_a = lw.qwen4_hc_attn.as_ref().ok_or("qwen4: missing attn HC")?;
         p3_begin!("hc_attn");
-        hc_mix_chain(st, tc, &HcW::from(hc_a), &sc.streams_a, &q4.hc_normed, &q4.hc_low, &q4.hc_mixw, &q4.hc_mixed, Some(&q4.hc_inj), s)?;
+        hc_mix_chain(st, tc, &HcW::from(hc_a), &sc.streams_a, &q4.hc_normed, &q4.hc_low, &q4.hc_mixw, &q4.hc_mixed, Some(&q4.hc_inj), &q4.hc_inv_rms, s)?;
         p3_end!();
         if intra_trace && is_tapped {
             tap_raw(local_tap_slot, &q4.hc_mixed, s * d * 2)?;
@@ -1198,7 +1258,7 @@ pub fn run_qwen4_stage_body_raw(
         // ---- ffn hyper-connection ----
         let hc_f = lw.qwen4_hc_ffn.as_ref().ok_or("qwen4: missing ffn HC")?;
         p3_begin!("hc_ffn");
-        hc_mix_chain(st, tc, &HcW::from(hc_f), &sc.streams_a, &q4.hc_normed, &q4.hc_low, &q4.hc_mixw, &q4.hc_mixed, Some(&q4.hc_inj), s)?;
+        hc_mix_chain(st, tc, &HcW::from(hc_f), &sc.streams_a, &q4.hc_normed, &q4.hc_low, &q4.hc_mixw, &q4.hc_mixed, Some(&q4.hc_inj), &q4.hc_inv_rms, s)?;
         p3_end!();
         if intra_trace && is_tapped {
             tap_raw(local_tap_slot, &q4.hc_mixed, s * d * 2)?;
@@ -1268,7 +1328,7 @@ pub fn run_qwen4_stage_body_raw(
     // read back by forward_tokens_greedy).
     let mixer = qwen4_mixer_weights(st)?;
     p3_begin!("head_mixer");
-    hc_mix_chain(st, tc, &mixer, &sc.streams_a, &q4.hc_normed, &q4.hc_low, &q4.hc_mixw, &sc.normed, None, s)?;
+    hc_mix_chain(st, tc, &mixer, &sc.streams_a, &q4.hc_normed, &q4.hc_low, &q4.hc_mixw, &sc.normed, None, &q4.hc_inv_rms, s)?;
     p3_end!();
 
     if let Some(n_logits) = include_head_argmax {
@@ -1281,15 +1341,34 @@ pub fn run_qwen4_stage_body_raw(
         };
         let d_logits = st.d_logits.as_ref().ok_or("qwen4: d_logits missing")?;
         let d_argmax = st.d_argmax_ids.as_ref().ok_or("qwen4: d_argmax_ids missing")?;
-        check(
-            unsafe {
-                glm5_kernels::glm5_linear_bf16_to_f32_sinv(
-                    st.cublas.raw, src, st.lm_head.as_ref().unwrap().as_ptr(),
-                    d_logits.as_f32_mut_ptr(), n as i32, tc.vocab_size as i32, d_i,
-                )
-            },
-            "q4_lm_head",
-        )?;
+        // GLM5_HEAD_FAST=1 (decode-perf DP2c, OPT-IN — perf gate FAILED: no
+        // win vs the sinv mma dispatch, 0.905 -> 0.911 ms/step): warp-per-row
+        // GEMV for the large lm_head. Row-invariant in M; accumulation order
+        // differs -> logits re-baselined by design. Default OFF.
+        let head_fast = n <= 8
+            && d_i % 8 == 0
+            && std::env::var("GLM5_HEAD_FAST").map_or(false, |v| v == "1");
+        if head_fast {
+            check(
+                unsafe {
+                    glm5_kernels::glm5_lm_head_fast(
+                        src, st.lm_head.as_ref().unwrap().as_ptr(),
+                        d_logits.as_f32_mut_ptr(), n as i32, tc.vocab_size as i32, d_i as i32,
+                    )
+                },
+                "q4_lm_head_fast",
+            )?;
+        } else {
+            check(
+                unsafe {
+                    glm5_kernels::glm5_linear_bf16_to_f32_sinv(
+                        st.cublas.raw, src, st.lm_head.as_ref().unwrap().as_ptr(),
+                        d_logits.as_f32_mut_ptr(), n as i32, tc.vocab_size as i32, d_i,
+                    )
+                },
+                "q4_lm_head",
+            )?;
+        }
         check(
             unsafe {
                 glm5_kernels::glm5_argmax_batch_f32_dev(

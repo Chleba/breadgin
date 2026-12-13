@@ -1137,6 +1137,318 @@ extern "C" int glm5_linear_bf16_to_f32_q4(glm5_cublas_handle_t handle, const voi
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// qwen4 grouped GDN in-projections (decode-perf DP2c): the four M<=8 GEMMs per
+// GDN layer (in_proj_qkv [qkv,D], in_proj_a [HV,D], in_proj_b [HV,D],
+// in_proj_z [val_dim,D]) in ONE launch instead of four cuBLAS-dispatched
+// kernels. Block index decodes (projection, row tile); each block runs the
+// EXACT body of the kernel the unfused glm5_linear_bf16_q4 dispatch would
+// launch for that projection (mma split-K WARPS=8 for the large-N projs,
+// small_n for the N<=576 projs — MAX_M=8 is per-row bit-identical to MAX_M=1)
+// -> per-row math and accumulation order are BIT-IDENTICAL to the unfused
+// path. The bodies are COPIES (device functions below); the original kernels
+// are untouched so GLM dispatches are unchanged.
+// ---------------------------------------------------------------------------
+template <int MAX_M>
+__device__ __forceinline__ void q4_small_n_rows(
+    const __nv_bfloat16* __restrict__ X,
+    const __nv_bfloat16* __restrict__ W,
+    void* __restrict__ Y,
+    int M, int N, int K, int row)
+{
+    int K8 = K >> 3;
+    const uint4* w_row = reinterpret_cast<const uint4*>(W + (size_t)row * K);
+
+    float acc[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+    for (int v = threadIdx.x; v < K8; v += 256) {
+        uint4 wv = __ldg(w_row + v);
+        const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        float2 wf0 = __bfloat1622float2(wp[0]);
+        float2 wf1 = __bfloat1622float2(wp[1]);
+        float2 wf2 = __bfloat1622float2(wp[2]);
+        float2 wf3 = __bfloat1622float2(wp[3]);
+
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < M) {
+                uint4 xv = __ldg(reinterpret_cast<const uint4*>(X + (size_t)m * K) + v);
+                const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                float2 xf0 = __bfloat1622float2(xp[0]);
+                float2 xf1 = __bfloat1622float2(xp[1]);
+                float2 xf2 = __bfloat1622float2(xp[2]);
+                float2 xf3 = __bfloat1622float2(xp[3]);
+                float a = acc[m];
+                a = fmaf(xf0.x, wf0.x, fmaf(xf0.y, wf0.y, a));
+                a = fmaf(xf1.x, wf1.x, fmaf(xf1.y, wf1.y, a));
+                a = fmaf(xf2.x, wf2.x, fmaf(xf2.y, wf2.y, a));
+                a = fmaf(xf3.x, wf3.x, fmaf(xf3.y, wf3.y, a));
+                acc[m] = a;
+            }
+        }
+    }
+
+    __shared__ float smem[8][MAX_M];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m < M) {
+            float v = warp_reduce_sum(acc[m]);
+            if (lane == 0) smem[warp][m] = v;
+        }
+    }
+    __syncthreads();
+    if (warp == 0 && lane < M) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) tot += smem[w][lane];
+        reinterpret_cast<__nv_bfloat16*>(Y)[(size_t)lane * N + row] = __float2bfloat16(tot);
+    }
+}
+
+template <int WARPS>
+__device__ __forceinline__ void q4_mma_splitk_rows(
+    const __nv_bfloat16* __restrict__ X,
+    const __nv_bfloat16* __restrict__ W,
+    void* __restrict__ Y,
+    int M, int N, int K, int row_base)
+{
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int groupID = lane >> 2; // 0..7
+    int tid_g = lane & 3;    // 0..3
+
+    union SmemUnion {
+        struct {
+            __nv_bfloat16 x[WARPS][8][72];
+            __nv_bfloat16 w[WARPS][16][72];
+        } tile;
+        float red[WARPS][32][4];
+    };
+    __shared__ SmemUnion smem;
+
+    float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+    int K8 = K >> 3;
+    int k_stride = WARPS * 64;
+    int k0 = warp * 64;
+
+    if (k0 < K) {
+        int k8 = k0 >> 3;
+        uint4 rw0, rw1, rw2, rw3;
+        int w8 = lane & 7;
+        int r_base_lane = lane >> 3; // 0..3
+        auto load_w_regs = [&](int cur_k8, uint4& u0, uint4& u1, uint4& u2, uint4& u3) {
+            bool kv = (cur_k8 + w8) < K8;
+            int g0 = row_base + 0 + r_base_lane;
+            int g1 = row_base + 4 + r_base_lane;
+            int g2 = row_base + 8 + r_base_lane;
+            int g3 = row_base + 12 + r_base_lane;
+            u0 = (g0 < N && kv) ? __ldg(reinterpret_cast<const uint4*>(W + (size_t)g0 * K) + cur_k8 + w8) : make_uint4(0, 0, 0, 0);
+            u1 = (g1 < N && kv) ? __ldg(reinterpret_cast<const uint4*>(W + (size_t)g1 * K) + cur_k8 + w8) : make_uint4(0, 0, 0, 0);
+            u2 = (g2 < N && kv) ? __ldg(reinterpret_cast<const uint4*>(W + (size_t)g2 * K) + cur_k8 + w8) : make_uint4(0, 0, 0, 0);
+            u3 = (g3 < N && kv) ? __ldg(reinterpret_cast<const uint4*>(W + (size_t)g3 * K) + cur_k8 + w8) : make_uint4(0, 0, 0, 0);
+        };
+        auto load_x_smem = [&](int cur_k8) {
+            #pragma unroll
+            for (int idx = lane; idx < 64; idx += 32) {
+                int xm = idx >> 3;
+                int x8 = idx & 7;
+                uint4 xv = (xm < M && (cur_k8 + x8) < K8)
+                    ? __ldg(reinterpret_cast<const uint4*>(X + (size_t)xm * K) + cur_k8 + x8)
+                    : make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(&smem.tile.x[warp][xm][x8 * 8]) = xv;
+            }
+        };
+
+        load_w_regs(k8, rw0, rw1, rw2, rw3);
+
+        for (; k0 < K; k0 += k_stride) {
+            int cur_k8 = k0 >> 3;
+            load_x_smem(cur_k8);
+            *reinterpret_cast<uint4*>(&smem.tile.w[warp][0 + r_base_lane][w8 * 8]) = rw0;
+            *reinterpret_cast<uint4*>(&smem.tile.w[warp][4 + r_base_lane][w8 * 8]) = rw1;
+            *reinterpret_cast<uint4*>(&smem.tile.w[warp][8 + r_base_lane][w8 * 8]) = rw2;
+            *reinterpret_cast<uint4*>(&smem.tile.w[warp][12 + r_base_lane][w8 * 8]) = rw3;
+            __syncwarp();
+
+            uint4 nrw0, nrw1, nrw2, nrw3;
+            if (k0 + k_stride < K) {
+                load_w_regs((k0 + k_stride) >> 3, nrw0, nrw1, nrw2, nrw3);
+            }
+
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                int k_off = ks * 16 + tid_g * 2;
+                uint32_t a0 = *reinterpret_cast<uint32_t*>(&smem.tile.w[warp][groupID][k_off]);
+                uint32_t a1 = *reinterpret_cast<uint32_t*>(&smem.tile.w[warp][groupID + 8][k_off]);
+                uint32_t a2 = *reinterpret_cast<uint32_t*>(&smem.tile.w[warp][groupID][k_off + 8]);
+                uint32_t a3 = *reinterpret_cast<uint32_t*>(&smem.tile.w[warp][groupID + 8][k_off + 8]);
+                uint32_t b0 = *reinterpret_cast<uint32_t*>(&smem.tile.x[warp][groupID][k_off]);
+                uint32_t b1 = *reinterpret_cast<uint32_t*>(&smem.tile.x[warp][groupID][k_off + 8]);
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            }
+            __syncwarp();
+
+            if (k0 + k_stride < K) {
+                rw0 = nrw0; rw1 = nrw1; rw2 = nrw2; rw3 = nrw3;
+            }
+        }
+    }
+
+    if constexpr (WARPS > 1) {
+        __syncthreads();
+        smem.red[warp][lane][0] = c0;
+        smem.red[warp][lane][1] = c1;
+        smem.red[warp][lane][2] = c2;
+        smem.red[warp][lane][3] = c3;
+        __syncthreads();
+        if (warp != 0) return;
+        c0 = 0.0f; c1 = 0.0f; c2 = 0.0f; c3 = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < WARPS; ++w) {
+            c0 += smem.red[w][lane][0];
+            c1 += smem.red[w][lane][1];
+            c2 += smem.red[w][lane][2];
+            c3 += smem.red[w][lane][3];
+        }
+    }
+
+    int r0 = row_base + groupID;
+    int r1 = r0 + 8;
+    int m0 = tid_g * 2;
+    int m1 = m0 + 1;
+
+    __nv_bfloat16* out = reinterpret_cast<__nv_bfloat16*>(Y);
+    if (m0 < M) {
+        if (r0 < N) out[(size_t)m0 * N + r0] = __float2bfloat16(c0);
+        if (r1 < N) out[(size_t)m0 * N + r1] = __float2bfloat16(c2);
+    }
+    if (m1 < M) {
+        if (r0 < N) out[(size_t)m1 * N + r0] = __float2bfloat16(c1);
+        if (r1 < N) out[(size_t)m1 * N + r1] = __float2bfloat16(c3);
+    }
+}
+
+template <bool OUT_F32>
+__global__ void q4_gdn_proj_grouped_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w_qkv, __nv_bfloat16* __restrict__ y_qkv, int n_qkv,
+    const __nv_bfloat16* __restrict__ w_a, __nv_bfloat16* __restrict__ y_a, int n_a,
+    const __nv_bfloat16* __restrict__ w_b, __nv_bfloat16* __restrict__ y_b, int n_b,
+    const __nv_bfloat16* __restrict__ w_z, __nv_bfloat16* __restrict__ y_z, int n_z,
+    int M, int K)
+{
+    (void)OUT_F32;
+    int bid = blockIdx.x;
+    int t_qkv = (n_qkv + 15) / 16;
+    int t_z = (n_z + 15) / 16;
+    if (bid < t_qkv) {
+        q4_mma_splitk_rows<8>(x, w_qkv, y_qkv, M, n_qkv, K, bid * 16);
+    } else if (bid < t_qkv + t_z) {
+        q4_mma_splitk_rows<8>(x, w_z, y_z, M, n_z, K, (bid - t_qkv) * 16);
+    } else if (bid < t_qkv + t_z + n_a) {
+        q4_small_n_rows<8>(x, w_a, y_a, M, n_a, K, bid - t_qkv - t_z);
+    } else if (bid < t_qkv + t_z + n_a + n_b) {
+        q4_small_n_rows<8>(x, w_b, y_b, M, n_b, K, bid - t_qkv - t_z - n_a);
+    }
+}
+
+extern "C" int glm5_qgdn_proj_grouped(
+    const void* x_bf16,
+    const void* w_qkv, void* y_qkv, int n_qkv,
+    const void* w_a, void* y_a, int n_a,
+    const void* w_b, void* y_b, int n_b,
+    const void* w_z, void* y_z, int n_z,
+    int M, int K)
+{
+    if (M <= 0 || M > 8) return -1;
+    if (n_qkv <= 0 || n_a <= 0 || n_b <= 0 || n_z <= 0 || K <= 0) return -1;
+    if ((K & 7) != 0) return -1;
+    int t_qkv = (n_qkv + 15) / 16;
+    int t_z = (n_z + 15) / 16;
+    int blocks = t_qkv + t_z + n_a + n_b;
+    q4_gdn_proj_grouped_kernel<false><<<blocks, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(w_qkv),
+        reinterpret_cast<__nv_bfloat16*>(y_qkv), n_qkv,
+        reinterpret_cast<const __nv_bfloat16*>(w_a),
+        reinterpret_cast<__nv_bfloat16*>(y_a), n_a,
+        reinterpret_cast<const __nv_bfloat16*>(w_b),
+        reinterpret_cast<__nv_bfloat16*>(y_b), n_b,
+        reinterpret_cast<const __nv_bfloat16*>(w_z),
+        reinterpret_cast<__nv_bfloat16*>(y_z), n_z,
+        M, K);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// qwen4 lm_head fast GEMV (decode-perf DP2c): warp-per-row uint4-vectorized
+// BF16 GEMV for the [248320, 2048] lm_head (M <= 8, f32 out). The sinv
+// dispatch takes gemm_bf16_mma_splitk<true,2> for N > 24576 (15520 x 64-thread
+// blocks, ~1.1 TB/s achieved); this variant streams the 1.017 GB weight matrix
+// with one warp per output row (perfectly coalesced 512B/warp steps, 8 rows
+// per 256-thread block) for higher sustained bandwidth. Per-(m, row) math is
+// independent of M -> row-invariant (spec-decode losslessness). Accumulation
+// order differs from the mma path -> logits re-baselined by design.
+// Requires K % 8 == 0.
+__global__ void q4_lm_head_fast_kernel(
+    const __nv_bfloat16* __restrict__ X,
+    const __nv_bfloat16* __restrict__ W,
+    float* __restrict__ Y,
+    int M, int N, int K)
+{
+    int warp = threadIdx.x >> 5;
+    int row = blockIdx.x * 8 + warp;
+    int m = blockIdx.y;
+    if (row >= N || m >= M) return;
+    int lane = threadIdx.x & 31;
+    int K8 = K >> 3;
+    const uint4* wv = reinterpret_cast<const uint4*>(W + (size_t)row * K);
+    const uint4* xv = reinterpret_cast<const uint4*>(X + (size_t)m * K);
+    float acc = 0.0f;
+    for (int v = lane; v < K8; v += 32) {
+        uint4 wu = __ldg(wv + v);
+        uint4 xu = __ldg(xv + v);
+        const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wu);
+        const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xu);
+        float2 w0 = __bfloat1622float2(wp[0]);
+        float2 w1 = __bfloat1622float2(wp[1]);
+        float2 w2 = __bfloat1622float2(wp[2]);
+        float2 w3 = __bfloat1622float2(wp[3]);
+        float2 x0 = __bfloat1622float2(xp[0]);
+        float2 x1 = __bfloat1622float2(xp[1]);
+        float2 x2 = __bfloat1622float2(xp[2]);
+        float2 x3 = __bfloat1622float2(xp[3]);
+        acc = fmaf(x0.x, w0.x, fmaf(x0.y, w0.y, acc));
+        acc = fmaf(x1.x, w1.x, fmaf(x1.y, w1.y, acc));
+        acc = fmaf(x2.x, w2.x, fmaf(x2.y, w2.y, acc));
+        acc = fmaf(x3.x, w3.x, fmaf(x3.y, w3.y, acc));
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) Y[(size_t)m * N + row] = acc;
+}
+
+extern "C" int glm5_lm_head_fast(
+    const void* x_bf16, const void* w_bf16, float* y_f32, int M, int N, int K)
+{
+    if (M <= 0 || M > 8 || N <= 0 || K <= 0) return -1;
+    if ((K & 7) != 0) return -1;
+    dim3 grid((N + 7) / 8, M);
+    q4_lm_head_fast_kernel<<<grid, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(w_bf16),
+        y_f32, M, N, K);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
 // Fast vectorized 256-thread/row F32 x BF16 -> F32 (for mHC fn [24, 16384], 90x per token!)
 __global__ void linear_f32_wbf16_fast_kernel(
     const float* __restrict__ X,
@@ -14481,6 +14793,215 @@ extern "C" int glm5_qhc_inject_apply(
         reinterpret_cast<const __nv_bfloat16*>(layer_out_bf16),
         reinterpret_cast<const __nv_bfloat16*>(inj_w_bf16),
         reinterpret_cast<__nv_bfloat16*>(out_bf16), total, HC, H, inj_stride);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// qhc fused mix chain (qwen4 decode-perf DP2c): the 7-launch hyper-connection
+// mix chain (qhc_norm -> down GEMV -> silu_div -> up GEMV -> sigmoid ->
+// mix_mean -> inject GEMV -> sigmoid2_div) collapsed into TWO launches.
+//
+// Kernel 1 (fused_down): grid S*LR blocks x 256 threads; block (s, j) computes
+// the per-group inv_rms for row s (bit-matched qhc_norm reduction order:
+// 256-thread strided sumsq + half-tree smem reduce), writes the inv_rms
+// scratch (block j==0) and this block's normed chunk (warp 0), then the row-j
+// down projection with on-the-fly normed values (rounded to bf16 exactly like
+// the stored buffer), silu(x/HC) applied inline -> low[s,j].
+//
+// Kernel 2 (fused_up): grid S*(D/DT + 1) blocks x 256 threads; d-tile blocks
+// compute the HC*DT up rows (warp-per-row over LR), sigmoid inline (with the
+// chain's intermediate bf16 rounding), then the mix_mean for the tile from
+// shared memory; the last block per row computes the 16 inject rows
+// (2*sigmoid(acc/HC)) reading the normed buffer.
+//
+// Row-invariance: every block's math depends only on its own sequence row ->
+// row m of an S-row launch is bit-identical to the S=1 launch (spec-decode
+// losslessness). Accumulation orders differ from the unfused chain (down dot
+// is a strided f32 fma chain + warp reduce instead of the small_n uint4 path;
+// up is warp-per-row instead of mma split-K) -> outputs re-baselined by
+// design; the losslessness gates are the arbiter.
+// ---------------------------------------------------------------------------
+#define QHC_FUSED_DT 16
+
+__global__ void qhc_fused_down_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w_norm,
+    const __nv_bfloat16* __restrict__ w_down,
+    float* __restrict__ inv_rms,
+    __nv_bfloat16* __restrict__ normed,
+    __nv_bfloat16* __restrict__ low,
+    int S, int D, int HC, int LR, float eps)
+{
+    (void)S;
+    int HCD = HC * D;
+    int s = blockIdx.x / LR;
+    int j = blockIdx.x - s * LR;
+    int tid = threadIdx.x;
+    __shared__ float red[256];
+    __shared__ float s_inv[8];
+
+    // Per-group sumsq, bit-matching qhc_norm_kernel's reduction order.
+    for (int g = 0; g < HC; ++g) {
+        const __nv_bfloat16* xp = x + (size_t)s * HCD + (size_t)g * D;
+        float sq = 0.0f;
+        for (int i = tid; i < D; i += 256) {
+            float v = __bfloat162float(xp[i]);
+            sq += v * v;
+        }
+        red[tid] = sq;
+        __syncthreads();
+        for (int off = 128; off > 0; off >>= 1) {
+            if (tid < off) red[tid] += red[tid + off];
+            __syncthreads();
+        }
+        if (tid == 0) {
+            s_inv[g] = rsqrtf(red[0] / (float)D + eps);
+            if (j == 0) inv_rms[(size_t)s * HC + g] = s_inv[g];
+        }
+        __syncthreads();
+    }
+
+    // Warp 0 writes this block's normed chunk (HCD/LR elems, <= 32 for the
+    // qwen4 geometry: 8192/256).
+    int chunk = HCD / LR;
+    if (chunk > 0 && chunk <= 32 && tid < 32) {
+        int k0 = j * chunk;
+        const __nv_bfloat16* wp = w_norm + k0;
+        const __nv_bfloat16* xk = x + (size_t)s * HCD + k0;
+        __nv_bfloat16* op = normed + (size_t)s * HCD + k0;
+        for (int i = tid; i < chunk; i += 32) {
+            int k = k0 + i;
+            float v = __bfloat162float(xk[i]) * s_inv[k / D]
+                    * (1.0f + __bfloat162float(wp[i]));
+            op[i] = __float2bfloat16(v);
+        }
+    }
+
+    // Row-j down projection with on-the-fly normed (bf16-rounded exactly like
+    // the stored buffer), f32 fma chain + warp reduce + 8-warp smem sum.
+    const __nv_bfloat16* wd = w_down + (size_t)j * HCD;
+    float acc = 0.0f;
+    for (int k = tid; k < HCD; k += 256) {
+        float nv = __bfloat162float(x[(size_t)s * HCD + k]) * s_inv[k / D]
+                 * (1.0f + __bfloat162float(w_norm[k]));
+        acc = fmaf(__bfloat162float(__float2bfloat16(nv)), __bfloat162float(wd[k]), acc);
+    }
+    acc = warp_reduce_sum(acc);
+    __shared__ float wsum[8];
+    int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) wsum[warp] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) tot += wsum[w];
+        // Chain semantics: GEMV output rounded to bf16 (the low buffer), then
+        // silu(x / HC) on the rounded value.
+        float g = __bfloat162float(__float2bfloat16(tot)) / (float)HC;
+        low[(size_t)s * LR + j] = __float2bfloat16(g / (1.0f + expf(-g)));
+    }
+}
+
+extern "C" int glm5_qhc_fused_down(
+    const void* x_bf16, const void* w_norm_bf16, const void* w_down_bf16,
+    float* inv_rms_f32, void* normed_bf16, void* low_bf16,
+    int S, int D, int HC, int LR, float eps)
+{
+    if (S <= 0 || D <= 0 || HC <= 0 || LR <= 0) return -1;
+    if (HC > 8 || (HC * D) / LR == 0 || (HC * D) % LR != 0 || (HC * D) / LR > 32) return -1;
+    qhc_fused_down_kernel<<<S * LR, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(w_norm_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(w_down_bf16),
+        inv_rms_f32,
+        reinterpret_cast<__nv_bfloat16*>(normed_bf16),
+        reinterpret_cast<__nv_bfloat16*>(low_bf16), S, D, HC, LR, eps);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+__global__ void qhc_fused_up_kernel(
+    const __nv_bfloat16* __restrict__ normed,
+    const __nv_bfloat16* __restrict__ w_up,
+    const __nv_bfloat16* __restrict__ w_inj,
+    const __nv_bfloat16* __restrict__ low,
+    __nv_bfloat16* __restrict__ mixw,
+    __nv_bfloat16* __restrict__ mixed,
+    __nv_bfloat16* __restrict__ inj,
+    int S, int D, int HC, int LR)
+{
+    (void)S;
+    int tiles = D / QHC_FUSED_DT;
+    int s = blockIdx.x / (tiles + 1);
+    int t = blockIdx.x - s * (tiles + 1);
+    int tid = threadIdx.x;
+    int warp = tid >> 5, lane = tid & 31;
+    size_t row_s = (size_t)s * HC * D;
+
+    if (t < tiles) {
+        // HC*DT up rows, warp-per-row over LR; sigmoid inline with the chain's
+        // intermediate bf16 rounding (mixw buffer is bf16).
+        __shared__ float sm[8][QHC_FUSED_DT];
+        int d0 = t * QHC_FUSED_DT;
+        for (int r = warp; r < HC * QHC_FUSED_DT; r += 8) {
+            int h = r / QHC_FUSED_DT, dd = r - h * QHC_FUSED_DT;
+            int row = h * D + d0 + dd;
+            const __nv_bfloat16* wu = w_up + (size_t)row * LR;
+            const __nv_bfloat16* lo = low + (size_t)s * LR;
+            float acc = 0.0f;
+            for (int k = lane; k < LR; k += 32)
+                acc = fmaf(__bfloat162float(lo[k]), __bfloat162float(wu[k]), acc);
+            acc = warp_reduce_sum(acc);
+            if (lane == 0) {
+                float m = 1.0f / (1.0f + expf(-__bfloat162float(__float2bfloat16(acc))));
+                mixw[row_s + row] = __float2bfloat16(m);
+                sm[h][dd] = m;
+            }
+        }
+        __syncthreads();
+        // mix_mean for the tile: mixed[s,d] = sum_h mixw[s,h*D+d]*normed[s,h*D+d] / HC.
+        for (int dd = tid; dd < QHC_FUSED_DT; dd += 256) {
+            float accm = 0.0f;
+            for (int h = 0; h < HC; ++h)
+                accm += sm[h][dd] * __bfloat162float(normed[row_s + (size_t)h * D + d0 + dd]);
+            mixed[(size_t)s * D + d0 + dd] = __float2bfloat16(accm / (float)HC);
+        }
+    } else if (w_inj != nullptr && inj != nullptr) {
+        // 16 inject rows, warp-per-row (rows r and r+8 per warp).
+        for (int r = warp; r < 16; r += 8) {
+            const __nv_bfloat16* wi = w_inj + (size_t)r * (size_t)HC * D;
+            const __nv_bfloat16* lo = normed + row_s;
+            float acc = 0.0f;
+            for (int k = lane; k < HC * D; k += 32)
+                acc = fmaf(__bfloat162float(lo[k]), __bfloat162float(wi[k]), acc);
+            acc = warp_reduce_sum(acc);
+            if (lane == 0) {
+                // Chain semantics: GEMV output rounded to bf16 (the inj buffer),
+                // then 2*sigmoid(x / HC) on the rounded value.
+                float v = __bfloat162float(__float2bfloat16(acc)) / (float)HC;
+                inj[(size_t)s * 16 + r] = __float2bfloat16(2.0f / (1.0f + expf(-v)));
+            }
+        }
+    }
+}
+
+extern "C" int glm5_qhc_fused_up(
+    const void* normed_bf16, const void* w_up_bf16, const void* w_inj_bf16,
+    const void* low_bf16, void* mixw_bf16, void* mixed_bf16, void* inj_bf16,
+    int S, int D, int HC, int LR)
+{
+    if (S <= 0 || D <= 0 || HC <= 0 || LR <= 0) return -1;
+    if (HC > 8 || D % QHC_FUSED_DT != 0) return -1;
+    int tiles = D / QHC_FUSED_DT;
+    qhc_fused_up_kernel<<<S * (tiles + 1), 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(normed_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(w_up_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(w_inj_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(low_bf16),
+        reinterpret_cast<__nv_bfloat16*>(mixw_bf16),
+        reinterpret_cast<__nv_bfloat16*>(mixed_bf16),
+        reinterpret_cast<__nv_bfloat16*>(inj_bf16), S, D, HC, LR);
     CHECK_RET(cudaGetLastError());
     return 0;
 }

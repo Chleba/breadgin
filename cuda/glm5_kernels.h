@@ -716,6 +716,41 @@ int glm5_qhc_inject_apply(const void* hyper_bf16, const void* layer_out_bf16,
                           const void* inj_w_bf16, void* out_bf16,
                           int S, int HC, int H, int inj_stride);
 
+// Fused hyper-connection mix chain (qwen4 decode-perf DP2c), 2 launches:
+// fused_down = qhc_norm + down GEMV + silu_div (writes inv_rms scratch [S,HC]
+// f32, the normed buffer and low); fused_up = up GEMV + sigmoid + mix_mean
+// (+ inject GEMV + sigmoid2_div when w_inj/inj non-null). Requires HC <= 8,
+// (HC*D) % LR == 0 and (HC*D)/LR <= 32 (qwen4: D=2048, HC=4, LR=256).
+// Row-invariant in S (spec-decode losslessness); accumulation order differs
+// from the unfused chain (re-baselined by design).
+int glm5_qhc_fused_down(const void* x_bf16, const void* w_norm_bf16,
+                        const void* w_down_bf16, float* inv_rms_f32,
+                        void* normed_bf16, void* low_bf16,
+                        int S, int D, int HC, int LR, float eps);
+int glm5_qhc_fused_up(const void* normed_bf16, const void* w_up_bf16,
+                      const void* w_inj_bf16, const void* low_bf16,
+                      void* mixw_bf16, void* mixed_bf16, void* inj_bf16,
+                      int S, int D, int HC, int LR);
+
+// qwen4 grouped GDN in-projections (decode-perf DP2c): the four M<=8 GEMMs of
+// a GDN layer (in_proj_qkv/a/b/z, all K=D) in ONE launch. Per-row math and
+// accumulation order are BIT-IDENTICAL to the unfused glm5_linear_bf16_q4
+// dispatch (mma split-K WARPS=8 bodies for qkv/z, small_n bodies for a/b).
+// Requires 1 <= M <= 8 and K % 8 == 0.
+int glm5_qgdn_proj_grouped(const void* x_bf16,
+                          const void* w_qkv, void* y_qkv, int n_qkv,
+                          const void* w_a, void* y_a, int n_a,
+                          const void* w_b, void* y_b, int n_b,
+                          const void* w_z, void* y_z, int n_z,
+                          int M, int K);
+
+// qwen4 lm_head fast GEMV (decode-perf DP2c): warp-per-row uint4-vectorized
+// BF16 GEMV, f32 out, for the large-V lm_head (M <= 8, K % 8 == 0).
+// Row-invariant in M; accumulation order differs from the sinv mma path
+// (logits re-baselined by design).
+int glm5_lm_head_fast(const void* x_bf16, const void* w_bf16, float* y_f32,
+                      int M, int N, int K);
+
 // PLE hash + gather: per token, mixed_block = XOR_p (tok[p] * multipliers[p])
 // (tok NEWEST first: tok_cur uses multipliers[0]); bigram block -> heads
 // [0, hpb), trigram -> [hpb, heads); row[h] = (mixed % head_sizes[h]) +

@@ -461,6 +461,28 @@ extern "C" {
         hyper_bf16: *const c_void, layer_out_bf16: *const c_void, inj_w_bf16: *const c_void,
         out_bf16: *mut c_void, s: i32, hc: i32, h: i32, inj_stride: i32,
     ) -> i32;
+    pub fn glm5_qhc_fused_down(
+        x_bf16: *const c_void, w_norm_bf16: *const c_void, w_down_bf16: *const c_void,
+        inv_rms_f32: *mut f32, normed_bf16: *mut c_void, low_bf16: *mut c_void,
+        s: i32, d: i32, hc: i32, lr: i32, eps: f32,
+    ) -> i32;
+    pub fn glm5_qhc_fused_up(
+        normed_bf16: *const c_void, w_up_bf16: *const c_void, w_inj_bf16: *const c_void,
+        low_bf16: *const c_void, mixw_bf16: *mut c_void, mixed_bf16: *mut c_void,
+        inj_bf16: *mut c_void, s: i32, d: i32, hc: i32, lr: i32,
+    ) -> i32;
+    pub fn glm5_qgdn_proj_grouped(
+        x_bf16: *const c_void,
+        w_qkv: *const c_void, y_qkv: *mut c_void, n_qkv: i32,
+        w_a: *const c_void, y_a: *mut c_void, n_a: i32,
+        w_b: *const c_void, y_b: *mut c_void, n_b: i32,
+        w_z: *const c_void, y_z: *mut c_void, n_z: i32,
+        m: i32, k: i32,
+    ) -> i32;
+    pub fn glm5_lm_head_fast(
+        x_bf16: *const c_void, w_bf16: *const c_void, y_f32: *mut f32,
+        m: i32, n: i32, k: i32,
+    ) -> i32;
     pub fn glm5_qple_hash_gather(
         tok_cur: *const i32, tok_prev1: *const i32, tok_prev2: *const i32,
         multipliers: *const u64, head_sizes: *const u64, head_offsets: *const u64,
