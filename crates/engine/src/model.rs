@@ -3317,6 +3317,43 @@ impl Glm5Engine {
             db.host.spin_until(expected)?;
             (db.host.token(), db.host.eos() != 0)
         };
+        // GLM5_DUMP_LOGITS_DECODE (qwen4-only diagnostic; value = output path):
+        // on the FIRST s=1 decode step that follows a prefill, dump the step's
+        // pre-sampling logits — SAME binary format as GLM5_DUMP_LOGITS (f32 LE
+        // [vocab_size] + i32 LE `.tokens` sidecar holding the decode input
+        // token). The seq_len >= 2 guard excludes the degenerate single-token-
+        // prompt position-0 forward (HF is self-inconsistent there; see
+        // notes/qwen4/M4_TRANSFORMERS_PARITY.md). Unset => no behavior change.
+        // GLM never reaches this branch (doorbell path is qwen4 single-stage
+        // only); the decode-step logits predict position cache.seq_len (0-
+        // indexed), i.e. HF's last-position logits on prompt + first_tok.
+        if let Ok(ddump) = std::env::var("GLM5_DUMP_LOGITS_DECODE") {
+            if !ddump.is_empty() {
+                static DUMPED_DECODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !DUMPED_DECODE.swap(true, std::sync::atomic::Ordering::Relaxed) && cache.seq_len >= 2 {
+                    let dst = self.stages.last().unwrap();
+                    dst.stream.activate()?;
+                    let tc = &self.config.text_config;
+                    let last_tok_ptr = dst.scratch.normed.as_ptr() as *const u8 as *const c_void;
+                    let d_logits = dst.d_logits.as_ref().unwrap();
+                    check(unsafe {
+                        glm5_kernels::glm5_linear_bf16_to_f32(
+                            dst.cublas.raw, last_tok_ptr, dst.lm_head.as_ref().unwrap().as_ptr(),
+                            d_logits.as_f32_mut_ptr(), 1, tc.vocab_size as i32, tc.hidden_size as i32,
+                        )
+                    }, "lm_head")?;
+                    let mut lg = vec![0.0f32; tc.vocab_size];
+                    let lb = unsafe { std::slice::from_raw_parts_mut(lg.as_mut_ptr() as *mut u8, tc.vocab_size * 4) };
+                    d_logits.copy_to_host_async(lb)?;
+                    dst.stream.sync()?;
+                    let bytes: Vec<u8> = lg.iter().flat_map(|f| f.to_le_bytes()).collect();
+                    let _ = std::fs::write(&ddump, &bytes);
+                    let tb: Vec<u8> = tok.to_le_bytes().to_vec();
+                    let _ = std::fs::write(format!("{ddump}.tokens"), &tb);
+                    eprintln!("[glm5-engine] GLM5_DUMP_LOGITS_DECODE: wrote {} logits (predicts position {}) + 1 token to {}", lg.len(), cache.seq_len, ddump);
+                }
+            }
+        }
         cache.doorbell.as_mut().unwrap().self_fed = true;
         Ok((tok_out, eos))
     }
