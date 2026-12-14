@@ -84,6 +84,23 @@ pub struct GdnWeights {
     pub out_proj: DeviceBuf,   // [hidden, v_heads*head_dim] BF16
     pub a_log: DeviceBuf,       // [v_heads] BF16
     pub dt_bias: DeviceBuf,     // [v_heads] BF16
+    /// int8 W8A16 group-128 decode variants of qkv/z/out_proj (GLM5_GDN_INT8=1,
+    /// default OFF). Quantized at LOAD from the BF16 originals above (which stay
+    /// loaded — prefill keeps reading BF16; dual format ~+0.9 GB VRAM over the
+    /// 30 GDN layers). None when the flag is unset at load.
+    pub int8: Option<GdnInt8Weights>,
+}
+
+/// int8 W8A16 group-128 GDN projection weights (decode-perf lever 4 phase 1).
+/// Symmetric max-abs per 128-group along K: weights int8 [N, K], scales bf16
+/// [N, K/128] (scale = max/127). Quantized on-GPU at load by glm5_qgdn_quant_i8.
+pub struct GdnInt8Weights {
+    pub qkv: DeviceBuf,   // [n_qkv, hidden] int8
+    pub qkv_s: DeviceBuf, // [n_qkv, hidden/128] bf16 scales
+    pub z: DeviceBuf,     // [val_dim, hidden] int8
+    pub z_s: DeviceBuf,   // [val_dim, hidden/128] bf16 scales
+    pub out: DeviceBuf,   // [hidden, val_dim] int8
+    pub out_s: DeviceBuf, // [hidden, val_dim/128] bf16 scales
 }
 
 /// Qwen4 QSA (full_attention) weights. All BF16. q_proj is [8192, hidden] in the
@@ -552,22 +569,62 @@ impl LayerWeights {
         let ap = format!("{}.self_attn", lp);
         let attn = match plan.attn {
             AttnKind::Gdn => {
+                let in_proj_qkv = load_bf16_buf(shards, dev, &format!("{}.linear_attn.in_proj_qkv.weight", lp))?;
+                let in_proj_a = load_bf16_buf(shards, dev, &format!("{}.linear_attn.in_proj_a.weight", lp))?;
+                let in_proj_b = load_bf16_buf(shards, dev, &format!("{}.linear_attn.in_proj_b.weight", lp))?;
+                let in_proj_z = load_bf16_buf(shards, dev, &format!("{}.linear_attn.in_proj_z.weight", lp))?;
+                let conv1d = load_bf16_buf(shards, dev, &format!("{}.linear_attn.conv1d.weight", lp))?;
+                let norm = load_bf16_buf(shards, dev, &format!("{}.linear_attn.norm.weight", lp))?;
+                let out_proj = load_bf16_buf(shards, dev, &format!("{}.linear_attn.out_proj.weight", lp))?;
+                // F32 on device: glm5_qgdn_gating consumes f32 A_log/dt_bias
+                // (checkpoint stores BF16 [32]; converted at load).
+                let a_log = load_f32_buf(shards, dev, &format!("{}.linear_attn.A_log", lp))?;
+                let dt_bias = load_f32_buf(shards, dev, &format!("{}.linear_attn.dt_bias", lp))?;
+                // GLM5_GDN_INT8=1 (decode-perf lever 4 phase 1): quantize
+                // qkv/z/out_proj to int8 W8A16 group-128 at load. Decode-only
+                // use (the decode call site re-checks the flag); prefill keeps
+                // reading the BF16 originals -> dual format, ~+0.9 GB VRAM
+                // over the 30 GDN layers (documented, accepted for phase 1).
+                let int8 = if std::env::var("GLM5_GDN_INT8").map_or(false, |v| v == "1") {
+                    let d = tc.hidden_size;
+                    let n_qkv = tc.linear_num_heads * tc.linear_head_dim;
+                    let val_dim = tc.gdn_value_heads * tc.linear_head_dim;
+                    let quant = |w: &DeviceBuf, n: usize, k: usize, op: &str| -> Result<(DeviceBuf, DeviceBuf), String> {
+                        let q = DeviceBuf::alloc(dev, n * k)?;
+                        let s = DeviceBuf::alloc(dev, n * (k / 128) * 2)?;
+                        check(
+                            unsafe { glm5_kernels::glm5_qgdn_quant_i8(w.as_ptr(), q.as_mut_ptr(), s.as_mut_ptr(), n as i32, k as i32) },
+                            op,
+                        )?;
+                        Ok((q, s))
+                    };
+                    let (qkv_i8, qkv_s) = quant(&in_proj_qkv, n_qkv, d, "q4_gdn_quant_qkv")?;
+                    let (z_i8, z_s) = quant(&in_proj_z, val_dim, d, "q4_gdn_quant_z")?;
+                    let (out_i8, out_s) = quant(&out_proj, d, val_dim, "q4_gdn_quant_out")?;
+                    sync_device()?;
+                    Some(GdnInt8Weights { qkv: qkv_i8, qkv_s, z: z_i8, z_s, out: out_i8, out_s })
+                } else {
+                    None
+                };
                 let gdn = GdnWeights {
-                    in_proj_qkv: load_bf16_buf(shards, dev, &format!("{}.linear_attn.in_proj_qkv.weight", lp))?,
-                    in_proj_a: load_bf16_buf(shards, dev, &format!("{}.linear_attn.in_proj_a.weight", lp))?,
-                    in_proj_b: load_bf16_buf(shards, dev, &format!("{}.linear_attn.in_proj_b.weight", lp))?,
-                    in_proj_z: load_bf16_buf(shards, dev, &format!("{}.linear_attn.in_proj_z.weight", lp))?,
-                    conv1d: load_bf16_buf(shards, dev, &format!("{}.linear_attn.conv1d.weight", lp))?,
-                    norm: load_bf16_buf(shards, dev, &format!("{}.linear_attn.norm.weight", lp))?,
-                    out_proj: load_bf16_buf(shards, dev, &format!("{}.linear_attn.out_proj.weight", lp))?,
-                    // F32 on device: glm5_qgdn_gating consumes f32 A_log/dt_bias
-                    // (checkpoint stores BF16 [32]; converted at load).
-                    a_log: load_f32_buf(shards, dev, &format!("{}.linear_attn.A_log", lp))?,
-                    dt_bias: load_f32_buf(shards, dev, &format!("{}.linear_attn.dt_bias", lp))?,
+                    in_proj_qkv,
+                    in_proj_a,
+                    in_proj_b,
+                    in_proj_z,
+                    conv1d,
+                    norm,
+                    out_proj,
+                    a_log,
+                    dt_bias,
+                    int8,
                 };
                 fixed_bytes += (gdn.in_proj_qkv.bytes + gdn.in_proj_a.bytes + gdn.in_proj_b.bytes
                     + gdn.in_proj_z.bytes + gdn.conv1d.bytes + gdn.norm.bytes
                     + gdn.out_proj.bytes + gdn.a_log.bytes + gdn.dt_bias.bytes) as u64;
+                if let Some(q8) = &gdn.int8 {
+                    fixed_bytes += (q8.qkv.bytes + q8.qkv_s.bytes + q8.z.bytes
+                        + q8.z_s.bytes + q8.out.bytes + q8.out_s.bytes) as u64;
+                }
                 AttnWeights::Gdn(gdn)
             }
             AttnKind::Qsa => {

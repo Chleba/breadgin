@@ -59,6 +59,10 @@ pub struct Qwen4Scratch {
     pub gdn_beta: DeviceBuf,  // [T, HV] f32
     pub gdn_rec: DeviceBuf,   // [T, value_dim] bf16 (recurrent out)
     pub gdn_ng: DeviceBuf,    // [T, value_dim] bf16 (norm_gate out)
+    /// int8 out_proj split-K partials [8, 8, D] f32 (GLM5_GDN_INT8 decode path;
+    /// KSPLIT = clamp(K/128, 1, 8) = 8 at the production K=val_dim=4096; fixed
+    /// address, reused every decode step -> graph-safe). 512 KB.
+    pub gdn_out_part: DeviceBuf,
     // QSA
     pub qsa_qg: DeviceBuf,    // [T, 2*H*hd] bf16 (q_proj out)
     pub qsa_q: DeviceBuf,     // [T, H*hd] bf16 (de-interleaved, normed, roped)
@@ -120,6 +124,7 @@ impl Qwen4Scratch {
             gdn_beta: DeviceBuf::alloc(dev, t * tc.gdn_value_heads * 4)?,
             gdn_rec: DeviceBuf::alloc(dev, t * val_dim * 2)?,
             gdn_ng: DeviceBuf::alloc(dev, t * val_dim * 2)?,
+            gdn_out_part: DeviceBuf::alloc(dev, 8 * 8 * d * 4)?,
             qsa_qg: DeviceBuf::alloc(dev, t * 2 * hq * 2)?,
             qsa_q: DeviceBuf::alloc(dev, t * hq * 2)?,
             qsa_gate: DeviceBuf::alloc(dev, t * hq * 2)?,
@@ -406,13 +411,37 @@ fn run_gdn_forward(
     }
 
     p3_begin!("gdn_proj");
+    // GLM5_GDN_INT8=1 (decode-perf lever 4 phase 1): int8 W8A16 group-128
+    // decode projections (qkv/z via in-register dequant + the SAME mma.sync
+    // bf16 accumulation as the BF16 kernel; a/b stay BF16). Weights are
+    // quantized at MODEL LOAD only when the flag is set; the call site
+    // re-checks it, so unsetting at runtime falls back to the BF16 path
+    // byte-identically. Decode/verify only (s <= 8); prefill keeps cuBLAS BF16.
+    let gdn_int8_on = s <= 8
+        && g.int8.is_some()
+        && std::env::var("GLM5_GDN_INT8").map_or(false, |v| v == "1");
     // GLM5_GDN_PROJ_GROUP (decode-perf DP2c): the four in-projection GEMMs
     // in ONE launch (bit-identical per-row math; see glm5_qgdn_proj_grouped).
     // Default ON (CLI gate: byte-identical output vs the 4-launch path;
     // profile 1.200 -> 1.056 ms/step). GLM5_GDN_PROJ_GROUP=0 opts out.
     let gdn_grouped = s <= 8
         && std::env::var("GLM5_GDN_PROJ_GROUP").map_or(true, |v| v != "0");
-    if gdn_grouped {
+    if gdn_int8_on {
+        let q8 = g.int8.as_ref().unwrap();
+        check(
+            unsafe {
+                glm5_kernels::glm5_qgdn_proj_grouped_int8(
+                    x.as_ptr(),
+                    q8.qkv.as_ptr(), q8.qkv_s.as_ptr(), q4.gdn_qkv.as_mut_ptr(), qkv as i32,
+                    g.in_proj_a.as_ptr(), q4.gdn_a.as_mut_ptr(), hv as i32,
+                    g.in_proj_b.as_ptr(), q4.gdn_b.as_mut_ptr(), hv as i32,
+                    q8.z.as_ptr(), q8.z_s.as_ptr(), q4.gdn_z.as_mut_ptr(), val_dim as i32,
+                    s as i32, d as i32,
+                )
+            },
+            "q4_gdn_proj_grouped_int8",
+        )?;
+    } else if gdn_grouped {
         check(
             unsafe {
                 glm5_kernels::glm5_qgdn_proj_grouped(
@@ -571,7 +600,25 @@ fn run_gdn_forward(
     }
     p3_end!();
     p3_begin!("gdn_out");
-    lin(cublas, &q4.gdn_ng, &g.out_proj, out, s, d, val_dim, "q4_gdn_out")?;
+    if gdn_int8_on {
+        // int8 out_proj SPLIT-K decode GEMM: K split into 4 chunks (512 blocks
+        // vs 128 — the plain launch is occupancy-bound on 170 SMs); f32
+        // partials in q4.gdn_out_part, fixed-order deterministic reduce -> bf16.
+        // Replaces the cuBLAS BF16 dispatch only on the int8 decode path.
+        let q8 = g.int8.as_ref().unwrap();
+        check(
+            unsafe {
+                glm5_kernels::glm5_qgdn_out_i8_splitk(
+                    q4.gdn_ng.as_ptr(), q8.out.as_ptr(), q8.out_s.as_ptr(),
+                    q4.gdn_out_part.as_mut_ptr(), out.as_mut_ptr(),
+                    s as i32, d as i32, val_dim as i32,
+                )
+            },
+            "q4_gdn_out_i8_splitk",
+        )?;
+    } else {
+        lin(cublas, &q4.gdn_ng, &g.out_proj, out, s, d, val_dim, "q4_gdn_out")?;
+    }
     p3_end!();
     Ok(())
 }

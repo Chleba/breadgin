@@ -549,6 +549,26 @@ extern "C" {
         w_z: *const c_void, y_z: *mut c_void, n_z: i32,
         m: i32, k: i32,
     ) -> i32;
+    pub fn glm5_qgdn_proj_grouped_int8(
+        x_bf16: *const c_void,
+        w_qkv_i8: *const c_void, s_qkv: *const c_void, y_qkv: *mut c_void, n_qkv: i32,
+        w_a: *const c_void, y_a: *mut c_void, n_a: i32,
+        w_b: *const c_void, y_b: *mut c_void, n_b: i32,
+        w_z_i8: *const c_void, s_z: *const c_void, y_z: *mut c_void, n_z: i32,
+        m: i32, k: i32,
+    ) -> i32;
+    pub fn glm5_qgdn_out_i8(
+        x_bf16: *const c_void, w_i8: *const c_void, s_bf16: *const c_void,
+        y_bf16: *mut c_void, m: i32, n: i32, k: i32,
+    ) -> i32;
+    pub fn glm5_qgdn_out_i8_splitk(
+        x_bf16: *const c_void, w_i8: *const c_void, s_bf16: *const c_void,
+        part_f32: *mut c_void, y_bf16: *mut c_void, m: i32, n: i32, k: i32,
+    ) -> i32;
+    pub fn glm5_qgdn_quant_i8(
+        w_bf16: *const c_void, w_i8: *mut c_void, s_bf16: *mut c_void,
+        n: i32, k: i32,
+    ) -> i32;
     pub fn glm5_lm_head_fast(
         x_bf16: *const c_void, w_bf16: *const c_void, y_f32: *mut f32,
         m: i32, n: i32, k: i32,

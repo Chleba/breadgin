@@ -1389,6 +1389,391 @@ extern "C" int glm5_qgdn_proj_grouped(
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// qwen4 int8 W8A16 group-128 GDN decode projections (decode-perf lever 4
+// phase 1, GLM5_GDN_INT8=1, default OFF): weights int8 [N, K] + bf16 scales
+// [N, K/128] (symmetric max-abs per 128-group along K, scale = max/127),
+// quantized at MODEL LOAD time by glm5_qgdn_quant_i8. The decode mma path
+// dequantizes int8 -> bf16 IN-REGISTER at smem-store time (w = int8 * scale)
+// and feeds the EXACT same mma.sync.m16n8k16 bf16 sequence + fp32
+// accumulation as the BF16 kernel (q4_mma_splitk_rows) — accumulation
+// structure unchanged, only the weight VALUES change (quantization error
+// ~1/127 relative per weight). X stays BF16. a/b projections stay BF16
+// (128 KB each — not worth quantizing).
+// ---------------------------------------------------------------------------
+template <int WARPS, bool F32_PART>
+__device__ __forceinline__ void q4_mma_splitk_rows_i8(
+    const __nv_bfloat16* __restrict__ X,
+    const int8_t* __restrict__ Wq,
+    const __nv_bfloat16* __restrict__ Ws,
+    void* __restrict__ Y,
+    int M, int N, int K, int row_base, int n_groups,
+    int k_row_stride, int k_group_base)
+// K is the CHUNK length this block accumulates over; k_row_stride is the FULL
+// K (X/Wq row stride) and k_group_base the absolute 128-group index of the
+// chunk start (scales are per-128-group along the FULL K). Non-split callers
+// pass k_row_stride = K, k_group_base = 0.
+{
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int groupID = lane >> 2; // 0..7
+    int tid_g = lane & 3;    // 0..3
+
+    union SmemUnion {
+        struct {
+            __nv_bfloat16 x[WARPS][8][72];
+            __nv_bfloat16 w[WARPS][16][72];
+        } tile;
+        float red[WARPS][32][4];
+    };
+    __shared__ SmemUnion smem;
+
+    float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+    int K8 = K >> 3;
+    int k_stride = WARPS * 64;
+    int k0 = warp * 64;
+
+    if (k0 < K) {
+        int k8 = k0 >> 3;
+        uint4 rw0, rw1, rw2, rw3;
+        // Coalesced int8 mapping: lanes 4k..4k+3 read 64 CONSECUTIVE bytes of
+        // one weight row (2 rows x 16 int8 per lane, uint4 loads) — DRAM
+        // traffic is exactly the useful bytes (a uint2-per-slot mapping would
+        // amplify sectors 4x). 16-aligned 16-element chunks never cross a
+        // 128-group boundary -> one scale load per chunk.
+        int rowA = lane >> 2;                   // WITHIN-TILE row 0..7 (smem index)
+        int rowB = rowA + 8;                    // 8..15
+        int kc0 = (lane & 3) * 16;              // k offset within the 64-k tile
+        auto load_w_regs_i8 = [&](int cur_k8, uint4& u0, uint4& u1, uint4& u2, uint4& u3) {
+            int k_elem = (cur_k8 << 3) + kc0;   // absolute k of the 16-chunk
+            auto dq = [&](int g, uint4& ua, uint4& ub) {
+                // ONE uint4 = 16 int8 = the full 16-element chunk (chunks are
+                // 16-aligned and K % 128 == 0 -> never partial, never crosses
+                // a 128-group boundary). ua = elements 0..7 (smem cols
+                // kc0..kc0+7), ub = elements 8..15 (cols kc0+8..kc0+15).
+                bool kv = (g < N) && (k_elem + 15 < K);
+                uint4 wv0 = make_uint4(0, 0, 0, 0);
+                if (kv) wv0 = __ldg(reinterpret_cast<const uint4*>(Wq + (size_t)g * k_row_stride + k_elem));
+                float s = __bfloat162float(__ldg(Ws + (size_t)g * n_groups + k_group_base + (k_elem >> 7)));
+                const int8_t* b0 = reinterpret_cast<const int8_t*>(&wv0);
+                __nv_bfloat16* d0 = reinterpret_cast<__nv_bfloat16*>(&ua);
+                __nv_bfloat16* d1 = reinterpret_cast<__nv_bfloat16*>(&ub);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    d0[i] = __float2bfloat16((float)b0[i] * s);
+                    d1[i] = __float2bfloat16((float)b0[i + 8] * s);
+                }
+            };
+            dq(row_base + rowA, u0, u1);
+            dq(row_base + rowB, u2, u3);
+        };
+        auto load_x_smem = [&](int cur_k8) {
+            #pragma unroll
+            for (int idx = lane; idx < 64; idx += 32) {
+                int xm = idx >> 3;
+                int x8 = idx & 7;
+                uint4 xv = (xm < M && (cur_k8 + x8) < K8)
+                    ? __ldg(reinterpret_cast<const uint4*>(X + (size_t)xm * k_row_stride) + cur_k8 + x8)
+                    : make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(&smem.tile.x[warp][xm][x8 * 8]) = xv;
+            }
+        };
+
+        load_w_regs_i8(k8, rw0, rw1, rw2, rw3);
+
+        for (; k0 < K; k0 += k_stride) {
+            int cur_k8 = k0 >> 3;
+            load_x_smem(cur_k8);
+            *reinterpret_cast<uint4*>(&smem.tile.w[warp][rowA][kc0]) = rw0;
+            *reinterpret_cast<uint4*>(&smem.tile.w[warp][rowA][kc0 + 8]) = rw1;
+            *reinterpret_cast<uint4*>(&smem.tile.w[warp][rowB][kc0]) = rw2;
+            *reinterpret_cast<uint4*>(&smem.tile.w[warp][rowB][kc0 + 8]) = rw3;
+            __syncwarp();
+
+            uint4 nrw0, nrw1, nrw2, nrw3;
+            if (k0 + k_stride < K) {
+                load_w_regs_i8((k0 + k_stride) >> 3, nrw0, nrw1, nrw2, nrw3);
+            }
+
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                int k_off = ks * 16 + tid_g * 2;
+                uint32_t a0 = *reinterpret_cast<uint32_t*>(&smem.tile.w[warp][groupID][k_off]);
+                uint32_t a1 = *reinterpret_cast<uint32_t*>(&smem.tile.w[warp][groupID + 8][k_off]);
+                uint32_t a2 = *reinterpret_cast<uint32_t*>(&smem.tile.w[warp][groupID][k_off + 8]);
+                uint32_t a3 = *reinterpret_cast<uint32_t*>(&smem.tile.w[warp][groupID + 8][k_off + 8]);
+                uint32_t b0 = *reinterpret_cast<uint32_t*>(&smem.tile.x[warp][groupID][k_off]);
+                uint32_t b1 = *reinterpret_cast<uint32_t*>(&smem.tile.x[warp][groupID][k_off + 8]);
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            }
+            __syncwarp();
+
+            if (k0 + k_stride < K) {
+                rw0 = nrw0; rw1 = nrw1; rw2 = nrw2; rw3 = nrw3;
+            }
+        }
+    }
+
+    if constexpr (WARPS > 1) {
+        __syncthreads();
+        smem.red[warp][lane][0] = c0;
+        smem.red[warp][lane][1] = c1;
+        smem.red[warp][lane][2] = c2;
+        smem.red[warp][lane][3] = c3;
+        __syncthreads();
+        if (warp != 0) return;
+        c0 = 0.0f; c1 = 0.0f; c2 = 0.0f; c3 = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < WARPS; ++w) {
+            c0 += smem.red[w][lane][0];
+            c1 += smem.red[w][lane][1];
+            c2 += smem.red[w][lane][2];
+            c3 += smem.red[w][lane][3];
+        }
+    }
+
+    int r0 = row_base + groupID;
+    int r1 = r0 + 8;
+    int m0 = tid_g * 2;
+    int m1 = m0 + 1;
+
+    if constexpr (F32_PART) {
+        // Split-K partial write: f32 [M, N] at Y (caller offsets Y per chunk).
+        float* outf = reinterpret_cast<float*>(Y);
+        if (m0 < M) {
+            if (r0 < N) outf[(size_t)m0 * N + r0] = c0;
+            if (r1 < N) outf[(size_t)m0 * N + r1] = c2;
+        }
+        if (m1 < M) {
+            if (r0 < N) outf[(size_t)m1 * N + r0] = c1;
+            if (r1 < N) outf[(size_t)m1 * N + r1] = c3;
+        }
+    } else {
+        __nv_bfloat16* out = reinterpret_cast<__nv_bfloat16*>(Y);
+        if (m0 < M) {
+            if (r0 < N) out[(size_t)m0 * N + r0] = __float2bfloat16(c0);
+            if (r1 < N) out[(size_t)m0 * N + r1] = __float2bfloat16(c2);
+        }
+        if (m1 < M) {
+            if (r0 < N) out[(size_t)m1 * N + r0] = __float2bfloat16(c1);
+            if (r1 < N) out[(size_t)m1 * N + r1] = __float2bfloat16(c3);
+        }
+    }
+}
+
+template <bool OUT_F32>
+__global__ void q4_gdn_proj_grouped_i8_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const int8_t* __restrict__ w_qkv, const __nv_bfloat16* __restrict__ s_qkv,
+    __nv_bfloat16* __restrict__ y_qkv, int n_qkv,
+    const __nv_bfloat16* __restrict__ w_a, __nv_bfloat16* __restrict__ y_a, int n_a,
+    const __nv_bfloat16* __restrict__ w_b, __nv_bfloat16* __restrict__ y_b, int n_b,
+    const int8_t* __restrict__ w_z, const __nv_bfloat16* __restrict__ s_z,
+    __nv_bfloat16* __restrict__ y_z, int n_z,
+    int M, int K, int n_groups)
+{
+    (void)OUT_F32;
+    int bid = blockIdx.x;
+    int t_qkv = (n_qkv + 15) / 16;
+    int t_z = (n_z + 15) / 16;
+    if (bid < t_qkv) {
+        q4_mma_splitk_rows_i8<8, false>(x, w_qkv, s_qkv, y_qkv, M, n_qkv, K, bid * 16, n_groups, K, 0);
+    } else if (bid < t_qkv + t_z) {
+        q4_mma_splitk_rows_i8<8, false>(x, w_z, s_z, y_z, M, n_z, K, (bid - t_qkv) * 16, n_groups, K, 0);
+    } else if (bid < t_qkv + t_z + n_a) {
+        q4_small_n_rows<8>(x, w_a, y_a, M, n_a, K, bid - t_qkv - t_z);
+    } else if (bid < t_qkv + t_z + n_a + n_b) {
+        q4_small_n_rows<8>(x, w_b, y_b, M, n_b, K, bid - t_qkv - t_z - n_a);
+    }
+}
+
+extern "C" int glm5_qgdn_proj_grouped_int8(
+    const void* x_bf16,
+    const void* w_qkv_i8, const void* s_qkv, void* y_qkv, int n_qkv,
+    const void* w_a, void* y_a, int n_a,
+    const void* w_b, void* y_b, int n_b,
+    const void* w_z_i8, const void* s_z, void* y_z, int n_z,
+    int M, int K)
+{
+    if (M <= 0 || M > 8) return -1;
+    if (n_qkv <= 0 || n_a <= 0 || n_b <= 0 || n_z <= 0 || K <= 0) return -1;
+    if ((K & 7) != 0 || (K & 127) != 0) return -1;
+    int t_qkv = (n_qkv + 15) / 16;
+    int t_z = (n_z + 15) / 16;
+    int blocks = t_qkv + t_z + n_a + n_b;
+    q4_gdn_proj_grouped_i8_kernel<false><<<blocks, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+        reinterpret_cast<const int8_t*>(w_qkv_i8),
+        reinterpret_cast<const __nv_bfloat16*>(s_qkv),
+        reinterpret_cast<__nv_bfloat16*>(y_qkv), n_qkv,
+        reinterpret_cast<const __nv_bfloat16*>(w_a),
+        reinterpret_cast<__nv_bfloat16*>(y_a), n_a,
+        reinterpret_cast<const __nv_bfloat16*>(w_b),
+        reinterpret_cast<__nv_bfloat16*>(y_b), n_b,
+        reinterpret_cast<const int8_t*>(w_z_i8),
+        reinterpret_cast<const __nv_bfloat16*>(s_z),
+        reinterpret_cast<__nv_bfloat16*>(y_z), n_z,
+        M, K, K >> 7);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// int8 out_proj [D, val_dim] decode GEMM (M <= 8): same int8 mma framework,
+// single group, replaces the cuBLAS bf16 dispatch when GLM5_GDN_INT8=1.
+__global__ void q4_gdn_out_i8_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const int8_t* __restrict__ w_q, const __nv_bfloat16* __restrict__ w_s,
+    __nv_bfloat16* __restrict__ y,
+    int M, int N, int K, int n_groups)
+{
+    q4_mma_splitk_rows_i8<8, false>(x, w_q, w_s, y, M, N, K, blockIdx.x * 16, n_groups, K, 0);
+}
+
+extern "C" int glm5_qgdn_out_i8(const void* x_bf16, const void* w_i8, const void* s_bf16,
+                               void* y_bf16, int M, int N, int K)
+{
+    if (M <= 0 || M > 8) return -1;
+    if (N <= 0 || K <= 0 || (K & 7) != 0 || (K & 127) != 0) return -1;
+    int blocks = (N + 15) / 16;
+    q4_gdn_out_i8_kernel<<<blocks, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+        reinterpret_cast<const int8_t*>(w_i8),
+        reinterpret_cast<const __nv_bfloat16*>(s_bf16),
+        reinterpret_cast<__nv_bfloat16*>(y_bf16),
+        M, N, K, K >> 7);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// int8 out_proj SPLIT-K decode GEMM (M <= 8, K % 128 == 0): the plain int8
+// out_proj launch has only (N+15)/16 = 128 blocks on a 170-SM GPU —
+// occupancy-bound. Split the K dimension into KSPLIT chunks (KSPLIT = K/128
+// clamped to [1,8] -> 4 for K=512, 8 for K=4096; every chunk is a multiple of
+// 128 so 128-group scales never straddle a chunk boundary): grid = KSPLIT
+// K-chunks x (N/16) row-tiles, each block computing an fp32 partial dot over
+// its chunk into partials [KSPLIT, M, N] (f32 scratch, caller-provided, fixed
+// address -> graph-safe). A second kernel sums the partials in FIXED chunk
+// order (deterministic, no atomics) and rounds once to bf16 y [M, N]. 2
+// launches total. Accumulation order differs from the non-split path ->
+// int8-path outputs re-baselined by design (parity gate tolerance covers it).
+#define Q4_GDN_OUT_I8_KSPLIT_MAX 4
+__global__ void q4_gdn_out_i8_splitk_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const int8_t* __restrict__ w_q, const __nv_bfloat16* __restrict__ w_s,
+    float* __restrict__ part, // [KSPLIT, M, N] f32 partials
+    int M, int N, int K, int n_groups, int ksplit)
+{
+    int kc = blockIdx.y;                       // K chunk index
+    int k_chunk = K / ksplit;                  // multiple of 128
+    int k_base = kc * k_chunk;
+    q4_mma_splitk_rows_i8<8, true>(
+        x + k_base, w_q + k_base, w_s,
+        part + (size_t)kc * M * N,
+        M, N, k_chunk, blockIdx.x * 16, n_groups,
+        K, k_base >> 7);
+}
+
+__global__ void q4_gdn_out_i8_reduce_kernel(
+    const float* __restrict__ part, // [KSPLIT, M, N]
+    __nv_bfloat16* __restrict__ y,  // [M, N]
+    int total,                      // M * N
+    int ksplit)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    size_t mn = (size_t)total;
+    // Fixed chunk-order sum: deterministic, no atomics on values.
+    float acc = 0.0f;
+    for (int c = 0; c < ksplit; ++c) acc += part[(size_t)c * mn + idx];
+    y[idx] = __float2bfloat16(acc);
+}
+
+extern "C" int glm5_qgdn_out_i8_splitk(const void* x_bf16, const void* w_i8, const void* s_bf16,
+                                       void* part_f32, void* y_bf16, int M, int N, int K)
+{
+    if (M <= 0 || M > 8) return -1;
+    if (N <= 0 || K <= 0 || (K & 127) != 0) return -1;
+    int ksplit = K >> 7;
+    if (ksplit > Q4_GDN_OUT_I8_KSPLIT_MAX) ksplit = Q4_GDN_OUT_I8_KSPLIT_MAX;
+    dim3 grid((N + 15) / 16, ksplit);
+    q4_gdn_out_i8_splitk_kernel<<<grid, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+        reinterpret_cast<const int8_t*>(w_i8),
+        reinterpret_cast<const __nv_bfloat16*>(s_bf16),
+        reinterpret_cast<float*>(part_f32),
+        M, N, K, K >> 7, ksplit);
+    CHECK_RET(cudaGetLastError());
+    int total = M * N;
+    q4_gdn_out_i8_reduce_kernel<<<(total + 255) / 256, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const float*>(part_f32),
+        reinterpret_cast<__nv_bfloat16*>(y_bf16),
+        total, ksplit);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// Load-time int8 group-128 quantization: BF16 [N, K] -> int8 [N, K] + bf16
+// scales [N, K/128]. Symmetric max-abs per 128-group along K, scale = max/127
+// (amax == 0 -> scale 1, all-zero group). One block per row, 256 threads;
+// deterministic (max over abs is order-independent, round-to-nearest-even
+// quotient), no atomics -> graph-safe.
+__global__ void q4_quant_i8_kernel(
+    const __nv_bfloat16* __restrict__ w,
+    int8_t* __restrict__ q,
+    __nv_bfloat16* __restrict__ s,
+    int K, int n_groups)
+{
+    int row = blockIdx.x;
+    const __nv_bfloat16* wr = w + (size_t)row * K;
+    int8_t* qr = q + (size_t)row * K;
+    __nv_bfloat16* sr = s + (size_t)row * n_groups;
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    __shared__ float warp_amax[8];
+    for (int g = 0; g < n_groups; ++g) {
+        int k0 = g * 128;
+        float local = 0.0f;
+        if (threadIdx.x < 128) {
+            local = fabsf(__bfloat162float(wr[k0 + threadIdx.x]));
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+            local = fmaxf(local, __shfl_xor_sync(0xffffffffu, local, offset));
+        if (lane == 0) warp_amax[warp] = local;
+        __syncthreads();
+        float amax = 0.0f;
+        #pragma unroll
+        for (int wi = 0; wi < 8; ++wi) amax = fmaxf(amax, warp_amax[wi]);
+        float scale = (amax > 0.0f) ? amax / 127.0f : 1.0f;
+        float inv = 1.0f / scale;
+        if (threadIdx.x < 128) {
+            float v = __bfloat162float(wr[k0 + threadIdx.x]);
+            int r = __float2int_rn(v * inv);
+            r = max(-127, min(127, r));
+            qr[k0 + threadIdx.x] = (int8_t)r;
+        }
+        if (threadIdx.x == 0) sr[g] = __float2bfloat16(scale);
+        __syncthreads();
+    }
+}
+
+extern "C" int glm5_qgdn_quant_i8(const void* w_bf16, void* w_i8, void* s_bf16,
+                                 int N, int K)
+{
+    if (N <= 0 || K <= 0 || (K & 127) != 0) return -1;
+    q4_quant_i8_kernel<<<N, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(w_bf16),
+        reinterpret_cast<int8_t*>(w_i8),
+        reinterpret_cast<__nv_bfloat16*>(s_bf16),
+        K, K >> 7);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
 // qwen4 lm_head fast GEMV (decode-perf DP2c): warp-per-row uint4-vectorized
 // BF16 GEMV for the [248320, 2048] lm_head (M <= 8, f32 out). The sinv
 // dispatch takes gemm_bf16_mma_splitk<true,2> for N > 24576 (15520 x 64-thread

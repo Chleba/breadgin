@@ -812,6 +812,40 @@ int glm5_qgdn_proj_grouped(const void* x_bf16,
                           const void* w_z, void* y_z, int n_z,
                           int M, int K);
 
+// qwen4 int8 W8A16 group-128 GDN decode projections (GLM5_GDN_INT8=1, default
+// OFF): w_qkv_i8/w_z_i8 are int8 [N, K] with bf16 scales s_qkv/s_z [N, K/128]
+// (symmetric max-abs per 128-group, quantized at load by glm5_qgdn_quant_i8);
+// dequant to bf16 in-register, same mma.sync + fp32 accumulation as the BF16
+// grouped kernel. a/b stay BF16. Requires 1 <= M <= 8 and K % 128 == 0.
+int glm5_qgdn_proj_grouped_int8(const void* x_bf16,
+                               const void* w_qkv_i8, const void* s_qkv, void* y_qkv, int n_qkv,
+                               const void* w_a, void* y_a, int n_a,
+                               const void* w_b, void* y_b, int n_b,
+                               const void* w_z_i8, const void* s_z, void* y_z, int n_z,
+                               int M, int K);
+
+// qwen4 int8 out_proj decode GEMM (M <= 8, K % 128 == 0): same int8 mma
+// framework, single group; replaces the cuBLAS bf16 dispatch when
+// GLM5_GDN_INT8=1.
+int glm5_qgdn_out_i8(const void* x_bf16, const void* w_i8, const void* s_bf16,
+                    void* y_bf16, int M, int N, int K);
+
+// qwen4 int8 out_proj SPLIT-K decode GEMM (M <= 8, K % 128 == 0): K split into
+// KSPLIT = clamp(K/128, 1, 8) chunks (each a multiple of 128 -> scales never
+// straddle a chunk boundary); f32 partials [KSPLIT, M, N] written to part_f32
+// (caller scratch, fixed address -> graph-safe), then a fixed-chunk-order
+// deterministic reduce -> bf16 y [M, N]. 2 launches. Replaces glm5_qgdn_out_i8
+// on the GLM5_GDN_INT8 decode path (occupancy: KSPLIT*(N/16) blocks vs N/16).
+// Accumulation order differs from the non-split path (re-baselined by design).
+int glm5_qgdn_out_i8_splitk(const void* x_bf16, const void* w_i8, const void* s_bf16,
+                            void* part_f32, void* y_bf16, int M, int N, int K);
+
+// Load-time int8 group-128 quantization: BF16 [N, K] -> int8 [N, K] + bf16
+// scales [N, K/128] (symmetric max-abs per 128-group, scale = max/127).
+// Deterministic, no atomics. Requires K % 128 == 0.
+int glm5_qgdn_quant_i8(const void* w_bf16, void* w_i8, void* s_bf16,
+                       int N, int K);
+
 // qwen4 lm_head fast GEMV (decode-perf DP2c): warp-per-row uint4-vectorized
 // BF16 GEMV, f32 out, for the large-V lm_head (M <= 8, K % 8 == 0).
 // Row-invariant in M; accumulation order differs from the sinv mma path
