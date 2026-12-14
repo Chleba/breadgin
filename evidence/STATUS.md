@@ -4,6 +4,11 @@
 
 **Status: WORKING — production-quality single-GPU engine with lossless speculative decoding.**
 
+> **⚠️ CHECKPOINT PROVENANCE (2026-12-14):** the Hub repo `asf0/Qwen4-35B-A3B-GPTQ-Int4` was
+> deprecated on 2026-12-13 with its weights REMOVED — the local copy `./models/Qwen4-35B-A3B-GPTQ-Int4`
+> is now the only known copy in existence (treat as irreplaceable; back it up).
+> Details, successor analysis, and migration scope: [notes/qwen4/CHECKPOINT_PROVENANCE.md](../notes/qwen4/CHECKPOINT_PROVENANCE.md).
+
 - **What works:** full qwen4-35b-a3b W4A16 inference on 1× RTX 5090 (`sm_120`): 40 layers
   (30 GDN + 10 QSA interval 4), 256-expert MoE (top-8 + 1 shared), PLE n-gram embedding at
   layer idx 1 (19.07 GiB pinned host RAM, zero-copy UVA); loads in ~18 s (22.12 GiB VRAM)

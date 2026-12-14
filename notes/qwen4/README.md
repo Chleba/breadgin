@@ -25,6 +25,8 @@ against the real checkpoint).
   before/after) and what FAILED (hc standalone fusion, lm_head fast — with measured evidence
   so they are not retried blindly), ranked next-stage levers with basalt reference files,
   gates recipe, and the env-flag inventory.
+- `CHECKPOINT_PROVENANCE.md` — Hub repo deprecated/weights removed, local-copy-only status,
+  Strix successor analysis + migration scope.
 
 ## Golden artifacts (extracts from the REAL checkpoints)
 

@@ -64,7 +64,9 @@ OpenAI-compatible HTTP/SSE server + live web dashboard.
   hidden 2048, vocab 248320; MoE 256 experts top-8 + 1 shared; PLE n-gram embedding at
   layer idx 1 (19.07 GiB in pinned host RAM, zero-copy UVA).
 - Checkpoint `./models/Qwen4-35B-A3B-GPTQ-Int4` (43 GB, compressed-tensors W4 group-128,
-  `mtp.*` tensors included); loads on 1 GPU in ~18 s (22.12 GiB VRAM).
+  `mtp.*` tensors included); loads on 1 GPU in ~18 s (22.12 GiB VRAM). The Hub repo is
+  deprecated with weights removed (2026-12-13) and the local copy is the only known one —
+  see `notes/qwen4/CHECKPOINT_PROVENANCE.md`.
 - Drafters (lossless, byte-identical outputs vs no-drafter at temp 0):
   - `--drafter mtp --mtp-k 2` — RECOMMENDED default, 141.4 tok/s = 1.19x vs plain 118.5 on
     RTX 5090 (700-token server completions; plain decode itself gained 1.76x over the
