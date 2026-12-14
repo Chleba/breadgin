@@ -344,7 +344,20 @@ persist-for-all-S.
 ### DP3 gates (flag ON)
 
 - **Losslessness (server)**: `tools/spec_losslessness_server.sh mtp2 k3` —
-  PASS, byte-identical.
+  **FAILS flag-ON with the landed S==1 gate** (reproducible; re-verified at
+  HEAD 2ea9114, 2026-12-13, with the default flip attempted AND with explicit
+  `GLM5_MOE_PERSIST=1` — identical FAIL both ways; `GLM5_MOE_PERSIST=0`
+  PASSES). The drafter leg's committed tokens are GEMV-verify-determined
+  (1348 bytes on the gate prompt) while the no-drafter leg is persist-decode
+  (1298 bytes) — an argmax flip between the two numerics baselines. The
+  original PASS was measured BEFORE the S==1 gate was added (persist active
+  for ALL S<=8, so both gate legs then used persist numerics and matched).
+  What DOES hold flag-ON: CLI determinism 3x (`fbfd101d174604f8`), drafter
+  responses byte-identical to the banked GEMV md5 `4c532a39f3d9` (the drafter
+  path never touches the target MoE at S==1 — the MTP draft head is separate
+  and verify runs S>=2 GEMV), plain-persist self-consistency
+  (`1ca93c160351`), coherent output, kernel parity vs GEMV max_rel 9.8e-6
+  with argmax agreement. Default-flip blocker: notes/qwen4/PERF_ROADMAP.md §4.
 - **Losslessness (sweep)**: drafter responses byte-identical to the BANKED
   GEMV md5 `4c532a39f3d9` (committed tokens come from the target's GEMV
   verify pass); plain persist responses self-consistent at md5

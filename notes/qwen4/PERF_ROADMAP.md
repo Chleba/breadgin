@@ -71,6 +71,29 @@ Speed section) needs roughly another 2.6x step-time reduction (~3.2 ms/step).
   batches S=3..4 included) and the persist kernel's grid barrier/handout overhead does not
   pay there. The landed kernel is therefore gated to S==1 decode steps only
   (`qwen4_forward.rs`). Do NOT re-try persist-for-all-S.
+- **Persist-MoE DEFAULT flip (S==1-only)** (`GLM5_MOE_PERSIST=1` as default):
+  attempted 2026-12-13, reverted before commit — nothing landed. Breaks the
+  campaign's losslessness arbiter STRUCTURALLY: an S==1-only persist default
+  permanently splits plain-decode numerics (persist) from verify numerics
+  (GEMV at S=3..4), so the arbiter "with-drafter vs no-drafter byte-identical
+  at temp 0" cannot hold under the default — unlike prior whole-path
+  re-baselines (GEMV, QSA-attn) which changed plain and verify together. The
+  mtp2+k3 gate FAILS reproducibly with the default or explicit
+  `GLM5_MOE_PERSIST=1` (drafter leg GEMV-verify 1348 bytes vs no-drafter
+  persist-decode 1298 bytes on the gate prompt — argmax flip between the two
+  numerics baselines); `GLM5_MOE_PERSIST=0` passes. Options for a future
+  session: (a) keep the GEMV default (current state: arbiter green, +3.1%
+  plain available opt-in only); (b) persist for ALL S<=8 (measured drafter
+  regression — entry above; rejected); (c) accept split numerics + redefine
+  the losslessness gate (e.g. compare the drafter leg against a GEMV-pinned
+  plain reference, or pin `GLM5_MOE_PERSIST=0` in the gate's baseline leg) —
+  a design-level decision, not a re-baseline; requires gate rework + pinning
+  `GLM5_MOE_PERSIST=0` inside `crates/engine/tests/qwen4_layer_trace.rs`'s
+  `chain_vs_block` test (it asserts bitwise chain S==1 vs block S==2
+  row-exactness, broken by design by an S==1-only persist default; verified:
+  passes with the pin, fails without) + docs rework. Evidence corrections:
+  evidence/qwen4_decode_profile.md and evidence/mtp/sweep/SUMMARY.md (DP3
+  sections).
 
 Both stay in the tree as opt-in env-gated paths with parity tests
 (`crates/engine/tests/qwen4_dp2c_kernels.rs`); they are OFF by default.

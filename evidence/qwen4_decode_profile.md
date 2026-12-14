@@ -274,11 +274,21 @@ Post-fix test `qwen4_moe_persist`: parity max_rel 9.814e-6 (<= 2e-2), argmax
 8/8, bitwise run-to-run determinism, bitwise S-invariance (S=1 vs S=8),
 sentinel clean. Full suite 68/68 (67 banked + 1 new).
 
-Gates (flag ON): `tools/spec_losslessness_server.sh mtp2 k3` PASS
-byte-identical; k_sweep drafter responses byte-identical to the banked GEMV
-md5 `4c532a39f3d9` (committed tokens come from the target's GEMV verify
-pass); plain persist responses self-consistent at md5 `1ca93c160351`; CLI
-determinism 3x (512-tok, temp 0) `fbfd101d174604f8`. Sweep table:
+Gates (flag ON): `tools/spec_losslessness_server.sh mtp2 k3` **FAILS** with
+the landed S==1 gate (reproducible at HEAD 2ea9114, 2026-12-13, with the
+default flip attempted AND with explicit `GLM5_MOE_PERSIST=1` — identical
+FAIL both ways; `GLM5_MOE_PERSIST=0` PASSES): the drafter leg's committed
+tokens are GEMV-verify-determined (1348 bytes on the gate prompt) while the
+no-drafter leg is persist-decode (1298 bytes) — an argmax flip between the
+two numerics baselines. The earlier "PASS" was measured BEFORE the S==1 gate
+was added (persist active for ALL S<=8, so both gate legs then used persist
+numerics and matched). What DOES hold flag-ON: k_sweep drafter responses
+byte-identical to the banked GEMV md5 `4c532a39f3d9` (the drafter path never
+touches the target MoE at S==1 — the MTP draft head is separate and verify
+runs S>=2 GEMV); plain persist responses self-consistent at md5
+`1ca93c160351`; CLI determinism 3x (512-tok, temp 0) `fbfd101d174604f8`;
+kernel parity vs GEMV max_rel 9.8e-6 with argmax agreement. Default-flip
+blocker: notes/qwen4/PERF_ROADMAP.md §4. Sweep table:
 evidence/mtp/sweep/SUMMARY.md (DP3 re-sweep).
 
 Remaining headroom: the down phase runs ~400 GB/s effective on real weights
