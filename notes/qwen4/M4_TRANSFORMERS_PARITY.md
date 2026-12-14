@@ -81,3 +81,50 @@ argmax token agreement.
   flash-linear-attention (i.e. reference math, not the optimized libs). This is
   intentional: the comparison validates math parity against the reference
   implementation, not kernel-level parity with the optimized libraries.
+
+## Decode-step gate investigation (2026-12-13): HF reference self-inconsistent
+
+Attempted to extend the parity gate to S==1 DECODE steps (needed to validate the
+persistent-MoE kernel's numerics, commit `95c9541`). Added hook
+`GLM5_DUMP_LOGITS_DECODE` (commit `2ea9114`): one-shot dump of the first
+post-prefill S==1 decode step's pre-sampling logits (f32 LE [vocab] + i32
+`.tokens` sidecar with the fed token; default-off byte-identical; qwen4
+doorbell path only).
+
+Result: **the decode-step M4 gate is unusable for ANY engine path on the synth
+model — the HF reference is self-inconsistent on the probed sequence family.**
+Do not re-derive this.
+
+Findings (all on synth-qwen4, prompt `[0]*N` + `tok4715`):
+
+- Engine decode-step-1 logits diverge from HF last-position logits by max
+  ~2.3–2.5 (corr ~0.30, argmax differs) — but so does engine PREFILL over the
+  same 17/81-token sequences (2.440 / 2.330). Not decode-path-specific.
+- Content-triggered, not length-triggered: `[0,0,4715,0x12]` PASSES (0.0179,
+  corr 1.0000, argmax 4715 both). Only 4715-terminated and length-1 sequences
+  fail. All-zero sequences pass at banked magnitudes (0.0211 @N=16, 0.0110
+  @N=80).
+- HF is self-inconsistent on exactly this family: full-forward vs
+  incremental-cache forward on the identical `[0]*16+[4715]` differ by max 1.051
+  (argmax 4335 vs 4627); position-0 violates causality by 1.418 (`[4715]`@pos0
+  vs `[4715,0*16]`@pos0, must be identical). Three mutually divergent HF answers
+  (4335 / 4627 / 2908) for the same mathematical position.
+- Engine paths are mutually consistent: decode-step-1 vs engine prefill at the
+  same position differ 1.145 @N=16 (argmax MATCH 4290/4290) and 1.577 @N=81 —
+  the same order as HF's own full-vs-cached gap (chunked-scan vs
+  stepwise-recurrent FP accumulation, second-order).
+
+Verdict: reference limitation (the reference PyTorch fallbacks for
+`chunk_gated_delta_rule` / `causal_conv1d` are not self-consistent on this
+family), not an engine bug. A trustworthy decode-step parity gate needs a
+self-consistent reference for the probed family (e.g. HF cached-forward as
+canonical, or a non-synth checkpoint). Consequence for the persistent-MoE
+default flip: the M4 decode gate cannot validate ANY decode path; the persist
+kernel's numerics are instead validated against the M4-validated GEMV path
+(kernel parity max_rel 9.8e-6, argmax agreement at all probed points, real-model
+decode-step A/B max 0.478 with argmax + top-5 agreement) plus the standard
+losslessness/determinism gates — see PERF_ROADMAP §4 for why the default flip
+is blocked regardless (losslessness arbiter vs split numerics).
+
+Repro (volatile): `/tmp/m4_asymmetry.py`, `/tmp/m4_revalidate.py`, dumps in
+`/tmp/m4_dec/` (regenerate via the hook + recipe commands above).
