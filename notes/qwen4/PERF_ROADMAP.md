@@ -179,7 +179,8 @@ Basalt reference point: plain **313 tok/s** on the same model + GPU
    numerics changed by design (then re-baseline + record the new md5).
 4. `GLM5_DECODE_PROFILE=3` segment profile — confirm the targeted segment moved and nothing
    else regressed (see `evidence/qwen4_decode_profile.md`).
-5. Determinism 3× (CLI 512-token RoPE prompt, temp 0) — compare against `e1b674f9f500`
+5. Determinism 3× (CLI 512-token RoPE prompt, temp 0) — compare against `126fa567843a`
+   (recipe archived in §1; the pre-DP4 reference `e1b674f9f500` is not reproducible)
    (default flags) or re-baseline if numerics changed.
 6. M4 transformers parity ≤ 2e-2 if numerics change — `tools/convert_m4.py` +
    `/tmp/m4venv` recipe in [M4_TRANSFORMERS_PARITY.md](M4_TRANSFORMERS_PARITY.md).
