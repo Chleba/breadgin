@@ -13313,6 +13313,336 @@ extern "C" int glm5_qgdn_recurrent_spec_d(
 }
 
 // ---------------------------------------------------------------------------
+// FUSED decode recurrent (DP4): ONE launch replacing {split x2, gating,
+// recurrent, norm_gate} on the decode paths. Reads q/k/v DIRECTLY from the
+// fused conv output (per-token layout [q HK*128 | k HK*128 | v HV*128],
+// matching the glm5_split_2d_bf16 call order in run_gdn_forward), computes
+// the scalar gates in-kernel (identical formula/expression order to
+// qgdn_gating_kernel), and applies RMSNormGated + sigmoid z gate in the
+// epilogue (identical reduction order to qgdn_norm_gate_kernel, including
+// the intermediate bf16 round of the recurrent output before the RMS
+// reduction). Grid dim3(HV, 1, B), 1024 threads: thread t owns v-dim column
+// (t & 127) and k-row group (t >> 7) — rows rg*16..rg*16+15 of the head's
+// 128x128 f32 state tile in registers r_s[16] (the SAME per-thread state
+// layout as qgdn_recurrent_reg128_kernel's warps, so the per-warp-group fmaf
+// chains are identical). All reduction orders are bitwise-identical to the
+// unfused path: kv/out sums keep the per-warp-group fmaf chains over 16-row
+// groups and the ((p0+p1)+(p2+p3))+((p4+p5)+(p6+p7)) tree (partials exchanged
+// via smem; every thread of a column redundantly reduces the same 8 partials
+// in the same order); q/k L2 norms keep the warp butterflies +
+// (s0+s1)+(s2+s3) tree (threads 0..127 = warps 0..3, exactly the original);
+// RMS keeps the per-warp butterflies + sequential s_red[0..3] accumulation.
+// Spec variant: replay rows read the split pend buffers + stored f32 gates
+// (bitwise the values qgdn_save_pending_fused stored, computed with the
+// gating formula); candidate rows read the fused conv output + in-kernel
+// gates.
+// ---------------------------------------------------------------------------
+
+template<bool WRITE_FINAL_STATE, bool USE_DPREV>
+__global__ void qgdn_recurrent_fused_kernel(
+    const __nv_bfloat16* __restrict__ pq, const __nv_bfloat16* __restrict__ pk,
+    const __nv_bfloat16* __restrict__ pv, const float* __restrict__ pg, const float* __restrict__ pbeta,
+    int prev_accept, const int* __restrict__ d_prev_accept,
+    const __nv_bfloat16* __restrict__ y_fused,
+    const __nv_bfloat16* __restrict__ a_raw, const __nv_bfloat16* __restrict__ b_raw,
+    const float* __restrict__ A_log, const float* __restrict__ dt_bias,
+    const __nv_bfloat16* __restrict__ z_all, const __nv_bfloat16* __restrict__ norm_w,
+    int S,
+    float* __restrict__ state_committed, __nv_bfloat16* __restrict__ out_all,
+    int HK, int HV)
+{
+    int prev_accept_eff = USE_DPREV ? (d_prev_accept ? d_prev_accept[0] : 0) : prev_accept;
+    if (S <= 0 && prev_accept_eff <= 0) return;
+    const int QK_DIM = HK * 128;             // q (and k) width per token
+    const int V_OFF = 2 * QK_DIM;            // v offset within a fused row
+    const int Y_ROW = V_OFF + HV * 128;      // fused conv row width
+    // grid dim3(HV, 1, B): x = v-head, z = batch
+    int h = blockIdx.x;
+    int batch_idx = blockIdx.z;
+    int kh = h >> 1;
+    int tid = threadIdx.x;    // 0..1023
+    int col = tid & 127;      // v-dim column 0..127
+    int rg = tid >> 7;        // k-row group: rows rg*16..rg*16+15
+    int lane = tid & 31;
+    int warp = tid >> 5;
+
+    float* h_state = state_committed + ((size_t)batch_idx * HV + h) * 128 * 128;
+    float r_s[16];
+    #pragma unroll
+    for (int r = 0; r < 16; ++r) r_s[r] = h_state[(rg * 16 + r) * 128 + col];
+
+    __shared__ float s_q[2][128];
+    __shared__ float s_k[2][128];
+    __shared__ float s_eg[2];
+    __shared__ float s_v[2][128];
+    __shared__ float s_red[2][8];       // q/k L2-norm warp partials
+    __shared__ float s_kvp[2][8][128];  // per-(row-group, column) kv chain partials
+    __shared__ float s_outp[2][8][128]; // per-(row-group, column) out chain partials
+    __shared__ float s_rms[32];         // RMS warp partials
+    __shared__ float s_inv;
+
+    const float inv_sqrt_d = 0.08838834764831845f; // 1/sqrt(128)
+    int cur = 0;
+
+    // Gates: identical expression order to qgdn_gating_kernel (every thread
+    // redundantly computes the same f32 value; thread 0's __expf(g) below
+    // matches the unfused s_eg write).
+    auto step_one = [&](bool fused_row, int t, __nv_bfloat16* oa) {
+        size_t tok = (size_t)batch_idx * S + t;
+        size_t base_k = (tok * HK + kh) * 128;   // split layout (replay rows)
+        size_t base_v = (tok * HV + h) * 128;    // split layout (replay rows)
+        size_t ytok = tok * (size_t)Y_ROW;       // fused conv row base
+        float g_t, beta;
+        if (fused_row) {
+            float a = __bfloat162float(__ldg(a_raw + tok * HV + h));
+            g_t = -__expf(__ldg(A_log + h)) * qgdn_softplus(a + __ldg(dt_bias + h));
+            float b = __bfloat162float(__ldg(b_raw + tok * HV + h));
+            beta = 1.0f / (1.0f + __expf(-b));
+        } else {
+            g_t = __ldg(pg + tok * HV + h);
+            beta = __ldg(pbeta + tok * HV + h);
+        }
+        float q_t = 0.0f, k_t = 0.0f;
+        if (tid < 128) {
+            if (oa) {
+                q_t = fused_row
+                    ? __bfloat162float(__ldg(y_fused + ytok + kh * 128 + tid))
+                    : __bfloat162float(__ldg(pq + base_k + tid));
+            }
+            k_t = fused_row
+                ? __bfloat162float(__ldg(y_fused + ytok + QK_DIM + kh * 128 + tid))
+                : __bfloat162float(__ldg(pk + base_k + tid));
+            float q2 = oa ? warp_reduce_sum(q_t * q_t) : 0.0f;
+            float k2 = warp_reduce_sum(k_t * k_t);
+            if (lane == 0) {
+                s_red[cur][warp] = q2;
+                s_red[cur][4 + warp] = k2;
+            }
+        } else if (tid < 256) {
+            // warps 4..7 load v for all 128 columns (col = tid - 128).
+            s_v[cur][tid - 128] = fused_row
+                ? __bfloat162float(__ldg(y_fused + ytok + V_OFF + h * 128 + (tid - 128)))
+                : __bfloat162float(__ldg(pv + base_v + (tid - 128)));
+        }
+        __syncthreads();
+
+        if (tid < 128) {
+            if (oa) {
+                float qs = (s_red[cur][0] + s_red[cur][1]) + (s_red[cur][2] + s_red[cur][3]);
+                s_q[cur][tid] = q_t * (inv_sqrt_d * rsqrtf(qs + 1e-6f));
+            }
+            float ks = (s_red[cur][4] + s_red[cur][5]) + (s_red[cur][6] + s_red[cur][7]);
+            s_k[cur][tid] = k_t * rsqrtf(ks + 1e-6f);
+        }
+        if (tid == 0) s_eg[cur] = __expf(g_t);
+        __syncthreads();
+
+        float eg = s_eg[cur];
+        // Decay + per-row-group kv chain partial (rows rg*16..rg*16+15, in
+        // row order) — bitwise the unfused warp w chain.
+        float kv_part = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            float sv = r_s[r] * eg;      // scalar per-head decay (qwen4 GDN)
+            r_s[r] = sv;
+            kv_part = fmaf(sv, s_k[cur][rg * 16 + r], kv_part);
+        }
+        s_kvp[cur][rg][col] = kv_part;
+        __syncthreads();
+
+        // Every thread of column col reduces the SAME 8 partials in the SAME
+        // tree order as the unfused kernel — identical f32 result.
+        float kv_mem = ((s_kvp[cur][0][col] + s_kvp[cur][1][col]) + (s_kvp[cur][2][col] + s_kvp[cur][3][col]))
+                     + ((s_kvp[cur][4][col] + s_kvp[cur][5][col]) + (s_kvp[cur][6][col] + s_kvp[cur][7][col]));
+        float delta = (s_v[cur][col] - kv_mem) * beta;
+
+        // State update + per-row-group out chain partial over the UPDATED
+        // state (rows rg*16..rg*16+15, in row order).
+        float out_part = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            int i = rg * 16 + r;
+            float sv = fmaf(s_k[cur][i], delta, r_s[r]);
+            r_s[r] = sv;
+            if (oa) out_part = fmaf(sv, s_q[cur][i], out_part);
+        }
+        if (oa) {
+            s_outp[cur][rg][col] = out_part;
+            __syncthreads();
+            // Recurrent output for column col (bf16 round FIRST — the
+            // unfused path materializes o as bf16 in gdn_rec before the RMS
+            // reduction reads it back). Threads 0..127 = warps 0..3 over the
+            // head's 128 dims — identical layout/order to
+            // qgdn_norm_gate_kernel.
+            float o_val = 0.0f, ov = 0.0f;
+            if (tid < 128) {
+                o_val = ((s_outp[cur][0][col] + s_outp[cur][1][col]) + (s_outp[cur][2][col] + s_outp[cur][3][col]))
+                      + ((s_outp[cur][4][col] + s_outp[cur][5][col]) + (s_outp[cur][6][col] + s_outp[cur][7][col]));
+                ov = __bfloat162float(__float2bfloat16(o_val));
+            }
+            float var = warp_reduce_sum(ov * ov); // ov = 0 for tid >= 128 (unused)
+            if (tid < 128 && lane == 0) s_rms[warp] = var;
+            __syncthreads();
+            if (tid == 0) {
+                float total = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) total += s_rms[i];
+                s_inv = rsqrtf(total / 128.0f + 1e-6f);
+            }
+            __syncthreads();
+            if (tid < 128) {
+                float xn = __float2bfloat16(ov * s_inv);   // norm, rounded to bf16
+                float wv = __bfloat162float(__ldg(norm_w + col));
+                float zv = __bfloat162float(__ldg(z_all + base_v + col));
+                float gate = 1.0f / (1.0f + __expf(-zv));  // sigmoid output gate
+                oa[base_v + col] = __float2bfloat16(__bfloat162float(xn) * wv * gate);
+            }
+        }
+        cur ^= 1;
+    };
+
+    if (prev_accept_eff > 0) {
+        for (int t = 0; t < prev_accept_eff; ++t) step_one(false, t, nullptr);
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) h_state[(rg * 16 + r) * 128 + col] = r_s[r];
+    }
+    for (int t = 0; t < S; ++t) step_one(true, t, out_all);
+    if constexpr (WRITE_FINAL_STATE) {
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) h_state[(rg * 16 + r) * 128 + col] = r_s[r];
+    }
+}
+
+extern "C" int glm5_qgdn_recurrent_fused(
+    const void* y_fused_bf16,
+    const void* a_bf16, const void* b_bf16,
+    const float* A_log_f32, const float* dt_bias_f32,
+    const void* z_bf16, const void* norm_w_bf16,
+    float* state_f32, void* out_bf16,
+    int S, int B, int HK, int HV)
+{
+    if (S <= 0 || B <= 0) return 0;
+    dim3 grid(HV, 1, B);
+    qgdn_recurrent_fused_kernel<true, false><<<grid, 1024, 0, g_glm5_stream>>>(
+        nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr,
+        reinterpret_cast<const __nv_bfloat16*>(y_fused_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(a_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(b_bf16),
+        A_log_f32, dt_bias_f32,
+        reinterpret_cast<const __nv_bfloat16*>(z_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(norm_w_bf16),
+        S, state_f32,
+        reinterpret_cast<__nv_bfloat16*>(out_bf16), HK, HV);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// Graph-safe speculative variant: replay rows come from the split pend
+// buffers (with stored f32 gates), candidate rows from the fused conv output
+// with in-kernel gates. prev_accept is read from DEVICE memory
+// (d_prev_accept[0]) so CUDA-graph captures see the per-step value.
+extern "C" int glm5_qgdn_recurrent_fused_spec_d(
+    const void* prev_q_bf16, const void* prev_k_bf16, const void* prev_v_bf16,
+    const float* prev_g_f32, const float* prev_beta_f32,
+    const int* d_prev_accept,
+    const void* y_fused_bf16,
+    const void* a_bf16, const void* b_bf16,
+    const float* A_log_f32, const float* dt_bias_f32,
+    const void* z_bf16, const void* norm_w_bf16,
+    int S,
+    float* state_committed_f32, void* out_bf16,
+    int B, int HK, int HV)
+{
+    dim3 grid(HV, 1, B);
+    qgdn_recurrent_fused_kernel<false, true><<<grid, 1024, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(prev_q_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(prev_k_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(prev_v_bf16),
+        prev_g_f32, prev_beta_f32, 0, d_prev_accept,
+        reinterpret_cast<const __nv_bfloat16*>(y_fused_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(a_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(b_bf16),
+        A_log_f32, dt_bias_f32,
+        reinterpret_cast<const __nv_bfloat16*>(z_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(norm_w_bf16),
+        S, state_committed_f32,
+        reinterpret_cast<__nv_bfloat16*>(out_bf16), HK, HV);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// Stash the current chunk's post-conv q/k/v rows (read DIRECTLY from the
+// fused conv output at fixed offsets) + in-kernel-computed gates into the
+// per-layer pend buffers for the NEXT pass's recurrent replay. Gate values
+// use the identical formula/expression order as qgdn_gating_kernel, so the
+// stored f32 g/beta are bitwise the values the unfused path stored.
+static __global__ void qgdn_save_pending_fused_kernel(
+    const __nv_bfloat16* __restrict__ y_fused,
+    const __nv_bfloat16* __restrict__ a_raw, const __nv_bfloat16* __restrict__ b_raw,
+    const float* __restrict__ A_log, const float* __restrict__ dt_bias,
+    __nv_bfloat16* __restrict__ pq_out, __nv_bfloat16* __restrict__ pk_out,
+    __nv_bfloat16* __restrict__ pv_out,
+    float* __restrict__ pg_out, float* __restrict__ pbeta_out,
+    int S, int HK, int HV)
+{
+    const int QK_DIM = HK * 128;
+    const int V_OFF = 2 * QK_DIM;
+    const int Y_ROW = V_OFF + HV * 128;
+    int total_qk = S * QK_DIM;
+    int total_v = S * HV * 128;
+    int total_hv = S * HV;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < total_qk) {
+        int t = idx / QK_DIM;
+        int j = idx - t * QK_DIM;
+        size_t ybase = (size_t)t * Y_ROW;
+        pq_out[idx] = y_fused[ybase + j];
+        pk_out[idx] = y_fused[ybase + QK_DIM + j];
+    }
+    if (idx < total_v) {
+        int t = idx / (HV * 128);
+        int j = idx - t * (HV * 128);
+        pv_out[idx] = y_fused[(size_t)t * Y_ROW + V_OFF + j];
+    }
+    if (idx < total_hv) {
+        int h = idx % HV;
+        float a = __bfloat162float(__ldg(a_raw + idx));
+        pg_out[idx] = -__expf(__ldg(A_log + h)) * qgdn_softplus(a + __ldg(dt_bias + h));
+        float b = __bfloat162float(__ldg(b_raw + idx));
+        pbeta_out[idx] = 1.0f / (1.0f + __expf(-b));
+    }
+}
+
+extern "C" int glm5_qgdn_save_pending_fused(
+    const void* y_fused_bf16,
+    const void* a_bf16, const void* b_bf16,
+    const float* A_log_f32, const float* dt_bias_f32,
+    void* pq_bf16, void* pk_bf16, void* pv_bf16,
+    float* pg_f32, float* pbeta_f32,
+    int S, int HK, int HV)
+{
+    if (S <= 0) return 0;
+    const int QK_DIM = HK * 128;
+    int total_qk = S * QK_DIM;
+    int total_v = S * HV * 128;
+    int total_hv = S * HV;
+    int max_n = total_qk;
+    if (total_v > max_n) max_n = total_v;
+    if (total_hv > max_n) max_n = total_hv;
+    qgdn_save_pending_fused_kernel<<<(max_n + 255) / 256, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(y_fused_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(a_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(b_bf16),
+        A_log_f32, dt_bias_f32,
+        reinterpret_cast<__nv_bfloat16*>(pq_bf16),
+        reinterpret_cast<__nv_bfloat16*>(pk_bf16),
+        reinterpret_cast<__nv_bfloat16*>(pv_bf16),
+        pg_f32, pbeta_f32, S, HK, HV);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
 // CHUNKWISE TENSOR CORE PREFILL (C=32, D=128, mma.sync bf16), batch-aware.
 // Same UT-transform as KDA chunk32; scalar per-head decay simplifies the
 // pairwise decays and Glast to one float per (chunk, batch*head).

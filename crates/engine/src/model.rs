@@ -2395,13 +2395,16 @@ impl Glm5Engine {
                             )
                         }, "flush_q4_gdn_conv")?;
                         check(unsafe {
-                            glm5_kernels::glm5_qgdn_recurrent_spec_d(
+                            glm5_kernels::glm5_qgdn_recurrent_fused_spec_d(
                                 gst.pend_q.as_ptr(), gst.pend_k.as_ptr(), gst.pend_v.as_ptr(),
                                 gst.pend_g.as_f32_ptr(), gst.pend_beta.as_f32_ptr(),
                                 d_prev,
-                                q4.gdn_q.as_ptr(), q4.gdn_k.as_ptr(), q4.gdn_v.as_ptr(),
-                                q4.gdn_g.as_f32_ptr(), q4.gdn_beta.as_f32_ptr(), 0,
-                                gst.recurrent.as_f32_mut_ptr(), q4.gdn_rec.as_mut_ptr(),
+                                q4.gdn_y.as_ptr(),
+                                q4.gdn_a.as_ptr(), q4.gdn_b.as_ptr(),
+                                g.a_log.as_f32_ptr(), g.dt_bias.as_f32_ptr(),
+                                q4.gdn_z.as_ptr(), g.norm.as_ptr(),
+                                0,
+                                gst.recurrent.as_f32_mut_ptr(), q4.gdn_ng.as_mut_ptr(),
                                 1, hk, v_heads,
                             )
                         }, "flush_q4_gdn_rec")?;

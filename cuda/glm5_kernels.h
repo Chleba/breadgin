@@ -439,6 +439,43 @@ int glm5_qgdn_norm_gate(
     const void* x_bf16, const void* z_bf16, const void* w_bf16,
     void* out_bf16, int N, int HV, int D);
 
+// FUSED decode recurrent (DP4): q/k/v read directly from the fused conv
+// output (per-token [q | k | v]); gates computed in-kernel; RMSNormGated +
+// sigmoid z gate folded into the epilogue. Bitwise-identical to the unfused
+// {split, gating, recurrent, norm_gate} sequence.
+int glm5_qgdn_recurrent_fused(
+    const void* y_fused_bf16,
+    const void* a_bf16, const void* b_bf16,
+    const float* A_log_f32, const float* dt_bias_f32,
+    const void* z_bf16, const void* norm_w_bf16,
+    float* state_f32, void* out_bf16,
+    int S, int B, int HK, int HV);
+
+// Graph-safe speculative fused recurrent: replay rows from the split pend
+// buffers (stored f32 gates), candidate rows from the fused conv output with
+// in-kernel gates; prev_accept = d_prev_accept[0].
+int glm5_qgdn_recurrent_fused_spec_d(
+    const void* prev_q_bf16, const void* prev_k_bf16, const void* prev_v_bf16,
+    const float* prev_g_f32, const float* prev_beta_f32,
+    const int* d_prev_accept,
+    const void* y_fused_bf16,
+    const void* a_bf16, const void* b_bf16,
+    const float* A_log_f32, const float* dt_bias_f32,
+    const void* z_bf16, const void* norm_w_bf16,
+    int S,
+    float* state_committed_f32, void* out_bf16,
+    int B, int HK, int HV);
+
+// Stash the chunk's q/k/v rows (read from the fused conv output) + in-kernel
+// gates into the pend buffers for the next replay.
+int glm5_qgdn_save_pending_fused(
+    const void* y_fused_bf16,
+    const void* a_bf16, const void* b_bf16,
+    const float* A_log_f32, const float* dt_bias_f32,
+    void* pq_bf16, void* pk_bf16, void* pv_bf16,
+    float* pg_f32, float* pbeta_f32,
+    int S, int HK, int HV);
+
 // DeepSeek Sparse Attention (DSA + Absorbed MLA + Indexer)
 int glm5_dsa_append_caches_d(
     void* kv_cache_bf16,

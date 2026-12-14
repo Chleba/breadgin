@@ -403,6 +403,39 @@ extern "C" {
         out_bf16: *mut c_void, n: i32, hv: i32, d: i32,
     ) -> i32;
 
+    // FUSED decode recurrent (DP4): reads q/k/v directly from the fused conv
+    // output (per-token [q | k | v]), computes gates in-kernel, applies
+    // RMSNormGated + sigmoid z gate in the epilogue. Bitwise-identical to the
+    // unfused {split, gating, recurrent, norm_gate} sequence.
+    pub fn glm5_qgdn_recurrent_fused(
+        y_fused_bf16: *const c_void,
+        a_bf16: *const c_void, b_bf16: *const c_void,
+        a_log_f32: *const f32, dt_bias_f32: *const f32,
+        z_bf16: *const c_void, norm_w_bf16: *const c_void,
+        state_f32: *mut f32, out_bf16: *mut c_void,
+        s: i32, b: i32, hk: i32, hv: i32,
+    ) -> i32;
+    pub fn glm5_qgdn_recurrent_fused_spec_d(
+        prev_q_bf16: *const c_void, prev_k_bf16: *const c_void, prev_v_bf16: *const c_void,
+        prev_g_f32: *const f32, prev_beta_f32: *const f32,
+        d_prev_accept: *const i32,
+        y_fused_bf16: *const c_void,
+        a_bf16: *const c_void, b_bf16: *const c_void,
+        a_log_f32: *const f32, dt_bias_f32: *const f32,
+        z_bf16: *const c_void, norm_w_bf16: *const c_void,
+        s: i32,
+        state_committed_f32: *mut f32, out_bf16: *mut c_void,
+        b: i32, hk: i32, hv: i32,
+    ) -> i32;
+    pub fn glm5_qgdn_save_pending_fused(
+        y_fused_bf16: *const c_void,
+        a_bf16: *const c_void, b_bf16: *const c_void,
+        a_log_f32: *const f32, dt_bias_f32: *const f32,
+        pq_bf16: *mut c_void, pk_bf16: *mut c_void, pv_bf16: *mut c_void,
+        pg_f32: *mut f32, pbeta_f32: *mut f32,
+        s: i32, hk: i32, hv: i32,
+    ) -> i32;
+
     // -----------------------------------------------------------------------
     // Qwen4 QSA (Qwen-Sparse-Attention) — math: notes/qwen4/QSA_MATH.md.
     // -----------------------------------------------------------------------

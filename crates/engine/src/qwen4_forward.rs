@@ -464,45 +464,34 @@ fn run_gdn_forward(
         )?;
     }
 
-    // Split conv output into contiguous q/k/v (token-major [S, H, hd]).
-    check(
-        unsafe { glm5_kernels::glm5_split_2d_bf16(q4.gdn_y.as_ptr(), q4.gdn_qk.as_mut_ptr(), q4.gdn_v.as_mut_ptr(), s as i32, (2 * key_dim) as i32, val_dim as i32) },
-        "q4_gdn_split_qkv",
-    )?;
-    check(
-        unsafe { glm5_kernels::glm5_split_2d_bf16(q4.gdn_qk.as_ptr(), q4.gdn_q.as_mut_ptr(), q4.gdn_k.as_mut_ptr(), s as i32, key_dim as i32, key_dim as i32) },
-        "q4_gdn_split_qk",
-    )?;
-
-    check(
-        unsafe {
-            glm5_kernels::glm5_qgdn_gating(
-                q4.gdn_a.as_ptr(), q4.gdn_b.as_ptr(),
-                g.a_log.as_f32_ptr(), g.dt_bias.as_f32_ptr(),
-                q4.gdn_g.as_f32_mut_ptr(), q4.gdn_beta.as_f32_mut_ptr(),
-                s as i32, hv as i32,
-            )
-        },
-        "q4_gdn_gating",
-    )?;
-
+    // DP4 fused decode paths: the recurrent kernel reads q/k/v DIRECTLY from
+    // the fused conv output (per-token [q | k | v]) and folds the gating
+    // (prologue) and RMSNormGated + sigmoid z gate (epilogue) — bitwise
+    // identical to the unfused {split x2, gating, recurrent, norm_gate}
+    // sequence, 6 -> 2 launches per layer at S==1 (conv + fused recurrent).
+    // The prefill branch (non-spec S >= 2) keeps the original split + gating
+    // + prefill + norm_gate sequence untouched.
     if speculative {
         if s > crate::model::MAX_SPEC_BLOCK {
             return Err("qwen4 spec GDN block exceeds MAX_SPEC_BLOCK".to_string());
         }
         // Replay the previous chunk's pending rows into the committed state,
-        // step the S candidates WITHOUT committing, then stash this chunk's
-        // rows for the next replay.
+        // step the S candidates WITHOUT committing (reading the fused conv
+        // output + in-kernel gates), then stash this chunk's rows for the
+        // next replay. Final output is the normed+gated y (norm_gate folded
+        // into the recurrent epilogue).
         check(
             unsafe {
-                glm5_kernels::glm5_qgdn_recurrent_spec_d(
+                glm5_kernels::glm5_qgdn_recurrent_fused_spec_d(
                     gst.pend_q.as_ptr(), gst.pend_k.as_ptr(), gst.pend_v.as_ptr(),
                     gst.pend_g.as_f32_ptr(), gst.pend_beta.as_f32_ptr(),
                     d_prev_accept,
-                    q4.gdn_q.as_ptr(), q4.gdn_k.as_ptr(), q4.gdn_v.as_ptr(),
-                    q4.gdn_g.as_f32_ptr(), q4.gdn_beta.as_f32_ptr(),
+                    q4.gdn_y.as_ptr(),
+                    q4.gdn_a.as_ptr(), q4.gdn_b.as_ptr(),
+                    g.a_log.as_f32_ptr(), g.dt_bias.as_f32_ptr(),
+                    q4.gdn_z.as_ptr(), g.norm.as_ptr(),
                     s as i32,
-                    gst.recurrent.as_f32_mut_ptr(), q4.gdn_rec.as_mut_ptr(),
+                    gst.recurrent.as_f32_mut_ptr(), q4.gdn_ng.as_mut_ptr(),
                     1, hk as i32, hv as i32,
                 )
             },
@@ -510,12 +499,13 @@ fn run_gdn_forward(
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_qgdn_save_pending(
-                    q4.gdn_q.as_ptr(), q4.gdn_k.as_ptr(), q4.gdn_v.as_ptr(),
-                    q4.gdn_g.as_f32_ptr(), q4.gdn_beta.as_f32_ptr(),
+                glm5_kernels::glm5_qgdn_save_pending_fused(
+                    q4.gdn_y.as_ptr(),
+                    q4.gdn_a.as_ptr(), q4.gdn_b.as_ptr(),
+                    g.a_log.as_f32_ptr(), g.dt_bias.as_f32_ptr(),
                     gst.pend_q.as_mut_ptr(), gst.pend_k.as_mut_ptr(), gst.pend_v.as_mut_ptr(),
                     gst.pend_g.as_f32_mut_ptr(), gst.pend_beta.as_f32_mut_ptr(),
-                    s as i32, (hk * hd) as i32, (hv * hd) as i32, hv as i32,
+                    s as i32, hk as i32, hv as i32,
                 )
             },
             "q4_gdn_save_pending",
@@ -523,16 +513,40 @@ fn run_gdn_forward(
     } else if s == 1 {
         check(
             unsafe {
-                glm5_kernels::glm5_qgdn_recurrent(
-                    q4.gdn_q.as_ptr(), q4.gdn_k.as_ptr(), q4.gdn_v.as_ptr(),
-                    q4.gdn_g.as_f32_ptr(), q4.gdn_beta.as_f32_ptr(),
-                    gst.recurrent.as_f32_mut_ptr(), q4.gdn_rec.as_mut_ptr(),
+                glm5_kernels::glm5_qgdn_recurrent_fused(
+                    q4.gdn_y.as_ptr(),
+                    q4.gdn_a.as_ptr(), q4.gdn_b.as_ptr(),
+                    g.a_log.as_f32_ptr(), g.dt_bias.as_f32_ptr(),
+                    q4.gdn_z.as_ptr(), g.norm.as_ptr(),
+                    gst.recurrent.as_f32_mut_ptr(), q4.gdn_ng.as_mut_ptr(),
                     1, 1, hk as i32, hv as i32,
                 )
             },
-            "q4_gdn_recurrent",
+            "q4_gdn_recurrent_fused",
         )?;
     } else {
+        // Split conv output into contiguous q/k/v (token-major [S, H, hd]).
+        check(
+            unsafe { glm5_kernels::glm5_split_2d_bf16(q4.gdn_y.as_ptr(), q4.gdn_qk.as_mut_ptr(), q4.gdn_v.as_mut_ptr(), s as i32, (2 * key_dim) as i32, val_dim as i32) },
+            "q4_gdn_split_qkv",
+        )?;
+        check(
+            unsafe { glm5_kernels::glm5_split_2d_bf16(q4.gdn_qk.as_ptr(), q4.gdn_q.as_mut_ptr(), q4.gdn_k.as_mut_ptr(), s as i32, key_dim as i32, key_dim as i32) },
+            "q4_gdn_split_qk",
+        )?;
+
+        check(
+            unsafe {
+                glm5_kernels::glm5_qgdn_gating(
+                    q4.gdn_a.as_ptr(), q4.gdn_b.as_ptr(),
+                    g.a_log.as_f32_ptr(), g.dt_bias.as_f32_ptr(),
+                    q4.gdn_g.as_f32_mut_ptr(), q4.gdn_beta.as_f32_mut_ptr(),
+                    s as i32, hv as i32,
+                )
+            },
+            "q4_gdn_gating",
+        )?;
+
         check(
             unsafe {
                 glm5_kernels::glm5_qgdn_prefill(
@@ -544,17 +558,17 @@ fn run_gdn_forward(
             },
             "q4_gdn_prefill",
         )?;
-    }
 
-    check(
-        unsafe {
-            glm5_kernels::glm5_qgdn_norm_gate(
-                q4.gdn_rec.as_ptr(), q4.gdn_z.as_ptr(), g.norm.as_ptr(),
-                q4.gdn_ng.as_mut_ptr(), s as i32, hv as i32, hd as i32,
-            )
-        },
-        "q4_gdn_norm_gate",
-    )?;
+        check(
+            unsafe {
+                glm5_kernels::glm5_qgdn_norm_gate(
+                    q4.gdn_rec.as_ptr(), q4.gdn_z.as_ptr(), g.norm.as_ptr(),
+                    q4.gdn_ng.as_mut_ptr(), s as i32, hv as i32, hd as i32,
+                )
+            },
+            "q4_gdn_norm_gate",
+        )?;
+    }
     p3_end!();
     p3_begin!("gdn_out");
     lin(cublas, &q4.gdn_ng, &g.out_proj, out, s, d, val_dim, "q4_gdn_out")?;
