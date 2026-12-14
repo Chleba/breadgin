@@ -370,3 +370,35 @@ persist-for-all-S.
 - **M4 transformers parity**: NOT yet run for the persist path (numerics
   differ from GEMV) — required before flipping the default; default stays
   GEMV.
+
+## =2 diagnostic sweep (2026-12-13, GLM5_MOE_PERSIST=2 — persist at ALL S<=8, in-server)
+
+Diagnostic extension of the persist kernel: `GLM5_MOE_PERSIST=2` removes the S==1 gate and
+runs the persistent fused MoE for every decode/verify batch S<=8, in-server (code state
+commit 9ab5785). Same harness (`tools/k_sweep.sh`), 700-token server completions, r3:
+
+| mode          | =2 tok/s | banked r3 | delta   |
+|---------------|---------:|----------:|---------|
+| plain         |  123.6   | 118.7     | +4.1%   |
+| dflash2 K=3   |  132.6   | 142.1     | -6.7%   |
+| mtp K=1       |  133.0   | 133.4     | flat    |
+| mtp K=2       |  139.7   | 141.5     | -1.3%   |
+| mtp K=3       |  131.4   | 130.3     | flat    |
+
+- **Graph replay ruled out as the drafter-regression cause**: `GLM5_NO_GRAPH=1` eager sweep
+  reproduces it (dfk3 132.3, mtp2 139.9) — the regression is the persist kernel itself at
+  verify shapes S=3..4, not CUDA-graph capture.
+- **verify_ms A/B** (`GLM5_SPEC_PROFILE=1`, mtp2, 256-token completion): persist=2
+  verify_ms 11.36 vs GEMV 11.24 (+0.12 ms/step slower at S=3); draft_ms identical
+  (2.66 vs 2.65) — the MTP draft head has no MoE, so the attribution is unambiguous.
+- **KEY DISCOVERY — the losslessness arbiter HOLDS at =2**: all 15 sweep responses collapse
+  to ONE md5 (`561d8404…`, 3492 chars). With persist active at all S<=8, plain decode and
+  drafter verify share persist numerics, so the drafter-vs-plain byte-identity arbiter is
+  satisfied naturally — unlike =1 (S==1 gate), where mixed persist/GEMV numerics break it
+  (see DP3 gates above).
+- **VERDICT: persist-everywhere is NO-GO in-server; the S==1 gate stays.** =2 is diagnostic
+  only. Design space: =0 banked (arbiter green, plain +3-4% opt-in), =1 plain +3-4% but
+  arbiter broken, =2 arbiter green but drafters slower (dfk3 -6.7%, mtp2 -1.3%).
+- Tooling note: `GLM5_DECODE_PROFILE=3` (decodeprof3) is hard-gated to
+  `s == 1 && !speculative_mode` (`qwen4_forward.rs` ~391/588/880/1194) — it emits NOTHING in
+  speculative mode, so verify-shape attribution used `GLM5_SPEC_PROFILE` instead.

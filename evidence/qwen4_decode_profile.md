@@ -299,3 +299,41 @@ graph-safe; remove when the campaign concludes). Persist numerics differ from
 GEMV (different accumulation grouping) — M4 transformers parity (<= 2e-2,
 `tools/convert_m4.py` recipe) is still required before flipping the default;
 default stays GEMV.
+
+## DP3b: 16-row down items + production-shape bench L2-artifact lesson (2026-12-13, commit 9ab5785)
+
+Two follow-ups to DP3, both landed in 9ab5785 (docs recorded here; code/tests in that commit).
+
+**16-row down items.** The persist kernel's down phase reworked so one warp computes BOTH
+row-halves of its 16-row tile — each tile's weight words are read once (the 8-row variant
+read every tile twice). Per-row k-order unchanged → bitwise identical. Production-shape bench
+(`crates/engine/tests/qwen4_moe_persist_bench.rs`): cold S=1 15.38 µs (was 16.27, -5.5%),
+warm 11.45 µs (-14.5%). In-server: NEUTRAL — moe_routed 0.792 vs 0.797 ms/step (real-pipeline
+memory state dominates; the ~3.5-4 µs/layer in-server-vs-bench overhead band swallows the
+gain). Default path unchanged (1.133 ms GEMV). Kept as strictly-better code, honestly
+recorded as in-server-neutral.
+
+**Bench L2-artifact lesson (directionally misleading, not just optimistic).** The
+production-shape bench (D=2048 / NINTER=512 / 256 experts / topk 8, CUDA-event timing) uses
+cold-rotated expert ids — iteration i base offset `(i*8)%256`, so consecutive calls touch
+disjoint 8-expert sets (12 MB DRAM streaming/call, 384 MB pool >> L2) — vs L2-warm (fixed
+ids). Result: the artifact is DECISIVE and flips the sign.
+
+| S   | cold: persist vs GEMV        | warm: winner          |
+|-----|------------------------------|-----------------------|
+| 1   | 16.19 vs 24.46 µs (-33.8%)   | persist               |
+| 3   | 23.03 vs 27.10 µs (-15.0%)   | GEMV by 5-7%          |
+| 4   | -2.6%                        | GEMV by 5-7%          |
+| 8   | 52.80 vs 56.47 µs (-6.5%)    | GEMV by 5-7%          |
+
+The earlier 16-expert L2-resident probe was directionally WRONG. CAVEAT: the bench's
+cold-rotation win does NOT transfer in-server — back-to-back same-kernel calls keep memory
+state warmer than the real interleaved pipeline — proven by the `GLM5_MOE_PERSIST=2`
+in-server sweep (dfk3 -6.7%, mtp2 -1.3% despite the bench's cold win at every S;
+evidence/mtp/sweep/SUMMARY.md, =2 section). Bench parity: max_rel <= 1.2e-5, argmax S/S,
+NaN-sentinel clean, S=8 bitwise determinism.
+
+**Tooling note.** `GLM5_DECODE_PROFILE=3` (decodeprof3) is hard-gated to
+`s == 1 && !speculative_mode` (`qwen4_forward.rs` ~391/588/880/1194) — it emits NOTHING in
+speculative mode. Verify-shape attribution (e.g. the =2 verify_ms A/B) must use
+`GLM5_SPEC_PROFILE` instead.

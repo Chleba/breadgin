@@ -71,6 +71,19 @@ Speed section) needs roughly another 2.6x step-time reduction (~3.2 ms/step).
   batches S=3..4 included) and the persist kernel's grid barrier/handout overhead does not
   pay there. The landed kernel is therefore gated to S==1 decode steps only
   (`qwen4_forward.rs`). Do NOT re-try persist-for-all-S.
+- **Persist-MoE for ALL S<=8, in-server (=2 diagnostic sweep, 2026-12-13, commit 9ab5785)**:
+  `GLM5_MOE_PERSIST=2` (persist at every S<=8, in-server) is **NO-GO** — dfk3 132.6 tok/s
+  (-6.7% vs banked 142.1), mtp2 139.7 (-1.3% vs 141.5), despite the production-shape bench's
+  cold-rotation win at every S (see evidence/qwen4_decode_profile.md DP3b — harness artifact:
+  back-to-back same-kernel calls keep memory warmer than the real interleaved pipeline).
+  Graph replay ruled out (`GLM5_NO_GRAPH=1` eager sweep reproduces: dfk3 132.3, mtp2 139.9);
+  verify_ms A/B attributes +0.12 ms/step at S=3 to the persist kernel itself (draft_ms
+  identical — the MTP draft head has no MoE). NOTE: at =2 the losslessness arbiter HOLDS
+  (all 15 sweep responses collapse to one md5, `561d8404…` — plain and verify share persist
+  numerics), unlike =1 where mixed persist/GEMV numerics break it — relevant to any future
+  default-flip discussion: =2 restores the arbiter naturally but costs drafter perf.
+  Sweep table: evidence/mtp/sweep/SUMMARY.md (=2 section). Do NOT re-try persist-for-all-S
+  in-server.
 - **Persist-MoE DEFAULT flip (S==1-only)** (`GLM5_MOE_PERSIST=1` as default):
   attempted 2026-12-13, reverted before commit — nothing landed. Breaks the
   campaign's losslessness arbiter STRUCTURALLY: an S==1-only persist default
@@ -111,7 +124,13 @@ Both stay in the tree as opt-in env-gated paths with parity tests
    (DP3 section); sweep table: [evidence/mtp/sweep/SUMMARY.md](../../evidence/mtp/sweep/SUMMARY.md)
    (DP3 re-sweep). Remaining headroom in the landed kernel: down phase ~400 GB/s effective
    (latency-bound, 2 MB/layer) + ~2.5 µs grid barrier — larger per-warp down tiles/ILP,
-   cp.async inter reads, cheaper barrier. Reference implementation (basalt):
+   cp.async inter reads, cheaper barrier. 16-row down items landed 2026-12-13 (9ab5785):
+   strictly-better code, bitwise-identical, but in-server NEUTRAL (moe_routed 0.792 vs
+   0.797 ms — real-pipeline memory state dominates; bench-only win). Persist S==1 banked at
+   0.79 ms; remaining down-phase headroom requires real-pipeline-faithful tuning (the
+   production-shape bench alone is no longer sufficient — its cold-rotation L2 artifact
+   flips the sign vs in-server, see evidence/qwen4_decode_profile.md DP3b). Reference
+   implementation (basalt):
    `/home/chleba/Documents/basalt-git/src/models/qwen4exp/kernels/dec_moe_kernels.cuh` —
    `dm_route` plans ALL groups up front + grouped MMA streaming weights through shared
    memory, with fixed-order deterministic tree reductions (deterministic, unlike GLM's
