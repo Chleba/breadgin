@@ -466,3 +466,71 @@ or int8 prefill kernels) to reclaim the +1 GB; (b) extend the same machinery
 to the HC chains (hc_ffn/hc_attn, 1.78 ms/step BF16 GEMV pool at 8192x2048 —
 same int8 mma primitives, estimated ~+0.8-0.9 ms/step additional); (c)
 default-flip decision after a soak period.
+
+## DP5 phase 2 after-profile (2026-12-14, int8 W8A16 HC mix chains — commit bf7fb5b)
+
+Landed as commit bf7fb5b "feat(qwen4): int8 W8A16 group-128 HC mix chains
+(GLM5_HC_INT8=1, default OFF)". Opt-in via `GLM5_HC_INT8=1`; decode/verify
+S<=8 only — prefill stays BF16.
+
+Design:
+
+- **Format**: int8 W8A16 group-128 (bf16 scales), load-time quantization of
+  mix_down [256,8192], mix_up [8192,256], padded block_inject [16,8192];
+  hc_norm stays BF16; dual format ~+330 MiB.
+- **Decode chain: 4 launches vs BF16's 7**:
+  1. `glm5_qhc_down_inj_i8_splitk` — down+inj in ONE split-K launch
+     (KSPLIT<=8, 17 row-tiles), branch RMS norm fused into the x-load,
+     silu_div/sigmoid2_div fused into the fixed-order reduce epilogues;
+  2. `glm5_qhc_up_i8` — int8 mma with fused sigmoid epilogue;
+  3. `glm5_qhc_mix_mean_norm` — inline branch norm on a wide grid.
+- `q4_mma_splitk_rows_i8` extended additively (EPI/NORMFUSE template args,
+  `if constexpr` defaults — existing instantiations compile unchanged).
+- Fixed scratch `q4.hc_part` (69,632 B, graph-safe).
+
+Eager A/B (GLM5_DECODE_PROFILE=3, 63-step means):
+
+| segment  | BF16     | int8     | delta              |
+|----------|----------|----------|--------------------|
+| hc_attn  | 0.888 ms | 0.623 ms | -29.8%             |
+| hc_ffn   | 0.882 ms | 0.624 ms | -29.3%             |
+| combined | 1.770 ms | 1.247 ms | **-29.5%**         |
+
+All other segments within noise; eager end-to-end 108.10 → 114.75 tok/s
+(+6.2%).
+
+Validation: row-invariance bitwise-enforced by tests; independent validator
+review 10/10 checklist PASS, 0 blockers. Tests:
+`crates/engine/tests/qwen4_hc_int8.rs` — 4 tests (`quant_error_bound`;
+`down_inj_int8_splitk_parity` gated on beyond-one-ulp max_rel <= 5e-3 with raw
+max_rel informational — 0/2176 outputs exceed one bf16 ulp of the pre-rounding
+CPU f32 value, inj bitwise exact; `up_int8_parity`;
+`up_determinism_and_s_invariance`). Full suite: 79 passed / 0 failed /
+1 ignored.
+
+Server gates (700-token server completions, temp 0, sm_120 RTX 5090):
+
+- **Config (a) `GLM5_HC_INT8=1`**: losslessness mtp2+k3 PASS (byte-identical
+  vs `--drafter none`, 1314 bytes); k_sweep 5 modes x 3 reps ALL 15 responses
+  one md5 `2d20d4651eb064c1eeada40d7676827d`; plain 125.5 tok/s / 7.97 ms
+  (+5.9% vs banked 118.5). Full table:
+  evidence/mtp/sweep/SUMMARY.md (HC int8 section).
+- **Config (b) `GLM5_GDN_INT8=1 GLM5_HC_INT8=1`**: losslessness mtp2+k3 PASS
+  (1217 bytes); sweep unified md5 `98880f57b673ce4682582a33f320ccb0`; plain
+  **135.4 tok/s / 7.39 ms (+14.3% vs banked 118.5)**; mtp2 **146.9 / 6.81 —
+  NEW CAMPAIGN BEST** (prev 145.2). Full table:
+  evidence/mtp/sweep/SUMMARY.md (GDN+HC section).
+
+Determinism: default path `126fa567843a` unchanged (verified post-edit);
+HC-int8 path `0abbd308918e6f43693afd77b041c881` (3x, re-verified post-edit);
+GDN+HC path `796c2918821cb1f971d59516f9187c1c` (new; recipe: both flags
+exported, archived RoPE prompt — see notes/qwen4/PERF_ROADMAP.md §1,
+`--max-tokens 512 --temperature 0`).
+
+Notes: one-time transient test hang attributed to desktop GPU contention
+(0/6 repro, compute-sanitizer synccheck+racecheck clean, fixed-seed data) —
+environmental protocol: check nvidia-smi, re-run 3x with `timeout` before
+suspecting code. VRAM: config (b) +0.96 GiB fixed vs (a) (int8 GDN copies);
+no OOM at 0.95 util. Status: gate-clean opt-in banked win; DEFAULT FLIP
+PENDING soak period + separate commit (campaign rule), same status as
+`GLM5_GDN_INT8`.

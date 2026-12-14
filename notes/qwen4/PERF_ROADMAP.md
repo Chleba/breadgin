@@ -40,6 +40,14 @@ Determinism / byte-identity md5 baselines (temp 0):
 - `ced691621090` — CLI determinism reference on the **int8 GDN path** (`GLM5_GDN_INT8=1`,
   DP5 era, 2026-12-14), verified 3x identical. Flag-gated: the default path (flag unset)
   reference remains `126fa567843a` — unchanged by the int8 kernels (decode-only, opt-in).
+- `0abbd308918e` — CLI determinism on the **HC-int8 path** (`GLM5_HC_INT8=1`, DP5 phase 2
+  era, 2026-12-14), full md5 `0abbd308918e6f43693afd77b041c881`, verified 3x and re-verified
+  after the comment-only/header-dedup edits (clean rebuild check). Flag-gated: the default
+  path (flag unset) reference remains `126fa567843a` — unchanged, verified post-edit.
+- `796c2918821c` — CLI determinism on the **GDN+HC int8 stack** (`GLM5_GDN_INT8=1
+  GLM5_HC_INT8=1`, DP5 phase 2, 2026-12-14), full md5 `796c2918821cb1f971d59516f9187c1c`
+  (new baseline). Recipe: same archived RoPE prompt as above, both flags exported,
+  `--max-tokens 512 --temperature 0`.
 - `239a8a19ff1e` — CLI determinism with ALL fixes ON (incl. opt-in hc-fused/lm-head; differs
   from `e1b674f9f500` only because those opt-in paths re-baseline accumulation by design).
 - `aff369072f29` — server sweep byte-identity: all 15 responses (5 modes × 3 reps)
@@ -179,6 +187,24 @@ Both stay in the tree as opt-in env-gated paths with parity tests
    [evidence/qwen4_decode_profile.md](../../evidence/qwen4_decode_profile.md) (DP5
    section); sweep table: [evidence/mtp/sweep/SUMMARY.md](../../evidence/mtp/sweep/SUMMARY.md)
    (DP5 section).
+
+   **Phase 2 — HC chains LANDED (DP5 phase 2, 2026-12-14, commit bf7fb5b)**:
+   `GLM5_HC_INT8=1` (opt-in, decode/verify S<=8 only, prefill BF16) — int8 W8A16 group-128
+   mix_down [256,8192] / mix_up [8192,256] / padded block_inject [16,8192] (bf16 scales,
+   dual format ~+330 MiB; hc_norm stays BF16). Decode chain 4 launches vs BF16's 7
+   (down+inj fused split-K with branch RMS norm + silu/sigmoid2 epilogues, int8-mma up with
+   fused sigmoid, wide-grid mix_mean_norm). Eager A/B: hc_attn 0.888 → 0.623, hc_ffn 0.882
+   → 0.624, combined **1.770 → 1.247 ms/step (-29.5%)**; eager end-to-end 108.10 → 114.75
+   tok/s (+6.2%). Server gates: losslessness mtp2+k3 PASS; sweep plain 125.5 tok/s (+5.9%
+   vs banked 118.5). **Config (b) stack** (`GLM5_GDN_INT8=1 GLM5_HC_INT8=1`): plain
+   **135.4 tok/s (+14.3% vs banked 118.5)**, mtp2 **146.9 — NEW CAMPAIGN BEST** (prev
+   145.2); losslessness mtp2+k3 PASS. Full evidence:
+   [evidence/qwen4_decode_profile.md](../../evidence/qwen4_decode_profile.md) (DP5 phase 2
+   section); sweep tables: [evidence/mtp/sweep/SUMMARY.md](../../evidence/mtp/sweep/SUMMARY.md)
+   (HC int8 + GDN+HC sections). Remaining: (a) **format unification** (drop BF16 copies /
+   int8 prefill to reclaim the dual-format VRAM; KV auto-sizing unaffected — absorbed by
+   the 16384-token cap); (b) **default-flip decision** after a soak period (both int8
+   flags).
 5. **NVFP4 experts** — basalt's actual expert format (E2M1 + UE4M3/16,
    `/home/chleba/Documents/basalt-git/...nvfp4_grouped_mma.cuh`); a quant-format campaign of
    its own, not a kernel tweak.
@@ -228,6 +254,12 @@ Opt-in (default OFF — banked win, pending default-flip):
   122.2 tok/s (+3.1%). Do NOT enable for S>=2 (drafter modes regress — see section 4).
   Default stays GEMV pending M4 transformers parity (persist re-baselines accumulation
   grouping by design).
+- `GLM5_HC_INT8=1` — int8 W8A16 group-128 HC mix chains (mix_down/mix_up/block_inject
+  quantized at load, dual format ~+330 MiB; hc_norm stays BF16); decode chain 4 launches
+  vs BF16's 7. hc_attn+hc_ffn 1.770 → 1.247 ms/step eager (-29.5%); sweep plain 125.5
+  tok/s (+5.9%); with `GLM5_GDN_INT8=1` the stack plain 135.4 (+14.3%), mtp2 146.9 (new
+  best). Decode/verify S<=8 only, prefill BF16. Default OFF pending soak period +
+  separate default-flip commit (same status as `GLM5_GDN_INT8`).
 
 Diagnostics: `GLM5_DECODE_PROFILE` (=2 CUDA events, =3 fine-grained phase accumulator),
 `GLM5_SPEC_PROFILE`, `GLM5_MTP_PROFILE`, `GLM5_NO_GRAPH`, `GLM5_SPEC_REJECT_ALL` (debug

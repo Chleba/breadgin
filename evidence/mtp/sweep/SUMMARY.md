@@ -423,3 +423,45 @@ single md5 `21feff5ebf56` — the losslessness arbiter HOLDS (whole-path change
 like DP2a/b/c: plain decode and drafter verify share the int8 numerics).
 Segment A/B, design, and gates: evidence/qwen4_decode_profile.md (DP5
 section).
+
+## HC int8 re-sweep (2026-12-14, int8 W8A16 HC mix chains — GLM5_HC_INT8=1)
+
+Commit bf7fb5b lands opt-in int8 W8A16 group-128 HC mix chains
+(`GLM5_HC_INT8=1`, decode/verify S<=8 only; prefill stays BF16 — dual format,
+~+330 MiB). Same harness, flag ON, 3 reps (r1 warm-up):
+
+| mode          | r1    | r2    | r3    | mean tok/s | mean step ms |
+|---------------|------:|------:|------:|-----------:|-------------:|
+| plain          | 122.2 | 127.2 | 127.2 | **125.5**  | 7.97         |
+| dflash2 K=3   | 145.4 | 152.1 | 152.3 | 149.9       | 6.67         |
+| mtp K=1       | 133.5 | 139.5 | 139.9 | 137.6       | 7.27         |
+| mtp K=2       | 137.7 | 143.4 | 143.3 | 141.4       | 7.07         |
+| mtp K=3       | 131.5 | 137.6 | 137.7 | 135.6       | 7.38         |
+
+Plain **+5.9%** vs banked 118.5. Numerics changed by design (int8 HC chains
+apply at ALL S<=8 — plain decode AND drafter verify share the int8 path), so
+the arbiter check is byte-identity ACROSS modes/reps: all 15 responses collapse
+to one md5 `2d20d4651eb064c1eeada40d7676827d`. Losslessness mtp2+k3 PASS
+(byte-identical vs `--drafter none`, 1314 bytes). Raw artifacts:
+evidence/mtp/sweep/hc_int8/. Segment A/B, design, and gates:
+evidence/qwen4_decode_profile.md (DP5 phase 2 section).
+
+## GDN+HC int8 re-sweep (2026-12-14, GLM5_GDN_INT8=1 GLM5_HC_INT8=1 — full DP5 stack)
+
+Both int8 flags ON (the likely future default stack — DP5 int8 GDN projections
++ HC chains). Same harness, 3 reps (r1 warm-up):
+
+| mode          | r1    | r2    | r3    | mean tok/s | mean step ms |
+|---------------|------:|------:|------:|-----------:|-------------:|
+| plain          | 132.6 | 136.7 | 137.0 | **135.4**  | 7.39         |
+| dflash2 K=3   | 144.1 | 151.0 | 151.2 | 148.8       | 6.72         |
+| mtp K=1       | 139.0 | 145.1 | 144.7 | 142.9       | 7.00         |
+| mtp K=2       | 144.1 | 148.3 | 148.3 | **146.9**   | 6.81         |
+| mtp K=3       | 135.8 | 139.8 | 140.2 | 138.6       | 7.22         |
+
+Plain **+14.3%** vs banked 118.5; mtp2 **146.9 is a NEW CAMPAIGN BEST** (prev
+145.2, GDN-int8 only). All 15 responses collapse to one md5
+`98880f57b673ce4682582a33f320ccb0`. Losslessness mtp2+k3 PASS (1217 bytes).
+VRAM: +0.96 GiB fixed vs HC-only (int8 GDN copies); no OOM at 0.95 util. Raw
+artifacts: evidence/mtp/sweep/hc_gdn_int8/. Status: gate-clean opt-in banked
+win; default flip for both flags pending soak period + separate commit.
