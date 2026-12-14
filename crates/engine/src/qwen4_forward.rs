@@ -81,6 +81,10 @@ pub struct Qwen4Scratch {
     // MoE
     pub moe_shared: DeviceBuf, // [T, D] bf16 (shared expert down_proj out)
     pub moe_sgate: DeviceBuf,  // [T, 16] bf16 (shared_expert_gate GEMM, N=1 padded)
+    /// Persistent MoE decode counters (GLM5_MOE_PERSIST=1): 256 u32, ZEROED
+    /// once at alloc; the persistent kernel re-zeroes them at the end of every
+    /// launch (graph-safe), so they stay valid across launches/replays.
+    pub moe_persist_ctr: DeviceBuf, // [256] u32
 }
 
 impl Qwen4Scratch {
@@ -135,6 +139,7 @@ impl Qwen4Scratch {
             ple_toks: DeviceBuf::alloc(dev, 3 * t * 4)?,
             moe_shared: DeviceBuf::alloc(dev, t * d * 2)?,
             moe_sgate: DeviceBuf::alloc(dev, t * 16 * 2)?,
+            moe_persist_ctr: DeviceBuf::alloc_zeroed(dev, 256 * 4)?,
         })
     }
 }
@@ -925,7 +930,46 @@ fn run_qwen4_moe_forward(
     p3_begin!("moe_routed");
     let moe_gemv = s <= 8
         && std::env::var("GLM5_MOE_GEMV").map_or(true, |v| v != "0");
-    if moe_gemv {
+    // Lever 1 (decode-perf campaign): persistent fused MoE decode kernel —
+    // ONE launch per MoE layer replacing the GEMV path's three. Opt-in via
+    // GLM5_MOE_PERSIST=1 (default OFF: the GEMV path stays the default and
+    // its behavior is untouched). Same scratch contract as the GEMV path
+    // plus the persistent counter buffer (zeroed at alloc, self-resetting
+    // device-side). Numerics differ from GEMV (folded reduce + same per-row
+    // fixed-order discipline, different grouping) -> re-baselined when
+    // enabled; determinism contract (bitwise S-invariance, run-to-run) holds.
+    // S==1 only: at verify batch sizes S=3..4 the GEMV path already fills the
+    // GPU and the persist kernel's grid barrier/handout overhead regresses the
+    // drafter modes (measured 2026-12-13: mtp2 137.7 vs 141.4 banked, dfk3
+    // 131.1 vs 141.6 with persist on for all S<=8). Plain decode (S=1) wins:
+    // 122.4 vs 118.5 tok/s.
+    let moe_persist = s == 1
+        && moe_gemv
+        && std::env::var("GLM5_MOE_PERSIST").map_or(false, |v| v == "1");
+    if moe_persist {
+        check(
+            unsafe {
+                glm5_kernels::glm5_qwen4_moe_gemv_persist(
+                    x.as_ptr(),
+                    sc.moe_topk_idx.as_i32_ptr(),
+                    sc.moe_topk_w.as_f32_ptr(),
+                    moe.d_gate_p_ptrs.as_ptr_array(),
+                    moe.d_gate_s_ptrs.as_ptr_array(),
+                    moe.d_up_p_ptrs.as_ptr_array(),
+                    moe.d_up_s_ptrs.as_ptr_array(),
+                    moe.d_down_p_ptrs.as_ptr_array(),
+                    moe.d_down_s_ptrs.as_ptr_array(),
+                    sc.moe_inter_f16.as_mut_ptr(),
+                    sc.moe_partials_f32.as_f32_mut_ptr(),
+                    sc.moe_acc_f32.as_f32_mut_ptr(),
+                    q4.moe_persist_ctr.as_mut_ptr() as *mut u32,
+                    s as i32, k as i32, d as i32, tc.moe_intermediate_size as i32,
+                    tc.swiglu_limit,
+                )
+            },
+            "q4_moe_persist",
+        )?;
+    } else if moe_gemv {
         check(
             unsafe {
                 glm5_kernels::glm5_qwen4_moe_gemv(

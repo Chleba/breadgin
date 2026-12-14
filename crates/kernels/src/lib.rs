@@ -171,6 +171,43 @@ extern "C" {
         swiglu_limit: f32,
     ) -> i32;
 
+    /// Qwen4-only PERSISTENT fused MoE decode (GLM5_MOE_PERSIST=1, default
+    /// OFF). ONE launch per MoE layer replacing the GEMV path's three:
+    /// persistent co-resident grid, warp-granular work handout via global
+    /// atomic counters (distribution only — values are never atomically
+    /// combined), fixed-k-order topk reduce folded block-wide by the block
+    /// that completes a token's last down tile (output float4 range split
+    /// across the block's warps; fixed k-order sum per element). Same
+    /// Marlin-repacked weight layout and scratch contract as
+    /// [`glm5_qwen4_moe_gemv`] (scratch_inter_f16 = [S*topk, moe_inter_size]
+    /// fp16, scratch_partials_f32 = [S*topk, hidden] f32). `ctr` = ZEROED u32
+    /// buffer of >= 256 entries (persistent counters: handout/done/arrive);
+    /// the kernel re-zeroes it at the end so it stays valid across launches
+    /// and CUDA-graph replays — nothing else may alias it. Determinism
+    /// contract identical to the GEMV path: per-row fixed-order FP32
+    /// accumulation, output bitwise independent of S and run-to-run.
+    #[allow(clippy::too_many_arguments)]
+    pub fn glm5_qwen4_moe_gemv_persist(
+        x_bf16: *const c_void,
+        d_topk_idx: *const i32,
+        d_topk_w: *const f32,
+        d_gate_p_ptrs: *const *const c_void,
+        d_gate_s_ptrs: *const *const c_void,
+        d_up_p_ptrs: *const *const c_void,
+        d_up_s_ptrs: *const *const c_void,
+        d_down_p_ptrs: *const *const c_void,
+        d_down_s_ptrs: *const *const c_void,
+        scratch_inter_f16: *mut c_void,
+        scratch_partials_f32: *mut f32,
+        y_f32: *mut f32,
+        ctr: *mut u32,
+        s: i32,
+        topk: i32,
+        hidden_size: i32,
+        moe_inter_size: i32,
+        swiglu_limit: f32,
+    ) -> i32;
+
     pub fn glm5_moe_w4a16_gpu_all(
         x_bf16: *const c_void,
         d_topk_idx: *const i32,

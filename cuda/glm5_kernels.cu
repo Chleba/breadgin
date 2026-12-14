@@ -5022,6 +5022,395 @@ extern "C" int glm5_qwen4_moe_gemv(
     return 0;
 }
 
+
+// ===========================================================================
+// QWEN4-ONLY persistent fused MoE decode kernel (GLM5_MOE_PERSIST=1, default
+// OFF; additive qwen4-only diff, GLM untouched). ONE launch per MoE layer
+// replaces the GEMV path's three. Persistent co-resident grid; work is handed
+// out through global atomic counters — DISTRIBUTION only, output values are
+// never atomically combined. Two phases separated by a software grid barrier
+// (basalt dm_arrive pattern), so no warp ever spins on per-slot done counters:
+//   gate/up: item = (slot, 16-row tile of moe_intermediate), processed
+//     BLOCK-cooperatively — the block's 4 warps k-split the 16 128-groups
+//     (warp w takes groups 4w..4w+3), partials combined in SMEM in FIXED
+//     warp order (deterministic), clamped SwiGLU -> inter[slot] fp16.
+//   barrier: every block arrives (threadfence + atomicAdd); the last block
+//     flips the phase flag; all inter writes are visible device-wide before
+//     any down item runs (kernel-boundary-equivalent ordering, one launch).
+//   down: item = (slot, 8-row tile of hidden), WARP-granular (one warp per
+//     item, same lane mapping as the GEMV path), FP32 fixed-order
+//     accumulation, topk_w scaling, partials f32. The block whose warp
+//     finishes a token's last down tile folds the topk reduce block-wide
+//     (output float4 range split across the block's warps; fixed k-order
+//     float4 sum per element -> bitwise identical to a single-warp fold).
+// Determinism contract: each output row's FP32 accumulation order depends
+// only on that row's own data (k ascending within each 128-group, groups
+// ascending, fixed xor-shuffle lane reduce, fixed warp-order gu combine,
+// fixed k-order topk combine) -> bitwise identical run-to-run and across S.
+// Counter layout (u32, buffer must be allocated ZEROED; the last-arriving
+// block re-zeroes it at kernel end so the next launch or CUDA-graph replay
+// sees zeros; nothing else may alias this buffer):
+//   ctr[0]      gate/up handout counter
+//   ctr[1]      down handout counter
+//   ctr[2]      phase-barrier arrive counter
+//   ctr[3]      phase flag (0 = gate/up, 1 = down)
+//   ctr[4]      end-of-kernel arrive counter
+//   ctr[5 + t]  down tiles completed for token t (folded-reduce trigger)
+// ===========================================================================
+template<int WARPS>
+__global__ void __launch_bounds__(32 * WARPS, 4) qwen4_moe_gemv_persist_kernel(
+    const __nv_bfloat16* __restrict__ X,      // [S, K]
+    const int32_t* __restrict__ topk_idx,     // [S, topk]
+    const float* __restrict__ topk_w,         // [S, topk]
+    const void* const* __restrict__ gp_ptrs,
+    const void* const* __restrict__ gs_ptrs,
+    const void* const* __restrict__ up_ptrs,
+    const void* const* __restrict__ us_ptrs,
+    const void* const* __restrict__ dp_ptrs,
+    const void* const* __restrict__ ds_ptrs,
+    __half* __restrict__ inter,               // [S*topk, NINTER] fp16
+    float* __restrict__ partials,             // [S*topk, K] f32
+    float* __restrict__ Y_f32,                // [S, K] f32
+    unsigned int* __restrict__ ctr,           // zeroed counters (layout above)
+    int S, int topk, int K, int NINTER, float swiglu_limit)
+{
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int slots = S * topk;
+    const int gu_tiles = NINTER >> 4;         // 16-row tiles per slot's inter row
+    const int dn_tiles = K >> 3;              // 8-row items per slot's output row
+                                              // (K/8 items x 8 rows = full K coverage)
+    const int total_gu = slots * gu_tiles;
+    const int total_dn = slots * dn_tiles;
+    const int groupID = lane >> 2;
+    const int tid_g = lane & 3;
+    const int K_groups = K >> 7;              // gate/up: 128-k groups
+    const int D_groups = NINTER >> 7;         // down: 128-k groups
+    __shared__ float s_gu[WARPS][32][4];      // per-warp gate/up partials
+    __shared__ int s_item;                    // handout broadcast (dedicated —
+                                              // never aliases the partials)
+    __shared__ long long s_t0, s_t1;          // TEMP phase instrumentation
+
+    // ---- gate/up items: inter[slot, tile*16 .. +16] = swiglu(x[s]@Wg^T, x[s]@Wu^T)
+    // One item per BLOCK; the 4 warps k-split the 16 groups (warp w: groups
+    // 4w..4w+3), then combine in fixed warp order.
+    for (;;) {
+        if (tid == 0) s_item = (int)atomicAdd(&ctr[0], 1u);
+        __syncthreads();                        // broadcast + prior combine reads done
+        const int it = s_item;
+        if (it >= total_gu) break;
+        const int slot = it / gu_tiles;
+        const int tile = it - slot * gu_tiles;
+        const int row_base = tile * 16;
+        const int s = slot / topk;
+        const int eid = topk_idx[slot];
+
+        const uint4* g_tile = reinterpret_cast<const uint4*>(gp_ptrs[eid]) + (size_t)tile * K_groups * 64;
+        const uint4* u_tile = reinterpret_cast<const uint4*>(up_ptrs[eid]) + (size_t)tile * K_groups * 64;
+        const __nv_bfloat16* g_sc = reinterpret_cast<const __nv_bfloat16*>(gs_ptrs[eid]) + (size_t)tile * K_groups * 16;
+        const __nv_bfloat16* u_sc = reinterpret_cast<const __nv_bfloat16*>(us_ptrs[eid]) + (size_t)tile * K_groups * 16;
+        const __nv_bfloat16* x_row = X + (size_t)s * K;
+
+        // This warp's quarter of the 128-groups (groups 4*warp .. 4*warp+3),
+        // same lane mapping and per-group scale discipline as the GEMV path.
+        float acc_g0 = 0.0f, acc_g1 = 0.0f, acc_u0 = 0.0f, acc_u1 = 0.0f;
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int grp = warp * 4 + q;
+            if (grp >= K_groups) break;
+            uint4 gw0 = ld_cs_u4(g_tile + (size_t)grp * 64 + lane);
+            uint4 gw1 = ld_cs_u4(g_tile + (size_t)grp * 64 + 32 + lane);
+            uint4 uw0 = ld_cs_u4(u_tile + (size_t)grp * 64 + lane);
+            uint4 uw1 = ld_cs_u4(u_tile + (size_t)grp * 64 + 32 + lane);
+            uint32_t gw[8] = {gw0.x, gw0.y, gw0.z, gw0.w, gw1.x, gw1.y, gw1.z, gw1.w};
+            uint32_t uw[8] = {uw0.x, uw0.y, uw0.z, uw0.w, uw1.x, uw1.y, uw1.z, uw1.w};
+            float pg0 = 0.0f, pg1 = 0.0f, pu0 = 0.0f, pu1 = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                int wi = (c >> 2) * 4;
+                int sh = (c & 3) * 4;
+                int base = grp * 128 + c * 16 + tid_g * 2;
+                float2 x0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(x_row + base));
+                float2 x8 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(x_row + base + 8));
+                pg0 = fmaf(qwen4_gemv_nibble(gw[wi + 0], sh),     x0.x, pg0);
+                pg0 = fmaf(qwen4_gemv_nibble(gw[wi + 0], sh + 16), x0.y, pg0);
+                pg0 = fmaf(qwen4_gemv_nibble(gw[wi + 1], sh),     x8.x, pg0);
+                pg0 = fmaf(qwen4_gemv_nibble(gw[wi + 1], sh + 16), x8.y, pg0);
+                pu0 = fmaf(qwen4_gemv_nibble(uw[wi + 0], sh),     x0.x, pu0);
+                pu0 = fmaf(qwen4_gemv_nibble(uw[wi + 0], sh + 16), x0.y, pu0);
+                pu0 = fmaf(qwen4_gemv_nibble(uw[wi + 1], sh),     x8.x, pu0);
+                pu0 = fmaf(qwen4_gemv_nibble(uw[wi + 1], sh + 16), x8.y, pu0);
+                pg1 = fmaf(qwen4_gemv_nibble(gw[wi + 2], sh),     x0.x, pg1);
+                pg1 = fmaf(qwen4_gemv_nibble(gw[wi + 2], sh + 16), x0.y, pg1);
+                pg1 = fmaf(qwen4_gemv_nibble(gw[wi + 3], sh),     x8.x, pg1);
+                pg1 = fmaf(qwen4_gemv_nibble(gw[wi + 3], sh + 16), x8.y, pg1);
+                pu1 = fmaf(qwen4_gemv_nibble(uw[wi + 2], sh),     x0.x, pu1);
+                pu1 = fmaf(qwen4_gemv_nibble(uw[wi + 2], sh + 16), x0.y, pu1);
+                pu1 = fmaf(qwen4_gemv_nibble(uw[wi + 3], sh),     x8.x, pu1);
+                pu1 = fmaf(qwen4_gemv_nibble(uw[wi + 3], sh + 16), x8.y, pu1);
+            }
+            acc_g0 = fmaf(pg0, __bfloat162float(__ldg(g_sc + (size_t)grp * 16 + groupID)), acc_g0);
+            acc_g1 = fmaf(pg1, __bfloat162float(__ldg(g_sc + (size_t)grp * 16 + groupID + 8)), acc_g1);
+            acc_u0 = fmaf(pu0, __bfloat162float(__ldg(u_sc + (size_t)grp * 16 + groupID)), acc_u0);
+            acc_u1 = fmaf(pu1, __bfloat162float(__ldg(u_sc + (size_t)grp * 16 + groupID + 8)), acc_u1);
+        }
+        // Stage this warp's partials, then combine in FIXED warp order (0..3)
+        // — deterministic regardless of scheduling.
+        s_gu[warp][lane][0] = acc_g0;
+        s_gu[warp][lane][1] = acc_g1;
+        s_gu[warp][lane][2] = acc_u0;
+        s_gu[warp][lane][3] = acc_u1;
+        __syncthreads();
+        {
+            float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < WARPS; ++w) {
+                g0 += s_gu[w][lane][0];
+                g1 += s_gu[w][lane][1];
+                u0 += s_gu[w][lane][2];
+                u1 += s_gu[w][lane][3];
+            }
+            #pragma unroll
+            for (int off = 2; off > 0; off >>= 1) {
+                g0 += __shfl_xor_sync(0xffffffffu, g0, off);
+                g1 += __shfl_xor_sync(0xffffffffu, g1, off);
+                u0 += __shfl_xor_sync(0xffffffffu, u0, off);
+                u1 += __shfl_xor_sync(0xffffffffu, u1, off);
+            }
+            if (tid_g == 0) {
+                int r0 = row_base + groupID, r1 = r0 + 8;
+                if (swiglu_limit > 0.0f) {
+                    g0 = fminf(g0, swiglu_limit); u0 = fminf(fmaxf(u0, -swiglu_limit), swiglu_limit);
+                    g1 = fminf(g1, swiglu_limit); u1 = fminf(fmaxf(u1, -swiglu_limit), swiglu_limit);
+                }
+                inter[(size_t)slot * NINTER + r0] = __float2half(fast_silu(g0) * u0);
+                inter[(size_t)slot * NINTER + r1] = __float2half(fast_silu(g1) * u1);
+            }
+        }
+    }
+
+    if (tid == 0) s_t0 = clock64();
+    // ---- grid phase barrier: every block arrives; the last flips the flag.
+    // All gate/up inter writes are fenced device-wide before any down item
+    // reads them (equivalent ordering to the old kernel boundary, one launch).
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        if (atomicAdd(&ctr[2], 1u) + 1u == (unsigned int)gridDim.x) {
+            ctr[3] = 1u;                      // exactly one block flips the flag
+            __threadfence();
+        }
+        while (*(volatile unsigned int*)&ctr[3] == 0u) __nanosleep(256);
+        __threadfence();                      // acquire: see all inter writes
+        s_t1 = clock64();
+        ctr[200] = (unsigned int)(s_t1 - s_t0);
+    }
+    __syncthreads();
+
+    // ---- down items: partials[slot, tile*16 .. +16] = topk_w[slot] * (inter[slot] @ Wd^T)
+    // Block-chunked handout: thread0 grabs DN_CHUNK warp-items per atomicAdd
+    // (discovery cost is block-granular, not warp-granular) and hands each
+    // warp its own item through SMEM; each warp loops over the items it won.
+    __shared__ int s_dn[WARPS];               // per-warp item id (-1 = none)
+    __shared__ int s_fold[WARPS];             // tokens completed this round
+                                              // (-1 = none; folded block-wide
+                                              // after the round barrier)
+    for (;;) {
+        if (tid == 0) {
+            const int base = (int)atomicAdd(&ctr[1], (unsigned)WARPS);
+            #pragma unroll
+            for (int w = 0; w < WARPS; ++w) s_dn[w] = base + w;
+            #pragma unroll
+            for (int w = 0; w < WARPS; ++w) s_fold[w] = -1;
+        }
+        __syncthreads();
+        int it = s_dn[warp];
+        if (s_dn[0] >= total_dn) break;   // block-uniform: base is block-granular
+        if (it < total_dn)                // tail chunk: this warp's item may be out of range
+        // process this warp's item, then re-pull as a block while items remain
+        {
+            const int slot = it / dn_tiles;
+            const int tile8 = it - slot * dn_tiles;
+            const int tile = tile8 >> 1;          // 16-row warp tile in the repacked layout
+            const int half = tile8 & 1;           // 0: rows 0-7 (word pair x/y), 1: rows 8-15 (z/w)
+            const int row_base = tile8 * 8;
+            const int eid = topk_idx[slot];
+            const float wt = topk_w[slot];
+
+            const uint4* d_tile = reinterpret_cast<const uint4*>(dp_ptrs[eid]) + (size_t)tile * D_groups * 64;
+            const __nv_bfloat16* d_sc = reinterpret_cast<const __nv_bfloat16*>(ds_ptrs[eid]) + (size_t)tile * D_groups * 16;
+            const __half* x_row = inter + (size_t)slot * NINTER;
+
+            // Row-half select WITHIN each uint4 (word0/1 = row_lo, word2/3 =
+            // row_hi — see the GEMV layout comment); both k-half uint4s are
+            // loaded, the half's word pair is used -> full 128-k coverage.
+            float acc0 = 0.0f;
+            #pragma unroll 4
+            for (int grp = 0; grp < D_groups; ++grp) {
+                const uint4 dw0 = ld_cs_u4(d_tile + (size_t)grp * 64 + lane);
+                const uint4 dw1 = ld_cs_u4(d_tile + (size_t)grp * 64 + 32 + lane);
+                const uint32_t da[2] = {half ? dw0.z : dw0.x, half ? dw1.z : dw1.x};  // k, k+1
+                const uint32_t db[2] = {half ? dw0.w : dw0.y, half ? dw1.w : dw1.y};  // k+8, k+9
+                float p0 = 0.0f;
+                #pragma unroll
+                for (int kh = 0; kh < 2; ++kh) {
+                    const int kbase = grp * 128 + kh * 64;
+                    #pragma unroll
+                    for (int ks = 0; ks < 4; ++ks) {
+                        const int sh = ks * 4;
+                        const int base = kbase + ks * 16 + tid_g * 2;
+                        float2 x0 = __half22float2(*reinterpret_cast<const __half2*>(x_row + base));
+                        float2 x8 = __half22float2(*reinterpret_cast<const __half2*>(x_row + base + 8));
+                        p0 = fmaf(qwen4_gemv_nibble(da[kh], sh),     x0.x, p0);
+                        p0 = fmaf(qwen4_gemv_nibble(da[kh], sh + 16), x0.y, p0);
+                        p0 = fmaf(qwen4_gemv_nibble(db[kh], sh),     x8.x, p0);
+                        p0 = fmaf(qwen4_gemv_nibble(db[kh], sh + 16), x8.y, p0);
+                    }
+                }
+                acc0 = fmaf(p0, __bfloat162float(__ldg(d_sc + (size_t)grp * 16 + groupID + (half << 3))), acc0);
+            }
+            #pragma unroll
+            for (int off = 2; off > 0; off >>= 1) {
+                acc0 += __shfl_xor_sync(0xffffffffu, acc0, off);
+            }
+            if (tid_g == 0) {
+                int r0 = row_base + groupID;
+                partials[(size_t)slot * K + r0] = wt * acc0;
+            }
+        // Publish the partials, then count this token's down tiles done; the
+        // warp whose increment completes the token RECORDS it in s_fold. After
+        // the chunk-round barrier all WARPS warps of this block fold the token
+        // together, split across the output float4 range. Each output element
+        // is still summed in fixed ascending-k order by exactly one thread, so
+        // the result is bitwise identical to a single-warp fold.
+        __threadfence();
+        __syncwarp();
+        if (lane == 0) {
+            const int t = slot / topk;
+            unsigned int prev = atomicAdd(&ctr[5 + t], 1u);
+            if (prev + 1u == (unsigned int)(topk * dn_tiles)) s_fold[warp] = t;
+        }
+        }                                 // end item block
+        __syncthreads();                  // chunk round done: SMEM s_dn/s_fold reusable
+        #pragma unroll
+        for (int j = 0; j < WARPS; ++j) {
+            const int t = s_fold[j];
+            if (t >= 0) {
+                __threadfence();          // acquire: all slots' partials are visible
+                const int N_v4 = K >> 2;
+                for (int dv = warp * 32 + lane; dv < N_v4; dv += 32 * WARPS) {
+                    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    for (int kk = 0; kk < topk; ++kk) {
+                        float4 p = reinterpret_cast<const float4*>(partials + ((size_t)t * topk + kk) * K)[dv];
+                        acc.x += p.x; acc.y += p.y; acc.z += p.z; acc.w += p.w;
+                    }
+                    reinterpret_cast<float4*>(Y_f32 + (size_t)t * K)[dv] = acc;
+                }
+            }
+        }
+        // Round-end barrier: the fold reads s_fold/s_dn above must complete
+        // BEFORE the next round's tid0 overwrites them at the loop top —
+        // without this a fast warp could re-handout while a slow warp still
+        // reads s_fold[j], leaving its dv range unwritten (nondeterminism).
+        __syncthreads();
+    }
+
+    // ---- end-of-kernel counter reset: the last block to arrive re-zeroes
+    // every counter so the next launch (or graph replay) sees a zeroed buffer.
+    __syncthreads();                  // all of this block's warps are done
+    if (tid == 0) {
+        if (blockIdx.x == 0) {        // TEMP phase instrumentation (ctr[200..203])
+            long long t2 = clock64();
+            ctr[201] = (unsigned int)(t2 - s_t1);
+            ctr[202] = (unsigned int)(t2 - s_t0);
+        }
+        unsigned int prev = atomicAdd(&ctr[4], 1u);
+        if (prev + 1u == (unsigned int)gridDim.x) {
+            ctr[0] = 0u; ctr[1] = 0u; ctr[2] = 0u; ctr[3] = 0u; ctr[4] = 0u;
+            for (int i = 5; i < 5 + S; ++i) ctr[i] = 0u;
+            __threadfence();
+        }
+    }
+}
+
+// Qwen4-only persistent fused MoE entry (GLM5_MOE_PERSIST=1; default OFF —
+// the 3-launch GEMV path stays the default). ONE launch per MoE layer. Same
+// argument contract as glm5_qwen4_moe_gemv plus `ctr`: a zeroed u32 buffer of
+// at least 5 + S entries (device-side persistent counters; the kernel
+// re-zeroes it at the end, so it stays valid across launches and graph
+// replays). scratch_inter_f16 is [S*topk, moe_inter_size] fp16 and
+// scratch_partials_f32 is [S*topk, hidden_size] f32 — the same scratches the
+// GEMV path uses. Determinism contract identical to the GEMV path: per-row
+// fixed-order FP32 accumulation, output bitwise independent of S and
+// run-to-run.
+extern "C" int glm5_qwen4_moe_gemv_persist(
+    const void* X_bf16,
+    const int32_t* d_topk_idx,
+    const float* d_topk_w,
+    const void* const* d_gate_p_ptrs,
+    const void* const* d_gate_s_ptrs,
+    const void* const* d_up_p_ptrs,
+    const void* const* d_up_s_ptrs,
+    const void* const* d_down_p_ptrs,
+    const void* const* d_down_s_ptrs,
+    void* scratch_inter_f16,
+    float* scratch_partials_f32,
+    float* Y_f32,
+    unsigned int* ctr,
+    int S, int topk, int hidden_size, int moe_inter_size, float swiglu_limit)
+{
+    if (S <= 0) return 0;
+    const int slots = S * topk;
+    if (5 + S > 256) return -2;   // counter buffer capacity guard (256 u32)
+    if (hidden_size / 128 > 4 * 4) return -2;   // gate/up k-splits exactly 16
+    // 128-k groups across the block's 4 warps (warp w takes groups 4w..4w+3);
+    // larger hidden_size needs a different warp split.
+
+    // Persistent co-resident grid: blocks = SMs x max active blocks/SM (cached
+    // per device in a function-local static, like basalt's dm_glue1_blocks),
+    // capped at ceil(total block-items / 1) for the gate/up phase so idle
+    // blocks do not pile exhausted-counter atomics onto the handout counter.
+    // The cap always preserves co-residency (blocks <= SMs x occupancy), which
+    // is what makes the phase barrier deadlock-free.
+    static int persist_blocks[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return -1; }
+    if (persist_blocks[dev] == 0) {
+        int sms = 0, per = 0;
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                &per, qwen4_moe_gemv_persist_kernel<4>, 32 * 4, 0) != cudaSuccess) {
+            cudaGetLastError();
+            return -1;
+        }
+        if (per < 1) per = 1;
+        if (per > 16) per = 16;
+        persist_blocks[dev] = sms * per;
+    }
+    const int total_gu_items = slots * ((moe_inter_size + 15) / 16);
+    const int total_dn_items = slots * ((hidden_size + 7) / 8);   // 8-row down items
+    int blocks = persist_blocks[dev];
+    // Enough blocks that the down phase can use the whole co-resident grid,
+    // but no more: one gate/up item per block, then one down chunk (WARPS
+    // warp-items) per block — blocks beyond that only add idle barrier
+    // arrivals and end-of-kernel counter traffic.
+    const int cap_dn = (total_dn_items + 3) / 4;   // WARPS = 4 (matches launch)
+    const int cap = total_gu_items > cap_dn ? total_gu_items : cap_dn;
+    if (blocks > cap) blocks = cap;
+    if (blocks < 1) blocks = 1;
+
+    qwen4_moe_gemv_persist_kernel<4><<<blocks, 128, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(X_bf16), d_topk_idx, d_topk_w,
+        d_gate_p_ptrs, d_gate_s_ptrs, d_up_p_ptrs, d_up_s_ptrs,
+        d_down_p_ptrs, d_down_s_ptrs,
+        reinterpret_cast<__half*>(scratch_inter_f16),
+        scratch_partials_f32, Y_f32, ctr,
+        S, topk, hidden_size, moe_inter_size, swiglu_limit);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
 extern "C" int glm5_moe_w4a16_gpu_all(
     const void* X_bf16,
     const int32_t* d_topk_idx,
