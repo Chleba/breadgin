@@ -123,6 +123,9 @@ fn load_hc(
         hc_norm: load_bf16(shards, dev, &format!("{}.hc_norm.weight", prefix))?,
         mix_down: load_bf16(shards, dev, &format!("{}.input_mix_weight_down.weight", prefix))?,
         mix_up: load_bf16(shards, dev, &format!("{}.input_mix_weight_up.weight", prefix))?,
+        // MTP drafter HC chains stay BF16 (DP5 phase 2 scope: main-model
+        // chains only).
+        int8: None,
     })
 }
 

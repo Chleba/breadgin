@@ -119,7 +119,8 @@ pub struct QsaWeights {
 }
 
 /// Qwen4 hyper-connection block (attn_hyper_connection / mlp_hyper_connection /
-/// top-level hyper_connection_mixer). All BF16.
+/// top-level hyper_connection_mixer). BF16, plus optional int8 W8A16 group-128
+/// decode variants of the chain GEMMs (GLM5_HC_INT8=1, dual format).
 pub struct Qwen4HcWeights {
     /// [hc_count, hc_count*hidden] BF16 — present on per-layer blocks, absent on
     /// the top-level mixer.
@@ -127,6 +128,27 @@ pub struct Qwen4HcWeights {
     pub hc_norm: DeviceBuf,  // [hc_count*hidden] BF16
     pub mix_down: DeviceBuf, // [hc_lowrank, hc_count*hidden] BF16
     pub mix_up: DeviceBuf,   // [hc_count*hidden, hc_lowrank] BF16
+    /// int8 W8A16 group-128 decode variants of the chain GEMMs (GLM5_HC_INT8=1,
+    /// default OFF; DP5 phase 2). Quantized at LOAD from the BF16 originals
+    /// above (which stay loaded — prefill keeps reading BF16; dual format
+    /// ~+330 MiB over the 40 layers x 2 chains). None when the flag is unset
+    /// at load. The top-level mixer is NOT loaded through this struct (raw
+    /// top_level_extras buffers) and stays BF16 (one chain/step, negligible).
+    pub int8: Option<HcInt8Weights>,
+}
+
+/// int8 W8A16 group-128 HC mix-chain GEMM weights (decode-perf DP5 phase 2).
+/// Symmetric max-abs per 128-group along K: weights int8 [N, K], scales bf16
+/// [N, K/128] (scale = max/127). Quantized on-GPU at load by glm5_qgdn_quant_i8
+/// (generic in N, K). down = mix_down [hc_lowrank, hcd], up = mix_up
+/// [hcd, hc_lowrank], inj = zero-padded block_inject [16, hcd].
+pub struct HcInt8Weights {
+    pub down: DeviceBuf,   // [hc_lowrank, hcd] int8
+    pub down_s: DeviceBuf, // [hc_lowrank, hcd/128] bf16 scales
+    pub up: DeviceBuf,     // [hcd, hc_lowrank] int8
+    pub up_s: DeviceBuf,   // [hcd, hc_lowrank/128] bf16 scales
+    pub inj: DeviceBuf,    // [16, hcd] int8 (zero-padded rows [hc_count, 16))
+    pub inj_s: DeviceBuf,  // [16, hcd/128] bf16 scales
 }
 
 /// Qwen4 PLE n-gram block (layer index 1 only). ngram table is FP8 E4M3 loaded
@@ -552,14 +574,46 @@ impl LayerWeights {
                 ), "qwen4_inj_pad")?;
             }
             sync_device()?;
-            let hc = Qwen4HcWeights {
+            let mut hc = Qwen4HcWeights {
                 block_inject: Some(inj_pad),
                 hc_norm: load_bf16_buf(shards, dev, &format!("{}.hc_norm.weight", prefix))?,
                 mix_down: load_bf16_buf(shards, dev, &format!("{}.input_mix_weight_down.weight", prefix))?,
                 mix_up: load_bf16_buf(shards, dev, &format!("{}.input_mix_weight_up.weight", prefix))?,
+                int8: None,
             };
-            let b = hc.block_inject.as_ref().unwrap().bytes
+            // GLM5_HC_INT8=1 (decode-perf DP5 phase 2): quantize the three
+            // chain GEMMs (down/up/inj) to int8 W8A16 group-128 at load.
+            // Decode-only use (the hc_mix_chain call site re-checks the flag);
+            // prefill keeps reading the BF16 originals -> dual format, ~+330
+            // MiB over the 40 layers x 2 chains (documented, accepted). The
+            // top-level mixer is not loaded here and stays BF16.
+            if std::env::var("GLM5_HC_INT8").map_or(false, |v| v == "1") {
+                let n_low = qc.hc_lowrank;                  // 256
+                let k_hcd = qc.hc_count * qc.hidden_size;   // 8192
+                let quant = |w: &DeviceBuf, n: usize, k: usize, op: &str| -> Result<(DeviceBuf, DeviceBuf), String> {
+                    let q = DeviceBuf::alloc(dev, n * k)?;
+                    let s = DeviceBuf::alloc(dev, n * (k / 128) * 2)?;
+                    check(
+                        unsafe { glm5_kernels::glm5_qgdn_quant_i8(w.as_ptr(), q.as_mut_ptr(), s.as_mut_ptr(), n as i32, k as i32) },
+                        op,
+                    )?;
+                    Ok((q, s))
+                };
+                let (down_i8, down_s) = quant(&hc.mix_down, n_low, k_hcd, "q4_hc_quant_down")?;
+                let (up_i8, up_s) = quant(&hc.mix_up, k_hcd, n_low, "q4_hc_quant_up")?;
+                let (inj_i8, inj_s) = quant(
+                    hc.block_inject.as_ref().ok_or("qwen4: HC int8 requires block_inject")?,
+                    16, k_hcd, "q4_hc_quant_inj",
+                )?;
+                sync_device()?;
+                hc.int8 = Some(HcInt8Weights { down: down_i8, down_s, up: up_i8, up_s, inj: inj_i8, inj_s });
+            }
+            let mut b = hc.block_inject.as_ref().unwrap().bytes
                 + hc.hc_norm.bytes + hc.mix_down.bytes + hc.mix_up.bytes;
+            if let Some(q8) = &hc.int8 {
+                b += q8.down.bytes + q8.down_s.bytes + q8.up.bytes
+                    + q8.up_s.bytes + q8.inj.bytes + q8.inj_s.bytes;
+            }
             Ok((hc, b as u64))
         };
         let (qwen4_hc_attn, hc_attn_b) = load_hc(format!("{}.attn_hyper_connection", lp))?;

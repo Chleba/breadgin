@@ -835,6 +835,7 @@ fn build_synthetic(dev: i32) -> Result<SynthW, String> {
             hc_norm: upload_bf16(dev, &hc.norm)?,
             mix_down: upload_bf16(dev, &hc.down)?,
             mix_up: upload_bf16(dev, &hc.up)?,
+            int8: None,
         })
     };
     let dev_w = MtpWeights {

@@ -15,7 +15,7 @@
 use crate::config::TextConfig;
 use crate::model::{
     AttnWeights, GdnLayerState, GdnWeights, LayerState, MlpWeights, QsaLayerState, QsaWeights,
-    Qwen4HcWeights, Qwen4PleWeights, StageRunner,
+    Qwen4HcWeights, Qwen4PleWeights, HcInt8Weights, StageRunner,
 };
 use glm5_kernels::{check, CublasHandle, DeviceBuf};
 use glm5_profiler::{Phase, Profiler};
@@ -45,6 +45,11 @@ pub struct Qwen4Scratch {
     pub hc_mixed: DeviceBuf,  // [T, D] bf16
     pub hc_inj: DeviceBuf,    // [T, 16] bf16 (block_inject GEMM, N=4 padded to 16)
     pub hc_inv_rms: DeviceBuf, // [T, HC] f32 (fused hc chain scratch)
+    /// int8 HC chain split-K partials [KSPLIT_MAX=8, M<=8, hc_lowrank=256 + 16]
+    /// f32 (GLM5_HC_INT8 decode path; down partials [8, 8, 256] then inj
+    /// partials [8, 8, 16]; fixed address, reused every decode step ->
+    /// graph-safe). ~69 KB.
+    pub hc_part: DeviceBuf,
     // GDN
     pub gdn_qkv: DeviceBuf,   // [T, qkv] bf16 (in_proj_qkv out)
     pub gdn_y: DeviceBuf,     // [T, qkv] bf16 (conv out)
@@ -111,6 +116,7 @@ impl Qwen4Scratch {
             hc_mixed: DeviceBuf::alloc(dev, t * d * 2)?,
             hc_inj: DeviceBuf::alloc(dev, t * 16 * 2)?,
             hc_inv_rms: DeviceBuf::alloc(dev, t * tc.hc_mult * 4)?,
+            hc_part: DeviceBuf::alloc(dev, 8 * 8 * (dims.hc_lowrank + 16) * 4)?,
             gdn_qkv: DeviceBuf::alloc(dev, t * qkv * 2)?,
             gdn_y: DeviceBuf::alloc(dev, t * qkv * 2)?,
             gdn_qk: DeviceBuf::alloc(dev, t * 2 * key_dim * 2)?,
@@ -274,11 +280,15 @@ pub struct HcW<'a> {
     pub mix_down: &'a DeviceBuf,
     pub mix_up: &'a DeviceBuf,
     pub block_inject: Option<&'a DeviceBuf>,
+    /// int8 W8A16 group-128 chain GEMM weights (GLM5_HC_INT8=1, default OFF;
+    /// DP5 phase 2). None on the top-level mixer (stays BF16) and when the
+    /// flag was unset at load.
+    pub int8: Option<&'a HcInt8Weights>,
 }
 
 impl<'a> From<&'a Qwen4HcWeights> for HcW<'a> {
     fn from(hc: &'a Qwen4HcWeights) -> Self {
-        HcW { hc_norm: &hc.hc_norm, mix_down: &hc.mix_down, mix_up: &hc.mix_up, block_inject: hc.block_inject.as_ref() }
+        HcW { hc_norm: &hc.hc_norm, mix_down: &hc.mix_down, mix_up: &hc.mix_up, block_inject: hc.block_inject.as_ref(), int8: hc.int8.as_ref() }
     }
 }
 
@@ -310,12 +320,79 @@ fn lin(
 fn hc_mix_chain(
     st: &StageRunner, tc: &TextConfig, hc: &HcW,
     x: &DeviceBuf, normed: &DeviceBuf, low: &DeviceBuf, mixw: &DeviceBuf,
-    mixed: &DeviceBuf, inj: Option<&DeviceBuf>, inv_rms: &DeviceBuf, s: usize,
+    mixed: &DeviceBuf, inj: Option<&DeviceBuf>, inv_rms: &DeviceBuf,
+    part: &DeviceBuf, s: usize,
 ) -> Result<(), String> {
     let cublas = &st.cublas;
     let d = tc.hidden_size;
     let hcd = tc.hc_mult * d;
     let eps = tc.rms_norm_eps;
+    // GLM5_HC_INT8=1 (decode-perf DP5 phase 2): int8 W8A16 group-128 chain
+    // GEMMs with FUSED elementwise ops — the branch RMS norm is fused into
+    // the split-K x-load (normed never materialized), the reduce folds
+    // silu_div (down) and sigmoid2_div (inj), and the up GEMM bakes the
+    // sigmoid into its epilogue; mix_mean applies the norm inline on a wide
+    // grid. 4 launches vs the BF16 path's 7 (the chain is launch-bound at
+    // this shape — see PERF_ROADMAP section 4 HC_FUSED entry). Weights are
+    // quantized at MODEL LOAD only when the flag is set; the call site
+    // re-checks it, so unsetting at runtime falls back to the BF16 path
+    // byte-identically. Decode/verify only (s <= 8); prefill keeps the BF16
+    // cuBLAS dispatch. Takes PRECEDENCE over GLM5_HC_FUSED when both are set
+    // (HC_FUSED failed its DP2c perf gate and stays opt-in). The fused ops
+    // apply on the f32 accumulator with ONE bf16 round (the BF16 path rounds
+    // each GEMM output before the elementwise op) -> int8-path outputs
+    // re-baselined by design.
+    let hc_int8_on = s <= 8
+        && hc.int8.is_some()
+        && std::env::var("GLM5_HC_INT8").map_or(false, |v| v == "1");
+    if hc_int8_on {
+        let q8 = hc.int8.as_ref().unwrap();
+        let has_inj = hc.block_inject.is_some() && inj.is_some();
+        // down [256, hcd] + inj [16, hcd] in ONE split-K launch (17 row-tiles
+        // x KSPLIT=8 K-chunks = 136 blocks) with the branch RMS norm fused
+        // into the x-load, + fixed-order reduce with fused silu_div (down) /
+        // sigmoid2_div (inj) epilogues. The inj GEMM only depends on the
+        // normed x, so computing it here (instead of after mix_mean as in the
+        // BF16 path) is hazard-free: outputs land in disjoint buffers
+        // (low / inj_out).
+        check(
+            unsafe {
+                glm5_kernels::glm5_qhc_down_inj_i8_splitk(
+                    x.as_ptr(), hc.hc_norm.as_ptr(),
+                    q8.down.as_ptr(), q8.down_s.as_ptr(),
+                    q8.inj.as_ptr(), q8.inj_s.as_ptr(),
+                    part.as_mut_ptr(), low.as_mut_ptr(),
+                    inj.map_or(std::ptr::null_mut(), |b| b.as_mut_ptr()),
+                    s as i32, hcd as i32, has_inj as i32, tc.hc_mult as f32,
+                    tc.hc_mult as i32, eps,
+                )
+            },
+            "q4_hc_down_inj_i8_splitk",
+        )?;
+        // up [hcd, 256] int8 mma GEMM with fused sigmoid epilogue (N=8192 ->
+        // 512 row-tile blocks, K=256 needs no split).
+        check(
+            unsafe {
+                glm5_kernels::glm5_qhc_up_i8(
+                    low.as_ptr(), q8.up.as_ptr(), q8.up_s.as_ptr(), mixw.as_mut_ptr(),
+                    s as i32, hcd as i32, 256 as i32,
+                )
+            },
+            "q4_hc_up_i8",
+        )?;
+        // mix_mean with the branch RMS norm applied inline (wide grid — the
+        // plain kernel's S blocks are latency-bound at decode shapes).
+        check(
+            unsafe {
+                glm5_kernels::glm5_qhc_mix_mean_norm(
+                    mixw.as_ptr(), x.as_ptr(), hc.hc_norm.as_ptr(), mixed.as_mut_ptr(),
+                    s as i32, tc.hc_mult as i32, d as i32, eps,
+                )
+            },
+            "q4_hc_mix_mean_norm",
+        )?;
+        return Ok(());
+    }
     let hc_fused = std::env::var("GLM5_HC_FUSED").map_or(false, |v| v == "1")
         && tc.hc_mult <= 8
         && hcd % 256 == 0
@@ -1323,7 +1400,7 @@ pub fn run_qwen4_stage_body_raw(
         // ---- attn hyper-connection: mix chain + block inject ----
         let hc_a = lw.qwen4_hc_attn.as_ref().ok_or("qwen4: missing attn HC")?;
         p3_begin!("hc_attn");
-        hc_mix_chain(st, tc, &HcW::from(hc_a), &sc.streams_a, &q4.hc_normed, &q4.hc_low, &q4.hc_mixw, &q4.hc_mixed, Some(&q4.hc_inj), &q4.hc_inv_rms, s)?;
+        hc_mix_chain(st, tc, &HcW::from(hc_a), &sc.streams_a, &q4.hc_normed, &q4.hc_low, &q4.hc_mixw, &q4.hc_mixed, Some(&q4.hc_inj), &q4.hc_inv_rms, &q4.hc_part, s)?;
         p3_end!();
         if intra_trace && is_tapped {
             tap_raw(local_tap_slot, &q4.hc_mixed, s * d * 2)?;
@@ -1370,7 +1447,7 @@ pub fn run_qwen4_stage_body_raw(
         // ---- ffn hyper-connection ----
         let hc_f = lw.qwen4_hc_ffn.as_ref().ok_or("qwen4: missing ffn HC")?;
         p3_begin!("hc_ffn");
-        hc_mix_chain(st, tc, &HcW::from(hc_f), &sc.streams_a, &q4.hc_normed, &q4.hc_low, &q4.hc_mixw, &q4.hc_mixed, Some(&q4.hc_inj), &q4.hc_inv_rms, s)?;
+        hc_mix_chain(st, tc, &HcW::from(hc_f), &sc.streams_a, &q4.hc_normed, &q4.hc_low, &q4.hc_mixw, &q4.hc_mixed, Some(&q4.hc_inj), &q4.hc_inv_rms, &q4.hc_part, s)?;
         p3_end!();
         if intra_trace && is_tapped {
             tap_raw(local_tap_slot, &q4.hc_mixed, s * d * 2)?;
@@ -1440,7 +1517,7 @@ pub fn run_qwen4_stage_body_raw(
     // read back by forward_tokens_greedy).
     let mixer = qwen4_mixer_weights(st)?;
     p3_begin!("head_mixer");
-    hc_mix_chain(st, tc, &mixer, &sc.streams_a, &q4.hc_normed, &q4.hc_low, &q4.hc_mixw, &sc.normed, None, &q4.hc_inv_rms, s)?;
+    hc_mix_chain(st, tc, &mixer, &sc.streams_a, &q4.hc_normed, &q4.hc_low, &q4.hc_mixw, &sc.normed, None, &q4.hc_inv_rms, &q4.hc_part, s)?;
     p3_end!();
 
     if let Some(n_logits) = include_head_argmax {
@@ -1549,6 +1626,7 @@ fn qwen4_mixer_weights(st: &StageRunner) -> Result<HcW<'_>, String> {
         hc_norm: norm.ok_or("qwen4: mixer hc_norm missing")?,
         mix_down: down.ok_or("qwen4: mixer mix_down missing")?,
         mix_up: up.ok_or("qwen4: mixer mix_up missing")?,
+        int8: None,
     })
 }
 

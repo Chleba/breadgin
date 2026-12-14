@@ -846,6 +846,48 @@ int glm5_qgdn_out_i8_splitk(const void* x_bf16, const void* w_i8, const void* s_
 int glm5_qgdn_quant_i8(const void* w_bf16, void* w_i8, void* s_bf16,
                        int N, int K);
 
+// qwen4 int8 HC mix-chain down+inj SPLIT-K decode GEMMs (GLM5_HC_INT8=1,
+// default OFF; DP5 phase 2): down [256, K] and inj [16, K] int8 W8A16
+// group-128 weights (quantized at load by glm5_qgdn_quant_i8) share ONE
+// split-K launch — grid (16 down row-tiles + 1 inj row-tile) x KSPLIT =
+// clamp(K/128, 1, 8) K-chunks — writing f32 partials [KSPLIT, M, 256] ++
+// [KSPLIT, M, 16] to part_f32 (caller scratch, fixed address -> graph-safe),
+// then a fixed-chunk-order deterministic reduce -> bf16 y_down [M, 256] and
+// (when has_inj) y_inj [M, 16]. 2 launches. The branch RMS norm is FUSED
+// into the x-load (x is the RAW hyper stream [M, K]; w_norm is hc_norm [K];
+// each K-chunk must lie within one branch: (K/hc) % (K/ksplit) == 0) and the
+// reduce FOLDS the chain's elementwise epilogues: y_down = silu(x/div),
+// y_inj = 2*sigmoid(x/div) (f32 math, ONE bf16 round — replaces the separate
+// glm5_qhc_norm / glm5_qhc_silu_div / glm5_qhc_sigmoid2_div launches on the
+// int8 decode path). Requires 1 <= M <= 8 and K % 128 == 0. The chain's up
+// GEMM [8192, 256] uses glm5_qhc_up_i8 (sigmoid epilogue baked in).
+int glm5_qhc_down_inj_i8_splitk(const void* x_bf16, const void* w_norm_bf16,
+                                const void* w_down_i8, const void* s_down,
+                                const void* w_inj_i8, const void* s_inj,
+                                void* part_f32, void* y_down_bf16, void* y_inj_bf16,
+                                int M, int K, int has_inj, float div,
+                                int hc, float eps);
+
+// qwen4 int8 HC up decode GEMM with FUSED sigmoid epilogue (GLM5_HC_INT8=1,
+// default OFF): y = sigmoid(x @ W^T) — the chain's separate glm5_qhc_sigmoid
+// launch is folded into the GEMM epilogue (f32 accumulator, ONE bf16 round).
+// Same int8 mma framework as glm5_qgdn_out_i8. Requires 1 <= M <= 8 and
+// K % 128 == 0.
+int glm5_qhc_up_i8(const void* x_bf16, const void* w_i8, const void* s_bf16,
+                   void* y_bf16, int M, int N, int K);
+
+// qwen4 HC mix_mean with INLINE branch RMS norm + wide grid (GLM5_HC_INT8
+// decode path only): mixed[s,d] = (1/hc) * sum_h mix_w[s,h,d] *
+// bf16(x[s,h,d] * inv_rms[s,h] * (1 + hc_norm[h*H+d])) — the normed buffer is
+// never materialized (the splitk kernel applies the same norm fused).
+// Per-(s,d) math and accumulation order are identical to glm5_qhc_mix_mean
+// (bitwise-identical for the same normed values); the grid is S*(H/256)
+// blocks instead of S (the plain kernel is latency-bound at decode shapes).
+// Requires H % 256 == 0 and 1 <= hc <= 8.
+int glm5_qhc_mix_mean_norm(const void* mix_w_bf16, const void* x_bf16,
+                           const void* w_norm_bf16, void* out_bf16,
+                           int S, int HC, int H, float eps);
+
 // qwen4 lm_head fast GEMV (decode-perf DP2c): warp-per-row uint4-vectorized
 // BF16 GEMV, f32 out, for the large-V lm_head (M <= 8, K % 8 == 0).
 // Row-invariant in M; accumulation order differs from the sinv mma path

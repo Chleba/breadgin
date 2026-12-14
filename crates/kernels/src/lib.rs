@@ -569,6 +569,21 @@ extern "C" {
         w_bf16: *const c_void, w_i8: *mut c_void, s_bf16: *mut c_void,
         n: i32, k: i32,
     ) -> i32;
+    pub fn glm5_qhc_down_inj_i8_splitk(
+        x_bf16: *const c_void, w_norm_bf16: *const c_void,
+        w_down_i8: *const c_void, s_down: *const c_void,
+        w_inj_i8: *const c_void, s_inj: *const c_void,
+        part_f32: *mut c_void, y_down_bf16: *mut c_void, y_inj_bf16: *mut c_void,
+        m: i32, k: i32, has_inj: i32, div: f32, hc: i32, eps: f32,
+    ) -> i32;
+    pub fn glm5_qhc_up_i8(
+        x_bf16: *const c_void, w_i8: *const c_void, s_bf16: *const c_void,
+        y_bf16: *mut c_void, m: i32, n: i32, k: i32,
+    ) -> i32;
+    pub fn glm5_qhc_mix_mean_norm(
+        mix_w_bf16: *const c_void, x_bf16: *const c_void, w_norm_bf16: *const c_void,
+        out_bf16: *mut c_void, s: i32, hc: i32, h: i32, eps: f32,
+    ) -> i32;
     pub fn glm5_lm_head_fast(
         x_bf16: *const c_void, w_bf16: *const c_void, y_f32: *mut f32,
         m: i32, n: i32, k: i32,

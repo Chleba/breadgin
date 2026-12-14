@@ -1401,14 +1401,16 @@ extern "C" int glm5_qgdn_proj_grouped(
 // ~1/127 relative per weight). X stays BF16. a/b projections stay BF16
 // (128 KB each — not worth quantizing).
 // ---------------------------------------------------------------------------
-template <int WARPS, bool F32_PART>
+template <int WARPS, bool F32_PART, int EPI = 0, bool NORMFUSE = false>
 __device__ __forceinline__ void q4_mma_splitk_rows_i8(
     const __nv_bfloat16* __restrict__ X,
     const int8_t* __restrict__ Wq,
     const __nv_bfloat16* __restrict__ Ws,
     void* __restrict__ Y,
     int M, int N, int K, int row_base, int n_groups,
-    int k_row_stride, int k_group_base)
+    int k_row_stride, int k_group_base,
+    const __nv_bfloat16* __restrict__ w_norm = nullptr,
+    const float* __restrict__ x_inv = nullptr)
 // K is the CHUNK length this block accumulates over; k_row_stride is the FULL
 // K (X/Wq row stride) and k_group_base the absolute 128-group index of the
 // chunk start (scales are per-128-group along the FULL K). Non-split callers
@@ -1473,9 +1475,31 @@ __device__ __forceinline__ void q4_mma_splitk_rows_i8(
             for (int idx = lane; idx < 64; idx += 32) {
                 int xm = idx >> 3;
                 int x8 = idx & 7;
-                uint4 xv = (xm < M && (cur_k8 + x8) < K8)
+                bool xvalid = (xm < M) && ((cur_k8 + x8) < K8);
+                uint4 xv = xvalid
                     ? __ldg(reinterpret_cast<const uint4*>(X + (size_t)xm * k_row_stride) + cur_k8 + x8)
                     : make_uint4(0, 0, 0, 0);
+                // NORMFUSE (HC int8 chain, GLM5_HC_INT8): apply the branch RMS
+                // norm on the x load — normed = x * inv_rms[m] *
+                // (1 + hc_norm[abs_k]), rounded to bf16 exactly like the
+                // standalone glm5_qhc_norm output the BF16 path consumes.
+                // The K-chunk never straddles a branch (launcher guarantees
+                // d % k_chunk == 0), so one inv_rms per row covers the tile.
+                // w_norm/x_inv are null when NORMFUSE=false (default) — every
+                // existing instantiation compiles this block out, bitwise.
+                if constexpr (NORMFUSE) {
+                    if (xvalid) {
+                        __nv_bfloat16* e = reinterpret_cast<__nv_bfloat16*>(&xv);
+                        int k0abs = (k_group_base << 7) + ((cur_k8 + x8) << 3);
+                        float inv = x_inv[xm];
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            float v = __bfloat162float(e[i]) * inv
+                                * (1.0f + __bfloat162float(w_norm[k0abs + i]));
+                            e[i] = __float2bfloat16(v);
+                        }
+                    }
+                }
                 *reinterpret_cast<uint4*>(&smem.tile.x[warp][xm][x8 * 8]) = xv;
             }
         };
@@ -1555,13 +1579,23 @@ __device__ __forceinline__ void q4_mma_splitk_rows_i8(
         }
     } else {
         __nv_bfloat16* out = reinterpret_cast<__nv_bfloat16*>(Y);
+        // Optional epilogue (EPI=1: sigmoid — HC up-proj path, GLM5_HC_INT8).
+        // Applied on the f32 accumulator BEFORE the single bf16 round; the
+        // default EPI=0 keeps every existing instantiation bitwise unchanged.
+        float e0 = c0, e1 = c1, e2 = c2, e3 = c3;
+        if constexpr (EPI == 1) {
+            e0 = 1.0f / (1.0f + expf(-c0));
+            e1 = 1.0f / (1.0f + expf(-c1));
+            e2 = 1.0f / (1.0f + expf(-c2));
+            e3 = 1.0f / (1.0f + expf(-c3));
+        }
         if (m0 < M) {
-            if (r0 < N) out[(size_t)m0 * N + r0] = __float2bfloat16(c0);
-            if (r1 < N) out[(size_t)m0 * N + r1] = __float2bfloat16(c2);
+            if (r0 < N) out[(size_t)m0 * N + r0] = __float2bfloat16(e0);
+            if (r1 < N) out[(size_t)m0 * N + r1] = __float2bfloat16(e2);
         }
         if (m1 < M) {
-            if (r0 < N) out[(size_t)m1 * N + r0] = __float2bfloat16(c1);
-            if (r1 < N) out[(size_t)m1 * N + r1] = __float2bfloat16(c3);
+            if (r0 < N) out[(size_t)m1 * N + r0] = __float2bfloat16(e1);
+            if (r1 < N) out[(size_t)m1 * N + r1] = __float2bfloat16(e3);
         }
     }
 }
@@ -1770,6 +1804,266 @@ extern "C" int glm5_qgdn_quant_i8(const void* w_bf16, void* w_i8, void* s_bf16,
         reinterpret_cast<int8_t*>(w_i8),
         reinterpret_cast<__nv_bfloat16*>(s_bf16),
         K, K >> 7);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// qwen4 int8 HC mix-chain decode GEMMs (decode-perf DP5 phase 2,
+// GLM5_HC_INT8=1, default OFF): the chain's down [hc_lowrank=256, hcd=8192]
+// and inj [16, hcd] GEMMs as int8 W8A16 group-128 (same format as the GDN
+// int8 path, quantized at MODEL LOAD by glm5_qgdn_quant_i8). down+inj share
+// ONE split-K launch: grid = (16 down row-tiles + 1 inj row-tile) x KSPLIT
+// K-chunks (KSPLIT = clamp(K/128, 1, 8) = 8 at hcd=8192 -> 136 blocks on
+// 170 SMs; the plain non-split launch would be occupancy-bound at 17).
+// f32 partials [KSPLIT, M, 256] ++ [KSPLIT, M, 16] at a FIXED caller scratch
+// address (qwen4 forward state, reused every decode step -> graph-safe),
+// then ONE fixed-chunk-order deterministic reduce -> bf16 y_down [M, 256]
+// and y_inj [M, 16]. 2 launches total. The up GEMM [8192, 256] reuses
+// glm5_qgdn_out_i8 directly (N=8192 -> 512 row-tile blocks, K=256 needs no
+// split). Elementwise chain kernels (norm/silu_div/sigmoid/mix_mean/
+// sigmoid2_div) stay BF16. Accumulation order differs from the BF16 cuBLAS
+// dispatch -> int8-path outputs re-baselined by design (parity gate
+// tolerance covers it).
+// ---------------------------------------------------------------------------
+#define Q4_HC_I8_KSPLIT_MAX 8
+__global__ void q4_hc_down_inj_i8_splitk_kernel(
+    const __nv_bfloat16* __restrict__ x,      // [M, K] raw hyper stream
+    const __nv_bfloat16* __restrict__ w_norm, // [K] hc_norm weight
+    const int8_t* __restrict__ w_down, const __nv_bfloat16* __restrict__ s_down,
+    const int8_t* __restrict__ w_inj, const __nv_bfloat16* __restrict__ s_inj,
+    float* __restrict__ part, // [KSPLIT, M, 256] then [KSPLIT, M, 16]
+    int M, int K, int n_groups, int ksplit, int has_inj, float div,
+    int hc, float eps)
+{
+    int kc = blockIdx.y;                       // K chunk index
+    int k_chunk = K / ksplit;                  // multiple of 128
+    int k_base = kc * k_chunk;
+    int t = blockIdx.x;
+    // FUSED branch RMS norm (replaces the standalone glm5_qhc_norm launch):
+    // the chunk lies within ONE branch h = k_base / (K/hc) (launcher
+    // guarantees (K/hc) % k_chunk == 0). inv_rms per row computed with the
+    // SAME reduction pattern as qhc_norm_kernel (strided thread sums + 256-
+    // wide smem tree) so values are bitwise identical across the splitk and
+    // mix_mean_norm kernels; the normed values are rounded to bf16 at the
+    // mma smem-store exactly like the standalone norm's output.
+    int d_branch = K / hc;
+    int h = k_base / d_branch;
+    __shared__ float inv_sm[8];
+    __shared__ float red[8][256];
+    {
+        const __nv_bfloat16* xb = x + (size_t)h * d_branch;
+        float ss[8];
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) ss[m] = 0.0f;
+        for (int i = threadIdx.x; i < d_branch; i += 256) {
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < M) {
+                    float v = __bfloat162float(xb[(size_t)m * K + i]);
+                    ss[m] += v * v;
+                }
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < M) red[m][threadIdx.x] = ss[m];
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int off = 128; off > 0; off >>= 1) {
+            if (threadIdx.x < off) {
+                #pragma unroll
+                for (int m = 0; m < 8; ++m) {
+                    if (m < M) red[m][threadIdx.x] += red[m][threadIdx.x + off];
+                }
+            }
+            __syncthreads();
+        }
+        if (threadIdx.x < 8 && threadIdx.x < M) {
+            inv_sm[threadIdx.x] = rsqrtf(red[threadIdx.x][0] / (float)d_branch + eps);
+        }
+        __syncthreads();
+    }
+    if (t < 16) {
+        // down: rows [t*16, t*16+16) of [256, K]
+        q4_mma_splitk_rows_i8<8, true, 0, true>(
+            x + k_base, w_down + k_base, s_down,
+            part + (size_t)kc * M * 256,
+            M, 256, k_chunk, t * 16, n_groups, K, k_base >> 7,
+            w_norm, inv_sm);
+    } else if (has_inj) {
+        // inj: rows [0, 16) of [16, K]
+        q4_mma_splitk_rows_i8<8, true, 0, true>(
+            x + k_base, w_inj + k_base, s_inj,
+            part + (size_t)ksplit * M * 256 + (size_t)kc * M * 16,
+            M, 16, k_chunk, 0, n_groups, K, k_base >> 7,
+            w_norm, inv_sm);
+    }
+}
+
+__global__ void q4_hc_down_inj_i8_reduce_kernel(
+    const float* __restrict__ part,
+    __nv_bfloat16* __restrict__ y_down, // [M, 256]
+    __nv_bfloat16* __restrict__ y_inj,  // [M, 16]
+    int total_down, int total_inj, int ksplit, float div)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t down_sz = (size_t)total_down;
+    if (idx < total_down) {
+        // Fixed chunk-order sum: deterministic, no atomics on values. The
+        // down epilogue folds the chain's silu_div elementwise kernel
+        // (y = silu(x/div), f32 math, ONE bf16 round at the end) — saves a
+        // launch in the launch-bound decode chain.
+        float acc = 0.0f;
+        for (int c = 0; c < ksplit; ++c) acc += part[(size_t)c * down_sz + idx];
+        float v = acc / div;
+        y_down[idx] = __float2bfloat16(v / (1.0f + expf(-v)));
+    } else if (idx < total_down + total_inj) {
+        int j = idx - total_down;
+        const float* inj_base = part + (size_t)ksplit * down_sz;
+        // inj epilogue folds sigmoid2_div (y = 2*sigmoid(x/div)).
+        float acc = 0.0f;
+        for (int c = 0; c < ksplit; ++c) acc += inj_base[(size_t)c * total_inj + j];
+        float v = acc / div;
+        y_inj[j] = __float2bfloat16(2.0f / (1.0f + expf(-v)));
+    }
+}
+
+extern "C" int glm5_qhc_down_inj_i8_splitk(
+    const void* x_bf16, const void* w_norm_bf16,
+    const void* w_down_i8, const void* s_down,
+    const void* w_inj_i8, const void* s_inj,
+    void* part_f32, void* y_down_bf16, void* y_inj_bf16,
+    int M, int K, int has_inj, float div, int hc, float eps)
+{
+    if (M <= 0 || M > 8) return -1;
+    if (K <= 0 || (K & 127) != 0) return -1;
+    if (hc <= 0 || K % hc != 0) return -1;
+    int ksplit = K >> 7;
+    if (ksplit > Q4_HC_I8_KSPLIT_MAX) ksplit = Q4_HC_I8_KSPLIT_MAX;
+    // The norm fusion requires each K-chunk to lie within ONE branch.
+    if ((K / hc) % (K / ksplit) != 0) return -1;
+    int t_inj = has_inj ? 1 : 0;
+    dim3 grid(16 + t_inj, ksplit);
+    q4_hc_down_inj_i8_splitk_kernel<<<grid, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(w_norm_bf16),
+        reinterpret_cast<const int8_t*>(w_down_i8),
+        reinterpret_cast<const __nv_bfloat16*>(s_down),
+        reinterpret_cast<const int8_t*>(w_inj_i8),
+        reinterpret_cast<const __nv_bfloat16*>(s_inj),
+        reinterpret_cast<float*>(part_f32),
+        M, K, K >> 7, ksplit, has_inj, div, hc, eps);
+    CHECK_RET(cudaGetLastError());
+    int total_down = M * 256;
+    int total_inj = has_inj ? M * 16 : 0;
+    int total = total_down + total_inj;
+    q4_hc_down_inj_i8_reduce_kernel<<<(total + 255) / 256, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const float*>(part_f32),
+        reinterpret_cast<__nv_bfloat16*>(y_down_bf16),
+        reinterpret_cast<__nv_bfloat16*>(y_inj_bf16),
+        total_down, total_inj, ksplit, div);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// up [hcd, hc_lowrank=256] int8 decode GEMM with FUSED sigmoid epilogue
+// (y = sigmoid(x) on the f32 accumulator, ONE bf16 round): the chain's
+// separate glm5_qhc_sigmoid launch is folded here (launch-bound decode
+// chain). Same int8 mma framework as glm5_qgdn_out_i8 (N=8192 -> 512
+// row-tile blocks; K=256 needs no split) via the EPI=1 mma instantiation.
+__global__ void q4_hc_up_i8_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const int8_t* __restrict__ w_q, const __nv_bfloat16* __restrict__ w_s,
+    __nv_bfloat16* __restrict__ y,
+    int M, int N, int K, int n_groups)
+{
+    q4_mma_splitk_rows_i8<8, false, 1>(x, w_q, w_s, y, M, N, K, blockIdx.x * 16, n_groups, K, 0);
+}
+
+extern "C" int glm5_qhc_up_i8(const void* x_bf16, const void* w_i8, const void* s_bf16,
+                             void* y_bf16, int M, int N, int K)
+{
+    if (M <= 0 || M > 8) return -1;
+    if (N <= 0 || K <= 0 || (K & 7) != 0 || (K & 127) != 0) return -1;
+    int blocks = (N + 15) / 16;
+    q4_hc_up_i8_kernel<<<blocks, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+        reinterpret_cast<const int8_t*>(w_i8),
+        reinterpret_cast<const __nv_bfloat16*>(s_bf16),
+        reinterpret_cast<__nv_bfloat16*>(y_bf16),
+        M, N, K, K >> 7);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// mixed[s,d] = (1/hc) * sum_h mix_w[s,h,d] * normed[s,h,d] with the branch
+// RMS norm applied INLINE (normed = x * inv_rms[s,h] * (1 + hc_norm[...]),
+// rounded to bf16 before the multiply — bitwise-matching the splitk kernel's
+// fused norm, same reduction tree as qhc_norm_kernel). WIDE variant for the
+// int8 decode chain: grid S*(H/256) blocks (the plain kernel's S blocks are
+// latency-bound at ~77 GB/s). Per-(s,d) math and accumulation order are
+// IDENTICAL to qhc_mix_mean_kernel -> bitwise-identical output for the same
+// normed values. Used ONLY on the GLM5_HC_INT8 path (default path untouched).
+__global__ void q4_hc_mix_mean_norm_kernel(
+    const __nv_bfloat16* __restrict__ mix_w,  // [S, HC*H] (post-sigmoid up out)
+    const __nv_bfloat16* __restrict__ x,      // [S, HC*H] raw hyper stream
+    const __nv_bfloat16* __restrict__ w_norm, // [HC*H] hc_norm weight
+    __nv_bfloat16* __restrict__ out,          // [S, H]
+    int S, int HC, int H, float eps)
+{
+    int seg = blockIdx.x;
+    int nt = H / 256;
+    int s = seg / nt;
+    int dt = seg - s * nt;
+    int tid = threadIdx.x;
+    if (s >= S) return;
+    int d = dt * 256 + tid;
+    // inv_rms[s, h] for all branches — same strided + tree pattern as
+    // qhc_norm_kernel (bitwise-matching the splitk kernel's inv_sm).
+    __shared__ float red[8][256];
+    float inv[8];
+    const __nv_bfloat16* xs = x + (size_t)s * HC * H;
+    for (int h = 0; h < HC; ++h) {
+        float sq = 0.0f;
+        for (int i = tid; i < H; i += 256) {
+            float v = __bfloat162float(xs[(size_t)h * H + i]);
+            sq += v * v;
+        }
+        red[h][tid] = sq;
+    }
+    __syncthreads();
+    for (int h = 0; h < HC; ++h) {
+        #pragma unroll
+        for (int off = 128; off > 0; off >>= 1) {
+            if (tid < off) red[h][tid] += red[h][tid + off];
+            __syncthreads();
+        }
+        inv[h] = rsqrtf(red[h][0] / (float)H + eps);
+    }
+    float acc = 0.0f;
+    for (int h = 0; h < HC; ++h) {
+        size_t idx = (size_t)s * HC * H + (size_t)h * H + d;
+        float nv = __bfloat162float(xs[(size_t)h * H + d]) * inv[h]
+            * (1.0f + __bfloat162float(w_norm[(size_t)h * H + d]));
+        acc += __bfloat162float(mix_w[idx]) * __bfloat162float(__float2bfloat16(nv));
+    }
+    out[(size_t)s * H + d] = __float2bfloat16(acc / (float)HC);
+}
+
+extern "C" int glm5_qhc_mix_mean_norm(
+    const void* mix_w_bf16, const void* x_bf16, const void* w_norm_bf16,
+    void* out_bf16, int S, int HC, int H, float eps)
+{
+    if (S <= 0 || HC <= 0 || HC > 8) return -1;
+    if (H <= 0 || H % 256 != 0) return -1;
+    int blocks = S * (H / 256);
+    q4_hc_mix_mean_norm_kernel<<<blocks, 256, 0, g_glm5_stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(mix_w_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(w_norm_bf16),
+        reinterpret_cast<__nv_bfloat16*>(out_bf16), S, HC, H, eps);
     CHECK_RET(cudaGetLastError());
     return 0;
 }
