@@ -37,6 +37,9 @@ Determinism / byte-identity md5 baselines (temp 0):
   `e62d0498ca43` before it.) Cross-check: the GEMV default path shows no drift between DP2c
   and DP4 — the `GLM5_MOE_GEMV=1` persist spot-check's mtp2 response md5 `aff369072f29`
   equals the banked GEMV sweep md5.
+- `ced691621090` — CLI determinism reference on the **int8 GDN path** (`GLM5_GDN_INT8=1`,
+  DP5 era, 2026-12-14), verified 3x identical. Flag-gated: the default path (flag unset)
+  reference remains `126fa567843a` — unchanged by the int8 kernels (decode-only, opt-in).
 - `239a8a19ff1e` — CLI determinism with ALL fixes ON (incl. opt-in hc-fused/lm-head; differs
   from `e1b674f9f500` only because those opt-in paths re-baseline accumulation by design).
 - `aff369072f29` — server sweep byte-identity: all 15 responses (5 modes × 3 reps)
@@ -159,8 +162,23 @@ Both stay in the tree as opt-in env-gated paths with parity tests
    (~32.8 MiB/layer vs our ~67.4 MB BF16 — half the bytes); our GDN proj+out = 1.47 ms/step
    at ~1.35 TB/s avg → int8 floor ~0.73 ms, **save ~0.7 ms/step**. Full evidence:
    [evidence/qwen4_decode_profile.md](../../evidence/qwen4_decode_profile.md) (DP4 section).
-4. **int8 dense projections** — ~1.5 ms ceiling (~18% of the step is dense/HC projections);
-   changes numerics → parity-gated (M4 ≤ 2e-2 + re-baseline).
+4. **int8 dense projections** — **GDN phase 1 LANDED (DP5, 2026-12-14, commit a7fb25d)**:
+   `GLM5_GDN_INT8=1` (opt-in, decode-only S<=8; prefill stays BF16) — int8 W8A16 group-128
+   weights (bf16 scales, ~4x finer than basalt's per-row), load-time GPU quantization
+   (`glm5_qgdn_quant_i8`), in-register int8->bf16 dequant on the mma path
+   (`q4_mma_splitk_rows_i8`), split-K out_proj (`q4_gdn_out_i8_splitk_kernel`). Eager A/B:
+   gdn_proj 1.048 → 0.605 ms (-42%), gdn_out 0.424 → 0.300 ms (-29%), combined **-0.57
+   ms/step**; sweep plain +7.4% (127.7 vs 118.7 tok/s), mtp2 145.3 (**new best**). Gates:
+   74 tests pass (5 new in `crates/engine/tests/qwen4_gdn_int8.rs`, CPU-ref max_rel 0.0);
+   losslessness mtp2+k3 PASS; int8-path determinism md5 `ced691621090` (default
+   `126fa567843a` unchanged). Remaining: (a) **HC chains** (hc_ffn/hc_attn, 1.78 ms/step
+   BF16 GEMV pool at 8192×2048 — same int8 mma primitives, estimated ~+0.8-0.9 ms/step
+   additional); (b) **format unification** (drop BF16 copies / int8 prefill to reclaim the
+   +1 GB dual-format VRAM; KV auto-sizing unaffected — absorbed by the 16384-token cap);
+   (c) **default-flip decision** after a soak period. Full evidence:
+   [evidence/qwen4_decode_profile.md](../../evidence/qwen4_decode_profile.md) (DP5
+   section); sweep table: [evidence/mtp/sweep/SUMMARY.md](../../evidence/mtp/sweep/SUMMARY.md)
+   (DP5 section).
 5. **NVFP4 experts** — basalt's actual expert format (E2M1 + UE4M3/16,
    `/home/chleba/Documents/basalt-git/...nvfp4_grouped_mma.cuh`); a quant-format campaign of
    its own, not a kernel tweak.

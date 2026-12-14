@@ -402,3 +402,24 @@ commit 9ab5785). Same harness (`tools/k_sweep.sh`), 700-token server completions
 - Tooling note: `GLM5_DECODE_PROFILE=3` (decodeprof3) is hard-gated to
   `s == 1 && !speculative_mode` (`qwen4_forward.rs` ~391/588/880/1194) — it emits NOTHING in
   speculative mode, so verify-shape attribution used `GLM5_SPEC_PROFILE` instead.
+
+## DP5 int8 re-sweep (2026-12-14, int8 W8A16 GDN decode projections — GLM5_GDN_INT8=1)
+
+Commit a7fb25d lands opt-in int8 W8A16 group-128 GDN decode projections
+(`GLM5_GDN_INT8=1`, decode-only S<=8; prefill stays BF16 — dual format, +1 GB
+VRAM when flagged, KV auto-sizing unaffected). Same harness, flag ON, r2/r3
+(r1 warm-up):
+
+| mode          | int8 r2 | int8 r3 | banked r2 | banked r3 |
+|---------------|--------:|--------:|----------:|----------:|
+| plain         | 127.5   | 127.7   | 118.8     | 118.7     |
+| dflash2 K=3   | 143.5   | 143.5   | 142.1     | 142.1     |
+| mtp K=1       | 138.0   | 138.0   | 133.1     | 133.4     |
+| mtp K=2       | 145.0   | 145.3   | 141.7     | 141.5     |
+| mtp K=3       | 135.5   | 135.6   | 129.7     | 130.3     |
+
+Plain **+7.4%**; mtp2 145.3 is a **new best**. All 15 responses byte-identical,
+single md5 `21feff5ebf56` — the losslessness arbiter HOLDS (whole-path change
+like DP2a/b/c: plain decode and drafter verify share the int8 numerics).
+Segment A/B, design, and gates: evidence/qwen4_decode_profile.md (DP5
+section).

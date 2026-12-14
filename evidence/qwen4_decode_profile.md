@@ -391,3 +391,78 @@ is int8 projections — basalt uses int8 rows + fp32 scales for qkv/z/out:
 — that is PERF_ROADMAP lever 4, parity-gated (M4 prefill <= 2e-2 +
 re-baseline; the M4 decode-step gate is unusable, see
 [M4_TRANSFORMERS_PARITY.md](../notes/qwen4/M4_TRANSFORMERS_PARITY.md)).
+
+## DP5 after-profile (2026-12-14, int8 W8A16 GDN decode projections — commit a7fb25d)
+
+Landed as commit a7fb25d "feat(qwen4): int8 W8A16 group-128 GDN decode
+projections (GLM5_GDN_INT8=1, default OFF)". Opt-in via `GLM5_GDN_INT8=1`;
+decode-only (S<=8) — prefill keeps BF16 weights (dual format, +1 GB VRAM when
+flagged). VRAM/KV check: auto-sizing is IDENTICAL with the flag ON and OFF
+(16384 x 4 slots = 65536 KV tokens) — the +1 GB is absorbed by the
+16384-token family cap, no KV capacity loss.
+
+Design:
+
+- **Format**: int8 W8A16 group-128 — weights int8 [N,K] + bf16 scales
+  [N,K/128], symmetric max-abs per 128-group (~4x finer than basalt's per-row
+  scales).
+- **Load-time quantization**: `glm5_qgdn_quant_i8` (BF16 -> int8+scales, on
+  GPU, at model load when the flag is set).
+- **Decode mma path**: `q4_mma_splitk_rows_i8` dequantizes int8->bf16
+  IN-REGISTER at smem-store (coalesced uint4 int8 loads: one uint4 = 16 int8
+  = a full 16-element chunk), same mma.sync + fp32 accumulation as the BF16
+  kernel. a/b activations stay BF16 (128 KB).
+- **out_proj split-K**: `q4_gdn_out_i8_splitk_kernel` (4 K-chunks x 128
+  row-tiles = 512 blocks, f32 partials [4,S,N], fixed-order chunk reduce)
+  replacing the occupancy-bound cuBLAS dispatch (128 blocks, 640 GB/s). The
+  first int8 attempt was 0.395 ms — occupancy-bound; split-K fixed it.
+- **WHY mma not GEMV**: the scalar GEMV form only reaches ~600-740 GB/s (MoE
+  persist measured), the mma grouped form 1.45 TB/s — int8 must ride the mma
+  path to convert halved bytes into halved time.
+
+Perf (GLM5_DECODE_PROFILE=3, CLI generate, eager, 128 generated tokens, mean
+over the last 100 steps):
+
+| segment    | BF16 (banked) | int8     | delta                    |
+|------------|---------------|----------|--------------------------|
+| gdn_proj  | 1.048 ms      | 0.605 ms | **-42%**                 |
+| gdn_out   | 0.424 ms      | 0.300 ms | **-29%** (split-K)       |
+| gdn_core  | 0.292 ms      | 0.292 ms | unchanged                |
+| moe_routed| ~1.14 ms      | ~1.14 ms | unchanged                |
+
+Combined **-0.57 ms/step**. Default (flag unset) path exactly banked
+(1.048/0.424/0.298/1.131).
+
+k_sweep (flag ON, r2/r3, vs banked — full table:
+evidence/mtp/sweep/SUMMARY.md, DP5 section):
+
+| mode          | int8 r2/r3 | banked      | delta                |
+|---------------|-----------:|-------------|----------------------|
+| plain         | 127.5/127.7| 118.8/118.7 | **+7.4%**            |
+| dflash2 K=3   | 143.5/143.5| 142.1        | +1.0%                |
+| mtp K=1       | 138.0/138.0| 133.1/133.4 | +3.6%                |
+| mtp K=2       | 145.0/145.3| 141.7/141.5 | **+2.5% — new best** |
+| mtp K=3       | 135.5/135.6| 129.7/130.3 | +4.4%                |
+
+All 15 responses byte-identical, md5 `21feff5ebf56` — the losslessness
+arbiter HOLDS (whole-path change like DP2a/b/c: plain decode and drafter
+verify share the int8 numerics).
+
+Gates: 74 tests pass (5 new in `crates/engine/tests/qwen4_gdn_int8.rs`:
+`quant_error_bound`, `grouped_proj_int8_parity`, `out_proj_int8_parity`,
+`out_proj_int8_splitk_parity` — CPU-ref exact-match max_rel 0.0 —,
+`determinism_and_s_invariance`). Losslessness mtp2+k3 PASS (1330 bytes).
+Determinism: int8-path CLI md5 `ced691621090` x3 (new flag-gated reference;
+default-path `126fa567843a` unchanged). Coherent output.
+
+Numerics note: weight-only quantization error (~0.1-0.3% relative per
+projection output; activations stay BF16, no activation quant) — deliberately
+chosen over basalt's int8-activations s8-mma format to keep the M4-prefill
+gate meaningful (prefill stays BF16 in phase 1) and the numerics drift
+minimal.
+
+Phase-2 options: (a) unify formats (drop BF16 copies, prefill dequant-scratch
+or int8 prefill kernels) to reclaim the +1 GB; (b) extend the same machinery
+to the HC chains (hc_ffn/hc_attn, 1.78 ms/step BF16 GEMV pool at 8192x2048 —
+same int8 mma primitives, estimated ~+0.8-0.9 ms/step additional); (c)
+default-flip decision after a soak period.
