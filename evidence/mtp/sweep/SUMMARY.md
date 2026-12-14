@@ -305,3 +305,55 @@ as expected for a bitwise-identical change.
   chain into neighboring ops), and moe_routed (1.14 ms, ~15x off its
   bandwidth floor) remains the largest absolute headroom via a
   persistent/batched-expert kernel.
+
+## DP3 re-sweep (2026-12-13, persistent fused MoE decode — GLM5_MOE_PERSIST=1, S==1 gate)
+
+Commit 95c9541 lands the persistent fused MoE decode kernel
+(`qwen4_moe_gemv_persist_kernel<4>`): ONE launch per MoE layer replacing the
+GEMV path's three (gate_up, down, reduce), with a device-wide phase barrier
+between gate/up and down and device-side counter self-reset (CUDA-graph-replay
+safe). Opt-in `GLM5_MOE_PERSIST=1`, gated to S==1 decode steps only. Eager A/B
+(GLM5_DECODE_PROFILE=3): moe_routed 1.133 → 0.797 ms/step (1.42x), total step
+15.340 → 14.692 ms — see evidence/qwen4_decode_profile.md (DP3 section).
+
+Sweep re-run with `GLM5_MOE_PERSIST=1` (S==1 gate active), same harness, 700-
+token server completions, stable r2/r3 reps (r1 runs slow in every sweep —
+warm-up):
+
+| mode          | persist r2 | persist r3 | banked r2 | banked r3 |
+|---------------|-----------:|-----------:|----------:|----------:|
+| plain         | 122.6      | 123.5      | 118.8     | 118.7     |
+| dflash2 K=3   | 141.6      | 141.6      | 142.1     | 142.1     |
+| mtp K=1       | 132.7      | 132.7      | 133.1     | 133.4     |
+| mtp K=2       | 141.3      | 141.4      | 141.7     | 141.5     |
+| mtp K=3       | 130.3      | 130.2      | 129.7     | 130.3     |
+
+Plain mean 122.2 vs banked 118.5 tok/s = **+3.1%**; drafter modes at banked
+within noise (the win is plain-only because the gate restricts the kernel to
+S==1 decode steps; verify batches S=3..4 keep the GEMV path).
+
+### All-S<=8 regression measurement (motivated the S==1 gate)
+
+With persist enabled for ALL S<=8 (including verify batches S=3..4), drafter
+modes regressed: dfk3 ~131.1 tok/s (-7.4% vs 141.6), mtp2 ~137.7 (-2.6% vs
+141.4), while plain still won (~122.4). The GEMV path already fills the GPU
+at S>=2 and the persist kernel's grid barrier/handout overhead does not pay
+there — hence the `s == 1` gate in `qwen4_forward.rs`. Do not re-try
+persist-for-all-S.
+
+### DP3 gates (flag ON)
+
+- **Losslessness (server)**: `tools/spec_losslessness_server.sh mtp2 k3` —
+  PASS, byte-identical.
+- **Losslessness (sweep)**: drafter responses byte-identical to the BANKED
+  GEMV md5 `4c532a39f3d9` (committed tokens come from the target's GEMV
+  verify pass); plain persist responses self-consistent at md5
+  `1ca93c160351` (persist re-baselines MoE accumulation grouping by design).
+- **Determinism (CLI)**: 3x 512-token temp-0 generations byte-identical,
+  md5 `fbfd101d174604f8`.
+- **Test suite**: 68/68 pass (67 banked + new `qwen4_moe_persist`: parity
+  max_rel 9.814e-6, argmax 8/8, bitwise determinism, bitwise S-invariance
+  S=1 vs S=8, NaN-sentinel clean).
+- **M4 transformers parity**: NOT yet run for the persist path (numerics
+  differ from GEMV) — required before flipping the default; default stays
+  GEMV.

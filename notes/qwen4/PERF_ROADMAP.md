@@ -65,6 +65,12 @@ Speed section) needs roughly another 2.6x step-time reduction (~3.2 ms/step).
 - **Fast lm_head GEMV** (`GLM5_HEAD_FAST=1`, `glm5_lm_head_fast`): **0.911 vs 0.905 ms** —
   no win; the existing sinv-mma lm_head is already at the bandwidth floor. Dead end unless
   the surrounding sampling/epilogue changes.
+- **Persistent MoE for ALL S<=8** (i.e. `GLM5_MOE_PERSIST` without its S==1 gate): drafter
+  modes REGRESSED — dfk3 ~131.1 tok/s (-7.4% vs 141.6), mtp2 ~137.7 (-2.6% vs 141.4) —
+  while plain still won (~122.4). The GEMV path already fills the GPU at S>=2 (verify
+  batches S=3..4 included) and the persist kernel's grid barrier/handout overhead does not
+  pay there. The landed kernel is therefore gated to S==1 decode steps only
+  (`qwen4_forward.rs`). Do NOT re-try persist-for-all-S.
 
 Both stay in the tree as opt-in env-gated paths with parity tests
 (`crates/engine/tests/qwen4_dp2c_kernels.rs`); they are OFF by default.
@@ -72,7 +78,17 @@ Both stay in the tree as opt-in env-gated paths with parity tests
 ## 5. Ranked next-stage levers
 
 1. **moe_routed persistent/batched-expert kernel** — 1.14 ms, **~15x off its bandwidth
-   floor**, the largest absolute headroom. Reference implementation (basalt):
+   floor**, the largest absolute headroom. **IMPLEMENTED (DP3, 2026-12-13) — banked as an
+   opt-in**: commit 95c9541 lands `qwen4_moe_gemv_persist_kernel<4>`
+   (`GLM5_MOE_PERSIST=1`, S==1 decode only) — ONE launch per MoE layer replacing the GEMV
+   path's three (gate_up, down, reduce). Eager A/B: moe_routed 1.133 → 0.797 ms/step
+   (1.42x), total step 15.340 → 14.692 ms; graph-mode sweep plain mean 118.5 → 122.2 tok/s
+   (+3.1%). Default stays GEMV pending M4 transformers parity (persist re-baselines
+   accumulation grouping). Full A/B + lessons: [evidence/qwen4_decode_profile.md](../../evidence/qwen4_decode_profile.md)
+   (DP3 section); sweep table: [evidence/mtp/sweep/SUMMARY.md](../../evidence/mtp/sweep/SUMMARY.md)
+   (DP3 re-sweep). Remaining headroom in the landed kernel: down phase ~400 GB/s effective
+   (latency-bound, 2 MB/layer) + ~2.5 µs grid barrier — larger per-warp down tiles/ILP,
+   cp.async inter reads, cheaper barrier. Reference implementation (basalt):
    `/home/chleba/Documents/basalt-git/src/models/qwen4exp/kernels/dec_moe_kernels.cuh` —
    `dm_route` plans ALL groups up front + grouped MMA streaming weights through shared
    memory, with fixed-order deterministic tree reductions (deterministic, unlike GLM's
@@ -92,8 +108,9 @@ Basalt reference point: plain **313 tok/s** on the same model + GPU
 
 ## 6. Gates recipe (any perf change)
 
-1. `cargo test --release -p glm5-engine -p glm5-kernels` — 67 tests (incl. 3 DP2c kernel
-   parity tests; the two `qwen4_layer_trace` full-checkpoint tests are VRAM-mutex-serialized).
+1. `cargo test --release -p glm5-engine -p glm5-kernels` — 68 tests (incl. 3 DP2c kernel
+   parity tests + `qwen4_moe_persist`; the two `qwen4_layer_trace` full-checkpoint tests
+   are VRAM-mutex-serialized).
 2. `tools/spec_losslessness_server.sh mtp2 k3` — server-path byte-identity vs `--drafter none`.
 3. `tools/k_sweep.sh` — 5 modes × 3 reps; all 15 responses must be byte-identical unless
    numerics changed by design (then re-baseline + record the new md5).
@@ -120,6 +137,15 @@ Opt-in (default OFF — FAILED perf gates, do not enable for perf):
 
 - `GLM5_HC_FUSED=1` — fused HC mix chain (1.86 vs 0.89 ms cuBLAS at 8192×2048).
 - `GLM5_HEAD_FAST=1` — fast lm_head GEMV (0.911 vs 0.905 ms).
+
+Opt-in (default OFF — banked win, pending default-flip):
+
+- `GLM5_MOE_PERSIST=1` — persistent fused MoE decode kernel
+  (`qwen4_moe_gemv_persist_kernel<4>`, one launch per MoE layer), gated to S==1 decode
+  steps ONLY. moe_routed 1.133 → 0.797 ms/step eager (1.42x); plain sweep mean 118.5 →
+  122.2 tok/s (+3.1%). Do NOT enable for S>=2 (drafter modes regress — see section 4).
+  Default stays GEMV pending M4 transformers parity (persist re-baselines accumulation
+  grouping by design).
 
 Diagnostics: `GLM5_DECODE_PROFILE` (=2 CUDA events, =3 fine-grained phase accumulator),
 `GLM5_SPEC_PROFILE`, `GLM5_MTP_PROFILE`, `GLM5_NO_GRAPH`, `GLM5_SPEC_REJECT_ALL` (debug

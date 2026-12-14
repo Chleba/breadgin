@@ -223,3 +223,69 @@ basalt reference (plain 313 tok/s): step is ~8.4 ms; dominators unchanged
 Next levers: the hc chains need a different formulation (the mix chain is
 cuBLAS-bound, not fusion-bound), and moe_routed (1.14) still has the biggest
 absolute headroom via a persistent/batched-expert kernel.
+
+## DP3 after-profile (2026-12-13, persistent fused MoE decode kernel — GLM5_MOE_PERSIST=1)
+
+Landed as commit 95c9541 "feat(qwen4): persistent fused MoE decode kernel
+(GLM5_MOE_PERSIST=1, S==1 decode)". `qwen4_moe_gemv_persist_kernel<4>`
+(cuda/glm5_kernels.cu ~5057) replaces the GEMV path's three launches per MoE
+layer (gate_up, down, reduce) with ONE launch: counter handout (ctr[0] gate_up
+items, ctr[1] down items), a device-wide phase barrier between gate/up and
+down (threadfence + atomicAdd, last block flips the flag), warp-granular
+8-row down items covering all K=2048 rows, block-wide fixed-order topk fold
+(s_fold[WARPS] + post-fold __syncthreads), and device-side counter self-reset
+at kernel end (CUDA-graph-replay safe). Opt-in via `GLM5_MOE_PERSIST=1`,
+gated to S==1 decode steps ONLY (rationale below).
+
+A/B (GLM5_DECODE_PROFILE=3, CLI generate, eager, 128 generated tokens, mean
+over the last 100 steps):
+
+| segment    | GEMV baseline | persist  | delta                  |
+|------------|---------------|----------|------------------------|
+| moe_routed | 1.133 ms      | 0.797 ms | **-0.336 ms (1.42x)**  |
+| total step | 15.340 ms     | 14.692 ms | -0.648 ms             |
+
+(An earlier 0.736 ms moe_routed number was INVALID — measured on a kernel
+covering only half the down rows; superseded by the fixed kernel.)
+
+Why S==1 only: with persist enabled for ALL S<=8 (including verify batches
+S=3..4), drafter modes regressed — dfk3 ~131.1 tok/s (-7.4% vs 141.6), mtp2
+~137.7 (-2.6% vs 141.4) — while plain still won (~122.4). The GEMV path
+already fills the GPU at S>=2 and the persist kernel's grid barrier/handout
+overhead does not pay there; hence the `s == 1` gate in `qwen4_forward.rs`.
+
+Validator-caught bugs (lessons learned — the first parity run PASSED while
+the kernel was wrong):
+
+1. **CRITICAL — down-row coverage**: `dn_tiles = K >> 4` with 8-row down
+   items wrote only rows 0..1023 of 2048; the fold read stale scratch for the
+   upper half (production partials are non-zeroed). Fixed to `K >> 3` with
+   verified row mapping.
+2. **CRITICAL — test masking**: the parity test shared the partials buffer
+   with the GEMV path, which ran first and pre-filled the unwritten half —
+   masking bug (1) so parity/determinism/S-invariance all "passed". Fixed
+   with NaN-sentinel poisoning before every invocation + a NaN-free assert.
+3. **MAJOR — SMEM cross-round race**: s_fold/s_dn next-round tid0 overwrites
+   were unordered vs the previous round's fold reads; fixed with
+   __syncthreads after the fold loop.
+4. minor: hidden_size/128 > 16 entry guard added.
+
+Post-fix test `qwen4_moe_persist`: parity max_rel 9.814e-6 (<= 2e-2), argmax
+8/8, bitwise run-to-run determinism, bitwise S-invariance (S=1 vs S=8),
+sentinel clean. Full suite 68/68 (67 banked + 1 new).
+
+Gates (flag ON): `tools/spec_losslessness_server.sh mtp2 k3` PASS
+byte-identical; k_sweep drafter responses byte-identical to the banked GEMV
+md5 `4c532a39f3d9` (committed tokens come from the target's GEMV verify
+pass); plain persist responses self-consistent at md5 `1ca93c160351`; CLI
+determinism 3x (512-tok, temp 0) `fbfd101d174604f8`. Sweep table:
+evidence/mtp/sweep/SUMMARY.md (DP3 re-sweep).
+
+Remaining headroom: the down phase runs ~400 GB/s effective on real weights
+(latency-bound, 2 MB/layer) plus ~2.5 µs grid barrier; candidates: larger
+per-warp down tiles/ILP, cp.async inter reads, cheaper barrier. TEMP
+ctr[200..203] phase instrumentation remains in the kernel (harmless,
+graph-safe; remove when the campaign concludes). Persist numerics differ from
+GEMV (different accumulation grouping) — M4 transformers parity (<= 2e-2,
+`tools/convert_m4.py` recipe) is still required before flipping the default;
+default stays GEMV.
