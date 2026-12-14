@@ -938,14 +938,21 @@ fn run_qwen4_moe_forward(
     // device-side). Numerics differ from GEMV (folded reduce + same per-row
     // fixed-order discipline, different grouping) -> re-baselined when
     // enabled; determinism contract (bitwise S-invariance, run-to-run) holds.
-    // S==1 only: at verify batch sizes S=3..4 the GEMV path already fills the
-    // GPU and the persist kernel's grid barrier/handout overhead regresses the
-    // drafter modes (measured 2026-12-13: mtp2 137.7 vs 141.4 banked, dfk3
-    // 131.1 vs 141.6 with persist on for all S<=8). Plain decode (S=1) wins:
-    // 122.4 vs 118.5 tok/s.
-    let moe_persist = s == 1
-        && moe_gemv
-        && std::env::var("GLM5_MOE_PERSIST").map_or(false, |v| v == "1");
+    // S==1 only by default: at verify batch sizes S=3..4 the GEMV path already
+    // fills the GPU and the persist kernel's grid barrier/handout overhead
+    // regressed the drafter modes in the earlier in-server sweep (measured
+    // 2026-12-13: mtp2 137.7 vs 141.4 banked, dfk3 131.1 vs 141.6 with persist
+    // on for all S<=8). Plain decode (S=1) wins: 122.4 vs 118.5 tok/s.
+    // GLM5_MOE_PERSIST modes: unset/other = OFF (GEMV path); "1" = persist at
+    // S==1 only (banked opt-in); "2" = DIAGNOSTIC all-S mode (persist at every
+    // S<=8, i.e. verify batches too) — for in-server A/B vs the standalone
+    // production-shape bench, which shows persist COLD winning at every S.
+    let moe_persist_max_s = match std::env::var("GLM5_MOE_PERSIST").as_deref() {
+        Ok("1") => 1usize,
+        Ok("2") => 8usize,
+        _ => 0usize,
+    };
+    let moe_persist = s <= moe_persist_max_s && moe_gemv;
     if moe_persist {
         check(
             unsafe {

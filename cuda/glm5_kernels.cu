@@ -5037,10 +5037,14 @@ extern "C" int glm5_qwen4_moe_gemv(
 //   barrier: every block arrives (threadfence + atomicAdd); the last block
 //     flips the phase flag; all inter writes are visible device-wide before
 //     any down item runs (kernel-boundary-equivalent ordering, one launch).
-//   down: item = (slot, 8-row tile of hidden), WARP-granular (one warp per
+//   down: item = (slot, 16-row tile of hidden), WARP-granular (one warp per
 //     item, same lane mapping as the GEMV path), FP32 fixed-order
-//     accumulation, topk_w scaling, partials f32. The block whose warp
-//     finishes a token's last down tile folds the topk reduce block-wide
+//     accumulation, topk_w scaling, partials f32. One warp computes BOTH
+//     row-halves of its 16-row tile (word pairs x/y = rows 0-7, z/w = rows
+//     8-15), so each tile's weight words are read ONCE (the 8-row variant
+//     read every tile twice, once per half). Per-row k-accumulation order is
+//     unchanged -> bitwise identical to the 8-row version. The block whose
+//     warp finishes a token's last down tile folds the topk reduce block-wide
 //     (output float4 range split across the block's warps; fixed k-order
 //     float4 sum per element -> bitwise identical to a single-warp fold).
 // Determinism contract: each output row's FP32 accumulation order depends
@@ -5079,8 +5083,9 @@ __global__ void __launch_bounds__(32 * WARPS, 4) qwen4_moe_gemv_persist_kernel(
     const int lane = tid & 31;
     const int slots = S * topk;
     const int gu_tiles = NINTER >> 4;         // 16-row tiles per slot's inter row
-    const int dn_tiles = K >> 3;              // 8-row items per slot's output row
-                                              // (K/8 items x 8 rows = full K coverage)
+    const int dn_tiles = K >> 4;              // 16-row items per slot's output row
+                                              // (K/16 items x 16 rows = full K coverage;
+                                              // both row-halves per item -> weights read once)
     const int total_gu = slots * gu_tiles;
     const int total_dn = slots * dn_tiles;
     const int groupID = lane >> 2;
@@ -5201,7 +5206,7 @@ __global__ void __launch_bounds__(32 * WARPS, 4) qwen4_moe_gemv_persist_kernel(
             ctr[3] = 1u;                      // exactly one block flips the flag
             __threadfence();
         }
-        while (*(volatile unsigned int*)&ctr[3] == 0u) __nanosleep(256);
+        while (*(volatile unsigned int*)&ctr[3] == 0u) __nanosleep(64);
         __threadfence();                      // acquire: see all inter writes
         s_t1 = clock64();
         ctr[200] = (unsigned int)(s_t1 - s_t0);
@@ -5231,10 +5236,8 @@ __global__ void __launch_bounds__(32 * WARPS, 4) qwen4_moe_gemv_persist_kernel(
         // process this warp's item, then re-pull as a block while items remain
         {
             const int slot = it / dn_tiles;
-            const int tile8 = it - slot * dn_tiles;
-            const int tile = tile8 >> 1;          // 16-row warp tile in the repacked layout
-            const int half = tile8 & 1;           // 0: rows 0-7 (word pair x/y), 1: rows 8-15 (z/w)
-            const int row_base = tile8 * 8;
+            const int tile = it - slot * dn_tiles; // 16-row warp tile in the repacked layout
+            const int row_base = tile * 16;
             const int eid = topk_idx[slot];
             const float wt = topk_w[slot];
 
@@ -5242,17 +5245,21 @@ __global__ void __launch_bounds__(32 * WARPS, 4) qwen4_moe_gemv_persist_kernel(
             const __nv_bfloat16* d_sc = reinterpret_cast<const __nv_bfloat16*>(ds_ptrs[eid]) + (size_t)tile * D_groups * 16;
             const __half* x_row = inter + (size_t)slot * NINTER;
 
-            // Row-half select WITHIN each uint4 (word0/1 = row_lo, word2/3 =
-            // row_hi — see the GEMV layout comment); both k-half uint4s are
-            // loaded, the half's word pair is used -> full 128-k coverage.
-            float acc0 = 0.0f;
+            // BOTH row-halves of the tile in one pass: word pairs x/y = rows
+            // 0-7, z/w = rows 8-15 (see the GEMV layout comment). Per-row
+            // k-accumulation order is IDENTICAL to the 8-row version (k
+            // ascending within each 128-group, groups ascending, same fma
+            // order, same scale index) -> bitwise-identical partials.
+            float acc0 = 0.0f, acc1 = 0.0f;
             #pragma unroll 4
             for (int grp = 0; grp < D_groups; ++grp) {
                 const uint4 dw0 = ld_cs_u4(d_tile + (size_t)grp * 64 + lane);
                 const uint4 dw1 = ld_cs_u4(d_tile + (size_t)grp * 64 + 32 + lane);
-                const uint32_t da[2] = {half ? dw0.z : dw0.x, half ? dw1.z : dw1.x};  // k, k+1
-                const uint32_t db[2] = {half ? dw0.w : dw0.y, half ? dw1.w : dw1.y};  // k+8, k+9
-                float p0 = 0.0f;
+                const uint32_t da[2] = {dw0.x, dw1.x};   // rows 0-7: k, k+1
+                const uint32_t db[2] = {dw0.y, dw1.y};   // rows 0-7: k+8, k+9
+                const uint32_t dc[2] = {dw0.z, dw1.z};   // rows 8-15: k, k+1
+                const uint32_t dd[2] = {dw0.w, dw1.w};   // rows 8-15: k+8, k+9
+                float p0 = 0.0f, p1 = 0.0f;
                 #pragma unroll
                 for (int kh = 0; kh < 2; ++kh) {
                     const int kbase = grp * 128 + kh * 64;
@@ -5260,23 +5267,30 @@ __global__ void __launch_bounds__(32 * WARPS, 4) qwen4_moe_gemv_persist_kernel(
                     for (int ks = 0; ks < 4; ++ks) {
                         const int sh = ks * 4;
                         const int base = kbase + ks * 16 + tid_g * 2;
-                        float2 x0 = __half22float2(*reinterpret_cast<const __half2*>(x_row + base));
-                        float2 x8 = __half22float2(*reinterpret_cast<const __half2*>(x_row + base + 8));
+                        const float2 x0 = __half22float2(*reinterpret_cast<const __half2*>(x_row + base));
+                        const float2 x8 = __half22float2(*reinterpret_cast<const __half2*>(x_row + base + 8));
                         p0 = fmaf(qwen4_gemv_nibble(da[kh], sh),     x0.x, p0);
                         p0 = fmaf(qwen4_gemv_nibble(da[kh], sh + 16), x0.y, p0);
                         p0 = fmaf(qwen4_gemv_nibble(db[kh], sh),     x8.x, p0);
                         p0 = fmaf(qwen4_gemv_nibble(db[kh], sh + 16), x8.y, p0);
+                        p1 = fmaf(qwen4_gemv_nibble(dc[kh], sh),     x0.x, p1);
+                        p1 = fmaf(qwen4_gemv_nibble(dc[kh], sh + 16), x0.y, p1);
+                        p1 = fmaf(qwen4_gemv_nibble(dd[kh], sh),     x8.x, p1);
+                        p1 = fmaf(qwen4_gemv_nibble(dd[kh], sh + 16), x8.y, p1);
                     }
                 }
-                acc0 = fmaf(p0, __bfloat162float(__ldg(d_sc + (size_t)grp * 16 + groupID + (half << 3))), acc0);
+                acc0 = fmaf(p0, __bfloat162float(__ldg(d_sc + (size_t)grp * 16 + groupID)), acc0);
+                acc1 = fmaf(p1, __bfloat162float(__ldg(d_sc + (size_t)grp * 16 + groupID + 8)), acc1);
             }
             #pragma unroll
             for (int off = 2; off > 0; off >>= 1) {
                 acc0 += __shfl_xor_sync(0xffffffffu, acc0, off);
+                acc1 += __shfl_xor_sync(0xffffffffu, acc1, off);
             }
             if (tid_g == 0) {
-                int r0 = row_base + groupID;
+                const int r0 = row_base + groupID;
                 partials[(size_t)slot * K + r0] = wt * acc0;
+                partials[(size_t)slot * K + r0 + 8] = wt * acc1;
             }
         // Publish the partials, then count this token's down tiles done; the
         // warp whose increment completes the token RECORDS it in s_fold. After
@@ -5389,7 +5403,7 @@ extern "C" int glm5_qwen4_moe_gemv_persist(
         persist_blocks[dev] = sms * per;
     }
     const int total_gu_items = slots * ((moe_inter_size + 15) / 16);
-    const int total_dn_items = slots * ((hidden_size + 7) / 8);   // 8-row down items
+    const int total_dn_items = slots * ((hidden_size + 15) / 16); // 16-row down items
     int blocks = persist_blocks[dev];
     // Enough blocks that the down phase can use the whole co-resident grid,
     // but no more: one gate/up item per block, then one down chunk (WARPS
@@ -5410,6 +5424,7 @@ extern "C" int glm5_qwen4_moe_gemv_persist(
     CHECK_RET(cudaGetLastError());
     return 0;
 }
+
 
 extern "C" int glm5_moe_w4a16_gpu_all(
     const void* X_bf16,
