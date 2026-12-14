@@ -337,3 +337,57 @@ NaN-sentinel clean, S=8 bitwise determinism.
 `s == 1 && !speculative_mode` (`qwen4_forward.rs` ~391/588/880/1194) — it emits NOTHING in
 speculative mode. Verify-shape attribution (e.g. the =2 verify_ms A/B) must use
 `GLM5_SPEC_PROFILE` instead.
+
+## DP4 after-profile (2026-12-14, fused GDN decode core — commit 53b13eb)
+
+Landed as commit 53b13eb "feat(qwen4): fused GDN decode core (DP4) — 6->2
+launches per layer, bitwise". `qgdn_recurrent_fused_kernel` (1024 threads,
+grid dim3(HV, 1, B)) replaces the five-kernel decode sequence
+{`glm5_split_2d_bf16` ×2, `qgdn_gating`, `qgdn_recurrent_reg128`,
+`qgdn_norm_gate`} on the decode paths — **6 → 2 launches per GDN layer**
+(conv + fused recurrent). The fused kernel reads q/k/v directly from the
+fused conv output (per-token [q|k|v] layout), does gating in-kernel
+(identical formula and expression order), and applies RMSNormGated + sigmoid
+z gate in the epilogue with the identical reduction order — including the
+bf16 round of the recurrent output before RMS. Prefill (non-spec S >= 2)
+keeps the original kernel sequence; the spec variants
+(`qgdn_recurrent_spec_d`) were refactored to the same fused layout (replay
+rows read stored f32 gates).
+
+Perf (GLM5_DECODE_PROFILE=3, CLI generate, eager, temp 0, real checkpoint):
+
+| segment   | DP2c before | DP4 after | delta        |
+|-----------|-------------|-----------|--------------|
+| gdn_core  | 0.350 ms    | 0.297 ms  | **-15%**     |
+| gdn_proj  | 1.046 ms    | 1.046 ms  | unchanged    |
+| gdn_out   | 0.420 ms    | 0.420 ms  | unchanged    |
+| moe_routed| 1.130 ms    | 1.130 ms  | unchanged    |
+
+Eager step ~15.27 ms (was 15.32).
+
+**Bitwise proof:** pre-fusion vs post-fusion CLI output identical (md5
+`126fa567843a`, git-stash A/B on the same command). Gates: 69 tests pass,
+GDN parity suite 10/10, losslessness mtp2+k3 PASS (1348 bytes), determinism
+3x identical.
+
+**Corrected bandwidth arithmetic** (fixes an error in the earlier inspection
+notes): per-SEGMENT times are per-STEP totals over the 30 GDN layers, not
+per-layer. gdn_proj 1.046 ms / 30 = 34.9 µs/layer for ~50.6 MB of weights =
+**~1.45 TB/s (~85% of the ~1.7 TB/s peak) — NEAR FLOOR**, little
+bitwise-safe headroom. gdn_out 0.420/30 = 14 µs for 16.8 MB = ~1.2 TB/s.
+gdn_core 0.297/30 = 9.9 µs for ~4.3 MB (state 2.1 r + 2.1 w + conv +
+activations) = ~435 GB/s — latency/launch-bound; after the fusion the
+remaining cost is the recurrent kernel's serial structure (register state
+tile, syncthreads per token), and deeper restructuring (basalt-style:
+persistent mid-chain kernel fusing proj+recurrence+out with TMA state
+staging, PDL, int8 weights) would break the bitwise contract or require the
+int8 campaign.
+
+**Strategic conclusion for lever 3:** the GDN bitwise-safe pool is now
+mostly exhausted (proj near floor, core fused). The REAL remaining GDN lever
+is int8 projections — basalt uses int8 rows + fp32 scales for qkv/z/out:
+~32.8 MiB/layer vs our ~67.4 MB BF16, half the bytes; our GDN proj+out =
+1.47 ms/step at ~1.35 TB/s avg → int8 floor ~0.73 ms, **save ~0.7 ms/step**
+— that is PERF_ROADMAP lever 4, parity-gated (M4 prefill <= 2e-2 +
+re-baseline; the M4 decode-step gate is unusable, see
+[M4_TRANSFORMERS_PARITY.md](../notes/qwen4/M4_TRANSFORMERS_PARITY.md)).

@@ -24,9 +24,19 @@ the recommended default (no separate drafter checkpoint dependency).
 
 Determinism / byte-identity md5 baselines (temp 0):
 
-- `e1b674f9f500` — CLI 512-token RoPE-prompt generate, new default (gdn grouping ON) vs
-  all-fixes-off: byte-identical. This is the fresh-prompt CLI determinism reference (the
-  historical `e62d0498ca43` prompt was not archived).
+- `126fa567843a` — **CLI determinism reference (DP4 era, 2026-12-14), fully archived**:
+  `./target/release/glm53f-sm80 generate --model-dir ./models/Qwen4-35B-A3B-GPTQ-Int4
+  --no-vision --prompt "In rotary position embeddings (RoPE), the rotation applied to
+  head-dimension pair (2i, 2i+1) at position m uses angle theta_i = base^(-2i/d). Explain
+  precisely why the attention score between positions m and n depends only on m - n, deriving
+  it from the complex-exponential form of the query and key rotations. Then explain one
+  practical consequence for position interpolation when extending context length."
+  --max-tokens 512 --temperature 0`, md5 over stdout. Verified 3x identical, and proven
+  unchanged by the DP4 GDN fusion (git-stash A/B). (Historical: the DP2c-era reference
+  `e1b674f9f500` is NOT reproducible — its exact recipe was not archived, like
+  `e62d0498ca43` before it.) Cross-check: the GEMV default path shows no drift between DP2c
+  and DP4 — the `GLM5_MOE_GEMV=1` persist spot-check's mtp2 response md5 `aff369072f29`
+  equals the banked GEMV sweep md5.
 - `239a8a19ff1e` — CLI determinism with ALL fixes ON (incl. opt-in hc-fused/lm-head; differs
   from `e1b674f9f500` only because those opt-in paths re-baseline accumulation by design).
 - `aff369072f29` — server sweep byte-identity: all 15 responses (5 modes × 3 reps)
@@ -137,7 +147,18 @@ Both stay in the tree as opt-in env-gated paths with parity tests
    atomic MoE kernel).
 2. **HC chains (1.78 ms)** — fuse into NEIGHBORING projection epilogues/prologues.
    Standalone fusion FAILED (section 4) — do not repeat it.
-3. **attn_gdn (1.92 ms)** — GDN decode recurrence is unexamined; largest single group.
+3. **attn_gdn (~1.76 ms after DP4)** — **bitwise-safe pool mostly EXHAUSTED (DP4,
+   2026-12-14, commit 53b13eb)**: the fused GDN decode core landed (6 → 2 launches/layer,
+   gdn_core 0.35 → 0.297 ms/step, -15%, bitwise — md5 `126fa567843a` unchanged via stash
+   A/B), and corrected bandwidth arithmetic shows gdn_proj at ~1.45 TB/s (~85% of peak) —
+   NEAR FLOOR, little bitwise-safe headroom; gdn_core is latency/launch-bound (~435 GB/s on
+   ~4.3 MB) with the remainder in the recurrent kernel's serial structure. Deeper
+   restructuring (basalt-style persistent mid-chain kernel fusing proj+recurrence+out with
+   TMA state staging, PDL) breaks the bitwise contract. **The REAL remaining GDN lever is
+   int8 projections (lever 4)**: basalt uses int8 rows + fp32 scales for qkv/z/out
+   (~32.8 MiB/layer vs our ~67.4 MB BF16 — half the bytes); our GDN proj+out = 1.47 ms/step
+   at ~1.35 TB/s avg → int8 floor ~0.73 ms, **save ~0.7 ms/step**. Full evidence:
+   [evidence/qwen4_decode_profile.md](../../evidence/qwen4_decode_profile.md) (DP4 section).
 4. **int8 dense projections** — ~1.5 ms ceiling (~18% of the step is dense/HC projections);
    changes numerics → parity-gated (M4 ≤ 2e-2 + re-baseline).
 5. **NVFP4 experts** — basalt's actual expert format (E2M1 + UE4M3/16,
