@@ -164,9 +164,12 @@ class MultiOrderNGramMemory(nn.Module):
 
 ### Phase 1: Fast-Track Usable Model (`Inkling-2-Mini`)
 * [ ] **Step 1.1 (Setup & Neon Distillation):** Download `thinkingmachines/Inkling-2-Mini`; run `gemini-4-neon` async distillation for Rust + multi-language + Czech coding tasks and filter 100% through `cargo check` / `tsc` / `g++` / `py_compile`.
-* [ ] **Step 1.2 (Phase 1A Instant N-Gram Baseline):** Build token-aligned n-gram index over Czech (`fineweb-2` `ces_Latn` + `wikipedia`) and Rust/code (`Strandset-Rust-v1` + `the-stack-v2-smollm3` + verified Neon data); benchmark inference speed and Czech/Rust quality.
-* [ ] **Step 1.3 (Autograd Check & Hook Test):** Verify 1-step backward pass on RTX 5090 (apply selective BF16 cast to `layers[6..17]` attention projections only if NVFP4 input-grad backward requires it) and confirm `MultiOrderNGramMemory` fires once per forward pass (`loop_step == 0`).
-* [ ] **Step 1.4 (Phase 1B Fast SFT + N-Gram Run):** Train `ngram_mem` warmup (`150` steps) + joint SFT LoRA (`800–1,500` steps) on chat-formatted Czech + Rust/code data (`~6–12h`); evaluate against Phase 1A baseline.
+* [x] **Step 1.2 (Phase 1A Instant N-Gram Baseline):** Build token-aligned n-gram index over Czech (`fineweb-2` `ces_Latn` + `wikipedia`) and Rust/code (`Strandset-Rust-v1` + `the-stack-v2-smollm3` + verified Neon data); benchmark inference speed and Czech/Rust quality.
+  *Outcome (2026-12-15, tuned): DSpark + ngram-mod combined drafter `--spec-type draft-dspark,ngram-mod --spec-draft-n-max 2` wins at 202.7 mean tok/s (1.33x vs 152.9 baseline, 209.4 median); the corpus n-gram cache LOSES 30% on thinking-model output (23% acceptance) — see `evidence/inkling/PHASE1A_RESULTS.md`.
+* [x] **Step 1.3 (Autograd Check & Hook Test):** Verify 1-step backward pass on RTX 5090 (apply selective BF16 cast to `layers[6..17]` attention projections only if NVFP4 input-grad backward requires it) and confirm `MultiOrderNGramMemory` fires once per forward pass (`loop_step == 0`).
+  * Outcome (2026-12-15): PASS — backward works directly on packed NVFP4 (no BF16 cast needed); fire-once verified via arg-count discrimination (no `loop_step` identifier exists; later loop passes carry `messages` as 3rd positional arg). See `evidence/inkling/PHASE1_SUMMARY.md` §3.
+* [x] **Step 1.4 (Phase 1B Fast SFT + N-Gram Run):** Train `ngram_mem` warmup (`150` steps) + joint SFT LoRA (`800–1,500` steps) on chat-formatted Czech + Rust/code data (`~6–12h`); evaluate against Phase 1A baseline.
+  * Outcome (2026-12-15): DONE in 3.29h (1350 steps, 49.1M-token dataset); held-out NLL −19.67% (199/199 improved), CoT leakage eliminated, Rust gens pass `cargo check` — BUT ablation attributes 100% of the gain to LoRA; the neural n-gram table adds +0.03% (noise). See `evidence/inkling/PHASE1_SUMMARY.md` §4–5.
 
 ### Phase 2: Deep Pre-Loop Integration (`Inkling-2-Mini-Base`) — *Run After Phase 1 Gate Passes*
 * [ ] **Step 2.1 (Pack Pretraining Shards):** Pack `750M–1.2B` tokens (`40%` Czech, `50%` Code + Neon distillation, `10%` `fineweb-edu`) into `uint32` `seq_len=2049` `.bin` shards.
