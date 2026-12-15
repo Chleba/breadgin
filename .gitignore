@@ -23,3 +23,6 @@ synth-model/
 synth-dflash2/
 /models/
 synth-qwen4/
+
+# Unsloth training artifacts
+unsloth_compiled_cache/
