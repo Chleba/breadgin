@@ -866,12 +866,22 @@ pub fn run_nemochonk_generate(
     )?;
     let dec_s = (t_all.elapsed().as_secs_f64() - out.prefill_ms / 1000.0).max(1e-6);
     println!("{}", tok.decode(&out.gen_ids)?);
+    let spec_str = if out.spec_steps > 0 {
+        let avg = (out.gen_ids.len().saturating_sub(1)) as f64 / out.spec_steps as f64;
+        format!(
+            " | mtp3: {} steps, {} accepted drafts ({:.2} tok/step)",
+            out.spec_steps, out.accepted_drafts, avg
+        )
+    } else {
+        String::new()
+    };
     eprintln!(
-        "[nemochonk generate] prefill={:.1} ms | decode={} toks in {:.2}s ({:.2} tok/s)",
+        "[nemochonk generate] prefill={:.1} ms | decode={} toks in {:.2}s ({:.2} tok/s){}",
         out.prefill_ms,
         out.gen_ids.len(),
         dec_s,
-        out.gen_ids.len() as f64 / dec_s
+        out.gen_ids.len() as f64 / dec_s,
+        spec_str
     );
     Ok(())
 }

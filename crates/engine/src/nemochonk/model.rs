@@ -222,7 +222,10 @@ pub struct DsaMqaWeights {
 
 impl DsaMqaWeights {
     fn load(shards: &ConsolidatedShards, dev: i32, slot: usize) -> Result<Self, String> {
-        let p = format!("layers.{}.attention", slot);
+        Self::load_prefix(shards, dev, &format!("layers.{}.attention", slot))
+    }
+
+    pub fn load_prefix(shards: &ConsolidatedShards, dev: i32, p: &str) -> Result<Self, String> {
         Ok(Self {
             wq: shards.upload_bf16(dev, &format!("{}.wq.weight", p))?,
             wk: shards.upload_bf16(dev, &format!("{}.wk.weight", p))?,
@@ -418,15 +421,181 @@ impl BlockWeights {
     }
 }
 
+pub const MTP_DEPTH: usize = 3;
+pub const MTP_VERIFY_TOKENS: usize = MTP_DEPTH + 1;
+
+/// Single-layer sequential MTP drafter (`mtp_layers.0.*`, 1.75 GiB native MXFP4+BF16 on GPU 3).
+/// Exact match to `vllm/models/mistral/mistral_large5/nvidia/mtp.py`.
+pub struct MtpWeights {
+    pub tok_embeddings: DeviceBuf, // [262144, 3072] BF16 (copy on Stage 3 for fast local draft)
+    pub norm_e: DeviceBuf,         // [3072] BF16
+    pub norm_h: DeviceBuf,         // [3072] BF16
+    pub linear: DeviceBuf,         // [3072, 6144] BF16
+    pub final_norm: DeviceBuf,     // [3072] BF16
+    pub attn_norm: DeviceBuf,      // [3072] BF16
+    pub dsa: DsaMqaWeights,
+    pub ffn_norm: DeviceBuf,       // [3072] BF16
+    pub shortcut_norm: DeviceBuf,  // [3072] BF16
+    pub gate: DeviceBuf,           // [512, 3072] BF16
+    pub router_biases: DeviceBuf,  // [512] F32
+    pub down_proj: DeviceBuf,      // [768, 3072] BF16
+    pub latent_norm: DeviceBuf,    // [768] BF16
+    pub up_proj: DeviceBuf,        // [3072, 768] BF16
+    pub shared_w1: DeviceBuf,      // [4096, 3072] BF16
+    pub shared_w2: DeviceBuf,      // [3072, 4096] BF16
+    pub experts: Vec<Mxfp4ExpertWeights>,
+    pub d_w1_p_ptrs: DeviceBuf,
+    pub d_w1_s_ptrs: DeviceBuf,
+    pub d_w2_p_ptrs: DeviceBuf,
+    pub d_w2_s_ptrs: DeviceBuf,
+    pub d_expert_hist: DeviceBuf,
+}
+
+impl MtpWeights {
+    pub fn load(
+        shards: &ConsolidatedShards,
+        cfg: &NemoChonkConfig,
+        dev: i32,
+    ) -> Result<Self, String> {
+        let p = "mtp_layers.0";
+        let num_experts = cfg.moe.num_experts;
+        let tok_embeddings = shards.upload_bf16(dev, "tok_embeddings.weight")?;
+        let norm_e = shards.upload_bf16(dev, "mtp_norm_e.weight")?;
+        let norm_h = shards.upload_bf16(dev, "mtp_norm_h.weight")?;
+        let linear = shards.upload_bf16(dev, "mtp_linear.weight")?;
+        let final_norm = shards.upload_bf16(dev, "mtp_norm.weight")?;
+        let attn_norm = shards.upload_bf16(dev, &format!("{}.attention_norm.weight", p))?;
+        let dsa = DsaMqaWeights::load_prefix(shards, dev, &format!("{}.attention", p))?;
+        let ffn_norm = shards.upload_bf16(dev, &format!("{}.ffn_norm.weight", p))?;
+        let shortcut_norm = shards.upload_bf16(dev, &format!("{}.shortcut_moe_pre_norm.weight", p))?;
+        let gate = shards.upload_bf16(dev, &format!("{}.gate.weight", p))?;
+        let router_biases = shards.upload_f32(dev, &format!("{}.router_biases", p))?;
+        let down_proj = shards.upload_bf16(dev, &format!("{}.routed_expert_down_proj.weight", p))?;
+        let latent_norm = shards.upload_bf16(dev, &format!("{}.routed_expert_norm.weight", p))?;
+        let up_proj = shards.upload_bf16(dev, &format!("{}.routed_expert_up_proj.weight", p))?;
+        let shared_w1 = shards.upload_bf16(dev, &format!("{}.shared_experts.w1.weight", p))?;
+        let shared_w2 = shards.upload_bf16(dev, &format!("{}.shared_experts.w2.weight", p))?;
+
+        let mut experts = Vec::with_capacity(num_experts);
+        let mut w1_p_ptrs: Vec<*const c_void> = Vec::with_capacity(num_experts);
+        let mut w1_s_ptrs: Vec<*const c_void> = Vec::with_capacity(num_experts);
+        let mut w2_p_ptrs: Vec<*const c_void> = Vec::with_capacity(num_experts);
+        let mut w2_s_ptrs: Vec<*const c_void> = Vec::with_capacity(num_experts);
+        for e in 0..num_experts {
+            let ep = format!("{}.experts.{}", p, e);
+            let w1_p = shards.upload_u8(dev, &format!("{}.w1.weight", ep))?;
+            let w1_s = shards.upload_u8(dev, &format!("{}.w1.weight_scale", ep))?;
+            let w2_p = shards.upload_u8(dev, &format!("{}.w2.weight", ep))?;
+            let w2_s = shards.upload_u8(dev, &format!("{}.w2.weight_scale", ep))?;
+            w1_p_ptrs.push(w1_p.as_ptr());
+            w1_s_ptrs.push(w1_s.as_ptr());
+            w2_p_ptrs.push(w2_p.as_ptr());
+            w2_s_ptrs.push(w2_s.as_ptr());
+            experts.push(Mxfp4ExpertWeights { w1_p, w1_s, w2_p, w2_s });
+        }
+
+        Ok(Self {
+            tok_embeddings,
+            norm_e,
+            norm_h,
+            linear,
+            final_norm,
+            attn_norm,
+            dsa,
+            ffn_norm,
+            shortcut_norm,
+            gate,
+            router_biases,
+            down_proj,
+            latent_norm,
+            up_proj,
+            shared_w1,
+            shared_w2,
+            experts,
+            d_w1_p_ptrs: DeviceBuf::from_ptrs(dev, &w1_p_ptrs)?,
+            d_w1_s_ptrs: DeviceBuf::from_ptrs(dev, &w1_s_ptrs)?,
+            d_w2_p_ptrs: DeviceBuf::from_ptrs(dev, &w2_p_ptrs)?,
+            d_w2_s_ptrs: DeviceBuf::from_ptrs(dev, &w2_s_ptrs)?,
+            d_expert_hist: DeviceBuf::alloc_zeroed(dev, num_experts * 4)?,
+        })
+    }
+}
+
+pub struct MtpScratch {
+    pub d_tok_ids: DeviceBuf,   // [max_tokens] I32
+    pub emb_raw: DeviceBuf,     // [max_tokens, 3072] BF16
+    pub emb_norm: DeviceBuf,    // [max_tokens, 3072] BF16
+    pub h_norm: DeviceBuf,      // [max_tokens, 3072] BF16
+    pub cat_eh: DeviceBuf,      // [max_tokens, 6144] BF16
+    pub residual: DeviceBuf,    // [max_tokens, 3072] BF16
+    pub out_h: DeviceBuf,       // [max_tokens, 3072] BF16
+    pub h_carry: DeviceBuf,     // [1, 3072] BF16 (last target H carried across chunks / draft steps)
+    pub d_mtp_past: DeviceBuf,  // [2] I32 device scalars for draft steps 1 & 2 CUDA Graph
+}
+
+impl MtpScratch {
+    pub fn new(dev: i32, max_tokens: usize, cfg: &NemoChonkConfig) -> Result<Self, String> {
+        let t = max_tokens.max(MTP_VERIFY_TOKENS);
+        let d = cfg.dim;
+        Ok(Self {
+            d_tok_ids: DeviceBuf::alloc(dev, t * 4)?,
+            emb_raw: DeviceBuf::alloc(dev, t * d * 2)?,
+            emb_norm: DeviceBuf::alloc(dev, t * d * 2)?,
+            h_norm: DeviceBuf::alloc(dev, t * d * 2)?,
+            cat_eh: DeviceBuf::alloc(dev, t * 2 * d * 2)?,
+            residual: DeviceBuf::alloc(dev, t * d * 2)?,
+            out_h: DeviceBuf::alloc(dev, t * d * 2)?,
+            h_carry: DeviceBuf::alloc_zeroed(dev, d * 2)?,
+            d_mtp_past: DeviceBuf::alloc_zeroed(dev, 8)?,
+        })
+    }
+}
+
+pub struct MtpSlotState {
+    pub dsa: DsaMqaLayerState,
+    pub past_len: usize,
+    pub h_last_target: DeviceBuf, // [1, 3072] BF16 last committed target H (preserved per slot!)
+    pub graph_s1_draft: Option<CudaGraphExec>,
+}
+
+impl MtpSlotState {
+    pub fn new(dev: i32, max_seq: usize, cfg: &NemoChonkConfig) -> Result<Self, String> {
+        Ok(Self {
+            dsa: DsaMqaLayerState::new(dev, max_seq, cfg)?,
+            past_len: 0,
+            h_last_target: DeviceBuf::alloc_zeroed(dev, cfg.dim * 2)?,
+            graph_s1_draft: None,
+        })
+    }
+
+    pub fn reset(&mut self) -> Result<(), String> {
+        self.dsa.reset()?;
+        self.past_len = 0;
+        Ok(())
+    }
+
+    pub fn copy_to(&self, dst: &mut MtpSlotState, cfg: &NemoChonkConfig) -> Result<(), String> {
+        self.dsa.copy_prefix_to(&dst.dsa, self.past_len, cfg)?;
+        copy_between_devices(&dst.h_last_target, &self.h_last_target, self.h_last_target.bytes)?;
+        dst.past_len = self.past_len;
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Per-slot State & Device Scratch
 // ---------------------------------------------------------------------------
 
 pub struct GdpLayerState {
-    pub conv_q: DeviceBuf,    // [3072, 4] BF16 (glm5_causal_conv1d_silu_bf16 expects [C, K])
-    pub conv_k: DeviceBuf,    // [9216, 4] BF16
-    pub conv_v: DeviceBuf,    // [4608, 4] BF16
-    pub ssm_state: DeviceBuf, // [24, 64, 128] F32
+    pub conv_q: DeviceBuf,      // [3072, 4] BF16
+    pub conv_k: DeviceBuf,      // [9216, 4] BF16
+    pub conv_v: DeviceBuf,      // [4608, 4] BF16
+    pub ssm_state: DeviceBuf,   // [24, 64, 128] F32
+    // Speculative step snapshots [MTP_VERIFY_TOKENS, ...] for O(1) GDP rollback
+    pub conv_q_hist: DeviceBuf, // [4, 3072, 4] BF16
+    pub conv_k_hist: DeviceBuf, // [4, 9216, 4] BF16
+    pub conv_v_hist: DeviceBuf, // [4, 4608, 4] BF16
+    pub ssm_hist: DeviceBuf,    // [4, 24, 64, 128] F32
 }
 
 impl GdpLayerState {
@@ -441,6 +610,10 @@ impl GdpLayerState {
             conv_k: DeviceBuf::alloc_zeroed(dev, k_dim * k_len * 2)?,
             conv_v: DeviceBuf::alloc_zeroed(dev, v_dim * k_len * 2)?,
             ssm_state: DeviceBuf::alloc_zeroed(dev, state_elems * 4)?,
+            conv_q_hist: DeviceBuf::alloc_zeroed(dev, MTP_VERIFY_TOKENS * q_dim * k_len * 2)?,
+            conv_k_hist: DeviceBuf::alloc_zeroed(dev, MTP_VERIFY_TOKENS * k_dim * k_len * 2)?,
+            conv_v_hist: DeviceBuf::alloc_zeroed(dev, MTP_VERIFY_TOKENS * v_dim * k_len * 2)?,
+            ssm_hist: DeviceBuf::alloc_zeroed(dev, MTP_VERIFY_TOKENS * state_elems * 4)?,
         })
     }
 
@@ -449,6 +622,35 @@ impl GdpLayerState {
         self.conv_k.zero()?;
         self.conv_v.zero()?;
         self.ssm_state.zero()
+    }
+
+    pub fn commit_spec(&self, step_idx: usize, cfg: &NemoChonkConfig) -> Result<(), String> {
+        let q_dim = (cfg.gdp.n_qk_heads * cfg.gdp.qk_head_dim) as i32;
+        let k_dim = q_dim * cfg.gdp.num_householder as i32;
+        let v_dim = (cfg.gdp.n_v_heads * cfg.gdp.v_head_dim * cfg.gdp.num_householder) as i32;
+        let k_len = cfg.gdp.conv_kernel_size as i32;
+        let state_elems = (cfg.gdp.n_v_heads * cfg.gdp.v_head_dim * cfg.gdp.qk_head_dim) as i32;
+        check(
+            unsafe {
+                nemochonk_gdp_commit_spec_bf16(
+                    self.conv_q.ptr,
+                    self.conv_q_hist.ptr,
+                    q_dim,
+                    self.conv_k.ptr,
+                    self.conv_k_hist.ptr,
+                    k_dim,
+                    self.conv_v.ptr,
+                    self.conv_v_hist.ptr,
+                    v_dim,
+                    k_len,
+                    self.ssm_state.ptr as *mut f32,
+                    self.ssm_hist.ptr as *const f32,
+                    state_elems,
+                    step_idx as i32,
+                )
+            },
+            "nc_gdp_commit_spec",
+        )
     }
 
     pub fn copy_to(&self, dst: &GdpLayerState) -> Result<(), String> {
@@ -508,6 +710,14 @@ pub enum BlockState {
 pub struct StageSlotCache {
     pub states: Vec<BlockState>,
     pub past_len: usize,
+    /// Per-slot captured CUDA Graph for S=1 decode (stages 0..2, or stage 3 logits-only)
+    pub graph_s1_logits: Option<CudaGraphExec>,
+    /// Per-slot captured CUDA Graph for S=1 decode + device argmax (stage 3 greedy)
+    pub graph_s1_argmax: Option<CudaGraphExec>,
+    /// Per-slot captured CUDA Graph for S=4 MTP verify (stages 0..2, or stage 3 logits)
+    pub graph_s4_verify_logits: Option<CudaGraphExec>,
+    /// Per-slot captured CUDA Graph for S=4 MTP verify + device argmax[4] (stage 3 greedy)
+    pub graph_s4_verify_argmax: Option<CudaGraphExec>,
 }
 
 impl StageSlotCache {
@@ -529,7 +739,20 @@ impl StageSlotCache {
         Ok(Self {
             states,
             past_len: 0,
+            graph_s1_logits: None,
+            graph_s1_argmax: None,
+            graph_s4_verify_logits: None,
+            graph_s4_verify_argmax: None,
         })
+    }
+
+    pub fn commit_spec(&self, step_idx: usize, cfg: &NemoChonkConfig) -> Result<(), String> {
+        for st in &self.states {
+            if let BlockState::Gdp(g) = st {
+                g.commit_spec(step_idx, cfg)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn reset(&mut self) -> Result<(), String> {
@@ -597,17 +820,20 @@ pub struct NemoChonkScratch {
     pub dsa_idx_w: DeviceBuf,      // [T, 4] BF16
     pub dsa_topk_idx: DeviceBuf,   // [T, 2048] I32
     pub dsa_idx_scores: DeviceBuf, // [idx_score_tile, max_seq] F32
+    pub dsa_split_f32: DeviceBuf,  // [4, 16, 8, 258] F32 (Split-K MQA for S <= 4)
 
     // Dense FFN & MoE scratch
-    pub dense_inter: DeviceBuf,    // [T, 12288] BF16
-    pub router_logits: DeviceBuf,  // [T, 512] F32
-    pub topk_idx: DeviceBuf,       // [T, 10] I32
-    pub topk_w: DeviceBuf,         // [T, 10] F32
-    pub moe_z_in: DeviceBuf,       // [T, 768] BF16
-    pub moe_inter: DeviceBuf,      // [T, 10, 4096] BF16
-    pub moe_z_out: DeviceBuf,      // [T, 768] BF16
-    pub moe_z_norm: DeviceBuf,     // [T, 768] BF16
-    pub shared_inter: DeviceBuf,   // [T, 4096] BF16
+    pub dense_inter: DeviceBuf,      // [T, 12288] BF16
+    pub router_logits: DeviceBuf,    // [T, 512] F32
+    pub topk_idx: DeviceBuf,         // [T, 10] I32
+    pub topk_w: DeviceBuf,           // [T, 10] F32
+    pub moe_z_in: DeviceBuf,         // [T, 768] BF16
+    pub moe_inter: DeviceBuf,        // [T, 10, 4096] BF16
+    pub moe_partials_f32: DeviceBuf, // [T * 10, 768] F32
+    pub moe_meta_i32: DeviceBuf,     // [6 * T * 10 + 2048] I32
+    pub moe_z_out: DeviceBuf,        // [T, 768] BF16
+    pub moe_z_norm: DeviceBuf,       // [T, 768] BF16
+    pub shared_inter: DeviceBuf,     // [T, 4096] BF16
 }
 
 impl NemoChonkScratch {
@@ -669,6 +895,7 @@ impl NemoChonkScratch {
             dsa_idx_w: DeviceBuf::alloc(dev, t * cfg.dsa.n_heads * 2)?,
             dsa_topk_idx: DeviceBuf::alloc(dev, t * cfg.dsa.topk * 4)?,
             dsa_idx_scores: DeviceBuf::alloc(dev, idx_score_tile * max_seq.max(1) * 4)?,
+            dsa_split_f32: DeviceBuf::alloc(dev, 4 * cfg.n_heads * 8 * (cfg.head_dim + 2) * 4)?,
 
             dense_inter: DeviceBuf::alloc(dev, t * cfg.hidden_dim * 2)?,
             router_logits: DeviceBuf::alloc(dev, t * cfg.moe.num_experts * 4)?,
@@ -678,6 +905,14 @@ impl NemoChonkScratch {
             moe_inter: DeviceBuf::alloc(
                 dev,
                 t * cfg.moe.num_experts_per_tok * cfg.moe.expert_hidden_dim * 2,
+            )?,
+            moe_partials_f32: DeviceBuf::alloc(
+                dev,
+                t * cfg.moe.num_experts_per_tok * cfg.moe.expert_latent_dim * 4,
+            )?,
+            moe_meta_i32: DeviceBuf::alloc(
+                dev,
+                (6 * t * cfg.moe.num_experts_per_tok + 2048) * 4,
             )?,
             moe_z_out: DeviceBuf::alloc(dev, t * cfg.moe.expert_latent_dim * 2)?,
             moe_z_norm: DeviceBuf::alloc(dev, t * cfg.moe.expert_latent_dim * 2)?,
@@ -698,6 +933,64 @@ pub fn run_block_forward(
     streams_bf16: &DeviceBuf, // [S, 3, 3072] BF16 (mutated in place)
     s: usize,
     past_len: usize,
+    cfg: &NemoChonkConfig,
+) -> Result<(), String> {
+    run_block_forward_inner(cublas, block, state, sc, streams_bf16, s, past_len, None, None, cfg)
+}
+
+/// CUDA-Graph-safe block forward reading `past_len` from device scalar `d_past_len` (S <= sc.idx_score_tile).
+pub fn run_block_forward_dev(
+    cublas: &CublasHandle,
+    block: &BlockWeights,
+    state: &BlockState,
+    sc: &NemoChonkScratch,
+    streams_bf16: &DeviceBuf,
+    s: usize,
+    d_past_len: &DeviceBuf,
+    cfg: &NemoChonkConfig,
+) -> Result<(), String> {
+    run_block_forward_inner(cublas, block, state, sc, streams_bf16, s, 0, Some(d_past_len), None, cfg)
+}
+
+/// CUDA-Graph-safe speculative verify block forward (S = MTP_VERIFY_TOKENS = 4):
+/// uses device-scalar `d_past_len` for DSA and `d_prev_accept` for zero-roundtrip GDP rollback/commit.
+#[allow(clippy::too_many_arguments)]
+pub fn run_block_forward_spec_dev(
+    cublas: &CublasHandle,
+    block: &BlockWeights,
+    state: &BlockState,
+    sc: &NemoChonkScratch,
+    streams_bf16: &DeviceBuf,
+    s: usize,
+    d_past_len: &DeviceBuf,
+    d_prev_accept: &DeviceBuf,
+    cfg: &NemoChonkConfig,
+) -> Result<(), String> {
+    run_block_forward_inner(
+        cublas,
+        block,
+        state,
+        sc,
+        streams_bf16,
+        s,
+        0,
+        Some(d_past_len),
+        Some(d_prev_accept),
+        cfg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_block_forward_inner(
+    cublas: &CublasHandle,
+    block: &BlockWeights,
+    state: &BlockState,
+    sc: &NemoChonkScratch,
+    streams_bf16: &DeviceBuf, // [S, 3, 3072] BF16 (mutated in place)
+    s: usize,
+    past_len: usize,
+    d_past_len: Option<&DeviceBuf>,
+    d_prev_accept: Option<&DeviceBuf>,
     cfg: &NemoChonkConfig,
 ) -> Result<(), String> {
     let s_i = s as i32;
@@ -751,10 +1044,10 @@ pub fn run_block_forward(
     // 2. Mixer (GDP or DSA Sparse MQA) -> sc.sublayer_out [S, 3072]
     match (&block.mixer, state) {
         (MixerWeights::Gdp(w), BlockState::Gdp(st)) => {
-            run_gdp_forward(cublas, w, st, sc, s, cfg)?;
+            run_gdp_forward(cublas, w, st, sc, s, d_prev_accept, cfg)?;
         }
         (MixerWeights::Dsa(w), BlockState::Dsa(st)) => {
-            run_dsa_mqa_forward(cublas, w, st, sc, s, past_len, cfg)?;
+            run_dsa_mqa_forward(cublas, w, st, sc, s, past_len, d_past_len, cfg)?;
         }
         _ => return Err("block mixer / state mismatch".to_string()),
     }
@@ -940,6 +1233,8 @@ pub fn run_block_forward(
                         moe.d_w2_p_ptrs.ptr as *const *const u8,
                         moe.d_w2_s_ptrs.ptr as *const *const u8,
                         sc.moe_inter.ptr,
+                        sc.moe_partials_f32.ptr as *mut f32,
+                        sc.moe_meta_i32.ptr as *mut i32,
                         sc.moe_z_out.ptr,
                         s_i,
                         topk_i,
@@ -1050,6 +1345,7 @@ fn run_gdp_forward(
     st: &GdpLayerState,
     sc: &NemoChonkScratch,
     s: usize,
+    d_prev_accept: Option<&DeviceBuf>,
     cfg: &NemoChonkConfig,
 ) -> Result<(), String> {
     let s_i = s as i32;
@@ -1092,24 +1388,75 @@ fn run_gdp_forward(
     )?;
 
     // Independent causal conv1d + SiLU on Q, K, V (widths differ: 3072 / 9216 / 4608)
-    check(
-        unsafe {
-            glm5_causal_conv1d_silu_bf16(sc.gdp_q_raw.ptr, w.q_conv1d.ptr, st.conv_q.ptr, sc.gdp_q.ptr, s_i, q_dim, kconv_i)
-        },
-        "nc_gdp_conv_q",
-    )?;
-    check(
-        unsafe {
-            glm5_causal_conv1d_silu_bf16(sc.gdp_k_raw.ptr, w.k_conv1d.ptr, st.conv_k.ptr, sc.gdp_k.ptr, s_i, k_dim, kconv_i)
-        },
-        "nc_gdp_conv_k",
-    )?;
-    check(
-        unsafe {
-            glm5_causal_conv1d_silu_bf16(sc.gdp_v_raw.ptr, w.v_conv1d.ptr, st.conv_v.ptr, sc.gdp_v.ptr, s_i, v_dim, kconv_i)
-        },
-        "nc_gdp_conv_v",
-    )?;
+    if let Some(d_pa) = d_prev_accept {
+        check(
+            unsafe {
+                glm5_causal_conv1d_silu_spec_d_bf16(
+                    sc.gdp_q_raw.ptr,
+                    w.q_conv1d.ptr,
+                    st.conv_q.ptr,
+                    st.conv_q_hist.ptr,
+                    d_pa.ptr as *const i32,
+                    sc.gdp_q.ptr,
+                    s_i,
+                    q_dim,
+                    kconv_i,
+                )
+            },
+            "nc_gdp_conv_q_spec",
+        )?;
+        check(
+            unsafe {
+                glm5_causal_conv1d_silu_spec_d_bf16(
+                    sc.gdp_k_raw.ptr,
+                    w.k_conv1d.ptr,
+                    st.conv_k.ptr,
+                    st.conv_k_hist.ptr,
+                    d_pa.ptr as *const i32,
+                    sc.gdp_k.ptr,
+                    s_i,
+                    k_dim,
+                    kconv_i,
+                )
+            },
+            "nc_gdp_conv_k_spec",
+        )?;
+        check(
+            unsafe {
+                glm5_causal_conv1d_silu_spec_d_bf16(
+                    sc.gdp_v_raw.ptr,
+                    w.v_conv1d.ptr,
+                    st.conv_v.ptr,
+                    st.conv_v_hist.ptr,
+                    d_pa.ptr as *const i32,
+                    sc.gdp_v.ptr,
+                    s_i,
+                    v_dim,
+                    kconv_i,
+                )
+            },
+            "nc_gdp_conv_v_spec",
+        )?;
+    } else {
+        check(
+            unsafe {
+                glm5_causal_conv1d_silu_bf16(sc.gdp_q_raw.ptr, w.q_conv1d.ptr, st.conv_q.ptr, sc.gdp_q.ptr, s_i, q_dim, kconv_i)
+            },
+            "nc_gdp_conv_q",
+        )?;
+        check(
+            unsafe {
+                glm5_causal_conv1d_silu_bf16(sc.gdp_k_raw.ptr, w.k_conv1d.ptr, st.conv_k.ptr, sc.gdp_k.ptr, s_i, k_dim, kconv_i)
+            },
+            "nc_gdp_conv_k",
+        )?;
+        check(
+            unsafe {
+                glm5_causal_conv1d_silu_bf16(sc.gdp_v_raw.ptr, w.v_conv1d.ptr, st.conv_v.ptr, sc.gdp_v.ptr, s_i, v_dim, kconv_i)
+            },
+            "nc_gdp_conv_v",
+        )?;
+    }
 
     // FP32 gates + 3-Householder register-resident recurrence
     check(
@@ -1130,25 +1477,49 @@ fn run_gdp_forward(
         },
         "nc_gdp_gates",
     )?;
-    check(
-        unsafe {
-            nemochonk_gdp_recurrent_bf16(
-                sc.gdp_q.ptr,
-                sc.gdp_k.ptr,
-                sc.gdp_v.ptr,
-                sc.gdp_g_f32.ptr as *const f32,
-                sc.gdp_beta_f32.ptr as *const f32,
-                st.ssm_state.ptr as *mut f32,
-                sc.gdp_out.ptr,
-                s_i,
-                h_i,
-                dk_i,
-                dv_i,
-                hh_i,
-            )
-        },
-        "nc_gdp_recurrent",
-    )?;
+    if let Some(d_pa) = d_prev_accept {
+        check(
+            unsafe {
+                nemochonk_gdp_recurrent_spec_d_bf16(
+                    sc.gdp_q.ptr,
+                    sc.gdp_k.ptr,
+                    sc.gdp_v.ptr,
+                    sc.gdp_g_f32.ptr as *const f32,
+                    sc.gdp_beta_f32.ptr as *const f32,
+                    st.ssm_state.ptr as *mut f32,
+                    st.ssm_hist.ptr as *mut f32,
+                    d_pa.ptr as *const i32,
+                    sc.gdp_out.ptr,
+                    s_i,
+                    h_i,
+                    dk_i,
+                    dv_i,
+                    hh_i,
+                )
+            },
+            "nc_gdp_recurrent_spec",
+        )?;
+    } else {
+        check(
+            unsafe {
+                nemochonk_gdp_recurrent_bf16(
+                    sc.gdp_q.ptr,
+                    sc.gdp_k.ptr,
+                    sc.gdp_v.ptr,
+                    sc.gdp_g_f32.ptr as *const f32,
+                    sc.gdp_beta_f32.ptr as *const f32,
+                    st.ssm_state.ptr as *mut f32,
+                    sc.gdp_out.ptr,
+                    s_i,
+                    h_i,
+                    dk_i,
+                    dv_i,
+                    hh_i,
+                )
+            },
+            "nc_gdp_recurrent",
+        )?;
+    }
 
     // Mamba2 gated RMSNorm (`norm_before_gate=False`, SiLU, per-channel `[1536]` weight) + wo
     check(
@@ -1175,6 +1546,7 @@ fn run_gdp_forward(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_dsa_mqa_forward(
     cublas: &CublasHandle,
     w: &DsaMqaWeights,
@@ -1182,6 +1554,7 @@ fn run_dsa_mqa_forward(
     sc: &NemoChonkScratch,
     s: usize,
     past_len: usize,
+    d_past_len: Option<&DeviceBuf>,
     cfg: &NemoChonkConfig,
 ) -> Result<(), String> {
     let s_i = s as i32;
@@ -1266,50 +1639,88 @@ fn run_dsa_mqa_forward(
         "nc_dsa_idx_w",
     )?;
 
-    // Append K, V, and idx_K into BF16 caches at past_len
-    check(
-        unsafe {
-            nemochonk_dsa_append_caches_bf16(
-                st.k_cache.ptr,
-                st.v_cache.ptr,
-                st.idx_k_cache.ptr,
-                sc.dsa_k.ptr,
-                sc.dsa_v.ptr,
-                sc.dsa_idx_k.ptr,
-                past_len as i32,
-                s_i,
-                hd,
-                idx_d,
-            )
-        },
-        "nc_dsa_append_caches",
-    )?;
-
-    // Run indexer top-k in tiles <= sc.idx_score_tile so score scratch stays bounded (<=64 MiB)
-    let mut off = 0usize;
-    while off < s {
-        let tile = (s - off).min(sc.idx_score_tile);
-        let q_ptr = unsafe { (sc.dsa_idx_q.ptr as *const u8).add(off * idx_q_dim as usize * 2) as *const c_void };
-        let w_ptr = unsafe { (sc.dsa_idx_w.ptr as *const u8).add(off * idx_h as usize * 2) as *const c_void };
-        let out_ptr = unsafe { (sc.dsa_topk_idx.ptr as *mut i32).add(off * topk as usize) };
+    // Append K, V, and idx_K into BF16 caches + run Lightning Indexer top-2048
+    if let Some(d_pl) = d_past_len {
         check(
             unsafe {
-                nemochonk_dsa_indexer_topk_bf16(
-                    q_ptr,
-                    w_ptr,
+                nemochonk_dsa_append_caches_dev_bf16(
+                    st.k_cache.ptr,
+                    st.v_cache.ptr,
                     st.idx_k_cache.ptr,
-                    out_ptr,
+                    sc.dsa_k.ptr,
+                    sc.dsa_v.ptr,
+                    sc.dsa_idx_k.ptr,
+                    d_pl.ptr as *const i32,
+                    s_i,
+                    hd,
+                    idx_d,
+                )
+            },
+            "nc_dsa_append_caches_dev",
+        )?;
+        check(
+            unsafe {
+                nemochonk_dsa_indexer_topk_dev_bf16(
+                    sc.dsa_idx_q.ptr,
+                    sc.dsa_idx_w.ptr,
+                    st.idx_k_cache.ptr,
+                    sc.dsa_topk_idx.ptr as *mut i32,
                     sc.dsa_idx_scores.ptr as *mut f32,
-                    tile as i32,
-                    (past_len + off) as i32,
+                    s_i,
+                    d_pl.ptr as *const i32,
+                    sc.max_seq as i32,
                     idx_h,
                     idx_d,
                     topk,
                 )
             },
-            "nc_dsa_indexer_topk",
+            "nc_dsa_indexer_topk_dev",
         )?;
-        off += tile;
+    } else {
+        check(
+            unsafe {
+                nemochonk_dsa_append_caches_bf16(
+                    st.k_cache.ptr,
+                    st.v_cache.ptr,
+                    st.idx_k_cache.ptr,
+                    sc.dsa_k.ptr,
+                    sc.dsa_v.ptr,
+                    sc.dsa_idx_k.ptr,
+                    past_len as i32,
+                    s_i,
+                    hd,
+                    idx_d,
+                )
+            },
+            "nc_dsa_append_caches",
+        )?;
+
+        // Run indexer top-k in tiles <= sc.idx_score_tile so score scratch stays bounded (<=64 MiB)
+        let mut off = 0usize;
+        while off < s {
+            let tile = (s - off).min(sc.idx_score_tile);
+            let q_ptr = unsafe { (sc.dsa_idx_q.ptr as *const u8).add(off * idx_q_dim as usize * 2) as *const c_void };
+            let w_ptr = unsafe { (sc.dsa_idx_w.ptr as *const u8).add(off * idx_h as usize * 2) as *const c_void };
+            let out_ptr = unsafe { (sc.dsa_topk_idx.ptr as *mut i32).add(off * topk as usize) };
+            check(
+                unsafe {
+                    nemochonk_dsa_indexer_topk_bf16(
+                        q_ptr,
+                        w_ptr,
+                        st.idx_k_cache.ptr,
+                        out_ptr,
+                        sc.dsa_idx_scores.ptr as *mut f32,
+                        tile as i32,
+                        (past_len + off) as i32,
+                        idx_h,
+                        idx_d,
+                        topk,
+                    )
+                },
+                "nc_dsa_indexer_topk",
+            )?;
+            off += tile;
+        }
     }
 
     // Sparse MQA attention over selected top-2048 indices + wo
@@ -1321,6 +1732,7 @@ fn run_dsa_mqa_forward(
                 st.v_cache.ptr,
                 sc.dsa_topk_idx.ptr as *const i32,
                 sc.dsa_attn_out.ptr,
+                sc.dsa_split_f32.ptr as *mut f32,
                 s_i,
                 h_q,
                 hd,
@@ -1335,6 +1747,177 @@ fn run_dsa_mqa_forward(
             glm5_linear_bf16(cublas.raw, sc.dsa_attn_out.ptr, w.wo.ptr, sc.sublayer_out.ptr, s_i, d_i, q_dim)
         },
         "nc_dsa_wo",
+    )?;
+    Ok(())
+}
+
+/// Forward pass of the single-layer sequential MTP drafter (`mtp_layers.0.*`, GPU 3).
+/// Exact match to `vllm/models/mistral/mistral_large5/nvidia/mtp.py`:
+///   `e = norm_e(emb(tok_ids))`, `h = norm_h(h_in)` -> `x = mtp_linear(cat([e, h]))`
+///   -> `SparseMQA(attn_norm(x)) + x` -> `ShortcutLatentMoE(ffn_norm(res), shortcut_norm(x_pre_attn))`
+///   -> `mtp_norm(res + ffn_out) -> out_h_bf16`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_mtp_forward(
+    cublas: &CublasHandle,
+    mtp: &MtpWeights,
+    mtp_st: &MtpSlotState,
+    mtp_sc: &MtpScratch,
+    sc: &NemoChonkScratch,
+    d_tok_ids: *const i32,
+    h_in_bf16: *const c_void,
+    out_h_bf16: *mut c_void,
+    s: usize,
+    past_len: usize,
+    d_past_len: Option<&DeviceBuf>,
+    cfg: &NemoChonkConfig,
+) -> Result<(), String> {
+    let s_i = s as i32;
+    let d_i = cfg.dim as i32;
+    let rms_eps = cfg.norm_eps.unwrap_or(1e-5) as f32;
+    let clamp_scale = cfg.squared_relu_tanh_clamp_scale.unwrap_or(16.0) as f32;
+    let e_i = cfg.moe.num_experts as i32;
+    let topk_i = cfg.moe.num_experts_per_tok as i32;
+    let lat_i = cfg.moe.expert_latent_dim as i32;
+    let inter_i = cfg.moe.expert_hidden_dim as i32;
+    let routed_scale = cfg.moe.routed_scale.unwrap_or(3.16) as f32;
+
+    // 1. Embed tokens, RMSNorm both e and h, concat [e, h] -> mtp_linear -> residual [S, 3072]
+    check(
+        unsafe { glm5_embedding_bf16(mtp.tok_embeddings.ptr, d_tok_ids, mtp_sc.emb_raw.ptr, s_i, d_i) },
+        "nc_mtp_emb",
+    )?;
+    check(
+        unsafe { glm5_rmsnorm_bf16(mtp_sc.emb_raw.ptr, mtp.norm_e.ptr, mtp_sc.emb_norm.ptr, s_i, d_i, rms_eps) },
+        "nc_mtp_norm_e",
+    )?;
+    check(
+        unsafe { glm5_rmsnorm_bf16(h_in_bf16, mtp.norm_h.ptr, mtp_sc.h_norm.ptr, s_i, d_i, rms_eps) },
+        "nc_mtp_norm_h",
+    )?;
+    check(
+        unsafe { nemochonk_concat_bf16(mtp_sc.emb_norm.ptr, mtp_sc.h_norm.ptr, mtp_sc.cat_eh.ptr, s_i, d_i) },
+        "nc_mtp_concat",
+    )?;
+    check(
+        unsafe { glm5_linear_bf16(cublas.raw, mtp_sc.cat_eh.ptr, mtp.linear.ptr, mtp_sc.residual.ptr, s_i, d_i, 2 * d_i) },
+        "nc_mtp_linear",
+    )?;
+
+    // 2. Pre-attention norms: attention_norm(x) AND shortcut_moe_pre_norm(x)
+    check(
+        unsafe { glm5_rmsnorm_bf16(mtp_sc.residual.ptr, mtp.attn_norm.ptr, sc.mixer_in.ptr, s_i, d_i, rms_eps) },
+        "nc_mtp_attn_norm",
+    )?;
+    check(
+        unsafe { glm5_rmsnorm_bf16(mtp_sc.residual.ptr, mtp.shortcut_norm.ptr, sc.shortcut_in.ptr, s_i, d_i, rms_eps) },
+        "nc_mtp_shortcut_norm",
+    )?;
+
+    // 3. Sparse MQA attention -> residual += attn_out
+    run_dsa_mqa_forward(cublas, &mtp.dsa, &mtp_st.dsa, sc, s, past_len, d_past_len, cfg)?;
+    check(
+        unsafe { glm5_add_bf16(mtp_sc.residual.ptr, sc.sublayer_out.ptr, mtp_sc.residual.ptr, s_i * d_i) },
+        "nc_mtp_attn_res",
+    )?;
+
+    // 4. Post-attention norm for shared expert + Shortcut Latent MXFP4 MoE
+    check(
+        unsafe { glm5_rmsnorm_bf16(mtp_sc.residual.ptr, mtp.ffn_norm.ptr, sc.ffn_in.ptr, s_i, d_i, rms_eps) },
+        "nc_mtp_ffn_norm",
+    )?;
+    check(
+        unsafe {
+            glm5_linear_bf16_to_f32(
+                cublas.raw,
+                sc.shortcut_in.ptr,
+                mtp.gate.ptr,
+                sc.router_logits.ptr as *mut f32,
+                s_i,
+                e_i,
+                d_i,
+            )
+        },
+        "nc_mtp_gate",
+    )?;
+    check(
+        unsafe {
+            glm5_moe_router_topk_hist(
+                sc.router_logits.ptr as *const f32,
+                mtp.router_biases.ptr as *const f32,
+                sc.topk_idx.ptr as *mut i32,
+                sc.topk_w.ptr as *mut f32,
+                mtp.d_expert_hist.ptr as *mut u32,
+                s_i,
+                e_i,
+                topk_i,
+                1,
+                routed_scale,
+            )
+        },
+        "nc_mtp_router",
+    )?;
+    check(
+        unsafe { glm5_linear_bf16(cublas.raw, sc.shortcut_in.ptr, mtp.down_proj.ptr, sc.moe_z_in.ptr, s_i, lat_i, d_i) },
+        "nc_mtp_down_proj",
+    )?;
+    check(
+        unsafe {
+            nemochonk_moe_mxfp4_clamped_relu2_bf16(
+                sc.moe_z_in.ptr,
+                sc.topk_idx.ptr as *const i32,
+                sc.topk_w.ptr as *const f32,
+                mtp.d_w1_p_ptrs.ptr as *const *const u8,
+                mtp.d_w1_s_ptrs.ptr as *const *const u8,
+                mtp.d_w2_p_ptrs.ptr as *const *const u8,
+                mtp.d_w2_s_ptrs.ptr as *const *const u8,
+                sc.moe_inter.ptr,
+                sc.moe_partials_f32.ptr as *mut f32,
+                sc.moe_meta_i32.ptr as *mut i32,
+                sc.moe_z_out.ptr,
+                s_i,
+                topk_i,
+                lat_i,
+                inter_i,
+                clamp_scale,
+            )
+        },
+        "nc_mtp_mxfp4_moe",
+    )?;
+    check(
+        unsafe { glm5_rmsnorm_bf16(sc.moe_z_out.ptr, mtp.latent_norm.ptr, sc.moe_z_norm.ptr, s_i, lat_i, rms_eps) },
+        "nc_mtp_latent_norm",
+    )?;
+    check(
+        unsafe { glm5_linear_bf16(cublas.raw, sc.moe_z_norm.ptr, mtp.up_proj.ptr, sc.sublayer_out.ptr, s_i, d_i, lat_i) },
+        "nc_mtp_up_proj",
+    )?;
+
+    // Shared expert
+    check(
+        unsafe { glm5_linear_bf16(cublas.raw, sc.ffn_in.ptr, mtp.shared_w1.ptr, sc.shared_inter.ptr, s_i, inter_i, d_i) },
+        "nc_mtp_shared_w1",
+    )?;
+    check(
+        unsafe { nemochonk_clamped_relu2_bf16(sc.shared_inter.ptr, sc.shared_inter.ptr, s_i * inter_i, clamp_scale) },
+        "nc_mtp_shared_relu2",
+    )?;
+    check(
+        unsafe { glm5_linear_bf16(cublas.raw, sc.shared_inter.ptr, mtp.shared_w2.ptr, sc.extra_out.ptr, s_i, d_i, inter_i) },
+        "nc_mtp_shared_w2",
+    )?;
+
+    // 5. Residual add (routed + shared) + final mtp_norm
+    check(
+        unsafe { glm5_add_bf16(mtp_sc.residual.ptr, sc.sublayer_out.ptr, mtp_sc.residual.ptr, s_i * d_i) },
+        "nc_mtp_ffn_res1",
+    )?;
+    check(
+        unsafe { glm5_add_bf16(mtp_sc.residual.ptr, sc.extra_out.ptr, mtp_sc.residual.ptr, s_i * d_i) },
+        "nc_mtp_ffn_res2",
+    )?;
+    check(
+        unsafe { glm5_rmsnorm_bf16(mtp_sc.residual.ptr, mtp.final_norm.ptr, out_h_bf16, s_i, d_i, rms_eps) },
+        "nc_mtp_final_norm",
     )?;
     Ok(())
 }
@@ -1355,12 +1938,18 @@ pub struct NemoChonkStage {
     pub output_weight: Option<DeviceBuf>,  // stage 3: [262144, 3072] BF16
     pub d_tokens: Option<DeviceBuf>,       // stage 0: [max_chunk_tokens] I32
     pub d_embed_tmp: Option<DeviceBuf>,    // stage 0: [max_chunk_tokens, 3072] BF16
-    pub d_final_h: Option<DeviceBuf>,      // stage 3: [1, 3072] BF16
-    pub d_logits: Option<DeviceBuf>,       // stage 3: [1, 262144] F32
-    pub d_argmax: Option<DeviceBuf>,       // stage 3: [1] I32
+    pub d_final_h: Option<DeviceBuf>,      // stage 3: [max_chunk_tokens, 3072] BF16
+    pub d_logits: Option<DeviceBuf>,       // stage 3: [MTP_VERIFY_TOKENS, 262144] F32
+    pub d_argmax: Option<DeviceBuf>,       // stage 3: [MTP_VERIFY_TOKENS] I32
+    pub d_past_len: DeviceBuf,             // [1] I32 device scalar for CUDA Graph decode/verify
+    pub d_prev_accept: DeviceBuf,          // [1] I32 device scalar for zero-roundtrip GDP spec commit
     pub d_streams: DeviceBuf,              // [max_chunk_tokens, 3, 3072] BF16
     pub scratch: NemoChonkScratch,
     pub slots: Vec<StageSlotCache>,
+    // Stage 3 optional MTP depth-3 speculative drafter
+    pub mtp: Option<MtpWeights>,
+    pub mtp_scratch: Option<MtpScratch>,
+    pub mtp_slots: Vec<MtpSlotState>,
 }
 
 impl NemoChonkStage {
@@ -1407,15 +1996,32 @@ impl NemoChonkStage {
                     Some(shards.upload_bf16(dev, "wide_residual_readout.read_logit")?),
                     Some(shards.upload_bf16(dev, "norm.weight")?),
                     Some(shards.upload_bf16(dev, "output.weight")?),
-                    Some(DeviceBuf::alloc(dev, cfg.dim * 2)?),
-                    Some(DeviceBuf::alloc(dev, cfg.vocab_size * 4)?),
-                    Some(DeviceBuf::alloc(dev, 4)?),
+                    Some(DeviceBuf::alloc(dev, max_chunk_tokens * cfg.dim * 2)?),
+                    Some(DeviceBuf::alloc(dev, MTP_VERIFY_TOKENS * cfg.vocab_size * 4)?),
+                    Some(DeviceBuf::alloc(dev, MTP_VERIFY_TOKENS * 4)?),
                 )
             } else {
                 (None, None, None, None, None, None)
             };
 
+        let enable_mtp = stage_idx == 3
+            && cfg.mtp.is_some()
+            && std::env::var("NEMOCHONK_NO_MTP").ok().as_deref() != Some("1");
+        let (mtp, mtp_scratch, mtp_slots) = if enable_mtp {
+            let w = MtpWeights::load(shards, cfg, dev)?;
+            let sc = MtpScratch::new(dev, max_chunk_tokens, cfg)?;
+            let mut mslots = Vec::with_capacity(num_slots);
+            for _ in 0..num_slots {
+                mslots.push(MtpSlotState::new(dev, max_seq, cfg)?);
+            }
+            (Some(w), Some(sc), mslots)
+        } else {
+            (None, None, Vec::new())
+        };
+
         let h_res = cfg.residual.wide_residual.num_residuals;
+        let d_past_len = DeviceBuf::alloc_zeroed(dev, 4)?;
+        let d_prev_accept = DeviceBuf::alloc_zeroed(dev, 4)?;
         let d_streams = DeviceBuf::alloc(dev, max_chunk_tokens * h_res * cfg.dim * 2)?;
         let scratch = NemoChonkScratch::new(dev, max_chunk_tokens, max_seq, cfg)?;
         let mut slots = Vec::with_capacity(num_slots);
@@ -1439,9 +2045,14 @@ impl NemoChonkStage {
             d_final_h,
             d_logits,
             d_argmax,
+            d_past_len,
+            d_prev_accept,
             d_streams,
             scratch,
             slots,
+            mtp,
+            mtp_scratch,
+            mtp_slots,
         })
     }
 
@@ -1543,9 +2154,9 @@ mod tests {
         let b3 = BlockWeights::load(&shards, &cfg, b3_spec, dev).unwrap();
         let st0 = BlockState::Gdp(GdpLayerState::new(dev, &cfg).unwrap());
         let st3 = BlockState::Dsa(DsaMqaLayerState::new(dev, 64, &cfg).unwrap());
-        let sc = NemoChonkScratch::new(dev, 4, 64, &cfg).unwrap();
+        let sc = NemoChonkScratch::new(dev, 32, 64, &cfg).unwrap();
 
-        // CPU states for prefill (S=2) + decode (S=1)
+        // CPU states for prefill (S=2), decode (S=1), and grouped-WMMA prefill (S=20)
         let d = cfg.dim;
         let mut cpu_st_q = vec![0.0f32; 3072 * 3];
         let mut cpu_st_k = vec![0.0f32; 9216 * 3];
@@ -1557,8 +2168,13 @@ mod tests {
 
         let load_f32 = |n: &str| load_f32_from_shards(&shards, n);
 
-        // Run step 0: S=2 prefill (past_len=0), step 1: S=1 decode (past_len=2)
-        for (step_name, s, past_len, seed_off) in [("prefill(S=2)", 2usize, 0usize, 0usize), ("decode(S=1)", 1usize, 2usize, 10000usize)] {
+        // Run step 0: S=2 prefill (vec decode path), step 1: S=1 decode (Split-K MQA + vec MoE),
+        // step 2: S=20 prefill (GPU-bucketed WMMA Tensor Core MXFP4 path, >=16 tokens!)
+        for (step_name, s, past_len, seed_off) in [
+            ("prefill(S=2)", 2usize, 0usize, 0usize),
+            ("decode(S=1)", 1usize, 2usize, 10000usize),
+            ("wmma_prefill(S=20)", 20usize, 3usize, 20000usize),
+        ] {
             let x_in: Vec<f32> = (0..s * d)
                 .map(|i| round_bf16((((i + seed_off) as f32) * 0.017).sin() * 0.05))
                 .collect();
@@ -1732,6 +2348,112 @@ mod tests {
                 step_name, cos3, rel3, max3
             );
             assert!(cos3 > 0.9995, "Block 3 {} cosine too low: {}", step_name, cos3);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn gpu_profile_block0_and_slot5_timing() {
+        let snap = std::env::var("NEMOCHONK_SNAPSHOT").unwrap_or_else(|_| {
+            "/home/chleba/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/734979ee6f2e51b194a223139ce58b00f7a6dde2".to_string()
+        });
+        let snap_path = Path::new(&snap);
+        let cfg = NemoChonkConfig::load(snap_path).unwrap();
+        let blocks = cfg.decoder_blocks().unwrap();
+        let shards = ConsolidatedShards::open(snap_path, None).unwrap();
+        let dev = 0;
+        set_device(dev).unwrap();
+        let stream = CudaStream::new(dev).unwrap();
+        let cublas = CublasHandle::new(dev).unwrap();
+        cublas.set_stream(&stream).unwrap();
+        stream.activate().unwrap();
+
+        let b0 = BlockWeights::load(&shards, &cfg, blocks[0], dev).unwrap();
+        let b3 = BlockWeights::load(&shards, &cfg, blocks[3], dev).unwrap();
+        let st0 = BlockState::Gdp(GdpLayerState::new(dev, &cfg).unwrap());
+        let st3 = BlockState::Dsa(DsaMqaLayerState::new(dev, 4096, &cfg).unwrap());
+        let sc = NemoChonkScratch::new(dev, 512, 4096, &cfg).unwrap();
+        let gpu_streams = DeviceBuf::alloc_zeroed(dev, 512 * 3 * cfg.dim * 2).unwrap();
+
+        for &(label, s, past, iters) in &[
+            ("decode S=1 (past=128)", 1usize, 128usize, 40usize),
+            ("decode S=1 (past=3000)", 1usize, 3000usize, 20usize),
+            ("prefill S=512 (past=0)", 512usize, 0usize, 3usize),
+        ] {
+            // Warmup
+            run_block_forward(&cublas, &b0, &st0, &sc, &gpu_streams, s, past, &cfg).unwrap();
+            run_block_forward(&cublas, &b3, &st3, &sc, &gpu_streams, s, past, &cfg).unwrap();
+            stream.sync().unwrap();
+
+            // Block 0 full
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                run_block_forward(&cublas, &b0, &st0, &sc, &gpu_streams, s, past, &cfg).unwrap();
+            }
+            stream.sync().unwrap();
+            let us_b0 = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            // Block 0 GDP only
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                if let (MixerWeights::Gdp(w), BlockState::Gdp(st)) = (&b0.mixer, &st0) {
+                    run_gdp_forward(&cublas, w, st, &sc, s, None, &cfg).unwrap();
+                }
+            }
+            stream.sync().unwrap();
+            let us_gdp = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            // Block 3 full
+            let t2 = std::time::Instant::now();
+            for _ in 0..iters {
+                run_block_forward(&cublas, &b3, &st3, &sc, &gpu_streams, s, past, &cfg).unwrap();
+            }
+            stream.sync().unwrap();
+            let us_b3 = t2.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            // Block 3 DSA only
+            let t3 = std::time::Instant::now();
+            for _ in 0..iters {
+                if let (MixerWeights::Dsa(w), BlockState::Dsa(st)) = (&b3.mixer, &st3) {
+                    run_dsa_mqa_forward(&cublas, w, st, &sc, s, past, None, &cfg).unwrap();
+                }
+            }
+            stream.sync().unwrap();
+            let us_dsa = t3.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            // Block 3 MXFP4 MoE kernel only
+            let t4 = std::time::Instant::now();
+            for _ in 0..iters {
+                if let FfnWeights::ShortcutMoe(moe) = &b3.ffn {
+                    unsafe {
+                        nemochonk_moe_mxfp4_clamped_relu2_bf16(
+                            sc.moe_z_in.ptr,
+                            sc.topk_idx.ptr as *const i32,
+                            sc.topk_w.ptr as *const f32,
+                            moe.d_w1_p_ptrs.ptr as *const *const u8,
+                            moe.d_w1_s_ptrs.ptr as *const *const u8,
+                            moe.d_w2_p_ptrs.ptr as *const *const u8,
+                            moe.d_w2_s_ptrs.ptr as *const *const u8,
+                            sc.moe_inter.ptr,
+                            sc.moe_partials_f32.ptr as *mut f32,
+                            sc.moe_meta_i32.ptr as *mut i32,
+                            sc.moe_z_out.ptr,
+                            s as i32,
+                            cfg.moe.num_experts_per_tok as i32,
+                            cfg.moe.expert_latent_dim as i32,
+                            cfg.moe.expert_hidden_dim as i32,
+                            16.0,
+                        );
+                    }
+                }
+            }
+            stream.sync().unwrap();
+            let us_mxfp4 = t4.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            println!(
+                "[PROFILE {}] B0(GDP+Dense)={:.0}us (GDP={:.0}us, Dense={:.0}us) | B3(DSA+MoE)={:.0}us (DSA={:.0}us, MoE_total={:.0}us, MXFP4_kern={:.0}us)",
+                label, us_b0, us_gdp, us_b0 - us_gdp, us_b3, us_dsa, us_b3 - us_dsa, us_mxfp4
+            );
         }
     }
 }

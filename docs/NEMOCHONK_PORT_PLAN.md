@@ -1,6 +1,6 @@
 # NemoChonk-Nano-95B Port Plan — `glm53f-sm80` engine
 
-Status: **Phase 1 COMPLETE & GPU-VERIFIED (1.000000 cosine parity, 4-GPU 2× 1M-ctx OpenAI HTTP/SSE + tool-calling live verified)** · Created 2026-12-18 · Updated 2026-12-18 · Branch: `nemochonk-port`
+Status: **Phase 1 + Phase 2 Performance COMPLETE & GPU-VERIFIED (1,296 tok/s 3K prefill [18×], 65–93 tok/s MTP-3 decode [2.5–3.6×], 95 ms TTFT, 2× 1M-ctx)** · Created 2026-12-18 · Updated 2026-12-18 · Branch: `nemochonk-port`
 
 Detailed architectural equations, exact 60,861-tensor schema, tekken v15 wire format, and
 Phase 1 CUDA kernel blueprint: [NEMOCHONK_ARCH_SPEC.md](file:///home/chleba/glm5.3-flash-sm80/docs/NEMOCHONK_ARCH_SPEC.md).
@@ -164,12 +164,21 @@ Source: `~/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Prev
   - **Decode speed (unoptimized Phase 1, pre-CUDA-Graphs, pre-MTP):** `26.05–26.71 tok/s` (`ttft=478.5 ms` SSE on short prompt); `619 ms` CLI prefill.
   - **End-to-end checks passed:** CLI greedy decode (`25 primes are below 100.`), clean exit 0, `/health`, `/v1/models`, `/api/telemetry`, non-streaming `reasoning_effort` (`low` & `high`) with `[THINK]...[/THINK]` → `reasoning_content` split, streaming SSE (`[DONE]`), tekken v15 tool calling (`finish_reason="tool_calls"`, `get_weather({"city":"Prague","unit":"celsius"})`), and 3,038-token needle-in-a-haystack (`CHONK-4291` / `4291`, exercising DSA top-2048 radix selection; ~71 tok/s unoptimized prefill → Phase 2 grouped MXFP4 prefill target).
 
-### Phase 2 — Performance & Multimodal/Speculative extras ← next
-- [ ] **MTP speculative decoding:** 1-layer depth-3 sequential drafter (`mtp_layers.0` Sparse-MQA + shortcut latent MXFP4 MoE + `mtp_linear`/`mtp_norm_{e,h}` on Stage 3, reusing target `tok_embeddings`/`output`), plus speculative rollback for GDP conv/recurrent states.
-- [ ] **Prefill MXFP4 Tensor Core kernel (Marlin-style `mma.sync.m16n8k16`):** if prefill MoE becomes compute-bound at large chunks (`S >= 64`).
-- [ ] **CUDA Graphs** for decode & MTP verify steps (static-grid MoE + device-scalar DSA/GDP).
-- [ ] **Vision encoder:** 30-layer Pixtral-style ViT (`d=2048`, patch 14, `patch_merger`, `pre_mm_projector_norm`, `vision_language_adapter` with tanh-approx GELU, `3.08 GiB` BF16 on GPU 0).
-- [ ] **Optional FP8 KV cache + FP8 indexer** (cuts KV 2× for high-concurrency 1M-ctx serving) & single-GPU serving mode (`--tp 1 --pp 1`).
+### Phase 2 — Performance (COMPLETE 2026-12-18) & Multimodal/Dashboard
+- [x] **Prefill MXFP4 Tensor Core kernel + Register-LUT Decode MXFP4 + Split-K MQA (`cuda/nemochonk_kernels.cu`):**
+  - Eliminated SM 8.0 constant-cache serialization via 1-register bit-table FP4 E2M1 decode (`0xC8643210u`).
+  - Decode (`S < 16`): 128-bit `uint4` vectorized W1 + parallel split-expert zero-skip W2 (`815 µs → 109 µs`, **7.5× faster**).
+  - Prefill (`S >= 16`): single-launch GPU-bucketed BF16 WMMA `16×16×16` Tensor Core MXFP4 MoE (`212,045 µs → 4,409 µs` at `S=512`, **48.1× faster**; **1.000000 cosine parity** vs CPU oracle).
+  - Split-K (`splits=8`) Sparse MQA attention for `S <= 4` (`688 µs → 204 µs` at `past=3000`, **3.4× faster**).
+- [x] **Per-slot CUDA Graphs (`S=1` decode & `S=4` MTP verify):** device-scalar `d_past_len` DSA kernels (`0..1M` ctx without re-capture) + device-scalar `d_prev_accept` speculative GDP rollback/commit (`nemochonk_gdp_recurrent_spec_d_bf16` + `glm5_causal_conv1d_silu_spec_d_bf16`). Non-spec decode jumped **`26.05 → 59.99 tok/s`** (**2.3×**).
+- [x] **MTP depth-3 speculative decoding (`mtp_layers.0.*`, 1.75 GiB MXFP4+BF16 on GPU 3):** single-stream Sparse-MQA + Shortcut Latent MXFP4 MoE + `mtp_norm_{e,h}` / `mtp_linear` / `mtp_norm`, 1-graph combined draft steps 1&2 (zero inter-step sync), exact greedy & unbiased stochastic verification, and clean `CommitSpec` GDP/MTP sync.
+  - **Measured end-to-end (4× CMP 170HX, 2× 1M-ctx slots, VRAM `24.0 / 21.9 / 21.9 / 30.4 GiB`):**
+    - **3,038-token prefill:** `43.89 s (71 tok/s)` → **`2.34 s (1,295.7 tok/s)`** (**18.2× faster**), `CHONK-4291` retrieved.
+    - **TTFT (short prompt):** `478.5 ms` → **`94.8–104.8 ms`** (**4.8× faster**).
+    - **Decode B=1:** **`91.3–93.1 tok/s`** on structured math/reasoning (**3.38 tok/step**, 79.7% draft acceptance, **3.5× faster** than baseline); **`65.1–69.0 tok/s`** greedy long-reasoning; **`48.9 tok/s`** stochastic `temp=0.6`.
+- [ ] **Vision encoder (next):** 30-layer Pixtral-style ViT (`d=2048`, patch 14, `patch_merger`, `pre_mm_projector_norm`, `vision_language_adapter` with tanh-approx GELU, `3.08 GiB` BF16 on GPU 0).
+- [ ] **Web `/dashboard` integration (after Vision):** mount `/dashboard` on NemoChonk server + dynamic `28×512` MoE expert heatmap & telemetry in `dashboard.rs`.
+- [ ] **Optional FP8 KV cache + FP8 indexer** & single-GPU serving mode (`--tp 1 --pp 1`).
 
 ---
 

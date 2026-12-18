@@ -7,7 +7,10 @@
 
 use crate::model::{sample_token_with_params, SamplingParams};
 use crate::nemochonk::config::{BlockFfnKind, BlockMixerKind, NemoChonkConfig};
-use crate::nemochonk::model::{run_block_forward, ConsolidatedShards, NemoChonkStage};
+use crate::nemochonk::model::{
+    run_block_forward, run_block_forward_dev, run_block_forward_spec_dev, run_mtp_forward,
+    ConsolidatedShards, NemoChonkStage, MTP_DEPTH, MTP_VERIFY_TOKENS,
+};
 use crate::nemochonk::weights::SlotPlan;
 use crate::pipeline::{
     now_epoch_ms, GenerateOutput, LayerMeta, LiveTelemetry, PrefillReady, PrefixMatch, SlotLease,
@@ -116,19 +119,45 @@ struct XferLink {
 enum StepOutput {
     Argmax(i32),
     Logits(Vec<f32>),
+    VerifyArgmax([i32; MTP_VERIFY_TOKENS]),
+    VerifyLogits(Vec<f32>),
+    Drafts([i32; MTP_DEPTH]),
     None,
 }
 
 enum StageMsg {
     RunChunk {
         slot_id: usize,
-        tokens: Option<Vec<i32>>, // Some on stage 0, None on stages 1..3
+        tokens: Option<Vec<i32>>,     // Some on stage 0 (and stage 3 for MTP prefill sync)
         s: usize,
         past_len: usize,
         want_output: WantOutput,
         reply: Option<mpsc::SyncSender<Result<StepOutput, String>>>,
         next_ready: Option<mpsc::SyncSender<Result<(), String>>>,
         prev_ready: Option<mpsc::Receiver<Result<(), String>>>,
+    },
+    RunVerify {
+        slot_id: usize,
+        tokens: Option<[i32; MTP_VERIFY_TOKENS]>, // Some on stage 0
+        past_len: usize,
+        prev_accept: i32,
+        want_output: WantOutput,
+        reply: Option<mpsc::SyncSender<Result<StepOutput, String>>>,
+        next_ready: Option<mpsc::SyncSender<Result<(), String>>>,
+        prev_ready: Option<mpsc::Receiver<Result<(), String>>>,
+    },
+    MtpDraft {
+        slot_id: usize,
+        feed_tokens: Vec<i32>,
+        from_verify_h: bool,
+        reply: mpsc::SyncSender<Result<StepOutput, String>>,
+    },
+    CommitSpec {
+        slot_id: usize,
+        step_idx: usize,
+        new_past_len: usize,
+        mtp_tail_tokens: Option<Vec<i32>>, // Stage 3 only: tokens to keep mtp_slot synced on early stop
+        reply: mpsc::SyncSender<Result<(), String>>,
     },
     ResetSlot {
         slot_id: usize,
@@ -164,6 +193,7 @@ pub struct NemoChonkPipeline {
     pub num_slots: usize,
     pub max_seq_per_slot: usize,
     pub max_chunk_tokens: usize,
+    pub has_mtp: bool,
     pub telemetry: Arc<LiveTelemetry>,
     pool: Arc<SlotPool>,
     active_requests: Arc<AtomicUsize>,
@@ -191,16 +221,13 @@ impl NemoChonkPipeline {
         let num_slots = num_slots.max(1);
         let max_chunk_tokens = max_chunk_tokens.clamp(16, 4096);
 
-        // Estimate per-token KV bytes on each GPU (every stage has exactly 2 DSA layers):
-        // 2 layers * (256 K + 256 V + 128 idx_K) * 2 B = 2,560 bytes/token/GPU.
-        let kv_bytes_per_tok_per_gpu =
-            2 * (2 * cfg.n_kv_heads * cfg.head_dim + cfg.dsa.head_dim) * 2;
-
         // Open consolidated shards mmap once (shared across 4 parallel loader threads).
         let shards = Arc::new(ConsolidatedShards::open(model_dir, None)?);
 
-        // Determine max_seq_per_slot: reserve ~15 GiB weights + 1.5 GiB scratch/context per GPU
-        // when auto-sizing before loading, or honor explicit user max_seq_len.
+        // Reserve ~17 GiB weights+scratch (plus ~3.5 GiB on Stage 3 for MTP + tok_embeddings copy)
+        // and account for Stage 3's extra MTP DSA KV layer (3 DSA layers on GPU 3 vs 2 on GPUs 0..2).
+        let kv_bytes_per_tok_per_gpu =
+            3 * (2 * cfg.n_kv_heads * cfg.head_dim + cfg.dsa.head_dim) * 2;
         let eff_max_seq = if max_seq_len > 0 {
             max_seq_len.min(cfg.max_position_embeddings)
         } else {
@@ -210,7 +237,7 @@ impl NemoChonkPipeline {
                 min_free = min_free.min(free);
             }
             let budget = ((min_free as f64) * gpu_mem_util) as usize;
-            let weight_and_scratch_reserve = 17usize * 1024 * 1024 * 1024; // ~14.5 GiB MXFP4 weights + scratch
+            let weight_and_scratch_reserve = 21usize * 1024 * 1024 * 1024;
             let kv_budget = budget.saturating_sub(weight_and_scratch_reserve);
             let per_slot_toks = kv_budget / (num_slots * kv_bytes_per_tok_per_gpu).max(1);
             per_slot_toks.clamp(4096, cfg.max_position_embeddings)
@@ -320,6 +347,8 @@ impl NemoChonkPipeline {
             }),
         ];
 
+        let has_mtp = stages[3].mtp.is_some();
+
         // Spawn 4 dedicated stage worker threads
         let mut txs = Vec::with_capacity(4);
         let mut workers = Vec::with_capacity(4);
@@ -349,8 +378,9 @@ impl NemoChonkPipeline {
 
         let stage_txs: [mpsc::Sender<StageMsg>; 4] = txs.try_into().unwrap();
         eprintln!(
-            "[nemochonk] Ready in {:.2}s (4 stages, 53.94 GiB native MXFP4+BF16, max_seq={})",
+            "[nemochonk] Ready in {:.2}s (4 stages, {} native MXFP4+BF16, max_seq={})",
             t0.elapsed().as_secs_f64(),
+            if has_mtp { "57.2 GiB + MTP-3" } else { "53.94 GiB" },
             eff_max_seq
         );
 
@@ -359,6 +389,7 @@ impl NemoChonkPipeline {
             num_slots,
             max_seq_per_slot: eff_max_seq,
             max_chunk_tokens,
+            has_mtp,
             telemetry,
             pool: Arc::new(SlotPool::new(num_slots)),
             active_requests: Arc::new(AtomicUsize::new(0)),
@@ -505,7 +536,7 @@ impl NemoChonkPipeline {
         self.stage_txs[3]
             .send(StageMsg::RunChunk {
                 slot_id,
-                tokens: None,
+                tokens: if self.has_mtp { Some(tokens.to_vec()) } else { None },
                 s,
                 past_len,
                 want_output,
@@ -516,6 +547,120 @@ impl NemoChonkPipeline {
             .map_err(|_| "stage 3 closed".to_string())?;
 
         out_rx.recv().map_err(|_| "stage 3 reply dropped".to_string())?
+    }
+
+    fn run_verify(
+        &self,
+        slot_id: usize,
+        tokens: [i32; MTP_VERIFY_TOKENS],
+        past_len: usize,
+        prev_accept: i32,
+        want_output: WantOutput,
+    ) -> Result<StepOutput, String> {
+        let (r01_tx, r01_rx) = mpsc::sync_channel(1);
+        let (r12_tx, r12_rx) = mpsc::sync_channel(1);
+        let (r23_tx, r23_rx) = mpsc::sync_channel(1);
+        let (out_tx, out_rx) = mpsc::sync_channel(1);
+
+        self.stage_txs[0]
+            .send(StageMsg::RunVerify {
+                slot_id,
+                tokens: Some(tokens),
+                past_len,
+                prev_accept,
+                want_output: WantOutput::None,
+                reply: None,
+                next_ready: Some(r01_tx),
+                prev_ready: None,
+            })
+            .map_err(|_| "stage 0 closed".to_string())?;
+        self.stage_txs[1]
+            .send(StageMsg::RunVerify {
+                slot_id,
+                tokens: None,
+                past_len,
+                prev_accept,
+                want_output: WantOutput::None,
+                reply: None,
+                next_ready: Some(r12_tx),
+                prev_ready: Some(r01_rx),
+            })
+            .map_err(|_| "stage 1 closed".to_string())?;
+        self.stage_txs[2]
+            .send(StageMsg::RunVerify {
+                slot_id,
+                tokens: None,
+                past_len,
+                prev_accept,
+                want_output: WantOutput::None,
+                reply: None,
+                next_ready: Some(r23_tx),
+                prev_ready: Some(r12_rx),
+            })
+            .map_err(|_| "stage 2 closed".to_string())?;
+        self.stage_txs[3]
+            .send(StageMsg::RunVerify {
+                slot_id,
+                tokens: None,
+                past_len,
+                prev_accept,
+                want_output,
+                reply: Some(out_tx),
+                next_ready: None,
+                prev_ready: Some(r23_rx),
+            })
+            .map_err(|_| "stage 3 closed".to_string())?;
+
+        out_rx.recv().map_err(|_| "stage 3 verify reply dropped".to_string())?
+    }
+
+    fn mtp_draft(
+        &self,
+        slot_id: usize,
+        feed_tokens: &[i32],
+        from_verify_h: bool,
+    ) -> Result<[i32; MTP_DEPTH], String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.stage_txs[3]
+            .send(StageMsg::MtpDraft {
+                slot_id,
+                feed_tokens: feed_tokens.to_vec(),
+                from_verify_h,
+                reply: tx,
+            })
+            .map_err(|_| "stage 3 closed".to_string())?;
+        match rx.recv().map_err(|_| "stage 3 mtp draft dropped".to_string())?? {
+            StepOutput::Drafts(d) => Ok(d),
+            _ => Err("unexpected mtp_draft output".to_string()),
+        }
+    }
+
+    fn commit_spec(
+        &self,
+        slot_id: usize,
+        step_idx: usize,
+        new_past_len: usize,
+        mtp_tail_tokens: Vec<i32>,
+    ) -> Result<(), String> {
+        for st in 0..4 {
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.stage_txs[st]
+                .send(StageMsg::CommitSpec {
+                    slot_id,
+                    step_idx,
+                    new_past_len,
+                    mtp_tail_tokens: if st == 3 {
+                        Some(mtp_tail_tokens.clone())
+                    } else {
+                        None
+                    },
+                    reply: tx,
+                })
+                .map_err(|_| format!("stage {} closed", st))?;
+            rx.recv()
+                .map_err(|_| format!("stage {} commit_spec dropped", st))??;
+        }
+        Ok(())
     }
 
     pub fn prefill_only(
@@ -605,7 +750,7 @@ impl NemoChonkPipeline {
         let (first_argmax, first_logits) = match final_out {
             StepOutput::Argmax(id) => (Some(id), None),
             StepOutput::Logits(v) => (None, Some(Arc::new(v))),
-            StepOutput::None => (None, None),
+            _ => (None, None),
         };
 
         Ok(PrefillReady {
@@ -614,7 +759,7 @@ impl NemoChonkPipeline {
             prefill_ms,
             cached_tokens,
             has_images: false,
-            has_dflash: false,
+            has_dflash: self.has_mtp,
         })
     }
 
@@ -664,46 +809,203 @@ impl NemoChonkPipeline {
         } else {
             WantOutput::Logits
         };
+        let mut spec_steps = 0usize;
+        let mut accepted_drafts = 0usize;
 
-        loop {
+        // MTP depth-3 speculative decoding fast path (4 tokens verified per target pass!)
+        let use_mtp = self.has_mtp
+            && prefill.has_dflash
+            && max_new >= 2
+            && slot.meta.seq_len + MTP_VERIFY_TOKENS + 2 < self.max_seq_per_slot;
+
+        if use_mtp {
+            // Emit the first token sampled right after prefill
             if is_eos(next_tok) {
                 finish_reason = "stop";
-                break;
-            }
-            gen_ids.push(next_tok);
-            recent.push(next_tok);
-            if recent.len() > 64 {
-                recent.remove(0);
-            }
-            self.telemetry
-                .total_generated_tokens
-                .fetch_add(1, Ordering::Relaxed);
-
-            if !on_tokens(&[next_tok]) {
-                finish_reason = "stop";
-                break;
-            }
-            if gen_ids.len() >= max_new || slot.meta.seq_len + 1 >= self.max_seq_per_slot {
-                finish_reason = "length";
-                break;
-            }
-
-            let step_out = self.run_chunk(
-                slot.meta.slot_id,
-                &[next_tok],
-                slot.meta.seq_len,
-                want_decode,
-            )?;
-            slot.meta.seq_len += 1;
-            slot.cache_state.live_tokens.push(next_tok);
-
-            next_tok = match step_out {
-                StepOutput::Argmax(id) => id,
-                StepOutput::Logits(logits) => {
-                    sample_token_with_params(&logits, &recent, params, &mut rng_state)
+            } else {
+                gen_ids.push(next_tok);
+                recent.push(next_tok);
+                if recent.len() > 64 {
+                    recent.remove(0);
                 }
-                StepOutput::None => return Err("missing decode step output".to_string()),
-            };
+                self.telemetry
+                    .total_generated_tokens
+                    .fetch_add(1, Ordering::Relaxed);
+                let keep_going = on_tokens(&[next_tok]);
+                if !keep_going {
+                    finish_reason = "stop";
+                } else if gen_ids.len() >= max_new {
+                    finish_reason = "length";
+                } else {
+                    // Initial MTP draft: feed (first_tok, H_target[L-1]) -> [d1, d2, d3]
+                    let mut drafts = self.mtp_draft(slot.meta.slot_id, &[next_tok], false)?;
+                    let mut cur_base = next_tok;
+                    let mut prev_accept: i32 = 0;
+
+                    loop {
+                        if slot.meta.seq_len + MTP_VERIFY_TOKENS + 1 >= self.max_seq_per_slot {
+                            if prev_accept > 0 {
+                                self.commit_spec(
+                                    slot.meta.slot_id,
+                                    (prev_accept - 1) as usize,
+                                    slot.meta.seq_len,
+                                    Vec::new(),
+                                )?;
+                            }
+                            finish_reason = "length";
+                            break;
+                        }
+
+                        let verify_toks = [cur_base, drafts[0], drafts[1], drafts[2]];
+                        let v_out = self.run_verify(
+                            slot.meta.slot_id,
+                            verify_toks,
+                            slot.meta.seq_len,
+                            prev_accept,
+                            want_decode,
+                        )?;
+                        spec_steps += 1;
+
+                        let target_toks: [i32; MTP_VERIFY_TOKENS] = match v_out {
+                            StepOutput::VerifyArgmax(arr) => arr,
+                            StepOutput::VerifyLogits(all_logits) => {
+                                let v_size = self.config.vocab_size;
+                                let mut arr = [0i32; MTP_VERIFY_TOKENS];
+                                let mut tmp_recent = recent.clone();
+                                for i in 0..MTP_VERIFY_TOKENS {
+                                    let row = &all_logits[i * v_size..(i + 1) * v_size];
+                                    let tok = sample_token_with_params(
+                                        row,
+                                        &tmp_recent,
+                                        params,
+                                        &mut rng_state,
+                                    );
+                                    arr[i] = tok;
+                                    if i < MTP_DEPTH && tok == drafts[i] {
+                                        tmp_recent.push(tok);
+                                        if tmp_recent.len() > 64 {
+                                            tmp_recent.remove(0);
+                                        }
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                arr
+                            }
+                            _ => return Err("unexpected run_verify output".to_string()),
+                        };
+
+                        // Count contiguous accepted drafts (0..=3)
+                        let mut a = 0usize;
+                        while a < MTP_DEPTH && drafts[a] == target_toks[a] {
+                            a += 1;
+                        }
+                        let n_adv = a + 1; // 1..=4 verified tokens (a drafts + 1 bonus)
+                        let mut emitted = [0i32; MTP_VERIFY_TOKENS];
+                        for i in 0..a {
+                            emitted[i] = drafts[i];
+                        }
+                        emitted[a] = target_toks[a];
+
+                        // Emit accepted + bonus tokens one by one, handling EOS / max_new / cancel cleanly
+                        let mut stopped_at: Option<(usize, &'static str)> = None;
+                        let mut pushed_this_step = 0usize;
+                        for k in 0..n_adv {
+                            let tok = emitted[k];
+                            if is_eos(tok) {
+                                stopped_at = Some((k, "stop"));
+                                break;
+                            }
+                            gen_ids.push(tok);
+                            pushed_this_step += 1;
+                            recent.push(tok);
+                            if recent.len() > 64 {
+                                recent.remove(0);
+                            }
+                            self.telemetry
+                                .total_generated_tokens
+                                .fetch_add(1, Ordering::Relaxed);
+                            if !on_tokens(&[tok]) {
+                                stopped_at = Some((k, "stop"));
+                                break;
+                            }
+                            if gen_ids.len() >= max_new {
+                                stopped_at = Some((k, "length"));
+                                break;
+                            }
+                        }
+                        accepted_drafts += pushed_this_step.saturating_sub(1);
+
+                        if let Some((stop_k, reason)) = stopped_at {
+                            // Commit target state up to `verify_toks[0..=stop_k]` (length stop_k + 1)
+                            let committed_n = stop_k + 1;
+                            slot.meta.seq_len += committed_n;
+                            slot.cache_state
+                                .live_tokens
+                                .extend_from_slice(&verify_toks[..committed_n]);
+                            // Sync MTP KV for `verify_toks[1..=stop_k]` and save `H[stop_k]`
+                            self.commit_spec(
+                                slot.meta.slot_id,
+                                stop_k,
+                                slot.meta.seq_len,
+                                verify_toks[1..committed_n].to_vec(),
+                            )?;
+                            finish_reason = reason;
+                            break;
+                        }
+
+                        // All n_adv tokens accepted & emitted -> advance target state & draft next 3!
+                        slot.meta.seq_len += n_adv;
+                        slot.cache_state
+                            .live_tokens
+                            .extend_from_slice(&verify_toks[..n_adv]);
+                        prev_accept = n_adv as i32;
+                        cur_base = emitted[n_adv - 1];
+                        drafts = self.mtp_draft(slot.meta.slot_id, &emitted[..n_adv], true)?;
+                    }
+                }
+            }
+        } else {
+            loop {
+                if is_eos(next_tok) {
+                    finish_reason = "stop";
+                    break;
+                }
+                gen_ids.push(next_tok);
+                recent.push(next_tok);
+                if recent.len() > 64 {
+                    recent.remove(0);
+                }
+                self.telemetry
+                    .total_generated_tokens
+                    .fetch_add(1, Ordering::Relaxed);
+
+                if !on_tokens(&[next_tok]) {
+                    finish_reason = "stop";
+                    break;
+                }
+                if gen_ids.len() >= max_new || slot.meta.seq_len + 1 >= self.max_seq_per_slot {
+                    finish_reason = "length";
+                    break;
+                }
+
+                let step_out = self.run_chunk(
+                    slot.meta.slot_id,
+                    &[next_tok],
+                    slot.meta.seq_len,
+                    want_decode,
+                )?;
+                slot.meta.seq_len += 1;
+                slot.cache_state.live_tokens.push(next_tok);
+
+                next_tok = match step_out {
+                    StepOutput::Argmax(id) => id,
+                    StepOutput::Logits(logits) => {
+                        sample_token_with_params(&logits, &recent, params, &mut rng_state)
+                    }
+                    _ => return Err("missing decode step output".to_string()),
+                };
+            }
         }
 
         let decode_s = decode_t0.elapsed().as_secs_f64();
@@ -713,13 +1015,21 @@ impl NemoChonkPipeline {
                 .last_decode_tps_x10
                 .store((tps * 10.0) as u64, Ordering::Relaxed);
         }
+        if spec_steps > 0 {
+            self.telemetry
+                .dflash2_steps
+                .fetch_add(spec_steps as u64, Ordering::Relaxed);
+            self.telemetry
+                .dflash2_accepted_drafts
+                .fetch_add(accepted_drafts as u64, Ordering::Relaxed);
+        }
 
         Ok(GenerateOutput {
             gen_ids,
             finish_reason,
             prefill_ms: prefill.prefill_ms,
-            spec_steps: 0,
-            accepted_drafts: 0,
+            spec_steps,
+            accepted_drafts,
             cached_tokens: prefill.cached_tokens,
         })
     }
@@ -793,6 +1103,9 @@ fn stage_worker_loop(
     let h_res = cfg.residual.wide_residual.num_residuals;
     let d = cfg.dim;
     let rms_eps = cfg.norm_eps.unwrap_or(1e-5) as f32;
+    // Small pinned host staging buffer (64 bytes = 16 i32s):
+    // [0]=past_len, [1]=prev_accept, [2..6]=tokens[4], [6..10]=argmax_out[4]
+    let h_scalars = HostPinnedBuf::alloc(64).expect("alloc pinned scalars");
 
     while let Ok(msg) = rx.recv() {
         match msg {
@@ -800,7 +1113,13 @@ fn stage_worker_loop(
             StageMsg::ResetSlot { slot_id, reply } => {
                 let res = set_device(stage.dev)
                     .and_then(|_| stage.stream.activate())
-                    .and_then(|_| stage.slots[slot_id].reset());
+                    .and_then(|_| {
+                        stage.slots[slot_id].reset()?;
+                        if let Some(ms) = stage.mtp_slots.get_mut(slot_id) {
+                            ms.reset()?;
+                        }
+                        Ok(())
+                    });
                 let _ = reply.send(res);
             }
             StageMsg::CloneSlot {
@@ -822,9 +1141,508 @@ fn stage_worker_loop(
                             (&right[0], &mut left[dst_slot])
                         };
                         src.copy_to(dst, &cfg)?;
+                        if !stage.mtp_slots.is_empty() {
+                            let (msrc, mdst) = if src_slot < dst_slot {
+                                let (left, right) = stage.mtp_slots.split_at_mut(dst_slot);
+                                (&left[src_slot], &mut right[0])
+                            } else {
+                                let (left, right) = stage.mtp_slots.split_at_mut(src_slot);
+                                (&right[0], &mut left[dst_slot])
+                            };
+                            msrc.copy_to(mdst, &cfg)?;
+                        }
                         stage.stream.sync()
                     });
                 let _ = reply.send(res);
+            }
+            StageMsg::CommitSpec {
+                slot_id,
+                step_idx,
+                new_past_len,
+                mtp_tail_tokens,
+                reply,
+            } => {
+                let res = set_device(stage.dev)
+                    .and_then(|_| stage.stream.activate())
+                    .and_then(|_| {
+                        stage.slots[slot_id].commit_spec(step_idx, &cfg)?;
+                        stage.slots[slot_id].past_len = new_past_len;
+                        if stage.stage_idx == 3 {
+                            if let (Some(mtp), Some(mtp_sc), Some(tail)) = (
+                                stage.mtp.as_ref(),
+                                stage.mtp_scratch.as_ref(),
+                                mtp_tail_tokens.as_ref(),
+                            ) {
+                                let fh = stage.d_final_h.as_ref().unwrap();
+                                let mtp_slot = &mut stage.mtp_slots[slot_id];
+                                if !tail.is_empty() {
+                                    let t_bytes = unsafe {
+                                        std::slice::from_raw_parts(
+                                            tail.as_ptr() as *const u8,
+                                            tail.len() * 4,
+                                        )
+                                    };
+                                    mtp_sc.d_tok_ids.copy_from_host_async(t_bytes)?;
+                                    run_mtp_forward(
+                                        &stage.cublas,
+                                        mtp,
+                                        mtp_slot,
+                                        mtp_sc,
+                                        &stage.scratch,
+                                        mtp_sc.d_tok_ids.ptr as *const i32,
+                                        fh.ptr,
+                                        mtp_sc.out_h.ptr,
+                                        tail.len(),
+                                        mtp_slot.past_len,
+                                        None,
+                                        &cfg,
+                                    )?;
+                                    mtp_slot.past_len += tail.len();
+                                }
+                                let src_last = unsafe {
+                                    (fh.ptr as *const u8).add(step_idx * d * 2) as *const _
+                                };
+                                check(
+                                    unsafe {
+                                        glm5_memcpy_d2d_async(
+                                            mtp_slot.h_last_target.ptr,
+                                            src_last,
+                                            d * 2,
+                                        )
+                                    },
+                                    "nc_mtp_save_last_h",
+                                )?;
+                            }
+                        }
+                        stage.stream.sync()
+                    });
+                let _ = reply.send(res);
+            }
+            StageMsg::MtpDraft {
+                slot_id,
+                feed_tokens,
+                from_verify_h,
+                reply,
+            } => {
+                let res: Result<StepOutput, String> = (|| {
+                    set_device(stage.dev)?;
+                    stage.stream.activate()?;
+                    let mtp = stage.mtp.as_ref().ok_or("MTP not loaded on stage 3")?;
+                    let mtp_sc = stage.mtp_scratch.as_ref().unwrap();
+                    let out_w = stage.output_weight.as_ref().unwrap();
+                    let d_logits = stage.d_logits.as_ref().unwrap();
+                    let d_am = stage.d_argmax.as_ref().unwrap();
+                    let fh = stage.d_final_h.as_ref().unwrap();
+                    let sc_ptr = h_scalars.ptr as *mut i32;
+
+                    let n_feed = feed_tokens.len();
+                    let t_bytes = unsafe {
+                        std::slice::from_raw_parts(feed_tokens.as_ptr() as *const u8, n_feed * 4)
+                    };
+                    mtp_sc.d_tok_ids.copy_from_host_async(t_bytes)?;
+
+                    // Step 0: feed (feed_tokens[0..n_feed], target H) -> update committed MTP KV + draft d_1
+                    let h_src_ptr = if from_verify_h {
+                        fh.ptr as *const _
+                    } else {
+                        stage.mtp_slots[slot_id].h_last_target.ptr as *const _
+                    };
+                    let cur_mtp_past = stage.mtp_slots[slot_id].past_len;
+                    run_mtp_forward(
+                        &stage.cublas,
+                        mtp,
+                        &stage.mtp_slots[slot_id],
+                        mtp_sc,
+                        &stage.scratch,
+                        mtp_sc.d_tok_ids.ptr as *const i32,
+                        h_src_ptr,
+                        mtp_sc.out_h.ptr,
+                        n_feed,
+                        cur_mtp_past,
+                        None,
+                        &cfg,
+                    )?;
+                    let committed_mtp_past = cur_mtp_past + n_feed;
+                    stage.mtp_slots[slot_id].past_len = committed_mtp_past;
+
+                    // Copy last out_h[n_feed - 1] -> h_carry and predict d_1
+                    let last_out_h = unsafe {
+                        (mtp_sc.out_h.ptr as *const u8).add((n_feed - 1) * d * 2) as *const _
+                    };
+                    check(
+                        unsafe { glm5_memcpy_d2d_async(mtp_sc.h_carry.ptr, last_out_h, d * 2) },
+                        "nc_mtp_h_carry",
+                    )?;
+                    check(
+                        unsafe {
+                            glm5_linear_bf16_to_f32(
+                                stage.cublas.raw,
+                                mtp_sc.h_carry.ptr,
+                                out_w.ptr,
+                                d_logits.ptr as *mut f32,
+                                1,
+                                cfg.vocab_size as i32,
+                                d as i32,
+                            )
+                        },
+                        "nc_mtp_lm_head_0",
+                    )?;
+                    // Step 0 writes d_1 -> d_am[0]. Then a single CUDA Graph runs draft steps 1 & 2
+                    // directly on GPU (reading d_am[0] -> d_am[1] -> d_am[2]) with ZERO inter-step sync!
+                    check(
+                        unsafe {
+                            glm5_argmax_batch_f32_dev(
+                                d_logits.ptr as *const f32,
+                                1,
+                                cfg.vocab_size as i32,
+                                d_am.ptr as *mut i32,
+                            )
+                        },
+                        "nc_mtp_argmax_0",
+                    )?;
+
+                    // Stage [committed_mtp_past, committed_mtp_past + 1] into d_mtp_past[0..2]
+                    unsafe {
+                        *sc_ptr.add(0) = committed_mtp_past as i32;
+                        *sc_ptr.add(1) = (committed_mtp_past + 1) as i32;
+                    }
+                    check(
+                        unsafe { glm5_memcpy_h2d_async(mtp_sc.d_mtp_past.ptr, sc_ptr as *const _, 8) },
+                        "nc_mtp_past2_h2d",
+                    )?;
+
+                    // Ensure combined 2-step MTP draft CUDA Graph is captured for this slot
+                    if stage.mtp_slots[slot_id].graph_s1_draft.is_none() {
+                        stage.stream.sync()?;
+                        let d_past1 = DeviceBuf {
+                            dev: stage.dev,
+                            ptr: unsafe { (mtp_sc.d_mtp_past.ptr as *mut u8).add(4) as *mut _ },
+                            bytes: 4,
+                        };
+                        let graph = capture_graph(&stage.stream, || {
+                            for k in 1..MTP_DEPTH {
+                                let tok_in_ptr = unsafe { (d_am.ptr as *const i32).add(k - 1) };
+                                let tok_out_ptr = unsafe { (d_am.ptr as *mut i32).add(k) };
+                                let past_ref = if k == 1 { &mtp_sc.d_mtp_past } else { &d_past1 };
+                                run_mtp_forward(
+                                    &stage.cublas,
+                                    mtp,
+                                    &stage.mtp_slots[slot_id],
+                                    mtp_sc,
+                                    &stage.scratch,
+                                    tok_in_ptr,
+                                    mtp_sc.h_carry.ptr,
+                                    mtp_sc.h_carry.ptr,
+                                    1,
+                                    0,
+                                    Some(past_ref),
+                                    &cfg,
+                                )?;
+                                check(
+                                    unsafe {
+                                        glm5_linear_bf16_to_f32(
+                                            stage.cublas.raw,
+                                            mtp_sc.h_carry.ptr,
+                                            out_w.ptr,
+                                            d_logits.ptr as *mut f32,
+                                            1,
+                                            cfg.vocab_size as i32,
+                                            d as i32,
+                                        )
+                                    },
+                                    "nc_mtp_lm_head_g",
+                                )?;
+                                check(
+                                    unsafe {
+                                        glm5_argmax_batch_f32_dev(
+                                            d_logits.ptr as *const f32,
+                                            1,
+                                            cfg.vocab_size as i32,
+                                            tok_out_ptr,
+                                        )
+                                    },
+                                    "nc_mtp_argmax_g",
+                                )?;
+                            }
+                            Ok(())
+                        });
+                        // Prevent DeviceBuf::drop from freeing our non-owning view!
+                        std::mem::forget(d_past1);
+                        stage.mtp_slots[slot_id].graph_s1_draft = Some(graph?);
+                    }
+
+                    stage.mtp_slots[slot_id]
+                        .graph_s1_draft
+                        .as_ref()
+                        .unwrap()
+                        .launch(&stage.stream)?;
+                    check(
+                        unsafe {
+                            glm5_memcpy_d2h_async(
+                                sc_ptr.add(6) as *mut _,
+                                d_am.ptr,
+                                MTP_DEPTH * 4,
+                            )
+                        },
+                        "nc_mtp_drafts_d2h",
+                    )?;
+                    stage.stream.sync()?;
+                    let mut drafts = [0i32; MTP_DEPTH];
+                    for k in 0..MTP_DEPTH {
+                        drafts[k] = unsafe { *sc_ptr.add(6 + k) };
+                    }
+
+                    Ok(StepOutput::Drafts(drafts))
+                })();
+                let _ = reply.send(res);
+            }
+            StageMsg::RunVerify {
+                slot_id,
+                tokens,
+                past_len,
+                prev_accept,
+                want_output,
+                reply,
+                next_ready,
+                prev_ready,
+            } => {
+                let res: Result<StepOutput, String> = (|| {
+                    set_device(stage.dev)?;
+                    stage.stream.activate()?;
+                    let s = MTP_VERIFY_TOKENS;
+                    let stream_bytes = s * h_res * d * 2;
+                    let sc_ptr = h_scalars.ptr as *mut i32;
+
+                    unsafe {
+                        *sc_ptr.add(0) = past_len as i32;
+                        *sc_ptr.add(1) = prev_accept;
+                    }
+                    check(
+                        unsafe { glm5_memcpy_h2d_async(stage.d_past_len.ptr, sc_ptr as *const _, 4) },
+                        "nc_v_past_h2d",
+                    )?;
+                    check(
+                        unsafe {
+                            glm5_memcpy_h2d_async(
+                                stage.d_prev_accept.ptr,
+                                sc_ptr.add(1) as *const _,
+                                4,
+                            )
+                        },
+                        "nc_v_pa_h2d",
+                    )?;
+
+                    if stage.stage_idx == 0 {
+                        let toks = tokens.ok_or("stage 0 verify missing tokens")?;
+                        for (i, &t) in toks.iter().enumerate() {
+                            unsafe { *sc_ptr.add(2 + i) = t; }
+                        }
+                        let d_tok = stage.d_tokens.as_ref().unwrap();
+                        check(
+                            unsafe {
+                                glm5_memcpy_h2d_async(d_tok.ptr, sc_ptr.add(2) as *const _, s * 4)
+                            },
+                            "nc_v_toks_h2d",
+                        )?;
+                    } else {
+                        if let Some(prev_rx) = prev_ready {
+                            prev_rx
+                                .recv()
+                                .map_err(|_| format!("stage {} prev closed", stage.stage_idx))??;
+                        }
+                        let plink = prev_link.as_ref().unwrap();
+                        check(
+                            unsafe {
+                                glm5_memcpy_h2d_async(
+                                    stage.d_streams.ptr,
+                                    plink.host_buf.ptr,
+                                    stream_bytes,
+                                )
+                            },
+                            "nc_v_stage_h2d",
+                        )?;
+                    }
+
+                    let need_argmax = stage.stage_idx == 3 && want_output == WantOutput::Argmax;
+                    let need_capture = {
+                        let sc = &stage.slots[slot_id];
+                        if need_argmax {
+                            sc.graph_s4_verify_argmax.is_none()
+                        } else {
+                            sc.graph_s4_verify_logits.is_none()
+                        }
+                    };
+                    if need_capture {
+                        stage.stream.sync()?;
+                        let graph = capture_graph(&stage.stream, || {
+                            if stage.stage_idx == 0 {
+                                let d_tok = stage.d_tokens.as_ref().unwrap();
+                                let emb = stage.tok_embeddings.as_ref().unwrap();
+                                let emb_tmp = stage.d_embed_tmp.as_ref().unwrap();
+                                check(
+                                    unsafe {
+                                        glm5_embedding_bf16(
+                                            emb.ptr,
+                                            d_tok.ptr as *const i32,
+                                            emb_tmp.ptr,
+                                            s as i32,
+                                            d as i32,
+                                        )
+                                    },
+                                    "nc_v_emb_g",
+                                )?;
+                                check(
+                                    unsafe {
+                                        glm5_mhc_expand_bf16(
+                                            emb_tmp.ptr,
+                                            stage.d_streams.ptr,
+                                            s as i32,
+                                            h_res as i32,
+                                            d as i32,
+                                        )
+                                    },
+                                    "nc_v_expand_g",
+                                )?;
+                            }
+                            let slot_states = &stage.slots[slot_id].states;
+                            for (blk, st) in stage.blocks.iter().zip(slot_states.iter()) {
+                                run_block_forward_spec_dev(
+                                    &stage.cublas,
+                                    blk,
+                                    st,
+                                    &stage.scratch,
+                                    &stage.d_streams,
+                                    s,
+                                    &stage.d_past_len,
+                                    &stage.d_prev_accept,
+                                    &cfg,
+                                )?;
+                            }
+                            if stage.stage_idx == 3 {
+                                let readout = stage.readout_logit.as_ref().unwrap();
+                                let fnorm = stage.final_norm.as_ref().unwrap();
+                                let out_w = stage.output_weight.as_ref().unwrap();
+                                let fh = stage.d_final_h.as_ref().unwrap();
+                                let d_logits = stage.d_logits.as_ref().unwrap();
+                                check(
+                                    unsafe {
+                                        nemochonk_wide_residual_read_rmsnorm_bf16(
+                                            stage.d_streams.ptr,
+                                            readout.ptr,
+                                            fnorm.ptr,
+                                            fh.ptr,
+                                            s as i32,
+                                            h_res as i32,
+                                            d as i32,
+                                            rms_eps,
+                                        )
+                                    },
+                                    "nc_v_readout_g",
+                                )?;
+                                check(
+                                    unsafe {
+                                        glm5_linear_bf16_to_f32(
+                                            stage.cublas.raw,
+                                            fh.ptr,
+                                            out_w.ptr,
+                                            d_logits.ptr as *mut f32,
+                                            s as i32,
+                                            cfg.vocab_size as i32,
+                                            d as i32,
+                                        )
+                                    },
+                                    "nc_v_lm_head_g",
+                                )?;
+                                if need_argmax {
+                                    let d_am = stage.d_argmax.as_ref().unwrap();
+                                    check(
+                                        unsafe {
+                                            glm5_argmax_batch_f32_dev(
+                                                d_logits.ptr as *const f32,
+                                                s as i32,
+                                                cfg.vocab_size as i32,
+                                                d_am.ptr as *mut i32,
+                                            )
+                                        },
+                                        "nc_v_argmax_g",
+                                    )?;
+                                }
+                            }
+                            Ok(())
+                        })?;
+                        if need_argmax {
+                            stage.slots[slot_id].graph_s4_verify_argmax = Some(graph);
+                        } else {
+                            stage.slots[slot_id].graph_s4_verify_logits = Some(graph);
+                        }
+                    }
+
+                    {
+                        let sc = &stage.slots[slot_id];
+                        let graph = if need_argmax {
+                            sc.graph_s4_verify_argmax.as_ref().unwrap()
+                        } else {
+                            sc.graph_s4_verify_logits.as_ref().unwrap()
+                        };
+                        graph.launch(&stage.stream)?;
+                    }
+
+                    telemetry.stages[stage.stage_idx]
+                        .tokens_processed
+                        .fetch_add(s as u64, Ordering::Relaxed);
+                    telemetry.stages[stage.stage_idx]
+                        .steps
+                        .fetch_add(1, Ordering::Relaxed);
+
+                    if stage.stage_idx < 3 {
+                        let nlink = next_link.as_ref().unwrap();
+                        check(
+                            unsafe {
+                                glm5_memcpy_d2h_async(
+                                    nlink.host_buf.ptr,
+                                    stage.d_streams.ptr,
+                                    stream_bytes,
+                                )
+                            },
+                            "nc_v_d2h",
+                        )?;
+                        stage.stream.sync()?;
+                        Ok(StepOutput::None)
+                    } else if need_argmax {
+                        let d_am = stage.d_argmax.as_ref().unwrap();
+                        check(
+                            unsafe {
+                                glm5_memcpy_d2h_async(sc_ptr.add(6) as *mut _, d_am.ptr, s * 4)
+                            },
+                            "nc_v_argmax_d2h",
+                        )?;
+                        stage.stream.sync()?;
+                        let mut out = [0i32; MTP_VERIFY_TOKENS];
+                        for i in 0..s {
+                            out[i] = unsafe { *sc_ptr.add(6 + i) };
+                        }
+                        Ok(StepOutput::VerifyArgmax(out))
+                    } else {
+                        stage.stream.sync()?;
+                        let d_logits = stage.d_logits.as_ref().unwrap();
+                        let mut host_logits = vec![0.0f32; s * cfg.vocab_size];
+                        let lbytes = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                host_logits.as_mut_ptr() as *mut u8,
+                                s * cfg.vocab_size * 4,
+                            )
+                        };
+                        d_logits.copy_to_host(lbytes)?;
+                        Ok(StepOutput::VerifyLogits(host_logits))
+                    }
+                })();
+
+                if let Some(ntx) = next_ready {
+                    let _ = ntx.send(res.as_ref().map(|_| ()).map_err(|e| e.clone()));
+                }
+                if let Some(rtx) = reply {
+                    let _ = rtx.send(res);
+                }
             }
             StageMsg::ReadExpertHist { reply } => {
                 let _ = reply.send(stage.read_expert_hist(cfg.moe.num_experts));
@@ -847,6 +1665,222 @@ fn stage_worker_loop(
                     stage.stream.activate()?;
                     let stream_bytes = s * h_res * d * 2;
 
+                    // Fast CUDA-Graph decode path for S == 1 (all 4 stages; 0..1M ctx!)
+                    let use_graph = s == 1 && (stage.stage_idx < 3 || want_output != WantOutput::None);
+                    if use_graph {
+                        // Stage 0..3: stage dynamic 4-byte past_len (+ 1 token on stage 0) via pinned DMA
+                        let sc_ptr = h_scalars.ptr as *mut i32;
+                        unsafe { *sc_ptr.add(0) = past_len as i32; }
+                        check(
+                            unsafe { glm5_memcpy_h2d_async(stage.d_past_len.ptr, sc_ptr as *const _, 4) },
+                            "nc_past_len_h2d",
+                        )?;
+                        if stage.stage_idx == 0 {
+                            let toks = tokens.as_ref().ok_or("stage 0 missing tokens")?;
+                            unsafe { *sc_ptr.add(1) = toks[0]; }
+                            let d_tok = stage.d_tokens.as_ref().unwrap();
+                            check(
+                                unsafe { glm5_memcpy_h2d_async(d_tok.ptr, sc_ptr.add(1) as *const _, 4) },
+                                "nc_tok_h2d",
+                            )?;
+                        } else {
+                            if let Some(prev_rx) = prev_ready {
+                                prev_rx
+                                    .recv()
+                                    .map_err(|_| format!("stage {} prev closed", stage.stage_idx))??;
+                            }
+                            let plink = prev_link.as_ref().unwrap();
+                            check(
+                                unsafe {
+                                    glm5_memcpy_h2d_async(
+                                        stage.d_streams.ptr,
+                                        plink.host_buf.ptr,
+                                        stream_bytes,
+                                    )
+                                },
+                                "nc_stage_h2d",
+                            )?;
+                        }
+
+                        // Ensure per-slot S=1 CUDA Graph is captured, then launch in 1 call!
+                        let need_argmax_graph = stage.stage_idx == 3 && want_output == WantOutput::Argmax;
+                        let need_capture = {
+                            let sc = &stage.slots[slot_id];
+                            if need_argmax_graph {
+                                sc.graph_s1_argmax.is_none()
+                            } else {
+                                sc.graph_s1_logits.is_none()
+                            }
+                        };
+                        if need_capture {
+                            stage.stream.sync()?;
+                            let graph = capture_graph(&stage.stream, || {
+                                if stage.stage_idx == 0 {
+                                    let d_tok = stage.d_tokens.as_ref().unwrap();
+                                    let emb = stage.tok_embeddings.as_ref().unwrap();
+                                    let emb_tmp = stage.d_embed_tmp.as_ref().unwrap();
+                                    check(
+                                        unsafe {
+                                            glm5_embedding_bf16(
+                                                emb.ptr,
+                                                d_tok.ptr as *const i32,
+                                                emb_tmp.ptr,
+                                                1,
+                                                d as i32,
+                                            )
+                                        },
+                                        "nc_embedding_g",
+                                    )?;
+                                    check(
+                                        unsafe {
+                                            glm5_mhc_expand_bf16(
+                                                emb_tmp.ptr,
+                                                stage.d_streams.ptr,
+                                                1,
+                                                h_res as i32,
+                                                d as i32,
+                                            )
+                                        },
+                                        "nc_wide_expand_g",
+                                    )?;
+                                }
+                                let slot_states = &stage.slots[slot_id].states;
+                                for (blk, st) in stage.blocks.iter().zip(slot_states.iter()) {
+                                    run_block_forward_dev(
+                                        &stage.cublas,
+                                        blk,
+                                        st,
+                                        &stage.scratch,
+                                        &stage.d_streams,
+                                        1,
+                                        &stage.d_past_len,
+                                        &cfg,
+                                    )?;
+                                }
+                                if stage.stage_idx == 3 {
+                                    let readout = stage.readout_logit.as_ref().unwrap();
+                                    let fnorm = stage.final_norm.as_ref().unwrap();
+                                    let out_w = stage.output_weight.as_ref().unwrap();
+                                    let fh = stage.d_final_h.as_ref().unwrap();
+                                    let d_logits = stage.d_logits.as_ref().unwrap();
+                                    check(
+                                        unsafe {
+                                            nemochonk_wide_residual_read_rmsnorm_bf16(
+                                                stage.d_streams.ptr,
+                                                readout.ptr,
+                                                fnorm.ptr,
+                                                fh.ptr,
+                                                1,
+                                                h_res as i32,
+                                                d as i32,
+                                                rms_eps,
+                                            )
+                                        },
+                                        "nc_final_readout_g",
+                                    )?;
+                                    check(
+                                        unsafe {
+                                            glm5_linear_bf16_to_f32(
+                                                stage.cublas.raw,
+                                                fh.ptr,
+                                                out_w.ptr,
+                                                d_logits.ptr as *mut f32,
+                                                1,
+                                                cfg.vocab_size as i32,
+                                                d as i32,
+                                            )
+                                        },
+                                        "nc_lm_head_g",
+                                    )?;
+                                    if need_argmax_graph {
+                                        let d_am = stage.d_argmax.as_ref().unwrap();
+                                        check(
+                                            unsafe {
+                                                glm5_argmax_batch_f32_dev(
+                                                    d_logits.ptr as *const f32,
+                                                    1,
+                                                    cfg.vocab_size as i32,
+                                                    d_am.ptr as *mut i32,
+                                                )
+                                            },
+                                            "nc_argmax_dev_g",
+                                        )?;
+                                    }
+                                }
+                                Ok(())
+                            })?;
+                            if need_argmax_graph {
+                                stage.slots[slot_id].graph_s1_argmax = Some(graph);
+                            } else {
+                                stage.slots[slot_id].graph_s1_logits = Some(graph);
+                            }
+                        }
+
+                        {
+                            let sc = &stage.slots[slot_id];
+                            let graph = if need_argmax_graph {
+                                sc.graph_s1_argmax.as_ref().unwrap()
+                            } else {
+                                sc.graph_s1_logits.as_ref().unwrap()
+                            };
+                            graph.launch(&stage.stream)?;
+                        }
+                        stage.slots[slot_id].past_len = past_len + 1;
+
+                        telemetry.stages[stage.stage_idx]
+                            .tokens_processed
+                            .fetch_add(1, Ordering::Relaxed);
+                        telemetry.stages[stage.stage_idx]
+                            .steps
+                            .fetch_add(1, Ordering::Relaxed);
+
+                        if stage.stage_idx < 3 {
+                            let nlink = next_link.as_ref().unwrap();
+                            check(
+                                unsafe {
+                                    glm5_memcpy_d2h_async(
+                                        nlink.host_buf.ptr,
+                                        stage.d_streams.ptr,
+                                        stream_bytes,
+                                    )
+                                },
+                                "nc_stage_d2h",
+                            )?;
+                            stage.stream.sync()?;
+                            return Ok(StepOutput::None);
+                        } else if need_argmax_graph {
+                            if let Some(toks) = tokens.as_ref() {
+                                sync_mtp_after_target_chunk(&mut stage, slot_id, toks, past_len, &cfg)?;
+                            }
+                            let d_am = stage.d_argmax.as_ref().unwrap();
+                            check(
+                                unsafe {
+                                    glm5_memcpy_d2h_async(sc_ptr.add(2) as *mut _, d_am.ptr, 4)
+                                },
+                                "nc_argmax_d2h",
+                            )?;
+                            stage.stream.sync()?;
+                            let best_id = unsafe { *sc_ptr.add(2) };
+                            return Ok(StepOutput::Argmax(best_id));
+                        } else {
+                            if let Some(toks) = tokens.as_ref() {
+                                sync_mtp_after_target_chunk(&mut stage, slot_id, toks, past_len, &cfg)?;
+                            }
+                            stage.stream.sync()?;
+                            let d_logits = stage.d_logits.as_ref().unwrap();
+                            let mut host_logits = vec![0.0f32; cfg.vocab_size];
+                            let lbytes = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    host_logits.as_mut_ptr() as *mut u8,
+                                    cfg.vocab_size * 4,
+                                )
+                            };
+                            d_logits.copy_to_host(lbytes)?;
+                            return Ok(StepOutput::Logits(host_logits));
+                        }
+                    }
+
+                    // Eager chunked prefill path (S > 1, or stage 3 WantOutput::None)
                     // 1. Obtain input wide-residual streams [S, 3, 3072] BF16
                     if stage.stage_idx == 0 {
                         let toks = tokens.as_ref().ok_or("stage 0 missing tokens")?;
@@ -939,44 +1973,76 @@ fn stage_worker_loop(
                         stage.stream.sync()?;
                         Ok(StepOutput::None)
                     } else {
+                        // If MTP is enabled, read out ALL `s` tokens into d_final_h[0..s] so MTP KV
+                        // stays 100% synced across chunked prefill; otherwise read only the last token.
+                        if stage.mtp.is_some() && tokens.is_some() {
+                            {
+                                let readout = stage.readout_logit.as_ref().unwrap();
+                                let fnorm = stage.final_norm.as_ref().unwrap();
+                                let fh = stage.d_final_h.as_ref().unwrap();
+                                check(
+                                    unsafe {
+                                        nemochonk_wide_residual_read_rmsnorm_bf16(
+                                            stage.d_streams.ptr,
+                                            readout.ptr,
+                                            fnorm.ptr,
+                                            fh.ptr,
+                                            s as i32,
+                                            h_res as i32,
+                                            d as i32,
+                                            rms_eps,
+                                        )
+                                    },
+                                    "nc_final_readout_all",
+                                )?;
+                            }
+                            let toks = tokens.as_ref().unwrap();
+                            sync_mtp_after_target_chunk(&mut stage, slot_id, toks, past_len, &cfg)?;
+                        }
+
                         match want_output {
                             WantOutput::None => {
                                 stage.stream.sync()?;
                                 Ok(StepOutput::None)
                             }
                             WantOutput::Argmax | WantOutput::Logits => {
-                                // Read final token's wide residual stream [1, 3, 3072] -> [1, 3072] BF16
-                                let last_tok_ptr = unsafe {
-                                    (stage.d_streams.ptr as *const u8)
-                                        .add((s - 1) * h_res * d * 2)
-                                        as *const std::ffi::c_void
-                                };
                                 let readout = stage.readout_logit.as_ref().unwrap();
                                 let fnorm = stage.final_norm.as_ref().unwrap();
-                                let out_w = stage.output_weight.as_ref().unwrap();
                                 let fh = stage.d_final_h.as_ref().unwrap();
+                                let out_w = stage.output_weight.as_ref().unwrap();
                                 let d_logits = stage.d_logits.as_ref().unwrap();
 
-                                check(
-                                    unsafe {
-                                        nemochonk_wide_residual_read_rmsnorm_bf16(
-                                            last_tok_ptr,
-                                            readout.ptr,
-                                            fnorm.ptr,
-                                            fh.ptr,
-                                            1,
-                                            h_res as i32,
-                                            d as i32,
-                                            rms_eps,
-                                        )
-                                    },
-                                    "nc_final_readout",
-                                )?;
+                                let last_fh_ptr = if stage.mtp.is_some() && tokens.is_some() {
+                                    unsafe { (fh.ptr as *const u8).add((s - 1) * d * 2) as *const _ }
+                                } else {
+                                    let last_tok_ptr = unsafe {
+                                        (stage.d_streams.ptr as *const u8)
+                                            .add((s - 1) * h_res * d * 2)
+                                            as *const std::ffi::c_void
+                                    };
+                                    check(
+                                        unsafe {
+                                            nemochonk_wide_residual_read_rmsnorm_bf16(
+                                                last_tok_ptr,
+                                                readout.ptr,
+                                                fnorm.ptr,
+                                                fh.ptr,
+                                                1,
+                                                h_res as i32,
+                                                d as i32,
+                                                rms_eps,
+                                            )
+                                        },
+                                        "nc_final_readout",
+                                    )?;
+                                    fh.ptr as *const _
+                                };
+
                                 check(
                                     unsafe {
                                         glm5_linear_bf16_to_f32(
                                             stage.cublas.raw,
-                                            fh.ptr,
+                                            last_fh_ptr,
                                             out_w.ptr,
                                             d_logits.ptr as *mut f32,
                                             1,
@@ -1030,4 +2096,77 @@ fn stage_worker_loop(
             }
         }
     }
+}
+
+/// Sync Stage 3's MTP KV cache after target prefill / S=1 step for `toks[0..s]` at `past_len`.
+/// Assumes `stage.d_final_h[0..s]` already holds the target's post-`norm` hidden states for this chunk.
+fn sync_mtp_after_target_chunk(
+    stage: &mut NemoChonkStage,
+    slot_id: usize,
+    toks: &[i32],
+    past_len: usize,
+    cfg: &NemoChonkConfig,
+) -> Result<(), String> {
+    let (Some(mtp), Some(mtp_sc)) = (stage.mtp.as_ref(), stage.mtp_scratch.as_ref()) else {
+        return Ok(());
+    };
+    let s = toks.len();
+    if s == 0 {
+        return Ok(());
+    }
+    let d = cfg.dim;
+    let fh = stage.d_final_h.as_ref().unwrap();
+    let mtp_slot = &mut stage.mtp_slots[slot_id];
+
+    // If continuing past position 0, pair carried H[past_len - 1] with toks[0]
+    if past_len > 0 {
+        let t0 = toks[0].to_le_bytes();
+        mtp_sc.d_tok_ids.copy_from_host_async(&t0)?;
+        run_mtp_forward(
+            &stage.cublas,
+            mtp,
+            mtp_slot,
+            mtp_sc,
+            &stage.scratch,
+            mtp_sc.d_tok_ids.ptr as *const i32,
+            mtp_slot.h_last_target.ptr,
+            mtp_sc.out_h.ptr,
+            1,
+            mtp_slot.past_len,
+            None,
+            cfg,
+        )?;
+        mtp_slot.past_len += 1;
+    }
+
+    // Pair toks[1..s] with d_final_h[0..s-1]
+    if s > 1 {
+        let tail = &toks[1..s];
+        let t_bytes = unsafe {
+            std::slice::from_raw_parts(tail.as_ptr() as *const u8, tail.len() * 4)
+        };
+        mtp_sc.d_tok_ids.copy_from_host_async(t_bytes)?;
+        run_mtp_forward(
+            &stage.cublas,
+            mtp,
+            mtp_slot,
+            mtp_sc,
+            &stage.scratch,
+            mtp_sc.d_tok_ids.ptr as *const i32,
+            fh.ptr,
+            mtp_sc.out_h.ptr,
+            s - 1,
+            mtp_slot.past_len,
+            None,
+            cfg,
+        )?;
+        mtp_slot.past_len += s - 1;
+    }
+
+    // Save last token's target hidden state d_final_h[s - 1] -> mtp_slot.h_last_target
+    let last_h = unsafe { (fh.ptr as *const u8).add((s - 1) * d * 2) as *const _ };
+    check(
+        unsafe { glm5_memcpy_d2d_async(mtp_slot.h_last_target.ptr, last_h, d * 2) },
+        "nc_mtp_save_chunk_h",
+    )
 }

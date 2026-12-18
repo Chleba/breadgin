@@ -516,11 +516,38 @@ int nemochonk_gdp_recurrent_bf16(
     float* state_f32, void* out_bf16,
     int S, int H, int d_k, int d_v, int num_hh);
 
+// Graph-safe speculative GDP recurrence with GPU-resident prev_accept scalar:
+// If *d_prev_accept > 0, commits state_hist[*d_prev_accept - 1] -> state_f32 first,
+// then steps S new tokens writing snapshots into state_hist[0..S-1].
+int nemochonk_gdp_recurrent_spec_d_bf16(
+    const void* q_bf16, const void* k_bf16, const void* v_bf16,
+    const float* g_f32, const float* beta_f32,
+    float* state_f32, float* state_hist_f32, const int32_t* d_prev_accept,
+    void* out_bf16,
+    int S, int H, int d_k, int d_v, int num_hh);
+
+// Commit speculative GDP snapshot `step_idx` (0..S-1) from hist -> live state_f32/conv_state
+int nemochonk_gdp_commit_spec_bf16(
+    void* conv_q, const void* conv_q_hist, int q_dim,
+    void* conv_k, const void* conv_k_hist, int k_dim,
+    void* conv_v, const void* conv_v_hist, int v_dim, int k_conv,
+    float* ssm_state, const float* ssm_hist, int ssm_elems,
+    int step_idx);
+
+// Row-wise BF16 concatenation: a [S, D] + b [S, D] -> out [S, 2*D] (for MTP cat([norm_e, norm_h]))
+int nemochonk_concat_bf16(const void* a_bf16, const void* b_bf16, void* out_bf16, int S, int D);
+
 // DSA Sparse-MQA cache append (K [S, head_dim], V [S, head_dim], idx_K [S, idx_head_dim])
 int nemochonk_dsa_append_caches_bf16(
     void* k_cache_bf16, void* v_cache_bf16, void* idx_k_cache_bf16,
     const void* k_in_bf16, const void* v_in_bf16, const void* idx_k_in_bf16,
     int past_len, int S, int head_dim, int idx_head_dim);
+
+// Graph-safe device-scalar past_len variant of nemochonk_dsa_append_caches_bf16
+int nemochonk_dsa_append_caches_dev_bf16(
+    void* k_cache_bf16, void* v_cache_bf16, void* idx_k_cache_bf16,
+    const void* k_in_bf16, const void* v_in_bf16, const void* idx_k_in_bf16,
+    const int32_t* d_past_len, int S, int head_dim, int idx_head_dim);
 
 // DSA NoPE Lightning Indexer top-K (scratch_scores_f32: [S, past_len + S] when past_len + S > topk)
 int nemochonk_dsa_indexer_topk_bf16(
@@ -528,13 +555,22 @@ int nemochonk_dsa_indexer_topk_bf16(
     int32_t* topk_indices_out, float* scratch_scores_f32,
     int S, int past_len, int n_heads, int head_dim, int topk);
 
+// Graph-safe device-scalar past_len variant of nemochonk_dsa_indexer_topk_bf16 (fixed grid, 0..1M ctx)
+int nemochonk_dsa_indexer_topk_dev_bf16(
+    const void* q_idx_bf16, const void* weights_raw_bf16, const void* k_idx_cache_bf16,
+    int32_t* topk_indices_out, float* scratch_scores_f32,
+    int S, const int32_t* d_past_len, int stride_scores, int n_heads, int head_dim, int topk);
+
 // DSA Sparse MQA attention (16 Q heads x 256, 1 KV head x 256, top-2048, BF16 KV)
+// Optional split_scratch_f32: [S, n_heads, 8, 258] F32 for Split-K acceleration when S <= 4.
 int nemochonk_sparse_mqa_attn_bf16(
     const void* q_bf16, const void* k_cache_bf16, const void* v_cache_bf16,
-    const int32_t* topk_indices, void* out_bf16,
+    const int32_t* topk_indices, void* out_bf16, float* split_scratch_f32,
     int S, int n_heads, int head_dim, int topk, float scale);
 
 // Native packed MXFP4 2-matrix clamped-ReLU2 latent MoE (512 experts, top-10, 768->4096->768)
+// scratch_partials_f32: [S * topk, latent_dim] F32
+// scratch_meta_i32:     [6 * S * topk + 2048] I32 (for GPU token-bucket WMMA prefill when S >= 16)
 int nemochonk_moe_mxfp4_clamped_relu2_bf16(
     const void* x_bf16,                // [S, latent_dim]
     const int32_t* d_topk_idx,         // [S, topk]
@@ -544,6 +580,8 @@ int nemochonk_moe_mxfp4_clamped_relu2_bf16(
     const uint8_t* const* d_w2_p_ptrs, // [E] each [latent_dim, inter_dim/2]
     const uint8_t* const* d_w2_s_ptrs, // [E] each [latent_dim, inter_dim/32]
     void* scratch_inter_bf16,          // [S, topk, inter_dim]
+    float* scratch_partials_f32,       // [S * topk, latent_dim]
+    int32_t* scratch_meta_i32,         // [6 * S * topk + 2048]
     void* y_bf16,                      // [S, latent_dim]
     int S, int topk, int latent_dim, int inter_dim, float clamp_scale);
 

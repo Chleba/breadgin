@@ -406,10 +406,36 @@ extern "C" {
         s: i32, h: i32, d_k: i32, d_v: i32, num_hh: i32,
     ) -> i32;
 
+    pub fn nemochonk_gdp_recurrent_spec_d_bf16(
+        q_bf16: *const c_void, k_bf16: *const c_void, v_bf16: *const c_void,
+        g_f32: *const f32, beta_f32: *const f32,
+        state_f32: *mut f32, state_hist_f32: *mut f32, d_prev_accept: *const i32,
+        out_bf16: *mut c_void,
+        s: i32, h: i32, d_k: i32, d_v: i32, num_hh: i32,
+    ) -> i32;
+
+    pub fn nemochonk_gdp_commit_spec_bf16(
+        conv_q: *mut c_void, conv_q_hist: *const c_void, q_dim: i32,
+        conv_k: *mut c_void, conv_k_hist: *const c_void, k_dim: i32,
+        conv_v: *mut c_void, conv_v_hist: *const c_void, v_dim: i32, k_conv: i32,
+        ssm_state: *mut f32, ssm_hist: *const f32, ssm_elems: i32,
+        step_idx: i32,
+    ) -> i32;
+
+    pub fn nemochonk_concat_bf16(
+        a_bf16: *const c_void, b_bf16: *const c_void, out_bf16: *mut c_void, s: i32, d: i32,
+    ) -> i32;
+
     pub fn nemochonk_dsa_append_caches_bf16(
         k_cache_bf16: *mut c_void, v_cache_bf16: *mut c_void, idx_k_cache_bf16: *mut c_void,
         k_in_bf16: *const c_void, v_in_bf16: *const c_void, idx_k_in_bf16: *const c_void,
         past_len: i32, s: i32, head_dim: i32, idx_head_dim: i32,
+    ) -> i32;
+
+    pub fn nemochonk_dsa_append_caches_dev_bf16(
+        k_cache_bf16: *mut c_void, v_cache_bf16: *mut c_void, idx_k_cache_bf16: *mut c_void,
+        k_in_bf16: *const c_void, v_in_bf16: *const c_void, idx_k_in_bf16: *const c_void,
+        d_past_len: *const i32, s: i32, head_dim: i32, idx_head_dim: i32,
     ) -> i32;
 
     pub fn nemochonk_dsa_indexer_topk_bf16(
@@ -418,9 +444,15 @@ extern "C" {
         s: i32, past_len: i32, n_heads: i32, head_dim: i32, topk: i32,
     ) -> i32;
 
+    pub fn nemochonk_dsa_indexer_topk_dev_bf16(
+        q_idx_bf16: *const c_void, weights_raw_bf16: *const c_void, k_idx_cache_bf16: *const c_void,
+        topk_indices_out: *mut i32, scratch_scores_f32: *mut f32,
+        s: i32, d_past_len: *const i32, stride_scores: i32, n_heads: i32, head_dim: i32, topk: i32,
+    ) -> i32;
+
     pub fn nemochonk_sparse_mqa_attn_bf16(
         q_bf16: *const c_void, k_cache_bf16: *const c_void, v_cache_bf16: *const c_void,
-        topk_indices: *const i32, out_bf16: *mut c_void,
+        topk_indices: *const i32, out_bf16: *mut c_void, split_scratch_f32: *mut f32,
         s: i32, n_heads: i32, head_dim: i32, topk: i32, scale: f32,
     ) -> i32;
 
@@ -433,6 +465,8 @@ extern "C" {
         d_w2_p_ptrs: *const *const u8,
         d_w2_s_ptrs: *const *const u8,
         scratch_inter_bf16: *mut c_void,
+        scratch_partials_f32: *mut f32,
+        scratch_meta_i32: *mut i32,
         y_bf16: *mut c_void,
         s: i32, topk: i32, latent_dim: i32, inter_dim: i32, clamp_scale: f32,
     ) -> i32;
