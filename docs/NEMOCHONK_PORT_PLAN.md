@@ -1,6 +1,6 @@
 # NemoChonk-Nano-95B Port Plan — `glm53f-sm80` engine
 
-Status: **Phase 1 + Phase 2 Performance & Pixtral Vision COMPLETE & GPU-VERIFIED (1,296 tok/s 3K prefill, 65–93 tok/s MTP-3 decode, 30-layer Pixtral ViT live verified)** · Created 2026-12-18 · Updated 2026-12-18 · Branch: `nemochonk-port`
+Status: **Phase 1 + Phase 2 Performance, Pixtral Vision & Live Web `/dashboard` COMPLETE & GPU-VERIFIED** · Created 2026-12-18 · Updated 2026-12-18 · Branch: `nemochonk-port`
 
 Detailed architectural equations, exact 60,861-tensor schema, tekken v15 wire format, and
 Phase 1 CUDA kernel blueprint: [NEMOCHONK_ARCH_SPEC.md](file:///home/chleba/glm5.3-flash-sm80/docs/NEMOCHONK_ARCH_SPEC.md).
@@ -177,7 +177,10 @@ Source: `~/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Prev
     - **TTFT (short prompt):** `478.5 ms` → **`94.8–104.8 ms`** (**4.8× faster**).
     - **Decode B=1:** **`91.3–93.1 tok/s`** on structured math/reasoning (**3.38 tok/step**, 79.7% draft acceptance, **3.5× faster** than baseline); **`65.1–69.0 tok/s`** greedy long-reasoning; **`48.9 tok/s`** stochastic `temp=0.6`.
 - [x] **Vision encoder (`nemochonk/vision.rs`, GPU-verified 2026-12-18):** 30-layer Pixtral-style BF16 ViT (`d=2048, H=16, d_head=128, inter=6144` SwiGLU, `3.08 GiB` on GPU 0), 2D interleaved complex RoPE, bidirectional MHA (`nemochonk_vit_mha_d128_bf16`), `pre_mm_projector_norm`, exact `[D, 2, 2]` unfold `patch_merger` (`8192→2048`), tanh-approx GELU `vision_language_adapter` (`2048→3072`), OpenAI `image_url` + CLI `--image` wiring (`683.1 ms` total image+prompt prefill, `60.11 tok/s` decode, accurately identified shapes/colors/positions on first run).
-- [ ] **Web `/dashboard` integration (next):** mount `/dashboard` on NemoChonk server + dynamic `28×512` MoE expert heatmap & telemetry in `dashboard.rs`.
+- [x] **Web `/dashboard` integration (`dashboard.rs` + `nemochonk_server.rs`, GPU-verified 2026-12-18):**
+  - `DashboardHub::start_nemochonk` + `DashboardSource` enum (GLM-5.3-Flash path unchanged).
+  - Non-contiguous MoE `layer_ids` mapping renders NemoChonk's exact **`28 × 512` live MoE expert heatmap** (verified all 28 rows active, 80,640 hits), dynamic stage dividers, `E0 → E511` X-axis, `MTP-3` speculation KPI (`3.36 tok/step`), `Pixtral ViT (30L BF16)` pill (`61.6 ms`/img), live 4-GPU VRAM/util/temp/power cards, and 40-block `GDP`/`DSA` wave grid.
+  - Full-stack VRAM (53.94 GiB MXFP4+BF16 + 3.08 GiB ViT + 3.3 GiB MTP-3 + 2× 1M-ctx BF16 KV): `27.2 / 21.9 / 21.9 / 30.4 GiB` (34.5–43.0 GiB free per GPU).
 - [ ] **Optional FP8 KV cache + FP8 indexer** & single-GPU serving mode (`--tp 1 --pp 1`).
 
 ---

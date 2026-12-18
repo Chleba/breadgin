@@ -4,10 +4,11 @@
 //! Kept isolated from the GLM-5.3-Flash serving handlers in `main.rs` so the
 //! production GLM path stays byte-identical.
 
+use crate::dashboard::{DashboardHub, DASHBOARD_HTML};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use glm5_engine::chat::ChatMessage;
@@ -21,6 +22,7 @@ use infer_kit::backend::{
     BackendMessage, GenOutput, GenParams, InferenceBackend, ParsedToolCalls, PrefillMeta,
     ToolCallInfo,
 };
+use infer_kit::sandbox::SandboxMode;
 use serde::Deserialize;
 use std::convert::Infallible;
 use std::path::Path;
@@ -285,6 +287,7 @@ impl<'a> InferenceBackend for NemoChonkBackend<'a> {
 struct NcServerState {
     pipeline: Arc<NemoChonkPipeline>,
     tokenizer: Arc<NemoChonkTokenizer>,
+    dashboard: Arc<DashboardHub>,
     admission: Arc<Semaphore>,
     served_model_name: String,
     max_seq_len: usize,
@@ -376,32 +379,33 @@ async fn nc_models_handler(State(st): State<NcServerState>) -> impl IntoResponse
     }))
 }
 
+async fn nc_dashboard_handler() -> Html<&'static str> {
+    Html(DASHBOARD_HTML)
+}
+
 async fn nc_telemetry_handler(State(st): State<NcServerState>) -> impl IntoResponse {
-    let t = &st.pipeline.telemetry;
-    let hist = st.pipeline.read_expert_hist().unwrap_or_default();
-    Json(serde_json::json!({
-        "engine": "nemochonk-sm80",
-        "model": st.served_model_name,
-        "max_seq_len": st.max_seq_len,
-        "active_requests": st.pipeline.active_requests(),
-        "total_requests": t.total_requests.load(Ordering::Relaxed),
-        "total_prompt_tokens": t.total_prompt_tokens.load(Ordering::Relaxed),
-        "total_generated_tokens": t.total_generated_tokens.load(Ordering::Relaxed),
-        "last_ttft_ms": t.last_ttft_ms_x10.load(Ordering::Relaxed) as f64 / 10.0,
-        "last_prefill_tps": t.last_prefill_tps_x10.load(Ordering::Relaxed) as f64 / 10.0,
-        "last_decode_tps": t.last_decode_tps_x10.load(Ordering::Relaxed) as f64 / 10.0,
-        "stages": t.stages_meta,
-        "moe_layers": hist.len(),
-        "num_experts": st.pipeline.config.moe.num_experts,
-    }))
+    let hub = st.dashboard.clone();
+    match tokio::task::spawn_blocking(move || hub.snapshot()).await {
+        Ok(snap) => (StatusCode::OK, Json(serde_json::to_value(snap).unwrap_or_default())).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
 }
 
 async fn nc_telemetry_reset_handler(State(st): State<NcServerState>) -> impl IntoResponse {
-    match st.pipeline.reset_telemetry() {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"status": "reset"}))),
-        Err(e) => (
+    let hub = st.dashboard.clone();
+    match tokio::task::spawn_blocking(move || hub.reset()).await {
+        Ok(Ok(())) => (StatusCode::OK, Json(serde_json::json!({"status": "reset"}))),
+        Ok(Err(e)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": e})),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
         ),
     }
 }
@@ -809,15 +813,24 @@ pub async fn run_nemochonk_server(
         gpu_memory_utilization,
     )?);
     let eff_max_seq = pipeline.max_seq_per_slot;
+    let dashboard = DashboardHub::start_nemochonk(
+        Arc::clone(&pipeline),
+        served_model_name.clone(),
+        eff_max_seq,
+        SandboxMode::Off,
+    );
     let state = NcServerState {
         pipeline,
         tokenizer,
+        dashboard,
         admission: Arc::new(Semaphore::new(num_slots)),
         served_model_name,
         max_seq_len: eff_max_seq,
     };
 
     let app = Router::new()
+        .route("/", get(|| async { Redirect::temporary("/dashboard") }))
+        .route("/dashboard", get(nc_dashboard_handler))
         .route("/health", get(nc_health_handler))
         .route("/v1/models", get(nc_models_handler))
         .route("/v1/chat/completions", post(nc_chat_completions_handler))
@@ -832,8 +845,8 @@ pub async fn run_nemochonk_server(
         .map_err(|e| format!("bind {}: {}", addr, e))?;
     eprintln!(
         "[nemochonk-sm80] OpenAI-compatible native SM80 PP4 server listening on http://{} \
-         (max_seq_len={}, slots={}, native MXFP4+BF16)",
-        addr, eff_max_seq, num_slots
+         (dashboard: http://{}/dashboard, max_seq_len={}, slots={}, native MXFP4+BF16)",
+        addr, addr, eff_max_seq, num_slots
     );
     axum::serve(listener, app)
         .with_graceful_shutdown(async {

@@ -4,7 +4,8 @@
 //! Zero hot-path decode overhead: GPU expert histograms are only read (~8 us/GPU) when a dashboard
 //! client has actively polled within the last 5 seconds, and `nvidia-smi` runs on a 1.5s background timer.
 
-use glm5_engine::pipeline::{now_epoch_ms, LayerMeta, PipelineEngine, StageStaticMeta};
+use glm5_engine::nemochonk::pipeline::NemoChonkPipeline;
+use glm5_engine::pipeline::{now_epoch_ms, LayerMeta, LiveTelemetry, PipelineEngine, StageStaticMeta};
 use infer_kit::orchestrator::{OrchestrationSnapshot, OrchestrationTracker};
 use infer_kit::sandbox::{detect_sandbox_status, SandboxMode, SandboxStatus};
 use serde::Serialize;
@@ -81,6 +82,7 @@ pub struct ExpertMatrixSnapshot {
     pub first_layer: usize,
     pub num_layers: usize,
     pub num_experts: usize,
+    pub layer_ids: Vec<usize>,
     pub total_max: u32,
     pub delta_max: u32,
     pub cumulative: Vec<Vec<u32>>,
@@ -94,6 +96,8 @@ pub struct TelemetryPayload {
     pub now_ms: u64,
     pub uptime_s: u64,
     pub model_name: String,
+    pub spec_label: &'static str,
+    pub arch_subtitle: String,
     pub max_seq_len: usize,
     pub num_slots: usize,
     pub total_kv_tokens: usize,
@@ -146,8 +150,95 @@ struct SamplerState {
     last_hist_read_ms: u64,
 }
 
+#[derive(Clone)]
+enum DashboardSource {
+    Glm(Arc<PipelineEngine>),
+    NemoChonk(Arc<NemoChonkPipeline>),
+}
+
+impl DashboardSource {
+    fn telemetry(&self) -> &Arc<LiveTelemetry> {
+        match self {
+            Self::Glm(p) => &p.telemetry,
+            Self::NemoChonk(p) => &p.telemetry,
+        }
+    }
+    fn active_requests(&self) -> usize {
+        match self {
+            Self::Glm(p) => p.active_requests(),
+            Self::NemoChonk(p) => p.active_requests(),
+        }
+    }
+    fn slot_cache_lengths(&self) -> Vec<(usize, usize, usize)> {
+        match self {
+            Self::Glm(p) => p.slot_cache_lengths(),
+            Self::NemoChonk(p) => p.slot_cache_lengths(),
+        }
+    }
+    fn read_expert_hist(&self) -> Result<Vec<(usize, Vec<u32>)>, String> {
+        match self {
+            Self::Glm(p) => p.read_expert_hist(),
+            Self::NemoChonk(p) => p.read_expert_hist(),
+        }
+    }
+    fn reset_telemetry(&self) -> Result<(), String> {
+        match self {
+            Self::Glm(p) => p.reset_telemetry(),
+            Self::NemoChonk(p) => p.reset_telemetry(),
+        }
+    }
+    fn num_slots(&self) -> usize {
+        match self {
+            Self::Glm(p) => p.num_slots,
+            Self::NemoChonk(p) => p.num_slots,
+        }
+    }
+    fn max_seq_per_slot(&self) -> usize {
+        match self {
+            Self::Glm(p) => p.max_seq_per_slot,
+            Self::NemoChonk(p) => p.max_seq_per_slot,
+        }
+    }
+    fn total_kv_tokens(&self) -> usize {
+        match self {
+            Self::Glm(p) => p.total_kv_tokens,
+            Self::NemoChonk(p) => p.num_slots * p.max_seq_per_slot,
+        }
+    }
+    fn spec_enabled(&self) -> bool {
+        match self {
+            Self::Glm(p) => p.has_dflash2,
+            Self::NemoChonk(p) => p.has_mtp,
+        }
+    }
+    fn vision_enabled(&self) -> bool {
+        match self {
+            Self::Glm(p) => p.vision_cfg.is_some(),
+            Self::NemoChonk(p) => p.has_vision,
+        }
+    }
+    fn n_routed_experts(&self) -> usize {
+        match self {
+            Self::Glm(p) => p.tc.n_routed_experts.max(1),
+            Self::NemoChonk(p) => p.config.moe.num_experts.max(1),
+        }
+    }
+    fn spec_label(&self) -> &'static str {
+        match self {
+            Self::Glm(_) => "DFlash2 K=7",
+            Self::NemoChonk(_) => "MTP-3",
+        }
+    }
+    fn arch_subtitle(&self) -> String {
+        match self {
+            Self::Glm(_) => "Real-time stage waves across KDA linear attention, DSA sparse MLA, 288-expert MoE, Vision ViT & DFlash2".to_string(),
+            Self::NemoChonk(_) => "Real-time stage waves across GDP linear attention, DSA sparse MQA, 512-expert MXFP4 MoE, Pixtral ViT & MTP-3".to_string(),
+        }
+    }
+}
+
 pub struct DashboardHub {
-    pipeline: Arc<PipelineEngine>,
+    source: DashboardSource,
     served_model_name: String,
     max_seq_len: usize,
     sandbox_mode: SandboxMode,
@@ -165,20 +256,44 @@ impl DashboardHub {
         max_seq_len: usize,
         sandbox_mode: SandboxMode,
     ) -> Arc<Self> {
-        let n_experts = pipeline.tc.n_routed_experts.max(1);
-        let first_moe_layer = pipeline
-            .telemetry
-            .layers_meta
-            .iter()
-            .find(|l| l.n_experts > 0)
-            .map(|l| l.layer_idx)
-            .unwrap_or(3);
-        let n_moe_layers = pipeline
-            .telemetry
+        Self::start_with_source(
+            DashboardSource::Glm(pipeline),
+            served_model_name,
+            max_seq_len,
+            sandbox_mode,
+        )
+    }
+
+    pub fn start_nemochonk(
+        pipeline: Arc<NemoChonkPipeline>,
+        served_model_name: String,
+        max_seq_len: usize,
+        sandbox_mode: SandboxMode,
+    ) -> Arc<Self> {
+        Self::start_with_source(
+            DashboardSource::NemoChonk(pipeline),
+            served_model_name,
+            max_seq_len,
+            sandbox_mode,
+        )
+    }
+
+    fn start_with_source(
+        source: DashboardSource,
+        served_model_name: String,
+        max_seq_len: usize,
+        sandbox_mode: SandboxMode,
+    ) -> Arc<Self> {
+        let n_experts = source.n_routed_experts();
+        let moe_layer_ids: Vec<usize> = source
+            .telemetry()
             .layers_meta
             .iter()
             .filter(|l| l.n_experts > 0)
-            .count();
+            .map(|l| l.layer_idx)
+            .collect();
+        let first_moe_layer = moe_layer_ids.first().copied().unwrap_or(0);
+        let n_moe_layers = moe_layer_ids.len();
 
         let empty_mat = vec![vec![0u32; n_experts]; n_moe_layers];
         let gpu_hw = Arc::new(Mutex::new(poll_nvidia_smi()));
@@ -192,6 +307,7 @@ impl DashboardHub {
                 first_layer: first_moe_layer,
                 num_layers: n_moe_layers,
                 num_experts: n_experts,
+                layer_ids: moe_layer_ids.clone(),
                 total_max: 0,
                 delta_max: 0,
                 cumulative: empty_mat.clone(),
@@ -223,15 +339,15 @@ impl DashboardHub {
 
         // 2. Background 500ms speed sparkline & conditional expert-histogram sampler
         {
-            let pipe = pipeline.clone();
+            let src = source.clone();
             let samp = sampler.clone();
             let viewer = last_viewer_ms.clone();
             let stop = stop_flag.clone();
             let _ = thread::Builder::new()
                 .name("glm5-tel-sampler".into())
                 .spawn(move || {
-                    let mut prev_gen = pipe.telemetry.total_generated_tokens.load(Ordering::Relaxed);
-                    let mut prev_pre = pipe.telemetry.total_prefilled_tokens.load(Ordering::Relaxed);
+                    let mut prev_gen = src.telemetry().total_generated_tokens.load(Ordering::Relaxed);
+                    let mut prev_pre = src.telemetry().total_prefilled_tokens.load(Ordering::Relaxed);
                     let mut prev_t = std::time::Instant::now();
                     while !stop.load(Ordering::Relaxed) {
                         thread::sleep(Duration::from_millis(500));
@@ -239,8 +355,8 @@ impl DashboardHub {
                         prev_t = std::time::Instant::now();
                         let now_ms = now_epoch_ms();
 
-                        let cur_gen = pipe.telemetry.total_generated_tokens.load(Ordering::Relaxed);
-                        let cur_pre = pipe.telemetry.total_prefilled_tokens.load(Ordering::Relaxed);
+                        let cur_gen = src.telemetry().total_generated_tokens.load(Ordering::Relaxed);
+                        let cur_pre = src.telemetry().total_prefilled_tokens.load(Ordering::Relaxed);
                         let d_gen = cur_gen.saturating_sub(prev_gen);
                         let d_pre = cur_pre.saturating_sub(prev_pre);
                         prev_gen = cur_gen;
@@ -248,12 +364,12 @@ impl DashboardHub {
 
                         let dec_tps = d_gen as f64 / dt;
                         let pre_tps = d_pre as f64 / dt;
-                        let active = pipe.active_requests();
+                        let active = src.active_requests();
 
                         // Only read GPU expert histograms if a browser dashboard tab polled in the last 5s!
                         let viewer_recent = now_ms.saturating_sub(viewer.load(Ordering::Relaxed)) <= 5000;
                         let new_hist = if viewer_recent {
-                            pipe.read_expert_hist().ok()
+                            src.read_expert_hist().ok()
                         } else {
                             None
                         };
@@ -275,14 +391,14 @@ impl DashboardHub {
                         });
 
                         if let Some(rows) = new_hist {
-                            update_expert_snapshot(&mut g, rows, first_moe_layer, n_moe_layers, n_experts, now_ms);
+                            update_expert_snapshot(&mut g, rows, &moe_layer_ids, n_experts, now_ms);
                         }
                     }
                 });
         }
 
         Arc::new(Self {
-            pipeline,
+            source,
             served_model_name,
             max_seq_len,
             sandbox_mode,
@@ -308,18 +424,17 @@ impl DashboardHub {
             now_ms.saturating_sub(g.last_hist_read_ms) > 1000
         };
         if need_fresh_hist {
-            if let Ok(rows) = self.pipeline.read_expert_hist() {
+            if let Ok(rows) = self.source.read_expert_hist() {
                 let mut g = self.sampler.lock().unwrap();
-                let fl = g.last_experts.first_layer;
-                let nl = g.last_experts.num_layers;
+                let layer_ids = g.last_experts.layer_ids.clone();
                 let ne = g.last_experts.num_experts;
-                update_expert_snapshot(&mut g, rows, fl, nl, ne, now_ms);
+                update_expert_snapshot(&mut g, rows, &layer_ids, ne, now_ms);
             }
         }
 
-        let tel = &self.pipeline.telemetry;
-        let active_reqs = self.pipeline.active_requests();
-        let cache_lens = self.pipeline.slot_cache_lengths();
+        let tel = self.source.telemetry();
+        let active_reqs = self.source.active_requests();
+        let cache_lens = self.source.slot_cache_lengths();
 
         let stages: Vec<StageLiveSnapshot> = tel
             .stages_meta
@@ -376,7 +491,7 @@ impl DashboardHub {
                         _ => "idle",
                     },
                     seq_len: sl.seq_len.load(Ordering::Relaxed),
-                    max_seq: self.pipeline.max_seq_per_slot,
+                    max_seq: self.source.max_seq_per_slot(),
                     cached_tokens: sl.cached_tokens.load(Ordering::Relaxed),
                     cur_k: sl.cur_k.load(Ordering::Relaxed),
                     decode_tps: (sl.decode_tps_x10.load(Ordering::Relaxed) as f64) / 10.0,
@@ -419,11 +534,13 @@ impl DashboardHub {
             now_ms,
             uptime_s: now_ms.saturating_sub(tel.started_epoch_ms) / 1000,
             model_name: self.served_model_name.clone(),
+            spec_label: self.source.spec_label(),
+            arch_subtitle: self.source.arch_subtitle(),
             max_seq_len: self.max_seq_len,
-            num_slots: self.pipeline.num_slots,
-            total_kv_tokens: self.pipeline.total_kv_tokens,
-            dflash2_enabled: self.pipeline.has_dflash2,
-            vision_enabled: self.pipeline.vision_cfg.is_some(),
+            num_slots: self.source.num_slots(),
+            total_kv_tokens: self.source.total_kv_tokens(),
+            dflash2_enabled: self.source.spec_enabled(),
+            vision_enabled: self.source.vision_enabled(),
             active_requests: active_reqs,
             live_decode_tps: live_dec,
             live_prefill_tps: live_pre,
@@ -463,7 +580,7 @@ impl DashboardHub {
     }
 
     pub fn reset(&self) -> Result<(), String> {
-        self.pipeline.reset_telemetry()?;
+        self.source.reset_telemetry()?;
         self.orchestrator.reset();
         let mut g = self.sampler.lock().unwrap();
         g.peak_decode_tps = 0.0;
@@ -494,11 +611,12 @@ impl Drop for DashboardHub {
 fn update_expert_snapshot(
     g: &mut SamplerState,
     rows: Vec<(usize, Vec<u32>)>,
-    first_layer: usize,
-    n_layers: usize,
+    layer_ids: &[usize],
     n_experts: usize,
     now_ms: u64,
 ) {
+    let n_layers = layer_ids.len();
+    let first_layer = layer_ids.first().copied().unwrap_or(0);
     let mut cum = vec![vec![0u32; n_experts]; n_layers];
     let mut delta = vec![vec![0u32; n_experts]; n_layers];
     let mut total_max = 0u32;
@@ -507,13 +625,9 @@ fn update_expert_snapshot(
     let mut total_list: Vec<TopExpertItem> = Vec::new();
 
     for (layer_idx, counts) in rows {
-        if layer_idx < first_layer {
+        let Some(r) = layer_ids.iter().position(|&id| id == layer_idx) else {
             continue;
-        }
-        let r = layer_idx - first_layer;
-        if r >= n_layers {
-            continue;
-        }
+        };
         let prev_row = &g.prev_experts[r];
         for (e, &c) in counts.iter().take(n_experts).enumerate() {
             let d = c.saturating_sub(prev_row[e]);
@@ -554,6 +668,7 @@ fn update_expert_snapshot(
         first_layer,
         num_layers: n_layers,
         num_experts: n_experts,
+        layer_ids: layer_ids.to_vec(),
         total_max,
         delta_max,
         cumulative: cum,
@@ -1058,7 +1173,7 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
       <div class="kpi-sub">Last prefill: <b id="kPre">0</b> tok/s</div>
     </div>
     <div class="card">
-      <div class="kpi-label">DFlash2 Speculation</div>
+      <div class="kpi-label" id="specKpiLabel">Speculative Decoding</div>
       <div class="kpi-val c-violet"><span id="kDfMean">0.00</span><span class="kpi-unit">tok/step</span></div>
       <div class="kpi-sub">Steps: <b id="kDfSteps">0</b> · Acc drafts: <b id="kDfAcc">0</b></div>
     </div>
@@ -1133,26 +1248,26 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
   <section class="card">
     <div class="sec-head">
       <div>
-        <div class="sec-title">4-GPU Neural Pipeline &amp; Live Layer Activations (45 Layers)</div>
-        <div class="sec-sub">Real-time stage waves across KDA linear attention, DSA sparse MLA, 288-expert MoE, Vision ViT &amp; DFlash2</div>
+        <div class="sec-title" id="pipeTitle">4-GPU Neural Pipeline &amp; Live Layer Activations</div>
+        <div class="sec-sub" id="pipeSub">Real-time stage waves across linear attention, DSA sparse attention, MoE, Vision ViT &amp; Speculative Drafter</div>
       </div>
       <div class="legend">
         <span><i class="swatch" style="background:rgba(34,211,238,0.55)"></i>Prefill Wave</span>
         <span><i class="swatch" style="background:rgba(16,185,129,0.55)"></i>Decode Wave</span>
-        <span><i class="swatch" style="background:rgba(59,130,246,0.55)"></i>DSA Sparse MLA</span>
+        <span><i class="swatch" style="background:rgba(59,130,246,0.55)"></i>DSA Sparse Attn</span>
         <span><i class="swatch" style="background:rgba(245,158,11,0.55)"></i>Dense MLP / Vision</span>
-        <span><i class="swatch" style="background:rgba(167,139,250,0.55)"></i>DFlash2 Drafter</span>
+        <span><i class="swatch" style="background:rgba(167,139,250,0.55)"></i><span id="specLegend">Spec Drafter</span></span>
       </div>
     </div>
     <div class="pipe-row" id="pipeRow"></div>
   </section>
 
-  <!-- Live 42x288 MoE Expert Heatmap + Hottest Experts -->
+  <!-- Live MoE Expert Heatmap + Hottest Experts -->
   <section class="split-main">
     <div class="card">
       <div class="sec-head">
         <div>
-          <div class="sec-title">MoE Routed Expert Matrix (42 Layers × 288 Experts)</div>
+          <div class="sec-title" id="moeMatrixTitle">MoE Routed Expert Matrix</div>
           <div class="sec-sub">GPU-native zero-sync atomic counters inside CUDA Graphs · Hover any cell to inspect</div>
         </div>
         <div class="controls">
@@ -1164,7 +1279,7 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
         <canvas id="expertCanvas"></canvas>
       </div>
       <div class="legend" style="margin-top:8px; justify-content:space-between;">
-        <span>X-axis: Experts E0 → E287 · Y-axis: Routed Layers L3 → L44</span>
+        <span id="heatAxisLabel">X-axis: Experts · Y-axis: Routed MoE Layers</span>
         <span id="heatMeta">Waiting for expert routing activity...</span>
       </div>
     </div>
@@ -1602,29 +1717,33 @@ function renderPipeline(d) {
 
     let modHtml = '';
     if (st.has_vision) {
+      const vitLabel = (d.spec_label === 'MTP-3') ? 'Pixtral ViT (30L BF16)' : 'Vision ViT (24L BF16)';
       modHtml += `<div class="mod-pill ${d.vision_active_now ? 'lit-amber' : ''}">
-        <span>Vision ViT (24L BF16)</span>
+        <span>${vitLabel}</span>
         <span>${d.vision_images_encoded} img · ${d.vision_last_ms.toFixed(1)} ms</span>
       </div>`;
     }
     if (st.has_dflash2) {
+      const specModLabel = (d.spec_label === 'MTP-3') ? 'MTP-3 Drafter (1L, K=3)' : 'DFlash2 Drafter (5L, K=7)';
       modHtml += `<div class="mod-pill ${d.dflash2_active_now ? 'lit-violet' : ''}">
-        <span>DFlash2 Drafter (5L, K=7)</span>
+        <span>${specModLabel}</span>
         <span>${d.dflash2_mean_tok_per_step.toFixed(2)} tok/step</span>
       </div>`;
     }
 
     const tiles = layersByGpu[st.gpu_id].map((l, li) => {
+      const attnUp = (l.attn_type || '').toUpperCase();
+      const mlpLow = (l.mlp_type || '').toLowerCase();
       const cls = [
         'ltile',
-        l.attn_type === 'DSA' ? 'dsa' : '',
-        l.mlp_type === 'Dense' ? 'dense' : '',
+        attnUp === 'DSA' ? 'dsa' : '',
+        mlpLow === 'dense' ? 'dense' : '',
         pulseCls
       ].filter(Boolean).join(' ');
-      const title = `Layer L${l.layer_idx} · GPU ${l.gpu_id} · ${l.attn_type} + ${l.mlp_type}${l.n_experts ? ' (' + l.n_experts + 'E)' : ''}`;
+      const title = `Layer L${l.layer_idx} · GPU ${l.gpu_id} · ${attnUp} + ${l.mlp_type}${l.n_experts ? ' (' + l.n_experts + 'E)' : ''}`;
       return `<div class="${cls}" style="--li:${li}" title="${title}">
         <div class="lid">L${l.layer_idx}</div>
-        <div class="ltag">${l.attn_type}</div>
+        <div class="ltag">${attnUp}</div>
       </div>`;
     }).join('');
 
@@ -1773,29 +1892,39 @@ function drawExpertCanvas() {
     }
   }
 
-  // GPU stage horizontal dividers (L13, L24, L35)
+  const layerIds = (ex.layer_ids && ex.layer_ids.length === nl)
+    ? ex.layer_ids
+    : Array.from({ length: nl }, (_, i) => ex.first_layer + i);
+  const gpuOfLayer = l => {
+    for (const st of (lastData.stages || [])) {
+      if (l >= st.layer_start && l < st.layer_end) return st.gpu_id;
+    }
+    return 0;
+  };
+
+  // GPU stage horizontal dividers
   ctx.strokeStyle = 'rgba(148,163,184,0.28)';
   ctx.lineWidth = Math.max(1, dpr);
-  [13, 24, 35].forEach(l => {
-    const r = l - ex.first_layer;
-    if (r > 0 && r < nl) {
+  const yTicks = [0];
+  for (let r = 1; r < nl; r++) {
+    if (gpuOfLayer(layerIds[r]) !== gpuOfLayer(layerIds[r - 1])) {
       const y = padT + r * ch;
       ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+      yTicks.push(r);
     }
-  });
+  }
+  if (nl > 1) yTicks.push(nl - 1);
 
   // Axis labels
   ctx.fillStyle = '#8b9bb8';
   ctx.font = `${Math.round(10 * dpr)}px ui-monospace, SFMono-Regular, monospace`;
   ctx.textAlign = 'right';
-  [3, 13, 24, 35, 44].forEach(l => {
-    const r = l - ex.first_layer;
-    if (r >= 0 && r < nl) {
-      ctx.fillText('L' + l, padL - 5 * dpr, padT + (r + 0.75) * ch);
-    }
+  yTicks.forEach(r => {
+    ctx.fillText('L' + layerIds[r], padL - 5 * dpr, padT + (r + 0.75) * ch);
   });
   ctx.textAlign = 'center';
-  [0, 72, 144, 216, 287].forEach(e => {
+  const xTicks = [0, Math.floor(ne / 4), Math.floor(ne / 2), Math.floor((3 * ne) / 4), ne - 1];
+  xTicks.forEach(e => {
     ctx.fillText('E' + e, padL + (e + 0.5) * cw, H - 4 * dpr);
   });
 
@@ -1882,13 +2011,21 @@ function updateUI(d) {
         ? `<span class="pill on" title="Kernel-enforced sandbox isolation for -verify">Sandbox: ${esc(sb.label)}</span>`
         : `<span class="pill amber" title="Code execution sandbox disabled (--sandbox off)">Sandbox: Disabled</span>`)
     : '';
+  const specLbl = d.spec_label || 'DFlash2 K=7';
+  document.getElementById('specKpiLabel').textContent = `${specLbl} Speculation`;
+  document.getElementById('specLegend').textContent = `${specLbl} Drafter`;
+  document.getElementById('pipeTitle').textContent =
+    `4-GPU Neural Pipeline & Live Layer Activations (${(d.layers || []).length} Blocks)`;
+  if (d.arch_subtitle) {
+    document.getElementById('pipeSub').textContent = d.arch_subtitle;
+  }
   document.getElementById('featurePills').innerHTML = [
     `<span class="pill on">Tool Calling</span>`,
     `<span class="pill on">Prefix Cache</span>`,
     `<span class="pill on">-think Self-Verify</span>`,
     `<span class="pill violet">-pro Parallel Synth</span>`,
     sbPill,
-    d.dflash2_enabled ? `<span class="pill violet">DFlash2 K=7</span>` : '',
+    d.dflash2_enabled ? `<span class="pill violet">${esc(specLbl)}</span>` : '',
     d.vision_enabled ? `<span class="pill amber">Vision ViT</span>` : '',
   ].join('');
 
@@ -1918,7 +2055,13 @@ function updateUI(d) {
   // Inject fresh delta flashes into phosphor glowBuf
   const ex = d.experts;
   if (ex && ex.num_layers > 0) {
-    if (!glowBuf || glowBuf.length !== ex.num_layers) {
+    document.getElementById('moeMatrixTitle').textContent =
+      `MoE Routed Expert Matrix (${ex.num_layers} Layers × ${ex.num_experts} Experts)`;
+    const firstL = (ex.layer_ids && ex.layer_ids.length) ? ex.layer_ids[0] : ex.first_layer;
+    const lastL = (ex.layer_ids && ex.layer_ids.length) ? ex.layer_ids[ex.layer_ids.length - 1] : (ex.first_layer + ex.num_layers - 1);
+    document.getElementById('heatAxisLabel').textContent =
+      `X-axis: Experts E0 → E${ex.num_experts - 1} · Y-axis: Routed Layers L${firstL} → L${lastL}`;
+    if (!glowBuf || glowBuf.length !== ex.num_layers || glowBuf[0].length !== ex.num_experts) {
       glowBuf = Array.from({ length: ex.num_layers }, () => new Float32Array(ex.num_experts));
     }
     const dMax = Math.max(1, ex.delta_max);
@@ -1961,8 +2104,11 @@ expCanvas.addEventListener('mousemove', ev => {
   const e = Math.min(ex.num_experts - 1, Math.max(0, Math.floor(((x - padL) / gw) * ex.num_experts)));
   const r = Math.min(ex.num_layers - 1, Math.max(0, Math.floor(((y - padT) / gh) * ex.num_layers)));
   hoverCell = { r, e };
-  const layer = ex.first_layer + r;
-  const gpu = layer < 13 ? 0 : layer < 24 ? 1 : layer < 35 ? 2 : 3;
+  const layer = (ex.layer_ids && ex.layer_ids.length > r) ? ex.layer_ids[r] : (ex.first_layer + r);
+  let gpu = 0;
+  for (const st of (lastData.stages || [])) {
+    if (layer >= st.layer_start && layer < st.layer_end) { gpu = st.gpu_id; break; }
+  }
   tip.innerHTML = `<b>Layer L${layer} · Expert E${e}</b> (GPU ${gpu})<br/>Live delta: <b style="color:var(--cyan)">+${ex.delta[r][e]}</b><br/>Total hits: <b>${ex.cumulative[r][e]}</b>`;
   tip.style.left = (ev.clientX + 14) + 'px';
   tip.style.top = (ev.clientY + 14) + 'px';

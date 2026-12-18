@@ -416,6 +416,10 @@ impl NemoChonkPipeline {
         self.active_requests.load(Ordering::Relaxed)
     }
 
+    pub fn slot_cache_lengths(&self) -> Vec<(usize, usize, usize)> {
+        self.pool.cache_lengths()
+    }
+
     pub fn acquire_slot_for_prompt(&self, prompt_ids: &[i32]) -> SlotLease {
         // Vision image_token_id = 10 in NemoChonk tekken.json
         let (slot_id, prefix_match, cache_state) = self.pool.acquire_best(prompt_ids, false, 10);
@@ -700,6 +704,9 @@ impl NemoChonkPipeline {
         }
 
         let t0 = Instant::now();
+        let sid = slot.meta.slot_id;
+        let sl_tel = &self.telemetry.slots[sid];
+        sl_tel.phase.store(1, Ordering::Relaxed);
         self.telemetry.total_requests.fetch_add(1, Ordering::Relaxed);
         self.telemetry
             .total_prompt_tokens
@@ -715,13 +722,16 @@ impl NemoChonkPipeline {
                 self.telemetry
                     .total_cached_tokens
                     .fetch_add(matched as u64, Ordering::Relaxed);
+                sl_tel.last_hit_kind.store(1, Ordering::Relaxed);
             }
         }
         if cached_tokens == 0 {
             self.reset_slot(&mut slot.meta)?;
             slot.cache_state.live_tokens.clear();
             self.telemetry.cache_misses.fetch_add(1, Ordering::Relaxed);
+            sl_tel.last_hit_kind.store(0, Ordering::Relaxed);
         }
+        sl_tel.cached_tokens.store(cached_tokens, Ordering::Relaxed);
 
         let to_prefill = &prompt_ids[cached_tokens..];
         self.telemetry
@@ -751,8 +761,10 @@ impl NemoChonkPipeline {
                 true,
             )?;
             slot.meta.seq_len += chunk_len;
+            sl_tel.seq_len.store(slot.meta.seq_len, Ordering::Relaxed);
             offset += chunk_len;
         }
+        sl_tel.phase.store(0, Ordering::Relaxed);
 
         slot.cache_state.live_tokens = prompt_ids.to_vec();
         slot.committed = true;
@@ -831,6 +843,11 @@ impl NemoChonkPipeline {
         }
 
         let t0 = Instant::now();
+        let sid = slot.meta.slot_id;
+        let sl_tel = &self.telemetry.slots[sid];
+        sl_tel.phase.store(1, Ordering::Relaxed);
+        sl_tel.last_hit_kind.store(0, Ordering::Relaxed);
+        sl_tel.cached_tokens.store(0, Ordering::Relaxed);
         self.telemetry.total_requests.fetch_add(1, Ordering::Relaxed);
         self.telemetry
             .total_prompt_tokens
@@ -842,6 +859,14 @@ impl NemoChonkPipeline {
 
         // Encode all images on GPU 0 via Pixtral ViT
         {
+            let tv = Instant::now();
+            self.telemetry.stages[0].phase.store(3, Ordering::Relaxed);
+            self.telemetry.stages[0]
+                .last_active_ms
+                .store(now_epoch_ms(), Ordering::Relaxed);
+            self.telemetry
+                .vision_last_active_ms
+                .store(now_epoch_ms(), Ordering::Relaxed);
             let (tx, rx) = mpsc::sync_channel(1);
             self.stage_txs[0]
                 .send(StageMsg::EncodeImages {
@@ -850,6 +875,16 @@ impl NemoChonkPipeline {
                 })
                 .map_err(|_| "stage 0 closed".to_string())?;
             rx.recv().map_err(|_| "stage 0 encode_images dropped".to_string())??;
+            let vis_ms = tv.elapsed().as_secs_f64() * 1000.0;
+            self.telemetry
+                .vision_images_encoded
+                .fetch_add(images.len() as u64, Ordering::Relaxed);
+            self.telemetry
+                .vision_last_ms_x10
+                .store((vis_ms * 10.0) as u64, Ordering::Relaxed);
+            self.telemetry
+                .vision_last_active_ms
+                .store(now_epoch_ms(), Ordering::Relaxed);
         }
 
         // Reset slot (no live prefix cache reuse for multimodal prompts)
@@ -961,6 +996,9 @@ impl NemoChonkPipeline {
         };
 
         let decode_t0 = Instant::now();
+        let sl_tel = &self.telemetry.slots[slot.meta.slot_id];
+        sl_tel.phase.store(2, Ordering::Relaxed);
+        sl_tel.cur_k.store(if self.has_mtp && prefill.has_dflash { MTP_DEPTH } else { 0 }, Ordering::Relaxed);
         let finish_reason;
         let want_decode = if params.is_greedy() && (params.repetition_penalty - 1.0).abs() <= 1e-4 {
             WantOutput::Argmax
@@ -1169,11 +1207,14 @@ impl NemoChonkPipeline {
         }
 
         let decode_s = decode_t0.elapsed().as_secs_f64();
+        sl_tel.seq_len.store(slot.meta.seq_len, Ordering::Relaxed);
+        sl_tel.phase.store(0, Ordering::Relaxed);
         if decode_s > 0.0 && !gen_ids.is_empty() {
             let tps = (gen_ids.len() as f64) / decode_s;
             self.telemetry
                 .last_decode_tps_x10
                 .store((tps * 10.0) as u64, Ordering::Relaxed);
+            sl_tel.decode_tps_x10.store((tps * 10.0) as u64, Ordering::Relaxed);
         }
         if spec_steps > 0 {
             self.telemetry
@@ -1404,6 +1445,12 @@ fn stage_worker_loop(
                 reply,
             } => {
                 let res: Result<StepOutput, String> = (|| {
+                    let t_st = Instant::now();
+                    let sa = &telemetry.stages[stage.stage_idx];
+                    let now_m = now_epoch_ms();
+                    sa.phase.store(4, Ordering::Relaxed);
+                    sa.last_active_ms.store(now_m, Ordering::Relaxed);
+                    telemetry.dflash2_last_active_ms.store(now_m, Ordering::Relaxed);
                     set_device(stage.dev)?;
                     stage.stream.activate()?;
                     let mtp = stage.mtp.as_ref().ok_or("MTP not loaded on stage 3")?;
@@ -1570,6 +1617,9 @@ fn stage_worker_loop(
                     for k in 0..MTP_DEPTH {
                         drafts[k] = unsafe { *sc_ptr.add(6 + k) };
                     }
+                    telemetry.stages[stage.stage_idx]
+                        .last_step_us
+                        .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
 
                     Ok(StepOutput::Drafts(drafts))
                 })();
@@ -1586,6 +1636,11 @@ fn stage_worker_loop(
                 prev_ready,
             } => {
                 let res: Result<StepOutput, String> = (|| {
+                    let t_st = Instant::now();
+                    let sa = &telemetry.stages[stage.stage_idx];
+                    sa.phase.store(2, Ordering::Relaxed);
+                    sa.last_batch_s.store(MTP_VERIFY_TOKENS, Ordering::Relaxed);
+                    sa.last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
                     set_device(stage.dev)?;
                     stage.stream.activate()?;
                     let s = MTP_VERIFY_TOKENS;
@@ -1772,6 +1827,9 @@ fn stage_worker_loop(
                     telemetry.stages[stage.stage_idx]
                         .steps
                         .fetch_add(1, Ordering::Relaxed);
+                    telemetry.stages[stage.stage_idx]
+                        .last_step_us
+                        .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
 
                     if stage.stage_idx < 3 {
                         let nlink = next_link.as_ref().unwrap();
@@ -1860,6 +1918,11 @@ fn stage_worker_loop(
                 prev_ready,
             } => {
                 let res: Result<StepOutput, String> = (|| {
+                    let t_st = Instant::now();
+                    let sa = &telemetry.stages[stage.stage_idx];
+                    sa.phase.store(if s > 1 { 1 } else { 2 }, Ordering::Relaxed);
+                    sa.last_batch_s.store(s, Ordering::Relaxed);
+                    sa.last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
                     set_device(stage.dev)?;
                     stage.stream.activate()?;
                     let stream_bytes = s * h_res * d * 2;
@@ -2034,6 +2097,9 @@ fn stage_worker_loop(
                         telemetry.stages[stage.stage_idx]
                             .steps
                             .fetch_add(1, Ordering::Relaxed);
+                        telemetry.stages[stage.stage_idx]
+                            .last_step_us
+                            .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
 
                         if stage.stage_idx < 3 {
                             let nlink = next_link.as_ref().unwrap();
@@ -2182,6 +2248,9 @@ fn stage_worker_loop(
                     telemetry.stages[stage.stage_idx]
                         .steps
                         .fetch_add(1, Ordering::Relaxed);
+                    telemetry.stages[stage.stage_idx]
+                        .last_step_us
+                        .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
 
                     // 3. Hand off streams to next stage OR compute final logits on stage 3
                     if stage.stage_idx < 3 {
