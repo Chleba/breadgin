@@ -774,6 +774,9 @@ impl Drop for NemoChonkPipeline {
         for tx in &self.stage_txs {
             let _ = tx.send(StageMsg::Shutdown);
         }
+        for h in self._workers.drain(..) {
+            let _ = h.join();
+        }
     }
 }
 

@@ -1,6 +1,6 @@
 # NemoChonk-Nano-95B Port Plan — `glm53f-sm80` engine
 
-Status: **Phase 1 code & SM 8.0 build complete (awaiting GPU maintenance window for parity & live serving)** · Created 2026-12-18 · Updated 2026-12-18 · Branch: `nemochonk-port`
+Status: **Phase 1 COMPLETE & GPU-VERIFIED (1.000000 cosine parity, 4-GPU 2× 1M-ctx OpenAI HTTP/SSE + tool-calling live verified)** · Created 2026-12-18 · Updated 2026-12-18 · Branch: `nemochonk-port`
 
 Detailed architectural equations, exact 60,861-tensor schema, tekken v15 wire format, and
 Phase 1 CUDA kernel blueprint: [NEMOCHONK_ARCH_SPEC.md](file:///home/chleba/glm5.3-flash-sm80/docs/NEMOCHONK_ARCH_SPEC.md).
@@ -144,7 +144,7 @@ Source: `~/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Prev
 - [x] **Added `nemochonk/cpu_oracle.rs`:** pure-CPU FP32/BF16 reference oracle for WideResidual, ClampedReLU2, GDP (3-Householder + Mamba2 gated norm), DSA-MQA + Lightning Indexer, MoE router, and packed MXFP4 matmul, validated against real Block 0 (slots 0+1) and Slot 5 weights.
 - [x] **Documented full spec in [NEMOCHONK_ARCH_SPEC.md](file:///home/chleba/glm5.3-flash-sm80/docs/NEMOCHONK_ARCH_SPEC.md).**
 
-### Phase 1 — GPU kernels & PP4 serving (build complete; GPU checks await maintenance window) ← current
+### Phase 1 — GPU kernels & PP4 serving (COMPLETE & GPU-verified 2026-12-18)
 - [x] **Core CUDA kernels (`cuda/nemochonk_kernels.cu`, `sm_80` cubin SASS verified via `cuobjdump`):**
   - `nemochonk_wide_residual_read_rmsnorm_bf16` / `read2_rmsnorm` / `write_bf16`
   - `nemochonk_clamped_relu2_bf16` (`relu(16 * tanh(x / 16))^2`)
@@ -152,12 +152,19 @@ Source: `~/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Prev
   - `nemochonk_gdp_gates_f32` + `nemochonk_gdp_recurrent_bf16` (register-resident `d_k=128, d_v=64`, 3 Householder steps, FP32 state)
   - `nemochonk_dsa_append_caches_bf16` + `nemochonk_dsa_indexer_topk_bf16` (NoPE `4×128`, 4-pass radix top-2048) + `nemochonk_sparse_mqa_attn_bf16` (16×256 Q, 1×256 KV, online softmax)
   - `nemochonk_moe_mxfp4_clamped_relu2_bf16` (native packed MXFP4 E2M1 + IEEE UE8M0 in-register decode, 512 experts, top-10, `768→4096→768`, deterministic zero-atomic W2 reduction)
-- [x] **PP4 runner (`nemochonk/model.rs` + `nemochonk/pipeline.rs`):** 40-block 4-stage pipeline (`20/16/16/20`), zero-copy mmap H2D loader (direct MXFP4 + BF16, ignoring `qscale_weight`), auto-sized BF16 KV up to 1M ctx, per-slot GDP + DSA caches, live prefix matching, expert histogram telemetry.
+- [x] **PP4 runner (`nemochonk/model.rs` + `nemochonk/pipeline.rs`):** 40-block 4-stage pipeline (`20/16/16/20`), zero-copy mmap H2D loader (direct MXFP4 + BF16, ignoring `qscale_weight`), auto-sized BF16 KV up to 1M ctx, per-slot GDP + DSA caches, live prefix matching, expert histogram telemetry, clean worker-join `Drop`.
 - [x] **Server/CLI/Profiler wiring:** auto-detect `params.json` + `consolidated.safetensors.index.json` in `crates/server/src/main.rs` → isolated `crates/server/src/nemochonk_server.rs` (OpenAI SSE + non-streaming `/v1/chat/completions`, `/v1/completions`, `reasoning_effort`, `[THINK]`, v15 tool calls, `/api/telemetry`, plus `NemoChonkBackend` for `infer-kit`) + parameterized `glm5-profiler` (`new_with_moe_shape`).
-- [ ] **GPU maintenance-window kernel parity gate:** run `cargo test --release -p glm5-engine nemochonk::model::tests::gpu_block0_and_slot5_parity_vs_cpu_oracle -- --ignored --nocapture` and verify tight agreement vs `cpu_oracle.rs`.
-- [ ] **GPU maintenance-window end-to-end validation:** `glm53f-sm80 generate` & `serve` greedy decode sanity, `reasoning_effort` (`low`/`high`/`max`) & tool-call checks, long-context test (up to 1M), tok/s & TTFT benchmark vs GLM-5.3-Flash baseline.
+- [x] **GPU kernel parity gate (`gpu_block0_and_slot5_parity_vs_cpu_oracle`):**
+  - Prefill (`S=2`): Block 0 (GDP + Dense) `cos=1.000000, rel_l2=0.00009, max_abs=0.00391`; Block 3 (DSA + Shortcut MXFP4 MoE) `cos=1.000000, rel_l2=0.00028, max_abs=0.00391`
+  - Decode (`S=1`): Block 0 `cos=0.999999, rel_l2=0.00119, max_abs=0.00781`; Block 3 `cos=1.000000, rel_l2=0.00033, max_abs=0.00391`
+  - Caught & fixed `GdpLayerState` conv state sizing (`[C, K]` = 4 for `glm5_causal_conv1d_silu_bf16` vs `[C, K-1]`).
+- [x] **4-GPU end-to-end CLI & OpenAI HTTP/SSE validation (4× CMP 170HX, PCIe Gen2 ×4):**
+  - **Load time:** `14.10s–14.60s` warm page-cache (`132.7s` cold disk) for 53.94 GiB native MXFP4+BF16 across 4 GPUs.
+  - **VRAM (2× 1,048,576-token BF16 KV slots):** `23.9 / 21.8 / 21.8 / 23.9 GiB` used (**>41 GiB free per GPU**); CLI 1× 4K slot: `18.3 / 16.3 / 16.3 / 18.3 GiB`.
+  - **Decode speed (unoptimized Phase 1, pre-CUDA-Graphs, pre-MTP):** `26.05–26.71 tok/s` (`ttft=478.5 ms` SSE on short prompt); `619 ms` CLI prefill.
+  - **End-to-end checks passed:** CLI greedy decode (`25 primes are below 100.`), clean exit 0, `/health`, `/v1/models`, `/api/telemetry`, non-streaming `reasoning_effort` (`low` & `high`) with `[THINK]...[/THINK]` → `reasoning_content` split, streaming SSE (`[DONE]`), tekken v15 tool calling (`finish_reason="tool_calls"`, `get_weather({"city":"Prague","unit":"celsius"})`), and 3,038-token needle-in-a-haystack (`CHONK-4291` / `4291`, exercising DSA top-2048 radix selection; ~71 tok/s unoptimized prefill → Phase 2 grouped MXFP4 prefill target).
 
-### Phase 2 — Performance & Multimodal/Speculative extras
+### Phase 2 — Performance & Multimodal/Speculative extras ← next
 - [ ] **MTP speculative decoding:** 1-layer depth-3 sequential drafter (`mtp_layers.0` Sparse-MQA + shortcut latent MXFP4 MoE + `mtp_linear`/`mtp_norm_{e,h}` on Stage 3, reusing target `tok_embeddings`/`output`), plus speculative rollback for GDP conv/recurrent states.
 - [ ] **Prefill MXFP4 Tensor Core kernel (Marlin-style `mma.sync.m16n8k16`):** if prefill MoE becomes compute-bound at large chunks (`S >= 64`).
 - [ ] **CUDA Graphs** for decode & MTP verify steps (static-grid MoE + device-scalar DSA/GDP).

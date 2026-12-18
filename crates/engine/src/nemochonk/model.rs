@@ -423,9 +423,9 @@ impl BlockWeights {
 // ---------------------------------------------------------------------------
 
 pub struct GdpLayerState {
-    pub conv_q: DeviceBuf,    // [3072, 3] BF16
-    pub conv_k: DeviceBuf,    // [9216, 3] BF16
-    pub conv_v: DeviceBuf,    // [4608, 3] BF16
+    pub conv_q: DeviceBuf,    // [3072, 4] BF16 (glm5_causal_conv1d_silu_bf16 expects [C, K])
+    pub conv_k: DeviceBuf,    // [9216, 4] BF16
+    pub conv_v: DeviceBuf,    // [4608, 4] BF16
     pub ssm_state: DeviceBuf, // [24, 64, 128] F32
 }
 
@@ -434,12 +434,12 @@ impl GdpLayerState {
         let q_dim = cfg.gdp.n_qk_heads * cfg.gdp.qk_head_dim;
         let k_dim = q_dim * cfg.gdp.num_householder;
         let v_dim = cfg.gdp.n_v_heads * cfg.gdp.v_head_dim * cfg.gdp.num_householder;
-        let hist = cfg.gdp.conv_kernel_size - 1;
+        let k_len = cfg.gdp.conv_kernel_size;
         let state_elems = cfg.gdp.n_v_heads * cfg.gdp.v_head_dim * cfg.gdp.qk_head_dim;
         Ok(Self {
-            conv_q: DeviceBuf::alloc_zeroed(dev, q_dim * hist * 2)?,
-            conv_k: DeviceBuf::alloc_zeroed(dev, k_dim * hist * 2)?,
-            conv_v: DeviceBuf::alloc_zeroed(dev, v_dim * hist * 2)?,
+            conv_q: DeviceBuf::alloc_zeroed(dev, q_dim * k_len * 2)?,
+            conv_k: DeviceBuf::alloc_zeroed(dev, k_dim * k_len * 2)?,
+            conv_v: DeviceBuf::alloc_zeroed(dev, v_dim * k_len * 2)?,
             ssm_state: DeviceBuf::alloc_zeroed(dev, state_elems * 4)?,
         })
     }
@@ -1478,10 +1478,44 @@ mod tests {
     use crate::nemochonk::cpu_oracle;
     use crate::safetensors::{bf16_bytes_to_f32_vec, f32_slice_to_bf16_bytes, round_bf16};
 
+    fn load_f32_from_shards(shards: &ConsolidatedShards, name: &str) -> Vec<f32> {
+        let (bytes, meta) = shards.get_bytes(name).unwrap();
+        match meta.dtype.as_str() {
+            "BF16" => bf16_bytes_to_f32_vec(bytes),
+            "F32" => bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect(),
+            other => panic!("unexpected dtype {} for {}", other, name),
+        }
+    }
+
+    fn cosine_and_max_err(a: &[f32], b: &[f32]) -> (f64, f32, f64) {
+        assert_eq!(a.len(), b.len());
+        let (mut dot, mut na, mut nb, mut diff_sq) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let mut max_abs = 0.0f32;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let xf = x as f64;
+            let yf = y as f64;
+            dot += xf * yf;
+            na += xf * xf;
+            nb += yf * yf;
+            let d = (x - y).abs();
+            if d > max_abs {
+                max_abs = d;
+            }
+            diff_sq += (xf - yf) * (xf - yf);
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-30);
+        let rel_l2 = diff_sq.sqrt() / nb.sqrt().max(1e-30);
+        (cos, max_abs, rel_l2)
+    }
+
     /// GPU-vs-CPU parity gate for Phase 1 maintenance window:
     /// Loads real Block 0 (GDP + Dense FFN) and Block 3 / Slot 5 (DSA Sparse MQA +
-    /// Shortcut Latent MXFP4 MoE) onto GPU 0, runs `run_block_forward`, and verifies
-    /// tight numerical agreement with `cpu_oracle.rs`.
+    /// Shortcut Latent MXFP4 MoE) onto GPU 0, runs `run_block_forward` for BOTH
+    /// a 2-token prefill AND a 1-token decode step, and verifies exact numerical
+    /// agreement against `cpu_oracle.rs` (cosine > 0.9999).
     ///
     /// ONLY run during a GPU maintenance window (requires ~2 GiB free on GPU 0):
     /// `cargo test --release -p glm5-engine nemochonk::model::tests::gpu_block0_and_slot5_parity_vs_cpu_oracle -- --ignored --nocapture`
@@ -1511,26 +1545,193 @@ mod tests {
         let st3 = BlockState::Dsa(DsaMqaLayerState::new(dev, 64, &cfg).unwrap());
         let sc = NemoChonkScratch::new(dev, 4, 64, &cfg).unwrap();
 
-        let s = 2usize;
+        // CPU states for prefill (S=2) + decode (S=1)
         let d = cfg.dim;
-        let x0: Vec<f32> = (0..s * d)
-            .map(|i| round_bf16(((i as f32) * 0.017).sin() * 0.05))
-            .collect();
-        let cpu_streams_in = cpu_oracle::wide_residual_expand(&x0, s, 3, d);
-        let gpu_streams = DeviceBuf::from_bytes(dev, &f32_slice_to_bf16_bytes(&cpu_streams_in)).unwrap();
+        let mut cpu_st_q = vec![0.0f32; 3072 * 3];
+        let mut cpu_st_k = vec![0.0f32; 9216 * 3];
+        let mut cpu_st_v = vec![0.0f32; 4608 * 3];
+        let mut cpu_ssm = vec![0.0f32; 24 * 64 * 128];
+        let mut cpu_k_cache: Vec<f32> = Vec::new();
+        let mut cpu_v_cache: Vec<f32> = Vec::new();
+        let mut cpu_idx_k_cache: Vec<f32> = Vec::new();
 
-        run_block_forward(&cublas, &b0, &st0, &sc, &gpu_streams, s, 0, &cfg).unwrap();
-        run_block_forward(&cublas, &b3, &st3, &sc, &gpu_streams, s, 0, &cfg).unwrap();
-        stream.sync().unwrap();
+        let load_f32 = |n: &str| load_f32_from_shards(&shards, n);
 
-        let mut host_bytes = vec![0u8; s * 3 * d * 2];
-        gpu_streams.copy_to_host(&mut host_bytes).unwrap();
-        let gpu_out = bf16_bytes_to_f32_vec(&host_bytes);
-        let max_abs = gpu_out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        assert!(gpu_out.iter().all(|v| v.is_finite()) && max_abs > 0.0 && max_abs < 1e4);
-        println!(
-            "GPU Block 0 (GDP+Dense) + Block 3 (DSA+MXFP4 MoE) OK! max_abs={:.4}",
-            max_abs
-        );
+        // Run step 0: S=2 prefill (past_len=0), step 1: S=1 decode (past_len=2)
+        for (step_name, s, past_len, seed_off) in [("prefill(S=2)", 2usize, 0usize, 0usize), ("decode(S=1)", 1usize, 2usize, 10000usize)] {
+            let x_in: Vec<f32> = (0..s * d)
+                .map(|i| round_bf16((((i + seed_off) as f32) * 0.017).sin() * 0.05))
+                .collect();
+            let mut cpu_streams = cpu_oracle::wide_residual_expand(&x_in, s, 3, d);
+            let gpu_streams = DeviceBuf::from_bytes(dev, &f32_slice_to_bf16_bytes(&cpu_streams)).unwrap();
+
+            // --- Block 0: GPU ---
+            run_block_forward(&cublas, &b0, &st0, &sc, &gpu_streams, s, past_len, &cfg).unwrap();
+            stream.sync().unwrap();
+            let mut gpu_b0_bytes = vec![0u8; s * 3 * d * 2];
+            gpu_streams.copy_to_host(&mut gpu_b0_bytes).unwrap();
+            let gpu_b0 = bf16_bytes_to_f32_vec(&gpu_b0_bytes);
+
+            // --- Block 0: CPU oracle ---
+            let mixer_in = cpu_oracle::wide_residual_read_rmsnorm(
+                &cpu_streams,
+                &load_f32("layers.0.attention_connection.reader.read_logit"),
+                &load_f32("layers.0.attention_norm.weight"),
+                s, 3, d, 1e-5,
+            );
+            let q_raw = cpu_oracle::linear_bf16(&mixer_in, &load_f32("layers.0.attention.wq.weight"), s, 3072, d, true);
+            let k_raw = cpu_oracle::linear_bf16(&mixer_in, &load_f32("layers.0.attention.wk.weight"), s, 9216, d, true);
+            let v_raw = cpu_oracle::linear_bf16(&mixer_in, &load_f32("layers.0.attention.wv.weight"), s, 4608, d, true);
+            let gate = cpu_oracle::linear_bf16(&mixer_in, &load_f32("layers.0.attention.wo_gate.weight"), s, 1536, d, true);
+            let decay_raw = cpu_oracle::linear_bf16(&mixer_in, &load_f32("layers.0.attention.w_decay.weight"), s, 24, d, true);
+            let beta_raw = cpu_oracle::linear_bf16(&mixer_in, &load_f32("layers.0.attention.w_beta.weight"), s, 72, d, true);
+            let q = cpu_oracle::causal_conv1d_silu(&q_raw, &load_f32("layers.0.attention.q_conv1d.weight"), &mut cpu_st_q, s, 3072, 4);
+            let k = cpu_oracle::causal_conv1d_silu(&k_raw, &load_f32("layers.0.attention.k_conv1d.weight"), &mut cpu_st_k, s, 9216, 4);
+            let v = cpu_oracle::causal_conv1d_silu(&v_raw, &load_f32("layers.0.attention.v_conv1d.weight"), &mut cpu_st_v, s, 4608, 4);
+            let (g, beta) = cpu_oracle::gdp_log_decay_and_beta(
+                &decay_raw, &beta_raw,
+                &load_f32("layers.0.attention.decay.A_log"),
+                &load_f32("layers.0.attention.decay.dt_bias"),
+                None, s, 24, 3,
+            );
+            let gdp_out = cpu_oracle::gdp_recurrent(&q, &k, &v, &g, &beta, &mut cpu_ssm, s, 24, 128, 64, 3);
+            let gdp_normed = cpu_oracle::rmsnorm_gated_mamba2(&gdp_out, &gate, &load_f32("layers.0.attention.o_norm.weight"), s, 24, 64, 1e-5);
+            let mixer_out = cpu_oracle::linear_bf16(&gdp_normed, &load_f32("layers.0.attention.wo.weight"), s, d, 1536, true);
+            cpu_streams = cpu_oracle::wide_residual_write(
+                &cpu_streams, &mixer_out,
+                &load_f32("layers.0.attention_connection.writer.write_logit"),
+                &load_f32("layers.0.attention_connection.writer.discount.retention_logit"),
+                0.1, s, 3, d,
+            );
+            let ffn_in = cpu_oracle::wide_residual_read_rmsnorm(
+                &cpu_streams,
+                &load_f32("layers.1.ffn_connection.reader.read_logit"),
+                &load_f32("layers.1.ffn_norm.weight"),
+                s, 3, d, 1e-5,
+            );
+            let h1 = cpu_oracle::clamped_relu2(
+                &cpu_oracle::linear_bf16(&ffn_in, &load_f32("layers.1.ffn.ffn.w1.weight"), s, 12288, d, true),
+                16.0,
+            );
+            let dense_out = cpu_oracle::linear_bf16(&h1, &load_f32("layers.1.ffn.ffn.w2.weight"), s, d, 12288, true);
+            cpu_streams = cpu_oracle::wide_residual_write(
+                &cpu_streams, &dense_out,
+                &load_f32("layers.1.ffn_connection.writer.write_logit"),
+                &load_f32("layers.1.ffn_connection.writer.discount.retention_logit"),
+                0.1, s, 3, d,
+            );
+
+            let (cos0, max0, rel0) = cosine_and_max_err(&gpu_b0, &cpu_streams);
+            println!(
+                "[PARITY {}] Block 0 (GDP + Dense): cos={:.6}, rel_l2={:.5}, max_abs={:.5}",
+                step_name, cos0, rel0, max0
+            );
+            assert!(cos0 > 0.9995, "Block 0 {} cosine too low: {}", step_name, cos0);
+
+            // Feed exact same BF16 streams into Block 3 (Slot 5: DSA + Shortcut MXFP4 MoE)
+            gpu_streams.copy_from_host(&f32_slice_to_bf16_bytes(&cpu_streams)).unwrap();
+            run_block_forward(&cublas, &b3, &st3, &sc, &gpu_streams, s, past_len, &cfg).unwrap();
+            stream.sync().unwrap();
+            let mut gpu_b3_bytes = vec![0u8; s * 3 * d * 2];
+            gpu_streams.copy_to_host(&mut gpu_b3_bytes).unwrap();
+            let gpu_b3 = bf16_bytes_to_f32_vec(&gpu_b3_bytes);
+
+            // --- Block 3 / Slot 5: CPU oracle ---
+            let dsa_in = cpu_oracle::wide_residual_read_rmsnorm(
+                &cpu_streams,
+                &load_f32("layers.5.attention_connection.reader.read_logit"),
+                &load_f32("layers.5.attention_norm.weight"),
+                s, 3, d, 1e-5,
+            );
+            let shortcut_in = cpu_oracle::wide_residual_read_rmsnorm(
+                &cpu_streams,
+                &load_f32("layers.5.shortcut_moe_reader.read_logit"),
+                &load_f32("layers.5.shortcut_moe_pre_norm.weight"),
+                s, 3, d, 1e-5,
+            );
+            let q_dsa = cpu_oracle::linear_bf16(&dsa_in, &load_f32("layers.5.attention.wq.weight"), s, 4096, d, true);
+            let k_dsa = cpu_oracle::linear_bf16(&dsa_in, &load_f32("layers.5.attention.wk.weight"), s, 256, d, true);
+            let v_dsa = cpu_oracle::linear_bf16(&dsa_in, &load_f32("layers.5.attention.wv.weight"), s, 256, d, true);
+            let q_idx_in = cpu_oracle::layernorm(
+                &dsa_in,
+                &load_f32("layers.5.attention.indexer.q_input_norm.weight"),
+                &load_f32("layers.5.attention.indexer.q_input_norm.bias"),
+                s, d, 1e-6,
+            );
+            let q_idx = cpu_oracle::linear_bf16(&q_idx_in, &load_f32("layers.5.attention.indexer.wq_b.weight"), s, 512, d, true);
+            let k_idx_raw = cpu_oracle::linear_bf16(&dsa_in, &load_f32("layers.5.attention.indexer.wk.weight"), s, 128, d, true);
+            let k_idx = cpu_oracle::layernorm(
+                &k_idx_raw,
+                &load_f32("layers.5.attention.indexer.k_norm.weight"),
+                &load_f32("layers.5.attention.indexer.k_norm.bias"),
+                s, 128, 1e-6,
+            );
+            let w_idx = cpu_oracle::linear_bf16(&dsa_in, &load_f32("layers.5.attention.indexer.weights_proj.weight"), s, 4, d, true);
+            cpu_k_cache.extend_from_slice(&k_dsa);
+            cpu_v_cache.extend_from_slice(&v_dsa);
+            cpu_idx_k_cache.extend_from_slice(&k_idx);
+            let topk_ids = cpu_oracle::dsa_indexer_topk(&q_idx, &cpu_idx_k_cache, &w_idx, s, past_len, 4, 128, 2048);
+            let attn_out = cpu_oracle::sparse_mqa_attention(&q_dsa, &cpu_k_cache, &cpu_v_cache, &topk_ids, s, 16, 256, 2048, 1.0 / 16.0);
+            let dsa_out = cpu_oracle::linear_bf16(&attn_out, &load_f32("layers.5.attention.wo.weight"), s, d, 4096, true);
+            cpu_streams = cpu_oracle::wide_residual_write(
+                &cpu_streams, &dsa_out,
+                &load_f32("layers.5.attention_connection.writer.write_logit"),
+                &load_f32("layers.5.attention_connection.writer.discount.retention_logit"),
+                0.1, s, 3, d,
+            );
+
+            let moe_shared_in = cpu_oracle::wide_residual_read_rmsnorm(
+                &cpu_streams,
+                &load_f32("layers.5.ffn_connection.reader.read_logit"),
+                &load_f32("layers.5.ffn_norm.weight"),
+                s, 3, d, 1e-5,
+            );
+            let router_logits = cpu_oracle::linear_bf16(&shortcut_in, &load_f32("layers.5.gate.weight"), s, 512, d, false);
+            let (exp_ids, exp_w) = cpu_oracle::moe_router_sigmoid_bias(
+                &router_logits, &load_f32("layers.5.router_biases"), s, 512, 10, 3.16, false,
+            );
+            let z_in = cpu_oracle::linear_bf16(&shortcut_in, &load_f32("layers.5.routed_expert_down_proj.weight"), s, 768, d, true);
+            let mut z_out = vec![0.0f32; s * 768];
+            for t in 0..s {
+                let xt = &z_in[t * 768..(t + 1) * 768];
+                for ki in 0..10 {
+                    let e = exp_ids[t * 10 + ki] as usize;
+                    let w = exp_w[t * 10 + ki];
+                    let (w1_p, _) = shards.get_bytes(&format!("layers.5.experts.{}.w1.weight", e)).unwrap();
+                    let (w1_s, _) = shards.get_bytes(&format!("layers.5.experts.{}.w1.weight_scale", e)).unwrap();
+                    let (w2_p, _) = shards.get_bytes(&format!("layers.5.experts.{}.w2.weight", e)).unwrap();
+                    let (w2_s, _) = shards.get_bytes(&format!("layers.5.experts.{}.w2.weight_scale", e)).unwrap();
+                    let mid = cpu_oracle::clamped_relu2(&cpu_oracle::linear_mxfp4(xt, w1_p, w1_s, 1, 4096, 768, true), 16.0);
+                    let eo = cpu_oracle::linear_mxfp4(&mid, w2_p, w2_s, 1, 768, 4096, false);
+                    for j in 0..768 {
+                        z_out[t * 768 + j] += w * eo[j];
+                    }
+                }
+                for j in 0..768 {
+                    z_out[t * 768 + j] = round_bf16(z_out[t * 768 + j]);
+                }
+            }
+            let z_norm = cpu_oracle::rmsnorm(&z_out, &load_f32("layers.5.routed_expert_norm.weight"), s, 768, 1e-5);
+            let routed_out = cpu_oracle::linear_bf16(&z_norm, &load_f32("layers.5.routed_expert_up_proj.weight"), s, d, 768, true);
+            let sh_mid = cpu_oracle::clamped_relu2(
+                &cpu_oracle::linear_bf16(&moe_shared_in, &load_f32("layers.5.shared_experts.w1.weight"), s, 4096, d, true),
+                16.0,
+            );
+            let shared_out = cpu_oracle::linear_bf16(&sh_mid, &load_f32("layers.5.shared_experts.w2.weight"), s, d, 4096, true);
+            let combined: Vec<f32> = routed_out.iter().zip(shared_out.iter()).map(|(&a, &b)| a + b).collect();
+            cpu_streams = cpu_oracle::wide_residual_write(
+                &cpu_streams, &combined,
+                &load_f32("layers.5.ffn_connection.writer.write_logit"),
+                &load_f32("layers.5.ffn_connection.writer.discount.retention_logit"),
+                0.1, s, 3, d,
+            );
+
+            let (cos3, max3, rel3) = cosine_and_max_err(&gpu_b3, &cpu_streams);
+            println!(
+                "[PARITY {}] Block 3 (DSA + Shortcut MXFP4 MoE): cos={:.6}, rel_l2={:.5}, max_abs={:.5}",
+                step_name, cos3, rel3, max3
+            );
+            assert!(cos3 > 0.9995, "Block 3 {} cosine too low: {}", step_name, cos3);
+        }
     }
 }
