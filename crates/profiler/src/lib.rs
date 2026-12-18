@@ -199,6 +199,27 @@ impl Profiler {
         }
     }
 
+    /// Construct a profiler from explicit MoE shape parameters.
+    pub fn new_with_moe_shape(
+        level: ProfilerLevel,
+        model_id: impl Into<String>,
+        max_trace_per_device: usize,
+        first_routed_layer: usize,
+        num_routed_layers: usize,
+        num_experts: usize,
+    ) -> Self {
+        Self::new(
+            level,
+            model_id,
+            max_trace_per_device,
+            ProfilerDims {
+                first_routed_layer,
+                n_routed_layers: num_routed_layers,
+                n_experts: num_experts,
+            },
+        )
+    }
+
     /// Runtime model dims this profiler was constructed with.
     #[inline]
     pub fn dims(&self) -> ProfilerDims {

@@ -1,9 +1,12 @@
-# `glm53f-sm80` — Native Rust + CUDA Inference Engine (GLM-5.3-Flash · Qwen4-35B-A3B)
+# `glm53f-sm80` — Native Rust + CUDA Inference Engine (GLM-5.3-Flash · Qwen4-35B-A3B · NemoChonk-Nano-95B)
 
-A zero-Python, native **Rust + CUDA** multimodal inference engine built from scratch for two model families:
+A zero-Python, native **Rust + CUDA** multimodal inference engine built from scratch for three model families:
 
 - **GLM-5.3-Flash** (W4A16 INT4 MoE + Hybrid KDA/DSA + mHC + Native Vision ViT + DFlash2 block-diffusion speculative decoding) on multi-GPU Ampere rigs — `sm_80`, tested on **4× NVIDIA CMP 170HX 64 GiB** (PCIe Gen2 ×4, P2P disabled).
 - **Qwen4-35B-A3B** (W4A16 INT4 MoE + GDN/QSA hybrid attention + PLE n-gram embeddings + native MTP/DFlash2 speculative drafters) on single Blackwell consumer GPUs — `sm_120`, tested on **1× RTX 5090** (see the [Qwen4-35B-A3B section](#qwen4-35b-a3b-sm_120--rtx-5090) below; design docs in [notes/qwen4/](notes/qwen4/README.md)).
+- **Mistral 5 Nano / `NemoChonk-Nano-95B-A7B-Preview`** (95.2B total / 6.7B active, native **MXFP4 E2M1 + UE8M0** 512-expert MoE + Hybrid 3-Householder GDP/DSA + WideResidual + 30-layer **Pixtral Vision ViT** + native **MTP-3** speculative decoding) on multi-GPU Ampere rigs — `sm_80`, tested on **4× NVIDIA CMP 170HX 64 GiB**.
+
+Auto-detects the model architecture from `--model-dir` with zero configuration.
 
 <p align="center">
   <a href="docs/dashboard.gif"><img src="docs/dashboard.gif" alt="glm53f-sm80 Live Neural Engine Dashboard — live recording" width="640"></a>
@@ -113,6 +116,33 @@ glm53f-sm80 generate --model-dir ./models/Qwen4-35B-A3B-GPTQ-Int4 \
 Full table, acceptance stats, and the QSA drafter-phase profile: [evidence/mtp/sweep/SUMMARY.md](evidence/mtp/sweep/SUMMARY.md).
 
 **Losslessness:** speculative decoding is lossless — `choices[0].text` is byte-identical to plain decoding at temp 0 across all drafter modes (server and CLI verified; the forced-reject debug path `GLM5_SPEC_REJECT_ALL=1` is byte-identical too). Verify yourself with [tools/spec_losslessness_server.sh](tools/spec_losslessness_server.sh) (modes: `k3`, `adaptive`, `mtp1/2/3`).
+## Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) Native SM80 Support
+
+Point `glm53f-sm80 serve` or `glm53f-sm80 generate` at a [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) checkpoint (`params.json` + `consolidated.safetensors.index.json`) — the engine auto-switches to the isolated native NemoChonk runtime without affecting GLM-5.3-Flash:
+
+- **Native MXFP4 Tensor Core & Register-LUT Kernels (`cuda/nemochonk_kernels.cu`):**
+  - 1-register bit-table FP4 E2M1 decode (`0xC8643210u`) + IEEE UE8M0 scaling, zero-copy mmap H2D loader (`53.94 GiB` across 4 GPUs in `14.1 s` warm).
+  - Single-launch GPU-bucketed BF16 WMMA `16×16×16` Tensor Core MXFP4 MoE (`S >= 8`, `48.1×` speedup, `cos=1.000000`), decode-once grouped unique-expert MXFP4 (`2 <= S <= 7`), 128-bit `uint4` vectorized `S=1`, barrier-free warp-independent 3-Householder GDP scan, shared-K multi-query DSA indexer (`4×–8×` less HBM traffic), Split-K Sparse MQA (`S <= 16`), vertically fused GDP/DSA input GEMMs, and side-stream shared-expert overlap.
+- **Per-Slot CUDA Graphs + Fused GPU-3 Adaptive MTP + `__dp4a` INT8 Draft LM-Head:**
+  - `S=1` decode & adaptive `K ∈ {3, 4}` verify CUDA Graphs with device-scalar `d_past_len` (0..1M ctx without re-capture) and `d_prev_accept` zero-roundtrip GDP rollback/commit; built-in `mtp_layers.0.*` drafter (`100%` graphed Step `0..K-1`) using a hardware **`__dp4a` INT8 `lm_head` + fused argmax** (`~0.55 ms`/draft) while target verification uses exact BF16 Tensor Core `lm_head` (**zero quality loss**).
+  - Opportunistic **`B=2` continuous micro-batching CUDA Graphs** pair concurrent users into `S=8` WMMA passes (sharing all 40 blocks' BF16 weights + LM head across 2 users) with **zero B=1 overhead**, balanced across `[20, 18, 18, 16]` (`7.3–8.2 ms` per GPU).
+- **Native 30-Layer Pixtral Vision ViT (`nemochonk/vision.rs`):**
+  - Pure-Rust `mistral-common` preprocessor + 30L BF16 ViT on GPU 0 (`3.08 GiB`, `~61.6 ms` per 448×224 image), 2D RoPE, bidirectional MHA, `[D, 2, 2]` patch merger, OpenAI `image_url` & CLI `--image` support, per-slot isolated image embeddings for concurrent multimodal requests.
+- **Concurrent 4-GPU Pipeline Overlap, Pipelined Prefill & Live Web `/dashboard`:**
+  - Double-buffered pinned-host `XferLink` backpressure overlaps both independent requests and consecutive micro-chunks of long prompts across all 4 GPUs simultaneously; live `/dashboard` dynamically renders NemoChonk's `28 × 512` MoE expert heatmap, `MTP` tok/step, `Pixtral ViT` status, and 40-block `GDP`/`DSA` wave grid.
+  - Full Tekken v15 chat format (`[MODEL_SETTINGS]`, `reasoning_effort`, `[THINK]`→`reasoning_content`, `[TOOL_CALLS]`/`[ARGS]`/`[TOOL_RESULTS]`).
+- **Verified Benchmarks (4× CMP 170HX 64 GiB, full stack MXFP4+BF16 + Pixtral ViT + MTP + `__dp4a` INT8 draft):**
+
+| Metric | Value | Notes |
+|---|---|---|
+| **B=1 Greedy Decode (MTP)** | **95.1 tok/s** | `60–73 tok/s` chat/code with reasoning; `48.9 tok/s` stochastic `temp=0.6` |
+| **2 Concurrent Requests (`B=2`)** | **177.9 tok/s aggregate** | `93.8 + 89.0 tok/s` per stream (`1.87×` scaling via `B=2` CUDA Graphs) |
+| **4 Concurrent Requests** | **288.6 tok/s aggregate** | `72.2–86.4 tok/s` per stream simultaneously (`3.03×` scaling) |
+| **8 Concurrent Requests** | **301.4 tok/s aggregate** *(peak `341.4`)* | `37.7–44.0 tok/s` per stream across all 8 parallel users simultaneously |
+| **3K-Token Pipelined Prefill / Short TTFT** | **3,382.9 tok/s** (`758 ms`) / **94.8 ms** | `47.6×` prefill speedup over naive baseline (`2.61×` over non-pipelined); `CHONK-4291` retrieved |
+| **Auto KV Pool (`--max-num-seqs 8`)** | **8 × 1,048,576 (8.39M KV tok)** | Balanced `[20, 18, 18, 16]` VRAM: `43.1 / 40.0 / 40.0 / 50.2 GiB` (`15.3 GiB` headroom on GPU 3) |
+
+See [docs/NEMOCHONK_ARCH_SPEC.md](docs/NEMOCHONK_ARCH_SPEC.md) and [docs/NEMOCHONK_PORT_PLAN.md](docs/NEMOCHONK_PORT_PLAN.md) for architecture details and full verification history.
 
 ## Requirements
 
@@ -145,8 +175,12 @@ cd glm53f-sm80
 
 ```bash
 # Install HuggingFace CLI if needed: pip install -U huggingface_hub
+# GLM-5.3-Flash (W4A16 INT4 + DFlash2)
 hf download canada-quant/GLM-5.3-Flash-W4A16-MTP --local-dir ./models/GLM-5.3-Flash-W4A16-MTP
 hf download incoai/GLM-5.3-Flash-DFlash2          --local-dir ./models/GLM-5.3-Flash-DFlash2
+
+# Mistral 5 Nano / NemoChonk-Nano-95B (MXFP4 + BF16 + Pixtral ViT + MTP-3 built in)
+hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir ./models/NemoChonk-Nano-95B-A7B-Preview
 ```
 
 ## Usage
@@ -176,6 +210,15 @@ glm53f-sm80 serve \
 
 # Run without DFlash2 speculative decoding or without vision encoder:
 glm53f-sm80 serve --model-dir /path/to/GLM-5.3-Flash-W4A16-MTP --no-dflash2 --no-vision
+
+# Mistral 5 Nano (NemoChonk-Nano-95B): 8 parallel 1M-context slots (8.39M live KV tokens, ViT + MTP-3):
+glm53f-sm80 serve \
+  --model-dir /path/to/NemoChonk-Nano-95B-A7B-Preview \
+  --served-model-name nemochonk-nano-95b \
+  --gpu-memory-utilization 0.95 \
+  --max-seq-len 0 \
+  --max-num-seqs 8 \
+  --port 8000
 ```
 
 > **Tip (Coding Agents, Dashboard & Multimodal):**
@@ -224,19 +267,22 @@ glm53f-sm80/
 ├── cuda/
 │   ├── Makefile            # Auto-detecting nvcc + cuobjdump native cubin build
 │   ├── glm5_kernels.cu     # Native sm_80 CUDA kernels (Marlin MoE, KDA, DSA, FlashMLA, mHC, DFlash2)
+│   ├── nemochonk_kernels.cu # Native sm_80 NemoChonk kernels (WMMA MXFP4 MoE, GDP, DSA-MQA, Pixtral ViT)
 │   └── glm5_kernels.h      # C FFI header
 ├── crates/
 │   ├── infer-kit/          # Reusable model/HW-agnostic test-time compute, Landlock+Seccomp sandbox & live orchestrator
 │   ├── kernels/            # Rust FFI bindings + auto-CUDA build.rs
-│   ├── engine/             # Model loader, 4-GPU pipeline, CUDA Graphs, DFlash2, CPU oracle & gates
+│   ├── engine/             # Model loaders, 4-GPU pipelines, CUDA Graphs, DFlash2/MTP-3, Vision, CPU oracles (`nemochonk/` isolated)
 │   ├── profiler/           # Zero-overhead op profiler & HTML dashboard exporter
-│   └── server/             # CLI + Axum OpenAI SSE server + thin InferenceBackend adapter + live dashboard
+│   └── server/             # CLI + Axum OpenAI SSE servers (`main.rs`, `nemochonk_server.rs`) + live `/dashboard`
+├── docs/                   # Architecture specs (`NEMOCHONK_ARCH_SPEC.md`, `NEMOCHONK_PORT_PLAN.md`, `INTELLIGENCE_ROADMAP.md`)
 ├── tools/
 │   ├── compare_engines.py  # Matched SSE prefill/decode/128K/concurrency benchmark suite
 │   ├── k_sweep.sh          # qwen4 5-mode drafter perf sweep (plain/dfk3/mtp1/2/3)
 │   ├── spec_losslessness_server.sh # Spec-decode byte-identity gate (k3/adaptive/mtp1/2/3)
 │   ├── mtp_shapes.py       # MTP drafter tensor-shape reference
 │   ├── convert_m4.py       # M4 transformers logit-parity converter
+│   ├── tekken_to_tokenizer.py # Mistral Tekken v15 → HF tokenizer.json converter
 │   ├── gpu_probe.cu        # Hardware HBM & P2P probe
 │   └── profile_ops.cu      # Microbenchmark helper
 ├── notes/qwen4/            # Qwen4 design docs (GDN/QSA/PLE/MTP math, parity recipes, golden artifacts)

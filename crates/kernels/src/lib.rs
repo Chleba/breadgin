@@ -769,6 +769,164 @@ extern "C" {
         q_bf16: *const c_void, k_bf16: *const c_void, v_bf16: *const c_void, out_bf16: *mut c_void,
         n: i32, h: i32, head_dim: i32, scale: f32,
     ) -> i32;
+
+    // NemoChonk-Nano-95B (Mistral Large 5) native sm_80 kernels
+    pub fn glm5_get_stream() -> CudaStreamRaw;
+
+    pub fn nemochonk_wide_residual_read_rmsnorm_bf16(
+        streams_bf16: *const c_void, read_logit_bf16: *const c_void, norm_w_bf16: *const c_void,
+        out_bf16: *mut c_void, s: i32, h: i32, d: i32, eps: f32,
+    ) -> i32;
+
+    pub fn nemochonk_wide_residual_read2_rmsnorm_bf16(
+        streams_bf16: *const c_void,
+        read_logit1_bf16: *const c_void, norm_w1_bf16: *const c_void, out1_bf16: *mut c_void,
+        read_logit2_bf16: *const c_void, norm_w2_bf16: *const c_void, out2_bf16: *mut c_void,
+        s: i32, h: i32, d: i32, eps: f32,
+    ) -> i32;
+
+    pub fn nemochonk_wide_residual_write_bf16(
+        streams_in_bf16: *const c_void, update_bf16: *const c_void, extra_update_bf16: *const c_void,
+        write_logit_bf16: *const c_void, retention_logit_bf16: *const c_void,
+        streams_out_bf16: *mut c_void, max_forget: f32, s: i32, h: i32, d: i32,
+    ) -> i32;
+
+    pub fn nemochonk_clamped_relu2_bf16(
+        x_bf16: *const c_void, out_bf16: *mut c_void, n_elems: i32, clamp_scale: f32,
+    ) -> i32;
+
+    pub fn nemochonk_rmsnorm_gated_mamba2_bf16(
+        x_bf16: *const c_void, gate_bf16: *const c_void, weight_bf16: *const c_void, out_bf16: *mut c_void,
+        s: i32, num_heads: i32, head_dim: i32, eps: f32,
+    ) -> i32;
+
+    pub fn nemochonk_gdp_gates_f32(
+        decay_raw_bf16: *const c_void, beta_raw_bf16: *const c_void,
+        a_log_bf16: *const c_void, dt_bias_bf16: *const c_void,
+        g_out_f32: *mut f32, beta_out_f32: *mut f32,
+        s: i32, h: i32, num_hh: i32, has_lower_bound: i32, lower_bound: f32,
+    ) -> i32;
+
+    pub fn nemochonk_gdp_recurrent_bf16(
+        q_bf16: *const c_void, k_bf16: *const c_void, v_bf16: *const c_void,
+        g_f32: *const f32, beta_f32: *const f32,
+        state_f32: *mut f32, out_bf16: *mut c_void,
+        s: i32, h: i32, d_k: i32, d_v: i32, num_hh: i32,
+    ) -> i32;
+
+    pub fn nemochonk_gdp_recurrent_spec_d_bf16(
+        q_bf16: *const c_void, k_bf16: *const c_void, v_bf16: *const c_void,
+        g_f32: *const f32, beta_f32: *const f32,
+        state_f32: *mut f32, state_hist_f32: *mut f32, d_prev_accept: *const i32,
+        out_bf16: *mut c_void,
+        s: i32, h: i32, d_k: i32, d_v: i32, num_hh: i32,
+    ) -> i32;
+
+    pub fn nemochonk_gdp_commit_spec_bf16(
+        conv_q: *mut c_void, conv_q_hist: *const c_void, q_dim: i32,
+        conv_k: *mut c_void, conv_k_hist: *const c_void, k_dim: i32,
+        conv_v: *mut c_void, conv_v_hist: *const c_void, v_dim: i32, k_conv: i32,
+        ssm_state: *mut f32, ssm_hist: *const f32, ssm_elems: i32,
+        step_idx: i32,
+    ) -> i32;
+
+    pub fn nemochonk_concat_bf16(
+        a_bf16: *const c_void, b_bf16: *const c_void, out_bf16: *mut c_void, s: i32, d: i32,
+    ) -> i32;
+
+    pub fn nemochonk_vit_rope_2d_bf16(
+        q_bf16: *mut c_void, k_bf16: *mut c_void, ph: i32, pw: i32, n_heads: i32, head_dim: i32, theta: f32,
+    ) -> i32;
+
+    pub fn nemochonk_vit_mha_d128_bf16(
+        q_bf16: *const c_void, k_bf16: *const c_void, v_bf16: *const c_void, out_bf16: *mut c_void,
+        n: i32, n_heads: i32, scale: f32,
+    ) -> i32;
+
+    pub fn nemochonk_patch_merger_unfold_bf16(
+        x_bf16: *const c_void, out_bf16: *mut c_void, ph: i32, pw: i32, d: i32,
+    ) -> i32;
+
+    pub fn nemochonk_gelu_tanh_bf16(
+        x_bf16: *const c_void, out_bf16: *mut c_void, n_elems: i32,
+    ) -> i32;
+
+    pub fn nemochonk_scatter_img_embeds_bf16(
+        emb_bf16: *mut c_void, img_embeds_bf16: *const c_void, d_img_idx: *const i32, s: i32, d: i32,
+    ) -> i32;
+
+    pub fn nemochonk_dsa_append_caches_bf16(
+        k_cache_bf16: *mut c_void, v_cache_bf16: *mut c_void, idx_k_cache_bf16: *mut c_void,
+        k_in_bf16: *const c_void, v_in_bf16: *const c_void, idx_k_in_bf16: *const c_void,
+        past_len: i32, s: i32, head_dim: i32, idx_head_dim: i32,
+    ) -> i32;
+
+    pub fn nemochonk_dsa_append_caches_dev_bf16(
+        k_cache_bf16: *mut c_void, v_cache_bf16: *mut c_void, idx_k_cache_bf16: *mut c_void,
+        k_in_bf16: *const c_void, v_in_bf16: *const c_void, idx_k_in_bf16: *const c_void,
+        d_past_len: *const i32, s: i32, head_dim: i32, idx_head_dim: i32,
+    ) -> i32;
+
+    pub fn nemochonk_dsa_indexer_topk_bf16(
+        q_idx_bf16: *const c_void, weights_raw_bf16: *const c_void, k_idx_cache_bf16: *const c_void,
+        topk_indices_out: *mut i32, scratch_scores_f32: *mut f32,
+        s: i32, past_len: i32, n_heads: i32, head_dim: i32, topk: i32,
+    ) -> i32;
+
+    pub fn nemochonk_dsa_indexer_topk_dev_bf16(
+        q_idx_bf16: *const c_void, weights_raw_bf16: *const c_void, k_idx_cache_bf16: *const c_void,
+        topk_indices_out: *mut i32, scratch_scores_f32: *mut f32,
+        s: i32, d_past_len: *const i32, stride_scores: i32, n_heads: i32, head_dim: i32, topk: i32,
+    ) -> i32;
+
+    pub fn nemochonk_sparse_mqa_attn_bf16(
+        q_bf16: *const c_void, k_cache_bf16: *const c_void, v_cache_bf16: *const c_void,
+        topk_indices: *const i32, out_bf16: *mut c_void, split_scratch_f32: *mut f32,
+        s: i32, n_heads: i32, head_dim: i32, topk: i32, scale: f32,
+    ) -> i32;
+
+    pub fn nemochonk_moe_mxfp4_clamped_relu2_bf16(
+        x_bf16: *const c_void,
+        d_topk_idx: *const i32,
+        d_topk_w: *const f32,
+        d_w1_p_ptrs: *const *const u8,
+        d_w1_s_ptrs: *const *const u8,
+        d_w2_p_ptrs: *const *const u8,
+        d_w2_s_ptrs: *const *const u8,
+        scratch_inter_bf16: *mut c_void,
+        scratch_partials_f32: *mut f32,
+        scratch_meta_i32: *mut i32,
+        y_bf16: *mut c_void,
+        s: i32, topk: i32, latent_dim: i32, inter_dim: i32, clamp_scale: f32,
+    ) -> i32;
+
+    pub fn nemochonk_quantize_bf16_to_i8_rowwise(
+        w_bf16: *const c_void, w_i8: *mut i8, scales_f32: *mut f32, n: i32, k: i32,
+    ) -> i32;
+
+    pub fn nemochonk_lm_head_i8_argmax_bf16(
+        x_bf16: *const c_void, w_i8: *const i8, scales_f32: *const f32,
+        scratch_buf: *mut c_void, out_argmax: *mut i32, s: i32, n: i32, k: i32,
+    ) -> i32;
+
+    pub fn nemochonk_lm_head_bf16_argmax(
+        x_bf16: *const c_void, w_bf16: *const c_void,
+        scratch_buf: *mut c_void, out_argmax: *mut i32, s: i32, n: i32, k: i32,
+    ) -> i32;
+
+    pub fn nemochonk_split_gdp_in_bf16(
+        fused_bf16: *const c_void,
+        q_bf16: *mut c_void, k_bf16: *mut c_void, v_bf16: *mut c_void,
+        gate_bf16: *mut c_void, decay_bf16: *mut c_void, beta_bf16: *mut c_void,
+        s: i32, q_dim: i32, k_dim: i32, v_dim: i32, o_dim: i32, decay_dim: i32, beta_dim: i32,
+    ) -> i32;
+
+    pub fn nemochonk_split_dsa_in_bf16(
+        fused_bf16: *const c_void,
+        q_bf16: *mut c_void, k_bf16: *mut c_void, v_bf16: *mut c_void,
+        idx_k_raw_bf16: *mut c_void, idx_w_bf16: *mut c_void,
+        s: i32, q_dim: i32, kv_dim: i32, idx_d: i32, idx_h: i32, fused_stride: i32,
+    ) -> i32;
 }
 
 #[inline]

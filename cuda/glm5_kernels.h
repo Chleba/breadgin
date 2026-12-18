@@ -36,6 +36,7 @@ int glm5_stream_create(glm5_stream_t* stream);
 int glm5_stream_destroy(glm5_stream_t stream);
 int glm5_stream_sync(glm5_stream_t stream);
 int glm5_set_stream(glm5_stream_t stream);
+glm5_stream_t glm5_get_stream(void);
 
 int glm5_event_create(glm5_event_t* ev);
 int glm5_event_create_timing(glm5_event_t* ev);
@@ -967,6 +968,173 @@ int glm5_qwen4_shared_gate(const void* gate_bf16, const void* shared_bf16,
 // y [S*K, D] f32 per-assignment outputs, w [S,K] f32, out [S,D] f32.
 int glm5_qwen4_moe_scatter_add(const float* y, const float* w, float* out,
                               int S, int K, int D);
+// ============================================================================
+// NemoChonk-Nano-95B (Mistral Large 5) Native sm_80 Kernels
+// ============================================================================
+
+// 3-stream Wide Residual read + RMSNorm: streams [S, H, D] BF16 -> out [S, D] BF16
+int nemochonk_wide_residual_read_rmsnorm_bf16(
+    const void* streams_bf16,
+    const void* read_logit_bf16,
+    const void* norm_w_bf16,
+    void* out_bf16,
+    int S, int H, int D, float eps);
+
+// Fused dual read + RMSNorm (e.g. mixer_in + shortcut_in in one pass over streams)
+int nemochonk_wide_residual_read2_rmsnorm_bf16(
+    const void* streams_bf16,
+    const void* read_logit1_bf16, const void* norm_w1_bf16, void* out1_bf16,
+    const void* read_logit2_bf16, const void* norm_w2_bf16, void* out2_bf16,
+    int S, int H, int D, float eps);
+
+// 3-stream Wide Residual write (in-place safe; optional extra_update added to update)
+int nemochonk_wide_residual_write_bf16(
+    const void* streams_in_bf16,
+    const void* update_bf16,
+    const void* extra_update_bf16,
+    const void* write_logit_bf16,
+    const void* retention_logit_bf16,
+    void* streams_out_bf16,
+    float max_forget, int S, int H, int D);
+
+// Clamped squared ReLU: round_bf16(relu(clamp_scale * tanh(x / clamp_scale))^2)
+int nemochonk_clamped_relu2_bf16(const void* x_bf16, void* out_bf16, int n_elems, float clamp_scale);
+
+// Mamba2 gated RMSNorm (norm_before_gate=false, silu, group_size=head_dim, per-channel [H*D] weight)
+int nemochonk_rmsnorm_gated_mamba2_bf16(
+    const void* x_bf16, const void* gate_bf16, const void* weight_bf16, void* out_bf16,
+    int S, int num_heads, int head_dim, float eps);
+
+// GDP FP32 gates: softplus log-decay [S, H] + beta sigmoid [S, H*U]
+int nemochonk_gdp_gates_f32(
+    const void* decay_raw_bf16, const void* beta_raw_bf16,
+    const void* a_log_bf16, const void* dt_bias_bf16,
+    float* g_out_f32, float* beta_out_f32,
+    int S, int H, int num_hh, int has_lower_bound, float lower_bound);
+
+// GDP 3-Householder recurrent scan: state_f32 [H, d_v, d_k] updated in place
+int nemochonk_gdp_recurrent_bf16(
+    const void* q_bf16, const void* k_bf16, const void* v_bf16,
+    const float* g_f32, const float* beta_f32,
+    float* state_f32, void* out_bf16,
+    int S, int H, int d_k, int d_v, int num_hh);
+
+// Graph-safe speculative GDP recurrence with GPU-resident prev_accept scalar:
+// If *d_prev_accept > 0, commits state_hist[*d_prev_accept - 1] -> state_f32 first,
+// then steps S new tokens writing snapshots into state_hist[0..S-1].
+int nemochonk_gdp_recurrent_spec_d_bf16(
+    const void* q_bf16, const void* k_bf16, const void* v_bf16,
+    const float* g_f32, const float* beta_f32,
+    float* state_f32, float* state_hist_f32, const int32_t* d_prev_accept,
+    void* out_bf16,
+    int S, int H, int d_k, int d_v, int num_hh);
+
+// Commit speculative GDP snapshot `step_idx` (0..S-1) from hist -> live state_f32/conv_state
+int nemochonk_gdp_commit_spec_bf16(
+    void* conv_q, const void* conv_q_hist, int q_dim,
+    void* conv_k, const void* conv_k_hist, int k_dim,
+    void* conv_v, const void* conv_v_hist, int v_dim, int k_conv,
+    float* ssm_state, const float* ssm_hist, int ssm_elems,
+    int step_idx);
+
+// Row-wise BF16 concatenation: a [S, D] + b [S, D] -> out [S, 2*D] (for MTP cat([norm_e, norm_h]))
+int nemochonk_concat_bf16(const void* a_bf16, const void* b_bf16, void* out_bf16, int S, int D);
+
+// Pixtral Vision ViT kernels (GPU 0):
+// 1. 2D interleaved complex RoPE on Q, K [ph*pw, H, 128] BF16 in place
+int nemochonk_vit_rope_2d_bf16(
+    void* q_bf16, void* k_bf16, int ph, int pw, int n_heads, int head_dim, float theta);
+
+// 2. Bidirectional MHA (head_dim=128) for ViT: Q, K, V, Out [N, H, 128] BF16
+int nemochonk_vit_mha_d128_bf16(
+    const void* q_bf16, const void* k_bf16, const void* v_bf16, void* out_bf16,
+    int N, int n_heads, float scale);
+
+// 3. PatchMerger [D, 2, 2] unfold permutation: [ph*pw, D] -> [(ph/2)*(pw/2), 4*D] BF16
+int nemochonk_patch_merger_unfold_bf16(
+    const void* x_bf16, void* out_bf16, int ph, int pw, int D);
+
+// 4. Tanh-approximate GELU in place / out-of-place
+int nemochonk_gelu_tanh_bf16(const void* x_bf16, void* out_bf16, int n_elems);
+
+// 5. Scatter projected vision embeddings into Stage 0 token embeddings where img_idx[t] >= 0
+int nemochonk_scatter_img_embeds_bf16(
+    void* emb_bf16, const void* img_embeds_bf16, const int32_t* d_img_idx, int S, int D);
+
+// DSA Sparse-MQA cache append (K [S, head_dim], V [S, head_dim], idx_K [S, idx_head_dim])
+int nemochonk_dsa_append_caches_bf16(
+    void* k_cache_bf16, void* v_cache_bf16, void* idx_k_cache_bf16,
+    const void* k_in_bf16, const void* v_in_bf16, const void* idx_k_in_bf16,
+    int past_len, int S, int head_dim, int idx_head_dim);
+
+// Graph-safe device-scalar past_len variant of nemochonk_dsa_append_caches_bf16
+int nemochonk_dsa_append_caches_dev_bf16(
+    void* k_cache_bf16, void* v_cache_bf16, void* idx_k_cache_bf16,
+    const void* k_in_bf16, const void* v_in_bf16, const void* idx_k_in_bf16,
+    const int32_t* d_past_len, int S, int head_dim, int idx_head_dim);
+
+// DSA NoPE Lightning Indexer top-K (scratch_scores_f32: [S, past_len + S] when past_len + S > topk)
+int nemochonk_dsa_indexer_topk_bf16(
+    const void* q_idx_bf16, const void* weights_raw_bf16, const void* k_idx_cache_bf16,
+    int32_t* topk_indices_out, float* scratch_scores_f32,
+    int S, int past_len, int n_heads, int head_dim, int topk);
+
+// Graph-safe device-scalar past_len variant of nemochonk_dsa_indexer_topk_bf16 (fixed grid, 0..1M ctx)
+int nemochonk_dsa_indexer_topk_dev_bf16(
+    const void* q_idx_bf16, const void* weights_raw_bf16, const void* k_idx_cache_bf16,
+    int32_t* topk_indices_out, float* scratch_scores_f32,
+    int S, const int32_t* d_past_len, int stride_scores, int n_heads, int head_dim, int topk);
+
+// DSA Sparse MQA attention (16 Q heads x 256, 1 KV head x 256, top-2048, BF16 KV)
+// Optional split_scratch_f32: [S, n_heads, 8, 258] F32 for Split-K acceleration when S <= 4.
+int nemochonk_sparse_mqa_attn_bf16(
+    const void* q_bf16, const void* k_cache_bf16, const void* v_cache_bf16,
+    const int32_t* topk_indices, void* out_bf16, float* split_scratch_f32,
+    int S, int n_heads, int head_dim, int topk, float scale);
+
+// Native packed MXFP4 2-matrix clamped-ReLU2 latent MoE (512 experts, top-10, 768->4096->768)
+// scratch_partials_f32: [S * topk, latent_dim] F32
+// scratch_meta_i32:     [6 * S * topk + 2048] I32 (for GPU token-bucket WMMA prefill when S >= 16)
+int nemochonk_moe_mxfp4_clamped_relu2_bf16(
+    const void* x_bf16,                // [S, latent_dim]
+    const int32_t* d_topk_idx,         // [S, topk]
+    const float* d_topk_w,             // [S, topk]
+    const uint8_t* const* d_w1_p_ptrs, // [E] each [inter_dim, latent_dim/2]
+    const uint8_t* const* d_w1_s_ptrs, // [E] each [inter_dim, latent_dim/32]
+    const uint8_t* const* d_w2_p_ptrs, // [E] each [latent_dim, inter_dim/2]
+    const uint8_t* const* d_w2_s_ptrs, // [E] each [latent_dim, inter_dim/32]
+    void* scratch_inter_bf16,          // [S, topk, inter_dim]
+    float* scratch_partials_f32,       // [S * topk, latent_dim]
+    int32_t* scratch_meta_i32,         // [6 * S * topk + 2048]
+    void* y_bf16,                      // [S, latent_dim]
+    int S, int topk, int latent_dim, int inter_dim, float clamp_scale);
+
+// Quantize BF16 [N, K] -> INT8 [N, K] + FP32 per-row scales [N] (used for fast MTP draft lm_head)
+int nemochonk_quantize_bf16_to_i8_rowwise(
+    const void* w_bf16, int8_t* w_i8, float* scales_f32, int N, int K);
+
+// Fused INT8 W8A16 LM-Head + Argmax (scratch_buf >= S * 1024 * 8 bytes; zero 1 MiB logit write!)
+int nemochonk_lm_head_i8_argmax_bf16(
+    const void* x_bf16, const int8_t* w_i8, const float* scales_f32,
+    void* scratch_buf, int32_t* out_argmax, int S, int N, int K);
+
+// Fused exact BF16 LM-Head + Argmax (reads W ONCE across up to 8 verify tokens, zero logit write!)
+int nemochonk_lm_head_bf16_argmax(
+    const void* x_bf16, const void* w_bf16,
+    void* scratch_buf, int32_t* out_argmax, int S, int N, int K);
+
+// Vectorized split for fused GDP input projection [S, q+k+v+gate+decay+beta]
+int nemochonk_split_gdp_in_bf16(
+    const void* fused_bf16,
+    void* q_bf16, void* k_bf16, void* v_bf16, void* gate_bf16, void* decay_bf16, void* beta_bf16,
+    int S, int q_dim, int k_dim, int v_dim, int o_dim, int decay_dim, int beta_dim);
+
+// Vectorized split for fused DSA input projection [S, fused_stride] -> q, k, v, idx_k_raw, idx_w
+int nemochonk_split_dsa_in_bf16(
+    const void* fused_bf16,
+    void* q_bf16, void* k_bf16, void* v_bf16, void* idx_k_raw_bf16, void* idx_w_bf16,
+    int S, int q_dim, int kv_dim, int idx_d, int idx_h, int fused_stride);
+
 #ifdef __cplusplus
 }
 #endif

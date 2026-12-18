@@ -239,6 +239,9 @@ extern "C" int glm5_set_stream(glm5_stream_t stream) {
     g_glm5_stream = reinterpret_cast<cudaStream_t>(stream);
     return 0;
 }
+extern "C" glm5_stream_t glm5_get_stream(void) {
+    return reinterpret_cast<glm5_stream_t>(g_glm5_stream);
+}
 
 extern "C" int glm5_graph_begin_capture(glm5_stream_t stream) {
     CHECK_RET(cudaStreamBeginCapture(reinterpret_cast<cudaStream_t>(stream), cudaStreamCaptureModeThreadLocal));

@@ -6,6 +6,7 @@ pub mod gates;
 pub mod models;
 pub mod mtp;
 pub mod model;
+pub mod nemochonk;
 pub mod pipeline;
 pub mod qwen4_forward;
 pub mod qwen4_tokenizer;

@@ -1,5 +1,6 @@
 mod backend_adapter;
 mod dashboard;
+mod nemochonk_server;
 
 use axum::{
     extract::{DefaultBodyLimit, State},
@@ -1729,6 +1730,25 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             model_dir, dflash2_dir, no_dflash2, no_vision, images, prompt, chat, thinking, max_tokens,
             temperature, top_p, max_seq_len, profiler, report_html, report_jsonl, drafter, mtp_k,
         } => {
+            if nemochonk_server::is_nemochonk_model_dir(&model_dir) {
+                if no_vision {
+                    std::env::set_var("NEMOCHONK_NO_VISION", "1");
+                }
+                if no_dflash2 {
+                    std::env::set_var("NEMOCHONK_NO_MTP", "1");
+                }
+                return nemochonk_server::run_nemochonk_generate(
+                    &model_dir,
+                    prompt,
+                    images,
+                    chat,
+                    thinking,
+                    max_tokens,
+                    temperature,
+                    top_p,
+                    max_seq_len,
+                );
+            }
             let level = ProfilerLevel::from_str_opt(&profiler)?;
             let drafter = parse_drafter(&drafter)?;
             let df_path = match drafter {
@@ -2080,6 +2100,25 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             max_seq_len, gpu_memory_utilization, max_num_seqs, max_chunk_tokens, profiler, sandbox,
             drafter, mtp_k,
         } => {
+            if nemochonk_server::is_nemochonk_model_dir(&model_dir) {
+                if no_vision {
+                    std::env::set_var("NEMOCHONK_NO_VISION", "1");
+                }
+                if no_dflash2 {
+                    std::env::set_var("NEMOCHONK_NO_MTP", "1");
+                }
+                return nemochonk_server::run_nemochonk_server(
+                    &model_dir,
+                    &host,
+                    port,
+                    served_model_name,
+                    max_seq_len,
+                    gpu_memory_utilization,
+                    max_num_seqs,
+                    max_chunk_tokens,
+                )
+                .await;
+            }
             let level = ProfilerLevel::from_str_opt(&profiler)?;
             let drafter = parse_drafter(&drafter)?;
             let mtp_k = mtp_k.max(1);
