@@ -1519,9 +1519,16 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             temperature, top_p, max_seq_len, profiler, report_html, report_jsonl,
         } => {
             if nemochonk_server::is_nemochonk_model_dir(&model_dir) {
+                if no_vision {
+                    std::env::set_var("NEMOCHONK_NO_VISION", "1");
+                }
+                if no_dflash2 {
+                    std::env::set_var("NEMOCHONK_NO_MTP", "1");
+                }
                 return nemochonk_server::run_nemochonk_generate(
                     &model_dir,
                     prompt,
+                    images,
                     chat,
                     thinking,
                     max_tokens,
@@ -1834,6 +1841,12 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             max_seq_len, gpu_memory_utilization, max_num_seqs, max_chunk_tokens, profiler, sandbox,
         } => {
             if nemochonk_server::is_nemochonk_model_dir(&model_dir) {
+                if no_vision {
+                    std::env::set_var("NEMOCHONK_NO_VISION", "1");
+                }
+                if no_dflash2 {
+                    std::env::set_var("NEMOCHONK_NO_MTP", "1");
+                }
                 return nemochonk_server::run_nemochonk_server(
                     &model_dir,
                     &host,

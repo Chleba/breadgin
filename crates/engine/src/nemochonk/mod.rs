@@ -9,6 +9,7 @@ pub mod cpu_oracle;
 pub mod model;
 pub mod pipeline;
 pub mod safetensors_ext;
+pub mod vision;
 pub mod weights;
 
 /// Canonical per-slot kinds for the 72 layer slots of NemoChonk-Nano-95B,

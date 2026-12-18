@@ -23,6 +23,9 @@
 //! The GLM template in `crate::chat` is untouched.
 
 use crate::chat::ChatMessage;
+use crate::nemochonk::vision::{
+    load_image_bytes_from_url, preprocess_image_bytes, PreparedPixtralImage,
+};
 use std::fmt::Write as _;
 
 pub const BOS: &str = "<s>";
@@ -122,7 +125,35 @@ impl NemoChonkChatTemplate {
         messages: &[ChatMessage],
         tools: Option<&[serde_json::Value]>,
     ) -> Result<String, String> {
+        let (prompt, _) = self.render_inner(messages, tools, None)?;
+        Ok(prompt)
+    }
+
+    /// Render a conversation that may include OpenAI `image_url` parts, returning
+    /// `(rendered_prompt_with_IMG_tags, preprocessed_pixtral_images)`.
+    pub fn render_multimodal(
+        &self,
+        messages: &[ChatMessage],
+        tools: Option<&[serde_json::Value]>,
+        max_image_size: usize,
+        patch_size: usize,
+        spatial_merge_size: usize,
+    ) -> Result<(String, Vec<PreparedPixtralImage>), String> {
+        self.render_inner(
+            messages,
+            tools,
+            Some((max_image_size, patch_size, spatial_merge_size)),
+        )
+    }
+
+    fn render_inner(
+        &self,
+        messages: &[ChatMessage],
+        tools: Option<&[serde_json::Value]>,
+        vision_cfg: Option<(usize, usize, usize)>,
+    ) -> Result<(String, Vec<PreparedPixtralImage>), String> {
         let mut out = String::with_capacity(256);
+        let mut images: Vec<PreparedPixtralImage> = Vec::new();
         out.push_str(BOS);
 
         let mut saw_system = false;
@@ -167,7 +198,11 @@ impl NemoChonkChatTemplate {
                         emit_tools_and_settings(&mut out)?;
                         emitted_preamble = true;
                     }
-                    let text = extract_text(&msg.content)?;
+                    let text = if let Some((max_sz, ps, sm)) = vision_cfg {
+                        extract_text_and_images(&msg.content, max_sz, ps, sm, &mut images)?
+                    } else {
+                        extract_text(&msg.content)?
+                    };
                     out.push_str("[INST]");
                     out.push_str(&text);
                     out.push_str("[/INST]");
@@ -235,7 +270,7 @@ impl NemoChonkChatTemplate {
             emit_tools_and_settings(&mut out)?;
         }
 
-        Ok(out)
+        Ok((out, images))
     }
 }
 
@@ -318,6 +353,76 @@ fn extract_text(content: &serde_json::Value) -> Result<String, String> {
                                 "content type '{}' not supported (vision deferred to Phase 2)",
                                 other
                             ))
+                        }
+                    }
+                }
+            }
+            Ok(acc)
+        }
+        other => Err(format!("unsupported content value: {}", other)),
+    }
+}
+
+pub fn format_pixtral_image_tags(wt: usize, ht: usize) -> String {
+    let mut s = String::with_capacity((wt * 5 + 11) * ht);
+    for r in 0..ht {
+        for _ in 0..wt {
+            s.push_str("[IMG]");
+        }
+        if r + 1 < ht {
+            s.push_str("[IMG_BREAK]");
+        } else {
+            s.push_str("[IMG_END]");
+        }
+    }
+    s
+}
+
+fn extract_text_and_images(
+    v: &serde_json::Value,
+    max_image_size: usize,
+    patch_size: usize,
+    spatial_merge_size: usize,
+    images: &mut Vec<PreparedPixtralImage>,
+) -> Result<String, String> {
+    match v {
+        serde_json::Value::Null => Ok(String::new()),
+        serde_json::Value::String(s) => Ok(s.clone()),
+        serde_json::Value::Array(parts) => {
+            let mut acc = String::new();
+            for part in parts {
+                if let Some(s) = part.as_str() {
+                    acc.push_str(s);
+                } else if let Some(obj) = part.as_object() {
+                    let ty = obj.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                    match ty {
+                        "text" | "input_text" => {
+                            if let Some(t) = obj.get("text").and_then(|x| x.as_str()) {
+                                acc.push_str(t);
+                            }
+                        }
+                        "image_url" | "input_image" | "image" => {
+                            let url = obj
+                                .get("image_url")
+                                .and_then(|iu| {
+                                    iu.as_str()
+                                        .or_else(|| iu.get("url").and_then(|u| u.as_str()))
+                                })
+                                .or_else(|| obj.get("url").and_then(|u| u.as_str()))
+                                .or_else(|| obj.get("image").and_then(|u| u.as_str()))
+                                .ok_or_else(|| "image_url part missing url".to_string())?;
+                            let raw = load_image_bytes_from_url(url)?;
+                            let prep = preprocess_image_bytes(
+                                &raw,
+                                max_image_size,
+                                patch_size,
+                                spatial_merge_size,
+                            )?;
+                            acc.push_str(&format_pixtral_image_tags(prep.wt, prep.ht));
+                            images.push(prep);
+                        }
+                        other => {
+                            return Err(format!("unsupported multimodal content part type '{}'", other));
                         }
                     }
                 }

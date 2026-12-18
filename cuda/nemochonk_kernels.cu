@@ -2032,3 +2032,244 @@ extern "C" int nemochonk_moe_mxfp4_clamped_relu2_bf16(
     NC_CHECK_RET(cudaGetLastError());
     return 0;
 }
+
+// ============================================================================
+// 7. Pixtral Vision ViT Kernels (GPU 0, BF16)
+// ============================================================================
+
+// Exact Pixtral 2D interleaved complex RoPE:
+// freqs[k] = 1 / theta^(2k / D) for k = 0..D/2-1.
+// Pair p in 0..D/4-1 uses row * freqs[2*p]; pair p in D/4..D/2-1 uses col * freqs[2*(p-D/4)+1].
+__global__ void nc_vit_rope_2d_kernel(
+    __nv_bfloat16* __restrict__ q,
+    __nv_bfloat16* __restrict__ k,
+    int ph, int pw, int n_heads, int head_dim, float theta)
+{
+    int tok = blockIdx.x;
+    int h = blockIdx.y;
+    int pair = threadIdx.x; // 0 .. head_dim/2 - 1
+    int half_d = head_dim >> 1;
+    if (pair >= half_d) return;
+
+    int row = tok / pw;
+    int col = tok - row * pw;
+    int quarter_d = half_d >> 1;
+
+    float pos;
+    int freq_idx;
+    if (pair < quarter_d) {
+        pos = (float)row;
+        freq_idx = 2 * pair;
+    } else {
+        pos = (float)col;
+        freq_idx = 2 * (pair - quarter_d) + 1;
+    }
+    float angle = pos * powf(theta, -2.0f * (float)freq_idx / (float)head_dim);
+    float cs, sn;
+    sincosf(angle, &sn, &cs);
+
+    size_t off = ((size_t)tok * n_heads + h) * head_dim + 2 * pair;
+    float q0 = __bfloat162float(q[off]);
+    float q1 = __bfloat162float(q[off + 1]);
+    q[off]     = __float2bfloat16(q0 * cs - q1 * sn);
+    q[off + 1] = __float2bfloat16(q0 * sn + q1 * cs);
+
+    float k0 = __bfloat162float(k[off]);
+    float k1 = __bfloat162float(k[off + 1]);
+    k[off]     = __float2bfloat16(k0 * cs - k1 * sn);
+    k[off + 1] = __float2bfloat16(k0 * sn + k1 * cs);
+}
+
+extern "C" int nemochonk_vit_rope_2d_bf16(
+    void* q_bf16, void* k_bf16, int ph, int pw, int n_heads, int head_dim, float theta)
+{
+    int N = ph * pw;
+    if (N <= 0 || n_heads <= 0) return 0;
+    dim3 grid(N, n_heads);
+    nc_vit_rope_2d_kernel<<<grid, head_dim / 2, 0, nc_stream()>>>(
+        reinterpret_cast<__nv_bfloat16*>(q_bf16),
+        reinterpret_cast<__nv_bfloat16*>(k_bf16),
+        ph, pw, n_heads, head_dim, theta);
+    NC_CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// Bidirectional MHA for ViT (head_dim=128):
+// Grid: dim3(N, H), 128 threads/block (4 warps). Each lane owns 4 dims via uint2 loads.
+__global__ void nc_vit_mha_d128_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v,
+    __nv_bfloat16* __restrict__ out,
+    int N, int n_heads, float scale)
+{
+    int qi = blockIdx.x;
+    int h = blockIdx.y;
+    int warp = threadIdx.x >> 5; // 0..3
+    int lane = threadIdx.x & 31; // 0..31 -> 4 dims/lane
+
+    const uint2 qu = __ldg(reinterpret_cast<const uint2*>(q + ((size_t)qi * n_heads + h) * 128) + lane);
+    const __nv_bfloat162* qb = reinterpret_cast<const __nv_bfloat162*>(&qu);
+    float2 qf0 = __bfloat1622float2(qb[0]);
+    float2 qf1 = __bfloat1622float2(qb[1]);
+    float q0 = qf0.x * scale, q1 = qf0.y * scale, q2 = qf1.x * scale, q3 = qf1.y * scale;
+
+    float m_w = -FLT_MAX;
+    float l_w = 0.0f;
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+
+    for (int kj = warp; kj < N; kj += 4) {
+        size_t kv_base = ((size_t)kj * n_heads + h) * 128;
+        const uint2 ku = __ldg(reinterpret_cast<const uint2*>(k + kv_base) + lane);
+        const __nv_bfloat162* kb = reinterpret_cast<const __nv_bfloat162*>(&ku);
+        float2 kf0 = __bfloat1622float2(kb[0]);
+        float2 kf1 = __bfloat1622float2(kb[1]);
+        float dot = fmaf(q0, kf0.x, fmaf(q1, kf0.y, fmaf(q2, kf1.x, q3 * kf1.y)));
+        float logit = __shfl_sync(0xffffffffu, nc_warp_reduce_sum(dot), 0);
+
+        float m_new = fmaxf(m_w, logit);
+        float alpha = expf(m_w - m_new);
+        float p = expf(logit - m_new);
+        l_w = fmaf(l_w, alpha, p);
+        m_w = m_new;
+
+        const uint2 vu = __ldg(reinterpret_cast<const uint2*>(v + kv_base) + lane);
+        const __nv_bfloat162* vb = reinterpret_cast<const __nv_bfloat162*>(&vu);
+        float2 vf0 = __bfloat1622float2(vb[0]);
+        float2 vf1 = __bfloat1622float2(vb[1]);
+        a0 = fmaf(a0, alpha, p * vf0.x);
+        a1 = fmaf(a1, alpha, p * vf0.y);
+        a2 = fmaf(a2, alpha, p * vf1.x);
+        a3 = fmaf(a3, alpha, p * vf1.y);
+    }
+
+    __shared__ float s_m[4];
+    __shared__ float s_l[4];
+    __shared__ float s_acc[4][128];
+    if (lane == 0) { s_m[warp] = m_w; s_l[warp] = l_w; }
+    s_acc[warp][lane * 4 + 0] = a0;
+    s_acc[warp][lane * 4 + 1] = a1;
+    s_acc[warp][lane * 4 + 2] = a2;
+    s_acc[warp][lane * 4 + 3] = a3;
+    __syncthreads();
+
+    if (warp == 0) {
+        float m_all = fmaxf(fmaxf(s_m[0], s_m[1]), fmaxf(s_m[2], s_m[3]));
+        float w0 = (s_l[0] > 0.f) ? expf(s_m[0] - m_all) : 0.f;
+        float w1 = (s_l[1] > 0.f) ? expf(s_m[1] - m_all) : 0.f;
+        float w2 = (s_l[2] > 0.f) ? expf(s_m[2] - m_all) : 0.f;
+        float w3 = (s_l[3] > 0.f) ? expf(s_m[3] - m_all) : 0.f;
+        float l_all = w0 * s_l[0] + w1 * s_l[1] + w2 * s_l[2] + w3 * s_l[3];
+        float inv_l = (l_all > 0.f) ? (1.0f / l_all) : 0.f;
+
+        int d0 = lane * 4;
+        float o0 = (w0 * s_acc[0][d0 + 0] + w1 * s_acc[1][d0 + 0] + w2 * s_acc[2][d0 + 0] + w3 * s_acc[3][d0 + 0]) * inv_l;
+        float o1 = (w0 * s_acc[0][d0 + 1] + w1 * s_acc[1][d0 + 1] + w2 * s_acc[2][d0 + 1] + w3 * s_acc[3][d0 + 1]) * inv_l;
+        float o2 = (w0 * s_acc[0][d0 + 2] + w1 * s_acc[1][d0 + 2] + w2 * s_acc[2][d0 + 2] + w3 * s_acc[3][d0 + 2]) * inv_l;
+        float o3 = (w0 * s_acc[0][d0 + 3] + w1 * s_acc[1][d0 + 3] + w2 * s_acc[2][d0 + 3] + w3 * s_acc[3][d0 + 3]) * inv_l;
+        uint2 ou;
+        reinterpret_cast<__nv_bfloat162*>(&ou)[0] = __floats2bfloat162_rn(o0, o1);
+        reinterpret_cast<__nv_bfloat162*>(&ou)[1] = __floats2bfloat162_rn(o2, o3);
+        reinterpret_cast<uint2*>(out + ((size_t)qi * n_heads + h) * 128)[lane] = ou;
+    }
+}
+
+extern "C" int nemochonk_vit_mha_d128_bf16(
+    const void* q_bf16, const void* k_bf16, const void* v_bf16, void* out_bf16,
+    int N, int n_heads, float scale)
+{
+    if (N <= 0 || n_heads <= 0) return 0;
+    dim3 grid(N, n_heads);
+    nc_vit_mha_d128_kernel<<<grid, 128, 0, nc_stream()>>>(
+        reinterpret_cast<const __nv_bfloat16*>(q_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(k_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(v_bf16),
+        reinterpret_cast<__nv_bfloat16*>(out_bf16), N, n_heads, scale);
+    NC_CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+// Exact Pixtral PatchMerger unfold permutation: [D, 2, 2] inner order!
+// x: [ph * pw, D] -> out: [(ph/2) * (pw/2), D * 4]
+__global__ void nc_patch_merger_unfold_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    __nv_bfloat16* __restrict__ out,
+    int ph, int pw, int D)
+{
+    int ht = ph >> 1;
+    int wt = pw >> 1;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = ht * wt * D;
+    if (idx >= total) return;
+    int d = idx % D;
+    int m = idx / D;
+    int r = m / wt;
+    int c = m - r * wt;
+
+    int r0 = r * 2, c0 = c * 2;
+    __nv_bfloat16* dst = out + (size_t)m * (4 * D) + (size_t)d * 4;
+    dst[0] = x[(size_t)(r0 * pw + c0) * D + d];
+    dst[1] = x[(size_t)(r0 * pw + (c0 + 1)) * D + d];
+    dst[2] = x[(size_t)((r0 + 1) * pw + c0) * D + d];
+    dst[3] = x[(size_t)((r0 + 1) * pw + (c0 + 1)) * D + d];
+}
+
+extern "C" int nemochonk_patch_merger_unfold_bf16(
+    const void* x_bf16, void* out_bf16, int ph, int pw, int D)
+{
+    int total = (ph >> 1) * (pw >> 1) * D;
+    if (total <= 0) return 0;
+    nc_patch_merger_unfold_kernel<<<(total + 255) / 256, 256, 0, nc_stream()>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+        reinterpret_cast<__nv_bfloat16*>(out_bf16), ph, pw, D);
+    NC_CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+__global__ void nc_gelu_tanh_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ out, int n_elems)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_elems) return;
+    float v = __bfloat162float(x[i]);
+    float inner = 0.7978845608028654f * (v + 0.044715f * v * v * v);
+    out[i] = __float2bfloat16(0.5f * v * (1.0f + tanhf(inner)));
+}
+
+extern "C" int nemochonk_gelu_tanh_bf16(const void* x_bf16, void* out_bf16, int n_elems) {
+    if (n_elems <= 0) return 0;
+    nc_gelu_tanh_bf16_kernel<<<(n_elems + 255) / 256, 256, 0, nc_stream()>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+        reinterpret_cast<__nv_bfloat16*>(out_bf16), n_elems);
+    NC_CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+__global__ void nc_scatter_img_embeds_kernel(
+    __nv_bfloat16* __restrict__ emb,
+    const __nv_bfloat16* __restrict__ img_embeds,
+    const int32_t* __restrict__ img_idx,
+    int S, int D)
+{
+    int t = blockIdx.x;
+    if (t >= S) return;
+    int src_row = img_idx[t];
+    if (src_row < 0) return;
+    __nv_bfloat16* dst = emb + (size_t)t * D;
+    const __nv_bfloat16* src = img_embeds + (size_t)src_row * D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        dst[d] = src[d];
+    }
+}
+
+extern "C" int nemochonk_scatter_img_embeds_bf16(
+    void* emb_bf16, const void* img_embeds_bf16, const int32_t* d_img_idx, int S, int D)
+{
+    if (S <= 0 || D <= 0) return 0;
+    nc_scatter_img_embeds_kernel<<<S, 256, 0, nc_stream()>>>(
+        reinterpret_cast<__nv_bfloat16*>(emb_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(img_embeds_bf16),
+        d_img_idx, S, D);
+    NC_CHECK_RET(cudaGetLastError());
+    return 0;
+}

@@ -4,6 +4,7 @@
 use crate::nemochonk::config::{
     BlockFfnKind, BlockMixerKind, DecoderBlockSpec, NemoChonkConfig,
 };
+use crate::nemochonk::vision::NemoChonkVision;
 use crate::nemochonk::weights::SlotPlan;
 use crate::safetensors::TensorMeta;
 use glm5_kernels::*;
@@ -1946,6 +1947,10 @@ pub struct NemoChonkStage {
     pub d_streams: DeviceBuf,              // [max_chunk_tokens, 3, 3072] BF16
     pub scratch: NemoChonkScratch,
     pub slots: Vec<StageSlotCache>,
+    // Stage 0 optional Pixtral Vision Encoder (30-layer BF16 ViT, 3.08 GiB on GPU 0)
+    pub vision: Option<NemoChonkVision>,
+    pub d_img_idx: Option<DeviceBuf>,        // stage 0: [max_chunk_tokens] I32
+    pub active_img_embeds: Option<DeviceBuf>, // stage 0: transient [total_img_toks, 3072] BF16 during prefill
     // Stage 3 optional MTP depth-3 speculative drafter
     pub mtp: Option<MtpWeights>,
     pub mtp_scratch: Option<MtpScratch>,
@@ -2004,6 +2009,18 @@ impl NemoChonkStage {
                 (None, None, None, None, None, None)
             };
 
+        let enable_vision = stage_idx == 0
+            && cfg.vision_encoder.is_some()
+            && std::env::var("NEMOCHONK_NO_VISION").ok().as_deref() != Some("1");
+        let (vision, d_img_idx) = if enable_vision {
+            (
+                Some(NemoChonkVision::load(shards, cfg, dev)?),
+                Some(DeviceBuf::alloc(dev, max_chunk_tokens * 4)?),
+            )
+        } else {
+            (None, None)
+        };
+
         let enable_mtp = stage_idx == 3
             && cfg.mtp.is_some()
             && std::env::var("NEMOCHONK_NO_MTP").ok().as_deref() != Some("1");
@@ -2050,6 +2067,9 @@ impl NemoChonkStage {
             d_streams,
             scratch,
             slots,
+            vision,
+            d_img_idx,
+            active_img_embeds: None,
             mtp,
             mtp_scratch,
             mtp_slots,

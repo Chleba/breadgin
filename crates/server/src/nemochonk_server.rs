@@ -427,16 +427,42 @@ async fn nc_chat_completions_handler(
     let tpl = NemoChonkChatTemplate {
         reasoning_effort: effort,
     };
-    let prompt_str = match tpl.render(&req.messages, req.tools.as_deref()) {
-        Ok(s) => s,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": {"message": e}})),
-            )
-                .into_response();
+    let (prompt_str, images) = if let Some(vc) = st.pipeline.config.vision_encoder.as_ref() {
+        match tpl.render_multimodal(
+            &req.messages,
+            req.tools.as_deref(),
+            vc.max_image_size,
+            vc.patch_size,
+            vc.spatial_merge_size,
+        ) {
+            Ok(pair) => pair,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": {"message": e}})),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        match tpl.render(&req.messages, req.tools.as_deref()) {
+            Ok(s) => (s, Vec::new()),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": {"message": e}})),
+                )
+                    .into_response();
+            }
         }
     };
+    if !images.is_empty() && !st.pipeline.has_vision {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": {"message": "vision encoder is disabled (--no-vision)"}})),
+        )
+            .into_response();
+    }
     let prompt_ids = match st.tokenizer.encode(&prompt_str) {
         Ok(ids) => ids,
         Err(e) => {
@@ -488,9 +514,10 @@ async fn nc_chat_completions_handler(
             let mut emitted_reason_len = 0usize;
             let mut emitted_vis_len = 0usize;
 
-            let res = pipe.generate_slot(
+            let res = pipe.generate_slot_multimodal(
                 &mut lease,
                 &prompt_ids,
+                &images,
                 max_new,
                 &sp,
                 |t| tok.is_eos(t),
@@ -603,7 +630,15 @@ async fn nc_chat_completions_handler(
     let gen_res = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let mut lease = pipe.acquire_slot_for_prompt(&prompt_ids);
-        pipe.generate_slot(&mut lease, &prompt_ids, max_new, &sp, |t| tok.is_eos(t), |_| true)
+        pipe.generate_slot_multimodal(
+            &mut lease,
+            &prompt_ids,
+            &images,
+            max_new,
+            &sp,
+            |t| tok.is_eos(t),
+            |_| true,
+        )
     })
     .await;
 
@@ -810,9 +845,11 @@ pub async fn run_nemochonk_server(
 }
 
 /// Entrypoint invoked by `main.rs` when `Cmd::Generate` detects a NemoChonk checkpoint.
+#[allow(clippy::too_many_arguments)]
 pub fn run_nemochonk_generate(
     model_dir: &Path,
     prompt: String,
+    images: Vec<String>,
     chat: bool,
     thinking: bool,
     max_tokens: usize,
@@ -822,7 +859,7 @@ pub fn run_nemochonk_generate(
 ) -> Result<(), String> {
     let tok = NemoChonkTokenizer::load(model_dir)?;
     let pipe = NemoChonkPipeline::load(model_dir, 1, max_seq_len, 512, 0.95)?;
-    let input_text = if chat {
+    let (input_text, prep_images) = if chat || !images.is_empty() {
         let tpl = NemoChonkChatTemplate {
             reasoning_effort: if thinking {
                 Some(ReasoningEffort::High)
@@ -830,19 +867,42 @@ pub fn run_nemochonk_generate(
                 None
             },
         };
-        tpl.render(
-            &[ChatMessage {
-                role: "user".into(),
-                content: serde_json::Value::String(prompt),
-                reasoning_content: None,
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
-            }],
-            None,
-        )?
+        let content = if images.is_empty() {
+            serde_json::Value::String(prompt)
+        } else {
+            let mut parts: Vec<serde_json::Value> = images
+                .iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "type": "image_url",
+                        "image_url": {"url": p}
+                    })
+                })
+                .collect();
+            parts.push(serde_json::json!({"type": "text", "text": prompt}));
+            serde_json::Value::Array(parts)
+        };
+        let msgs = [ChatMessage {
+            role: "user".into(),
+            content,
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }];
+        if let Some(vc) = pipe.config.vision_encoder.as_ref() {
+            tpl.render_multimodal(
+                &msgs,
+                None,
+                vc.max_image_size,
+                vc.patch_size,
+                vc.spatial_merge_size,
+            )?
+        } else {
+            (tpl.render(&msgs, None)?, Vec::new())
+        }
     } else {
-        prompt
+        (prompt, Vec::new())
     };
     let prompt_ids = tok.encode(&input_text)?;
     let sp = SamplingParams {
@@ -856,9 +916,10 @@ pub fn run_nemochonk_generate(
     };
     let mut lease = pipe.acquire_slot_for_prompt(&prompt_ids);
     let t_all = std::time::Instant::now();
-    let out = pipe.generate_slot(
+    let out = pipe.generate_slot_multimodal(
         &mut lease,
         &prompt_ids,
+        &prep_images,
         max_tokens,
         &sp,
         |t| tok.is_eos(t),

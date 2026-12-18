@@ -426,6 +426,27 @@ extern "C" {
         a_bf16: *const c_void, b_bf16: *const c_void, out_bf16: *mut c_void, s: i32, d: i32,
     ) -> i32;
 
+    pub fn nemochonk_vit_rope_2d_bf16(
+        q_bf16: *mut c_void, k_bf16: *mut c_void, ph: i32, pw: i32, n_heads: i32, head_dim: i32, theta: f32,
+    ) -> i32;
+
+    pub fn nemochonk_vit_mha_d128_bf16(
+        q_bf16: *const c_void, k_bf16: *const c_void, v_bf16: *const c_void, out_bf16: *mut c_void,
+        n: i32, n_heads: i32, scale: f32,
+    ) -> i32;
+
+    pub fn nemochonk_patch_merger_unfold_bf16(
+        x_bf16: *const c_void, out_bf16: *mut c_void, ph: i32, pw: i32, d: i32,
+    ) -> i32;
+
+    pub fn nemochonk_gelu_tanh_bf16(
+        x_bf16: *const c_void, out_bf16: *mut c_void, n_elems: i32,
+    ) -> i32;
+
+    pub fn nemochonk_scatter_img_embeds_bf16(
+        emb_bf16: *mut c_void, img_embeds_bf16: *const c_void, d_img_idx: *const i32, s: i32, d: i32,
+    ) -> i32;
+
     pub fn nemochonk_dsa_append_caches_bf16(
         k_cache_bf16: *mut c_void, v_cache_bf16: *mut c_void, idx_k_cache_bf16: *mut c_void,
         k_in_bf16: *const c_void, v_in_bf16: *const c_void, idx_k_in_bf16: *const c_void,

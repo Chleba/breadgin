@@ -537,6 +537,27 @@ int nemochonk_gdp_commit_spec_bf16(
 // Row-wise BF16 concatenation: a [S, D] + b [S, D] -> out [S, 2*D] (for MTP cat([norm_e, norm_h]))
 int nemochonk_concat_bf16(const void* a_bf16, const void* b_bf16, void* out_bf16, int S, int D);
 
+// Pixtral Vision ViT kernels (GPU 0):
+// 1. 2D interleaved complex RoPE on Q, K [ph*pw, H, 128] BF16 in place
+int nemochonk_vit_rope_2d_bf16(
+    void* q_bf16, void* k_bf16, int ph, int pw, int n_heads, int head_dim, float theta);
+
+// 2. Bidirectional MHA (head_dim=128) for ViT: Q, K, V, Out [N, H, 128] BF16
+int nemochonk_vit_mha_d128_bf16(
+    const void* q_bf16, const void* k_bf16, const void* v_bf16, void* out_bf16,
+    int N, int n_heads, float scale);
+
+// 3. PatchMerger [D, 2, 2] unfold permutation: [ph*pw, D] -> [(ph/2)*(pw/2), 4*D] BF16
+int nemochonk_patch_merger_unfold_bf16(
+    const void* x_bf16, void* out_bf16, int ph, int pw, int D);
+
+// 4. Tanh-approximate GELU in place / out-of-place
+int nemochonk_gelu_tanh_bf16(const void* x_bf16, void* out_bf16, int n_elems);
+
+// 5. Scatter projected vision embeddings into Stage 0 token embeddings where img_idx[t] >= 0
+int nemochonk_scatter_img_embeds_bf16(
+    void* emb_bf16, const void* img_embeds_bf16, const int32_t* d_img_idx, int S, int D);
+
 // DSA Sparse-MQA cache append (K [S, head_dim], V [S, head_dim], idx_K [S, idx_head_dim])
 int nemochonk_dsa_append_caches_bf16(
     void* k_cache_bf16, void* v_cache_bf16, void* idx_k_cache_bf16,

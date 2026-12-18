@@ -11,6 +11,7 @@ use crate::nemochonk::model::{
     run_block_forward, run_block_forward_dev, run_block_forward_spec_dev, run_mtp_forward,
     ConsolidatedShards, NemoChonkStage, MTP_DEPTH, MTP_VERIFY_TOKENS,
 };
+use crate::nemochonk::vision::{PreparedPixtralImage, PIXTRAL_IMG_TOKEN_ID};
 use crate::nemochonk::weights::SlotPlan;
 use crate::pipeline::{
     now_epoch_ms, GenerateOutput, LayerMeta, LiveTelemetry, PrefillReady, PrefixMatch, SlotLease,
@@ -129,12 +130,20 @@ enum StageMsg {
     RunChunk {
         slot_id: usize,
         tokens: Option<Vec<i32>>,     // Some on stage 0 (and stage 3 for MTP prefill sync)
+        img_idx: Option<Vec<i32>>,    // Stage 0 multimodal scatter indices (-1 for text, >=0 for image row)
         s: usize,
         past_len: usize,
         want_output: WantOutput,
         reply: Option<mpsc::SyncSender<Result<StepOutput, String>>>,
         next_ready: Option<mpsc::SyncSender<Result<(), String>>>,
         prev_ready: Option<mpsc::Receiver<Result<(), String>>>,
+    },
+    EncodeImages {
+        images: Vec<PreparedPixtralImage>,
+        reply: mpsc::SyncSender<Result<(), String>>,
+    },
+    ClearImages {
+        reply: mpsc::SyncSender<Result<(), String>>,
     },
     RunVerify {
         slot_id: usize,
@@ -194,6 +203,7 @@ pub struct NemoChonkPipeline {
     pub max_seq_per_slot: usize,
     pub max_chunk_tokens: usize,
     pub has_mtp: bool,
+    pub has_vision: bool,
     pub telemetry: Arc<LiveTelemetry>,
     pool: Arc<SlotPool>,
     active_requests: Arc<AtomicUsize>,
@@ -327,8 +337,8 @@ impl NemoChonkPipeline {
                 fixed_gib: (used_gib - experts_gib).max(0.0),
                 experts_gib,
                 total_hbm_gib: total_gib,
-                has_vision: false,
-                has_dflash2: false,
+                has_vision: stages[st_idx].vision.is_some(),
+                has_dflash2: stages[st_idx].mtp.is_some(),
             });
         }
         let telemetry = Arc::new(LiveTelemetry::new(num_slots, layers_meta, stages_meta));
@@ -347,6 +357,7 @@ impl NemoChonkPipeline {
             }),
         ];
 
+        let has_vision = stages[0].vision.is_some();
         let has_mtp = stages[3].mtp.is_some();
 
         // Spawn 4 dedicated stage worker threads
@@ -378,9 +389,10 @@ impl NemoChonkPipeline {
 
         let stage_txs: [mpsc::Sender<StageMsg>; 4] = txs.try_into().unwrap();
         eprintln!(
-            "[nemochonk] Ready in {:.2}s (4 stages, {} native MXFP4+BF16, max_seq={})",
+            "[nemochonk] Ready in {:.2}s (4 stages, 53.94 GiB{}{} native MXFP4+BF16, max_seq={})",
             t0.elapsed().as_secs_f64(),
-            if has_mtp { "57.2 GiB + MTP-3" } else { "53.94 GiB" },
+            if has_vision { " + ViT(3.1G)" } else { "" },
+            if has_mtp { " + MTP-3(3.3G)" } else { "" },
             eff_max_seq
         );
 
@@ -390,6 +402,7 @@ impl NemoChonkPipeline {
             max_seq_per_slot: eff_max_seq,
             max_chunk_tokens,
             has_mtp,
+            has_vision,
             telemetry,
             pool: Arc::new(SlotPool::new(num_slots)),
             active_requests: Arc::new(AtomicUsize::new(0)),
@@ -488,8 +501,10 @@ impl NemoChonkPipeline {
         &self,
         slot_id: usize,
         tokens: &[i32],
+        img_idx: Option<&[i32]>,
         past_len: usize,
         want_output: WantOutput,
+        sync_mtp: bool,
     ) -> Result<StepOutput, String> {
         let s = tokens.len();
         let (r01_tx, r01_rx) = mpsc::sync_channel(1);
@@ -501,6 +516,7 @@ impl NemoChonkPipeline {
             .send(StageMsg::RunChunk {
                 slot_id,
                 tokens: Some(tokens.to_vec()),
+                img_idx: img_idx.map(|sl| sl.to_vec()),
                 s,
                 past_len,
                 want_output: WantOutput::None,
@@ -513,6 +529,7 @@ impl NemoChonkPipeline {
             .send(StageMsg::RunChunk {
                 slot_id,
                 tokens: None,
+                img_idx: None,
                 s,
                 past_len,
                 want_output: WantOutput::None,
@@ -525,6 +542,7 @@ impl NemoChonkPipeline {
             .send(StageMsg::RunChunk {
                 slot_id,
                 tokens: None,
+                img_idx: None,
                 s,
                 past_len,
                 want_output: WantOutput::None,
@@ -536,7 +554,8 @@ impl NemoChonkPipeline {
         self.stage_txs[3]
             .send(StageMsg::RunChunk {
                 slot_id,
-                tokens: if self.has_mtp { Some(tokens.to_vec()) } else { None },
+                tokens: if self.has_mtp && sync_mtp { Some(tokens.to_vec()) } else { None },
+                img_idx: None,
                 s,
                 past_len,
                 want_output,
@@ -726,8 +745,10 @@ impl NemoChonkPipeline {
             final_out = self.run_chunk(
                 slot.meta.slot_id,
                 &to_prefill[offset..offset + chunk_len],
+                None,
                 slot.meta.seq_len,
                 want,
+                true,
             )?;
             slot.meta.seq_len += chunk_len;
             offset += chunk_len;
@@ -760,6 +781,143 @@ impl NemoChonkPipeline {
             cached_tokens,
             has_images: false,
             has_dflash: self.has_mtp,
+        })
+    }
+
+    /// Multimodal prefill: encodes all `PreparedPixtralImage`s on GPU 0 via `NemoChonkVision`,
+    /// scatters projected `[3072]` embeddings at every `[IMG]` (ID 10) token position on Stage 0,
+    /// and runs chunked prefill across all 4 GPUs.
+    pub fn prefill_only_multimodal(
+        &self,
+        slot: &mut SlotLease,
+        prompt_ids: &[i32],
+        images: &[PreparedPixtralImage],
+        want_logits: bool,
+    ) -> Result<PrefillReady, String> {
+        if images.is_empty() {
+            return self.prefill_only(slot, prompt_ids, want_logits);
+        }
+        if !self.has_vision {
+            return Err("vision encoder is not loaded on this server".to_string());
+        }
+        if prompt_ids.is_empty() {
+            return Err("empty prompt".to_string());
+        }
+        if prompt_ids.len() >= self.max_seq_per_slot {
+            return Err(format!(
+                "prompt len {} >= max_seq_per_slot {}",
+                prompt_ids.len(),
+                self.max_seq_per_slot
+            ));
+        }
+
+        // Build exact per-token scatter index map (-1 for text/break/end, 0..total_img_embeds for [IMG])
+        let expected_img_toks: usize = images.iter().map(|im| im.num_img_embeds()).sum();
+        let mut img_idx_map = Vec::with_capacity(prompt_ids.len());
+        let mut cursor = 0i32;
+        for &id in prompt_ids {
+            if id == PIXTRAL_IMG_TOKEN_ID {
+                img_idx_map.push(cursor);
+                cursor += 1;
+            } else {
+                img_idx_map.push(-1);
+            }
+        }
+        if cursor as usize != expected_img_toks {
+            return Err(format!(
+                "vision token mismatch: prompt has {} [IMG] tokens, images produce {} embeddings",
+                cursor, expected_img_toks
+            ));
+        }
+
+        let t0 = Instant::now();
+        self.telemetry.total_requests.fetch_add(1, Ordering::Relaxed);
+        self.telemetry
+            .total_prompt_tokens
+            .fetch_add(prompt_ids.len() as u64, Ordering::Relaxed);
+        self.telemetry.cache_misses.fetch_add(1, Ordering::Relaxed);
+        self.telemetry
+            .total_prefilled_tokens
+            .fetch_add(prompt_ids.len() as u64, Ordering::Relaxed);
+
+        // Encode all images on GPU 0 via Pixtral ViT
+        {
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.stage_txs[0]
+                .send(StageMsg::EncodeImages {
+                    images: images.to_vec(),
+                    reply: tx,
+                })
+                .map_err(|_| "stage 0 closed".to_string())?;
+            rx.recv().map_err(|_| "stage 0 encode_images dropped".to_string())??;
+        }
+
+        // Reset slot (no live prefix cache reuse for multimodal prompts)
+        self.reset_slot(&mut slot.meta)?;
+        slot.cache_state.live_tokens.clear();
+
+        let mut offset = 0usize;
+        let mut final_out = StepOutput::None;
+        let run_res: Result<(), String> = (|| {
+            while offset < prompt_ids.len() {
+                let chunk_len = (prompt_ids.len() - offset).min(self.max_chunk_tokens);
+                let is_last = offset + chunk_len == prompt_ids.len();
+                let want = if is_last {
+                    if want_logits {
+                        WantOutput::Logits
+                    } else {
+                        WantOutput::Argmax
+                    }
+                } else {
+                    WantOutput::None
+                };
+                final_out = self.run_chunk(
+                    slot.meta.slot_id,
+                    &prompt_ids[offset..offset + chunk_len],
+                    Some(&img_idx_map[offset..offset + chunk_len]),
+                    slot.meta.seq_len,
+                    want,
+                    false, // skip MTP sync for multimodal prompt (uses fast S=1 CUDA Graph decode)
+                )?;
+                slot.meta.seq_len += chunk_len;
+                offset += chunk_len;
+            }
+            Ok(())
+        })();
+
+        // Always free transient encoded image embeddings on GPU 0
+        let (ctx, crx) = mpsc::sync_channel(1);
+        let _ = self.stage_txs[0].send(StageMsg::ClearImages { reply: ctx });
+        let _ = crx.recv();
+        run_res?;
+
+        slot.cache_state.live_tokens.clear();
+        slot.committed = true;
+
+        let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.telemetry
+            .last_ttft_ms_x10
+            .store((prefill_ms * 10.0) as u64, Ordering::Relaxed);
+        if prefill_ms > 0.0 {
+            let tps = (prompt_ids.len() as f64) / (prefill_ms / 1000.0);
+            self.telemetry
+                .last_prefill_tps_x10
+                .store((tps * 10.0) as u64, Ordering::Relaxed);
+        }
+
+        let (first_argmax, first_logits) = match final_out {
+            StepOutput::Argmax(id) => (Some(id), None),
+            StepOutput::Logits(v) => (None, Some(Arc::new(v))),
+            _ => (None, None),
+        };
+
+        Ok(PrefillReady {
+            first_argmax,
+            first_logits,
+            prefill_ms,
+            cached_tokens: 0,
+            has_images: true,
+            has_dflash: false,
         })
     }
 
@@ -992,8 +1150,10 @@ impl NemoChonkPipeline {
                 let step_out = self.run_chunk(
                     slot.meta.slot_id,
                     &[next_tok],
+                    None,
                     slot.meta.seq_len,
                     want_decode,
+                    !prefill.has_images,
                 )?;
                 slot.meta.seq_len += 1;
                 slot.cache_state.live_tokens.push(next_tok);
@@ -1049,6 +1209,25 @@ impl NemoChonkPipeline {
     {
         let want_logits = !params.is_greedy() || (params.repetition_penalty - 1.0).abs() > 1e-4;
         let pre = self.prefill_only(slot, prompt_ids, want_logits)?;
+        self.decode_from_prefilled(slot, prompt_ids, &pre, max_new, params, is_eos, on_tokens)
+    }
+
+    pub fn generate_slot_multimodal<EosF, TokF>(
+        &self,
+        slot: &mut SlotLease,
+        prompt_ids: &[i32],
+        images: &[PreparedPixtralImage],
+        max_new: usize,
+        params: &SamplingParams,
+        is_eos: EosF,
+        on_tokens: TokF,
+    ) -> Result<GenerateOutput, String>
+    where
+        EosF: Fn(i32) -> bool,
+        TokF: FnMut(&[i32]) -> bool,
+    {
+        let want_logits = !params.is_greedy() || (params.repetition_penalty - 1.0).abs() > 1e-4;
+        let pre = self.prefill_only_multimodal(slot, prompt_ids, images, want_logits)?;
         self.decode_from_prefilled(slot, prompt_ids, &pre, max_new, params, is_eos, on_tokens)
     }
 
@@ -1644,6 +1823,25 @@ fn stage_worker_loop(
                     let _ = rtx.send(res);
                 }
             }
+            StageMsg::EncodeImages { images, reply } => {
+                let res = set_device(stage.dev)
+                    .and_then(|_| stage.stream.activate())
+                    .and_then(|_| {
+                        let vis = stage
+                            .vision
+                            .as_ref()
+                            .ok_or_else(|| "vision encoder not loaded on stage 0".to_string())?;
+                        let emb = vis.encode_images(&stage.cublas, &images)?;
+                        stage.stream.sync()?;
+                        stage.active_img_embeds = Some(emb);
+                        Ok(())
+                    });
+                let _ = reply.send(res);
+            }
+            StageMsg::ClearImages { reply } => {
+                stage.active_img_embeds = None;
+                let _ = reply.send(Ok(()));
+            }
             StageMsg::ReadExpertHist { reply } => {
                 let _ = reply.send(stage.read_expert_hist(cfg.moe.num_experts));
             }
@@ -1653,6 +1851,7 @@ fn stage_worker_loop(
             StageMsg::RunChunk {
                 slot_id,
                 tokens,
+                img_idx,
                 s,
                 past_len,
                 want_output,
@@ -1666,7 +1865,9 @@ fn stage_worker_loop(
                     let stream_bytes = s * h_res * d * 2;
 
                     // Fast CUDA-Graph decode path for S == 1 (all 4 stages; 0..1M ctx!)
-                    let use_graph = s == 1 && (stage.stage_idx < 3 || want_output != WantOutput::None);
+                    let use_graph = s == 1
+                        && img_idx.is_none()
+                        && (stage.stage_idx < 3 || want_output != WantOutput::None);
                     if use_graph {
                         // Stage 0..3: stage dynamic 4-byte past_len (+ 1 token on stage 0) via pinned DMA
                         let sc_ptr = h_scalars.ptr as *mut i32;
@@ -1903,6 +2104,31 @@ fn stage_worker_loop(
                             },
                             "nc_embedding",
                         )?;
+                        if let (Some(idxs), Some(img_emb), Some(d_idx)) = (
+                            img_idx.as_ref(),
+                            stage.active_img_embeds.as_ref(),
+                            stage.d_img_idx.as_ref(),
+                        ) {
+                            let idx_bytes = unsafe {
+                                std::slice::from_raw_parts(
+                                    idxs.as_ptr() as *const u8,
+                                    idxs.len() * 4,
+                                )
+                            };
+                            d_idx.copy_from_host_async(idx_bytes)?;
+                            check(
+                                unsafe {
+                                    nemochonk_scatter_img_embeds_bf16(
+                                        emb_tmp.ptr,
+                                        img_emb.ptr,
+                                        d_idx.ptr as *const i32,
+                                        s as i32,
+                                        d as i32,
+                                    )
+                                },
+                                "nc_scatter_img_embeds",
+                            )?;
+                        }
                         check(
                             unsafe {
                                 glm5_mhc_expand_bf16(
