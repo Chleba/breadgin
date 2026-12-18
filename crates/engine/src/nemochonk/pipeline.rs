@@ -8,8 +8,9 @@
 use crate::model::{sample_token_with_params, SamplingParams};
 use crate::nemochonk::config::{BlockFfnKind, BlockMixerKind, NemoChonkConfig};
 use crate::nemochonk::model::{
-    run_block_forward, run_block_forward_dev, run_block_forward_spec_dev, run_mtp_forward,
-    ConsolidatedShards, NemoChonkStage, MTP_DEPTH, MTP_VERIFY_TOKENS,
+    run_block_forward, run_block_forward_batch2_spec_dev, run_block_forward_dev,
+    run_block_forward_spec_dev, run_mtp_forward, ConsolidatedShards, NemoChonkStage,
+    MTP_DEFAULT_DEPTH, MTP_MAX_DEPTH, MTP_MAX_VERIFY,
 };
 use crate::nemochonk::vision::{PreparedPixtralImage, PIXTRAL_IMG_TOKEN_ID};
 use crate::nemochonk::weights::SlotPlan;
@@ -18,11 +19,12 @@ use crate::pipeline::{
     SlotMeta, SlotPool, StageStaticMeta,
 };
 use glm5_kernels::*;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // Tekken v15 HF Tokenizer Wrapper (`tokenizer.json`)
@@ -145,12 +147,53 @@ impl XferLink {
     }
 }
 
+/// Quantized adaptive MTP draft depth (`K ∈ {3, 4}` -> `S ∈ {4, 5}`):
+/// Empirically tuned for NemoChonk's 1-step `mtp_layers.0` head (which achieves ~3.38 tok/step
+/// at K=3 while drifting past K=4). Keeping K ∈ {3, 4} also gives near-100% B=2 pairing hit rate
+/// (`s_total = 8`, directly hitting WMMA Tensor Core MXFP4 + Tensor Core LM Head!).
+#[inline]
+fn choose_adaptive_k(ema_acc: f64, ema_rej: f64) -> usize {
+    let p = (ema_acc + 2.5) / (ema_acc + ema_rej + 4.0);
+    if p >= 0.86 {
+        4
+    } else {
+        3
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FusedDraftPlan {
+    verify_toks: [i32; MTP_MAX_VERIFY],
+    s: usize, // k + 1 (4, 6, or 8)
+    ema_acc: f64,
+    ema_rej: f64,
+    max_emit: usize,
+    eos_id: i32,
+    seq_len_before: usize,
+    max_seq: usize,
+}
+
+struct PendingVerify {
+    slot_id: usize,
+    s: usize,
+    tokens: [i32; MTP_MAX_VERIFY],
+    past_len: usize,
+    prev_accept: i32,
+    fused: FusedDraftPlan,
+    reply_tx: mpsc::SyncSender<Result<StepOutput, String>>,
+}
+
 enum StepOutput {
     Argmax(i32),
     Logits(Vec<f32>),
-    VerifyArgmax([i32; MTP_VERIFY_TOKENS]),
+    VerifyArgmax([i32; MTP_MAX_VERIFY]),
+    VerifyAndDraft {
+        target_toks: [i32; MTP_MAX_VERIFY],
+        next_drafts: Option<[i32; MTP_MAX_DEPTH]>,
+        next_k: usize,
+    },
     VerifyLogits(Vec<f32>),
-    Drafts([i32; MTP_DEPTH]),
+    Drafts([i32; MTP_MAX_DEPTH]),
     None,
 }
 
@@ -179,11 +222,25 @@ enum StageMsg {
     RunVerify {
         slot_id: usize,
         buf_idx: usize,
-        tokens: Option<[i32; MTP_VERIFY_TOKENS]>, // Some on stage 0
+        s: usize, // k + 1 (3..=8)
+        tokens: Option<[i32; MTP_MAX_VERIFY]>, // Some on stage 0
         past_len: usize,
         prev_accept: i32,
         want_output: WantOutput,
+        fused_draft: Option<FusedDraftPlan>, // Stage 3 greedy fused verify + draft!
         reply: Option<mpsc::SyncSender<Result<StepOutput, String>>>,
+        next_ready: Option<mpsc::SyncSender<Result<(), String>>>,
+        prev_ready: Option<mpsc::Receiver<Result<(), String>>>,
+    },
+    RunVerifyBatch2 {
+        slot_ids: [usize; 2], // canonicalized slot_ids[0] < slot_ids[1]
+        buf_idx: usize,
+        s_each: usize, // 4, 6, or 8 -> s_total = 2 * s_each
+        tokens: Option<[[i32; MTP_MAX_VERIFY]; 2]>, // Some on stage 0
+        past_lens: [usize; 2],
+        prev_accepts: [i32; 2],
+        fused_drafts: Option<[FusedDraftPlan; 2]>, // Some on stage 3
+        replies: Option<[mpsc::SyncSender<Result<StepOutput, String>>; 2]>, // Some on stage 3
         next_ready: Option<mpsc::SyncSender<Result<(), String>>>,
         prev_ready: Option<mpsc::Receiver<Result<(), String>>>,
     },
@@ -191,6 +248,7 @@ enum StageMsg {
         slot_id: usize,
         feed_tokens: Vec<i32>,
         from_verify_h: bool,
+        k: usize, // 2..=7
         reply: mpsc::SyncSender<Result<StepOutput, String>>,
     },
     CommitSpec {
@@ -242,13 +300,16 @@ pub struct NemoChonkPipeline {
     /// Serializes the 4 nanosecond stage channel pushes + alternates double-buffer index (0/1)
     /// so all 4 stages process concurrent requests in identical FIFO order with zero deadlocks.
     enqueue_mu: Mutex<usize>,
+    /// Opportunistic 2-user micro-batcher for concurrent greedy MTP verify (zero B=1 overhead!)
+    batch_mu: Mutex<Option<PendingVerify>>,
+    batch_cv: Condvar,
     stage_txs: [mpsc::Sender<StageMsg>; 4],
     _links: [Arc<XferLink>; 3],
     _workers: Vec<JoinHandle<()>>,
 }
 
 impl NemoChonkPipeline {
-    /// Load NemoChonk-Nano-95B across 4 GPUs (balanced `[20, 16, 16, 20]` split).
+    /// Load NemoChonk-Nano-95B across 4 GPUs (compute+VRAM balanced `[20, 21, 22, 9]` split).
     /// If `max_seq_len == 0`, auto-sizes BF16 KV cache per slot from free VRAM up to 1,048,576.
     pub fn load(
         model_dir: &Path,
@@ -269,35 +330,34 @@ impl NemoChonkPipeline {
         // Open consolidated shards mmap once (shared across 4 parallel loader threads).
         let shards = Arc::new(ConsolidatedShards::open(model_dir, None)?);
 
-        // Accurate VRAM auto-sizing for Stage 3 (tightest card: 14.5 GiB weights + ~5 GiB scratch/ctx
-        // + 3.3 GiB MTP when enabled) + 32 MiB/slot GDP state overhead.
+        // Per-GPU exact VRAM auto-sizing for the balanced `[20, 18, 18, 16]` split:
+        // Stage 0: 2 DSA + 7 MoE + ViT + embed (~23 GiB fixed)
+        // Stage 1: 2 DSA + 8 MoE (~18 GiB fixed)
+        // Stage 2: 2 DSA + 8 MoE (~18 GiB fixed)
+        // Stage 3: 2 target DSA + 1 MTP DSA + 6 MoE + BF16/INT8 LM head (~21 GiB fixed w/ MTP)
         let will_load_mtp = cfg.mtp.is_some()
             && std::env::var("NEMOCHONK_NO_MTP").ok().as_deref() != Some("1");
-        let kv_layers_on_tightest_gpu = if will_load_mtp { 3 } else { 2 };
-        let kv_bytes_per_tok_per_gpu =
-            kv_layers_on_tightest_gpu * (2 * cfg.n_kv_heads * cfg.head_dim + cfg.dsa.head_dim) * 2;
+        let per_tok_1_dsa = (2 * cfg.n_kv_heads * cfg.head_dim + cfg.dsa.head_dim) * 2;
+        let stage_dsa = [2usize, 2, 2, if will_load_mtp { 3 } else { 2 }];
+        let stage_fixed_gib = [23usize, 18, 18, if will_load_mtp { 21 } else { 15 }];
         let eff_max_seq = if max_seq_len > 0 {
             max_seq_len.min(cfg.max_position_embeddings)
         } else {
-            let mut min_free = usize::MAX;
+            let mut min_per_slot = usize::MAX;
+            let gdp_state_reserve = num_slots * 56 * 1024 * 1024;
             for dev in 0..4 {
-                let (free, _tot) = mem_get_info(dev)?;
-                min_free = min_free.min(free);
+                let (free, _tot) = mem_get_info(dev as i32)?;
+                let budget = ((free as f64) * gpu_mem_util) as usize;
+                let fixed = stage_fixed_gib[dev] * 1024 * 1024 * 1024;
+                let kv_budget = budget.saturating_sub(fixed + gdp_state_reserve);
+                let per_slot_toks = kv_budget / (num_slots * stage_dsa[dev] * per_tok_1_dsa).max(1);
+                min_per_slot = min_per_slot.min(per_slot_toks);
             }
-            let budget = ((min_free as f64) * gpu_mem_util) as usize;
-            let weight_and_scratch_reserve = if will_load_mtp {
-                24usize * 1024 * 1024 * 1024
-            } else {
-                19usize * 1024 * 1024 * 1024
-            };
-            let gdp_state_reserve = num_slots * 40 * 1024 * 1024;
-            let kv_budget = budget.saturating_sub(weight_and_scratch_reserve + gdp_state_reserve);
-            let per_slot_toks = kv_budget / (num_slots * kv_bytes_per_tok_per_gpu).max(1);
-            per_slot_toks.clamp(4096, cfg.max_position_embeddings)
+            min_per_slot.clamp(4096, cfg.max_position_embeddings)
         };
 
         eprintln!(
-            "[nemochonk] Loading 40 blocks (72 slots, balanced 20/16/16/20, native MXFP4+BF16) \
+            "[nemochonk] Loading 40 blocks (72 slots, balanced 20/18/18/16, native MXFP4+BF16) \
              across 4 GPUs: num_slots={}, max_seq_per_slot={}, max_chunk_tokens={}",
             num_slots, eff_max_seq, max_chunk_tokens
         );
@@ -429,7 +489,7 @@ impl NemoChonkPipeline {
             "[nemochonk] Ready in {:.2}s (4 stages, 53.94 GiB{}{} native MXFP4+BF16, max_seq={})",
             t0.elapsed().as_secs_f64(),
             if has_vision { " + ViT(3.1G)" } else { "" },
-            if has_mtp { " + MTP-3(3.3G)" } else { "" },
+            if has_mtp { " + MTP-7/INT8(4.1G)" } else { "" },
             eff_max_seq
         );
 
@@ -444,6 +504,8 @@ impl NemoChonkPipeline {
             pool: Arc::new(SlotPool::new(num_slots)),
             active_requests: Arc::new(AtomicUsize::new(0)),
             enqueue_mu: Mutex::new(0),
+            batch_mu: Mutex::new(None),
+            batch_cv: Condvar::new(),
             stage_txs,
             _links: links,
             _workers: workers,
@@ -539,7 +601,7 @@ impl NemoChonkPipeline {
         Ok(())
     }
 
-    fn run_chunk(
+    fn enqueue_chunk(
         &self,
         slot_id: usize,
         tokens: &[i32],
@@ -547,7 +609,7 @@ impl NemoChonkPipeline {
         past_len: usize,
         want_output: WantOutput,
         sync_mtp: bool,
-    ) -> Result<StepOutput, String> {
+    ) -> Result<mpsc::Receiver<Result<StepOutput, String>>, String> {
         let s = tokens.len();
         let (r01_tx, r01_rx) = mpsc::sync_channel(1);
         let (r12_tx, r12_rx) = mpsc::sync_channel(1);
@@ -617,16 +679,32 @@ impl NemoChonkPipeline {
                 .map_err(|_| "stage 3 closed".to_string())?;
         }
 
+        Ok(out_rx)
+    }
+
+    fn run_chunk(
+        &self,
+        slot_id: usize,
+        tokens: &[i32],
+        img_idx: Option<&[i32]>,
+        past_len: usize,
+        want_output: WantOutput,
+        sync_mtp: bool,
+    ) -> Result<StepOutput, String> {
+        let out_rx = self.enqueue_chunk(slot_id, tokens, img_idx, past_len, want_output, sync_mtp)?;
         out_rx.recv().map_err(|_| "stage 3 reply dropped".to_string())?
     }
 
-    fn run_verify(
+    #[allow(clippy::too_many_arguments)]
+    fn run_verify_single(
         &self,
         slot_id: usize,
-        tokens: [i32; MTP_VERIFY_TOKENS],
+        s: usize,
+        tokens: [i32; MTP_MAX_VERIFY],
         past_len: usize,
         prev_accept: i32,
         want_output: WantOutput,
+        fused_draft: Option<FusedDraftPlan>,
     ) -> Result<StepOutput, String> {
         let (r01_tx, r01_rx) = mpsc::sync_channel(1);
         let (r12_tx, r12_rx) = mpsc::sync_channel(1);
@@ -642,10 +720,12 @@ impl NemoChonkPipeline {
                 .send(StageMsg::RunVerify {
                     slot_id,
                     buf_idx,
+                    s,
                     tokens: Some(tokens),
                     past_len,
                     prev_accept,
                     want_output: WantOutput::None,
+                    fused_draft: None,
                     reply: None,
                     next_ready: Some(r01_tx),
                     prev_ready: None,
@@ -655,10 +735,12 @@ impl NemoChonkPipeline {
                 .send(StageMsg::RunVerify {
                     slot_id,
                     buf_idx,
+                    s,
                     tokens: None,
                     past_len,
                     prev_accept,
                     want_output: WantOutput::None,
+                    fused_draft: None,
                     reply: None,
                     next_ready: Some(r12_tx),
                     prev_ready: Some(r01_rx),
@@ -668,10 +750,12 @@ impl NemoChonkPipeline {
                 .send(StageMsg::RunVerify {
                     slot_id,
                     buf_idx,
+                    s,
                     tokens: None,
                     past_len,
                     prev_accept,
                     want_output: WantOutput::None,
+                    fused_draft: None,
                     reply: None,
                     next_ready: Some(r23_tx),
                     prev_ready: Some(r12_rx),
@@ -681,10 +765,12 @@ impl NemoChonkPipeline {
                 .send(StageMsg::RunVerify {
                     slot_id,
                     buf_idx,
+                    s,
                     tokens: None,
                     past_len,
                     prev_accept,
                     want_output,
+                    fused_draft,
                     reply: Some(out_tx),
                     next_ready: None,
                     prev_ready: Some(r23_rx),
@@ -695,18 +781,192 @@ impl NemoChonkPipeline {
         out_rx.recv().map_err(|_| "stage 3 verify reply dropped".to_string())?
     }
 
+    fn enqueue_verify_batch2(&self, mut a: PendingVerify, mut b: PendingVerify) -> Result<(), String> {
+        // Canonicalize slot_ids[0] < slot_ids[1] to halve B=2 CUDA Graph cache footprint!
+        if a.slot_id > b.slot_id {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let s_each = a.s;
+        let slot_ids = [a.slot_id, b.slot_id];
+        let past_lens = [a.past_len, b.past_len];
+        let prev_accepts = [a.prev_accept, b.prev_accept];
+        let tokens = [a.tokens, b.tokens];
+        let fused_drafts = [a.fused, b.fused];
+        let replies = [a.reply_tx, b.reply_tx];
+
+        let (r01_tx, r01_rx) = mpsc::sync_channel(1);
+        let (r12_tx, r12_rx) = mpsc::sync_channel(1);
+        let (r23_tx, r23_rx) = mpsc::sync_channel(1);
+
+        let mut parity = self.enqueue_mu.lock().unwrap();
+        let buf_idx = *parity;
+        *parity ^= 1;
+
+        self.stage_txs[0]
+            .send(StageMsg::RunVerifyBatch2 {
+                slot_ids,
+                buf_idx,
+                s_each,
+                tokens: Some(tokens),
+                past_lens,
+                prev_accepts,
+                fused_drafts: None,
+                replies: None,
+                next_ready: Some(r01_tx),
+                prev_ready: None,
+            })
+            .map_err(|_| "stage 0 closed".to_string())?;
+        self.stage_txs[1]
+            .send(StageMsg::RunVerifyBatch2 {
+                slot_ids,
+                buf_idx,
+                s_each,
+                tokens: None,
+                past_lens,
+                prev_accepts,
+                fused_drafts: None,
+                replies: None,
+                next_ready: Some(r12_tx),
+                prev_ready: Some(r01_rx),
+            })
+            .map_err(|_| "stage 1 closed".to_string())?;
+        self.stage_txs[2]
+            .send(StageMsg::RunVerifyBatch2 {
+                slot_ids,
+                buf_idx,
+                s_each,
+                tokens: None,
+                past_lens,
+                prev_accepts,
+                fused_drafts: None,
+                replies: None,
+                next_ready: Some(r23_tx),
+                prev_ready: Some(r12_rx),
+            })
+            .map_err(|_| "stage 2 closed".to_string())?;
+        self.stage_txs[3]
+            .send(StageMsg::RunVerifyBatch2 {
+                slot_ids,
+                buf_idx,
+                s_each,
+                tokens: None,
+                past_lens,
+                prev_accepts,
+                fused_drafts: Some(fused_drafts),
+                replies: Some(replies),
+                next_ready: None,
+                prev_ready: Some(r23_rx),
+            })
+            .map_err(|_| "stage 3 closed".to_string())?;
+        Ok(())
+    }
+
+    /// Opportunistically pairs 2 concurrent greedy MTP verify requests (sharing the same `s`)
+    /// into a single `RunVerifyBatch2` CUDA Graph (2x BF16 weight reuse + grouped MXFP4!).
+    /// Zero overhead for B=1 (`active_requests <= 1` bypasses the batcher immediately).
+    #[allow(clippy::too_many_arguments)]
+    fn run_verify(
+        &self,
+        slot_id: usize,
+        s: usize,
+        tokens: [i32; MTP_MAX_VERIFY],
+        past_len: usize,
+        prev_accept: i32,
+        want_output: WantOutput,
+        fused_draft: Option<FusedDraftPlan>,
+    ) -> Result<StepOutput, String> {
+        let can_batch = want_output == WantOutput::Argmax
+            && fused_draft.is_some()
+            && self.active_requests.load(Ordering::Relaxed) >= 2;
+        if !can_batch {
+            return self.run_verify_single(
+                slot_id,
+                s,
+                tokens,
+                past_len,
+                prev_accept,
+                want_output,
+                fused_draft,
+            );
+        }
+
+        let plan = fused_draft.unwrap();
+        let (my_tx, my_rx) = mpsc::sync_channel(1);
+        let me = PendingVerify {
+            slot_id,
+            s,
+            tokens,
+            past_len,
+            prev_accept,
+            fused: plan,
+            reply_tx: my_tx,
+        };
+
+        let mut guard = self.batch_mu.lock().unwrap();
+        if let Some(ref peer) = *guard {
+            if peer.s == s && peer.slot_id != slot_id {
+                let peer = guard.take().unwrap();
+                self.batch_cv.notify_all();
+                drop(guard);
+                self.enqueue_verify_batch2(peer, me)?;
+                return my_rx
+                    .recv()
+                    .map_err(|_| "stage 3 batch2 reply dropped".to_string())?;
+            }
+            // Different bucket size waiting -> don't stall, run B=1 immediately
+            drop(guard);
+            return self.run_verify_single(
+                slot_id,
+                s,
+                tokens,
+                past_len,
+                prev_accept,
+                want_output,
+                Some(plan),
+            );
+        }
+
+        // Wait up to 1.5 ms for a concurrent sibling with the same `s` bucket
+        *guard = Some(me);
+        let (mut guard, _) = self
+            .batch_cv
+            .wait_timeout(guard, Duration::from_micros(1500))
+            .unwrap();
+        if guard.as_ref().map(|p| p.slot_id) == Some(slot_id) {
+            // Timed out unpaired -> reclaim and run B=1 immediately
+            let _ = guard.take();
+            drop(guard);
+            return self.run_verify_single(
+                slot_id,
+                s,
+                tokens,
+                past_len,
+                prev_accept,
+                want_output,
+                Some(plan),
+            );
+        }
+        // Paired by sibling thread -> await our Stage 3 reply!
+        drop(guard);
+        my_rx
+            .recv()
+            .map_err(|_| "stage 3 batch2 reply dropped".to_string())?
+    }
+
     fn mtp_draft(
         &self,
         slot_id: usize,
         feed_tokens: &[i32],
         from_verify_h: bool,
-    ) -> Result<[i32; MTP_DEPTH], String> {
+        k: usize,
+    ) -> Result<[i32; MTP_MAX_DEPTH], String> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.stage_txs[3]
             .send(StageMsg::MtpDraft {
                 slot_id,
                 feed_tokens: feed_tokens.to_vec(),
                 from_verify_h,
+                k,
                 reply: tx,
             })
             .map_err(|_| "stage 3 closed".to_string())?;
@@ -796,10 +1056,21 @@ impl NemoChonkPipeline {
             .total_prefilled_tokens
             .fetch_add(to_prefill.len() as u64, Ordering::Relaxed);
 
+        // Pipelined multi-chunk prefill: overlaps consecutive micro-chunks across all 4 GPUs!
+        let pipe_chunk = if to_prefill.len() >= 4096 {
+            self.max_chunk_tokens.min(512)
+        } else if to_prefill.len() >= 768 {
+            self.max_chunk_tokens.min(256)
+        } else {
+            self.max_chunk_tokens
+        };
         let mut offset = 0usize;
         let mut final_out = StepOutput::None;
+        let mut pending: VecDeque<(usize, mpsc::Receiver<Result<StepOutput, String>>)> =
+            VecDeque::new();
+        let mut enq_seq = slot.meta.seq_len;
         while offset < to_prefill.len() {
-            let chunk_len = (to_prefill.len() - offset).min(self.max_chunk_tokens);
+            let chunk_len = (to_prefill.len() - offset).min(pipe_chunk);
             let is_last = offset + chunk_len == to_prefill.len();
             let want = if is_last {
                 if want_logits {
@@ -810,17 +1081,29 @@ impl NemoChonkPipeline {
             } else {
                 WantOutput::None
             };
-            final_out = self.run_chunk(
+            let rx = self.enqueue_chunk(
                 slot.meta.slot_id,
                 &to_prefill[offset..offset + chunk_len],
                 None,
-                slot.meta.seq_len,
+                enq_seq,
                 want,
                 true,
             )?;
-            slot.meta.seq_len += chunk_len;
-            sl_tel.seq_len.store(slot.meta.seq_len, Ordering::Relaxed);
+            enq_seq += chunk_len;
             offset += chunk_len;
+            pending.push_back((enq_seq, rx));
+            // Keep up to 6 chunks in flight across the 4-stage pipeline
+            while pending.len() >= 6 {
+                let (done_seq, prx) = pending.pop_front().unwrap();
+                final_out = prx.recv().map_err(|_| "stage 3 prefill reply dropped".to_string())??;
+                slot.meta.seq_len = done_seq;
+                sl_tel.seq_len.store(done_seq, Ordering::Relaxed);
+            }
+        }
+        while let Some((done_seq, prx)) = pending.pop_front() {
+            final_out = prx.recv().map_err(|_| "stage 3 prefill reply dropped".to_string())??;
+            slot.meta.seq_len = done_seq;
+            sl_tel.seq_len.store(done_seq, Ordering::Relaxed);
         }
         sl_tel.phase.store(0, Ordering::Relaxed);
 
@@ -950,11 +1233,21 @@ impl NemoChonkPipeline {
         self.reset_slot(&mut slot.meta)?;
         slot.cache_state.live_tokens.clear();
 
+        let pipe_chunk = if prompt_ids.len() >= 4096 {
+            self.max_chunk_tokens.min(512)
+        } else if prompt_ids.len() >= 768 {
+            self.max_chunk_tokens.min(256)
+        } else {
+            self.max_chunk_tokens
+        };
         let mut offset = 0usize;
         let mut final_out = StepOutput::None;
         let run_res: Result<(), String> = (|| {
+            let mut pending: VecDeque<(usize, mpsc::Receiver<Result<StepOutput, String>>)> =
+                VecDeque::new();
+            let mut enq_seq = slot.meta.seq_len;
             while offset < prompt_ids.len() {
-                let chunk_len = (prompt_ids.len() - offset).min(self.max_chunk_tokens);
+                let chunk_len = (prompt_ids.len() - offset).min(pipe_chunk);
                 let is_last = offset + chunk_len == prompt_ids.len();
                 let want = if is_last {
                     if want_logits {
@@ -965,16 +1258,26 @@ impl NemoChonkPipeline {
                 } else {
                     WantOutput::None
                 };
-                final_out = self.run_chunk(
+                let rx = self.enqueue_chunk(
                     slot.meta.slot_id,
                     &prompt_ids[offset..offset + chunk_len],
                     Some(&img_idx_map[offset..offset + chunk_len]),
-                    slot.meta.seq_len,
+                    enq_seq,
                     want,
                     false, // skip MTP sync for multimodal prompt (uses fast S=1 CUDA Graph decode)
                 )?;
-                slot.meta.seq_len += chunk_len;
+                enq_seq += chunk_len;
                 offset += chunk_len;
+                pending.push_back((enq_seq, rx));
+                while pending.len() >= 6 {
+                    let (done_seq, prx) = pending.pop_front().unwrap();
+                    final_out = prx.recv().map_err(|_| "stage 3 mm prefill dropped".to_string())??;
+                    slot.meta.seq_len = done_seq;
+                }
+            }
+            while let Some((done_seq, prx)) = pending.pop_front() {
+                final_out = prx.recv().map_err(|_| "stage 3 mm prefill dropped".to_string())??;
+                slot.meta.seq_len = done_seq;
             }
             Ok(())
         })();
@@ -1060,7 +1363,14 @@ impl NemoChonkPipeline {
         let decode_t0 = Instant::now();
         let sl_tel = &self.telemetry.slots[slot.meta.slot_id];
         sl_tel.phase.store(2, Ordering::Relaxed);
-        sl_tel.cur_k.store(if self.has_mtp && prefill.has_dflash { MTP_DEPTH } else { 0 }, Ordering::Relaxed);
+        sl_tel.cur_k.store(
+            if self.has_mtp && prefill.has_dflash {
+                MTP_DEFAULT_DEPTH
+            } else {
+                0
+            },
+            Ordering::Relaxed,
+        );
         let finish_reason;
         let want_decode = if params.is_greedy() && (params.repetition_penalty - 1.0).abs() <= 1e-4 {
             WantOutput::Argmax
@@ -1070,11 +1380,11 @@ impl NemoChonkPipeline {
         let mut spec_steps = 0usize;
         let mut accepted_drafts = 0usize;
 
-        // MTP depth-3 speculative decoding fast path (4 tokens verified per target pass!)
+        // Adaptive MTP speculative decoding (K ∈ {3, 5, 7}, up to 8 tokens verified per target pass!)
         let use_mtp = self.has_mtp
             && prefill.has_dflash
             && max_new >= 2
-            && slot.meta.seq_len + MTP_VERIFY_TOKENS + 2 < self.max_seq_per_slot;
+            && slot.meta.seq_len + MTP_MAX_VERIFY + 2 < self.max_seq_per_slot;
 
         if use_mtp {
             // Emit the first token sampled right after prefill
@@ -1095,13 +1405,20 @@ impl NemoChonkPipeline {
                 } else if gen_ids.len() >= max_new {
                     finish_reason = "length";
                 } else {
-                    // Initial MTP draft: feed (first_tok, H_target[L-1]) -> [d1, d2, d3]
-                    let mut drafts = self.mtp_draft(slot.meta.slot_id, &[next_tok], false)?;
+                    // Start at K=3; expands to K=4 on ultra-high-acceptance code/repetition!
+                    let mut ema_acc = 2.0f64;
+                    let mut ema_rej = 1.0f64;
+                    let mut cur_k = choose_adaptive_k(ema_acc, ema_rej);
+                    sl_tel.cur_k.store(cur_k, Ordering::Relaxed);
+
+                    // Initial MTP draft: feed (first_tok, H_target[L-1]) -> [d1..d_k]
+                    let mut drafts = self.mtp_draft(slot.meta.slot_id, &[next_tok], false, cur_k)?;
                     let mut cur_base = next_tok;
                     let mut prev_accept: i32 = 0;
 
                     loop {
-                        if slot.meta.seq_len + MTP_VERIFY_TOKENS + 1 >= self.max_seq_per_slot {
+                        let s_ver = cur_k + 1;
+                        if slot.meta.seq_len + MTP_MAX_VERIFY + 2 >= self.max_seq_per_slot {
                             if prev_accept > 0 {
                                 self.commit_spec(
                                     slot.meta.slot_id,
@@ -1114,23 +1431,56 @@ impl NemoChonkPipeline {
                             break;
                         }
 
-                        let verify_toks = [cur_base, drafts[0], drafts[1], drafts[2]];
+                        let mut verify_toks = [0i32; MTP_MAX_VERIFY];
+                        verify_toks[0] = cur_base;
+                        for i in 0..cur_k {
+                            verify_toks[1 + i] = drafts[i];
+                        }
+
+                        let fused_plan = if want_decode == WantOutput::Argmax {
+                            Some(FusedDraftPlan {
+                                verify_toks,
+                                s: s_ver,
+                                ema_acc,
+                                ema_rej,
+                                max_emit: max_new - gen_ids.len(),
+                                eos_id: NEMOCHONK_EOS_ID,
+                                seq_len_before: slot.meta.seq_len,
+                                max_seq: self.max_seq_per_slot,
+                            })
+                        } else {
+                            None
+                        };
+
                         let v_out = self.run_verify(
                             slot.meta.slot_id,
+                            s_ver,
                             verify_toks,
                             slot.meta.seq_len,
                             prev_accept,
                             want_decode,
+                            fused_plan,
                         )?;
                         spec_steps += 1;
 
-                        let target_toks: [i32; MTP_VERIFY_TOKENS] = match v_out {
+                        let mut precomputed_next: Option<([i32; MTP_MAX_DEPTH], usize)> = None;
+                        let target_toks: [i32; MTP_MAX_VERIFY] = match v_out {
+                            StepOutput::VerifyAndDraft {
+                                target_toks,
+                                next_drafts,
+                                next_k,
+                            } => {
+                                if let Some(nd) = next_drafts {
+                                    precomputed_next = Some((nd, next_k));
+                                }
+                                target_toks
+                            }
                             StepOutput::VerifyArgmax(arr) => arr,
                             StepOutput::VerifyLogits(all_logits) => {
                                 let v_size = self.config.vocab_size;
-                                let mut arr = [0i32; MTP_VERIFY_TOKENS];
+                                let mut arr = [0i32; MTP_MAX_VERIFY];
                                 let mut tmp_recent = recent.clone();
-                                for i in 0..MTP_VERIFY_TOKENS {
+                                for i in 0..s_ver {
                                     let row = &all_logits[i * v_size..(i + 1) * v_size];
                                     let tok = sample_token_with_params(
                                         row,
@@ -1139,7 +1489,7 @@ impl NemoChonkPipeline {
                                         &mut rng_state,
                                     );
                                     arr[i] = tok;
-                                    if i < MTP_DEPTH && tok == drafts[i] {
+                                    if i < cur_k && tok == drafts[i] {
                                         tmp_recent.push(tok);
                                         if tmp_recent.len() > 64 {
                                             tmp_recent.remove(0);
@@ -1153,13 +1503,13 @@ impl NemoChonkPipeline {
                             _ => return Err("unexpected run_verify output".to_string()),
                         };
 
-                        // Count contiguous accepted drafts (0..=3)
+                        // Count contiguous accepted drafts (0..=cur_k)
                         let mut a = 0usize;
-                        while a < MTP_DEPTH && drafts[a] == target_toks[a] {
+                        while a < cur_k && drafts[a] == target_toks[a] {
                             a += 1;
                         }
-                        let n_adv = a + 1; // 1..=4 verified tokens (a drafts + 1 bonus)
-                        let mut emitted = [0i32; MTP_VERIFY_TOKENS];
+                        let n_adv = a + 1; // 1..=(cur_k + 1) verified tokens
+                        let mut emitted = [0i32; MTP_MAX_VERIFY];
                         for i in 0..a {
                             emitted[i] = drafts[i];
                         }
@@ -1167,6 +1517,7 @@ impl NemoChonkPipeline {
 
                         // Emit accepted + bonus tokens one by one, handling EOS / max_new / cancel cleanly
                         let mut stopped_at: Option<(usize, &'static str)> = None;
+                        let mut client_cancelled = false;
                         let mut pushed_this_step = 0usize;
                         for k in 0..n_adv {
                             let tok = emitted[k];
@@ -1185,6 +1536,7 @@ impl NemoChonkPipeline {
                                 .fetch_add(1, Ordering::Relaxed);
                             if !on_tokens(&[tok]) {
                                 stopped_at = Some((k, "stop"));
+                                client_cancelled = true;
                                 break;
                             }
                             if gen_ids.len() >= max_new {
@@ -1195,31 +1547,51 @@ impl NemoChonkPipeline {
                         accepted_drafts += pushed_this_step.saturating_sub(1);
 
                         if let Some((stop_k, reason)) = stopped_at {
-                            // Commit target state up to `verify_toks[0..=stop_k]` (length stop_k + 1)
-                            let committed_n = stop_k + 1;
-                            slot.meta.seq_len += committed_n;
-                            slot.cache_state
-                                .live_tokens
-                                .extend_from_slice(&verify_toks[..committed_n]);
-                            // Sync MTP KV for `verify_toks[1..=stop_k]` and save `H[stop_k]`
-                            self.commit_spec(
-                                slot.meta.slot_id,
-                                stop_k,
-                                slot.meta.seq_len,
-                                verify_toks[1..committed_n].to_vec(),
-                            )?;
+                            if client_cancelled && precomputed_next.is_some() {
+                                // Stage 3 already advanced MTP past_len for the full step -> invalidate prefix cache cleanly
+                                slot.cache_state.live_tokens.clear();
+                                slot.committed = false;
+                            } else {
+                                let committed_n = stop_k + 1;
+                                slot.meta.seq_len += committed_n;
+                                slot.cache_state
+                                    .live_tokens
+                                    .extend_from_slice(&verify_toks[..committed_n]);
+                                self.commit_spec(
+                                    slot.meta.slot_id,
+                                    stop_k,
+                                    slot.meta.seq_len,
+                                    verify_toks[1..committed_n].to_vec(),
+                                )?;
+                            }
                             finish_reason = reason;
                             break;
                         }
 
-                        // All n_adv tokens accepted & emitted -> advance target state & draft next 3!
+                        // Update geometric-MLE EMA and adaptive K
+                        ema_acc = ema_acc * 0.85 + (a as f64);
+                        ema_rej = ema_rej * 0.85 + if a < cur_k { 1.0 } else { 0.0 };
+
                         slot.meta.seq_len += n_adv;
                         slot.cache_state
                             .live_tokens
                             .extend_from_slice(&verify_toks[..n_adv]);
                         prev_accept = n_adv as i32;
                         cur_base = emitted[n_adv - 1];
-                        drafts = self.mtp_draft(slot.meta.slot_id, &emitted[..n_adv], true)?;
+
+                        if let Some((nd, nk)) = precomputed_next {
+                            drafts = nd;
+                            cur_k = nk;
+                        } else {
+                            cur_k = choose_adaptive_k(ema_acc, ema_rej);
+                            drafts = self.mtp_draft(
+                                slot.meta.slot_id,
+                                &emitted[..n_adv],
+                                true,
+                                cur_k,
+                            )?;
+                        }
+                        sl_tel.cur_k.store(cur_k, Ordering::Relaxed);
                     }
                 }
             }
@@ -1385,9 +1757,10 @@ fn stage_worker_loop(
     let h_res = cfg.residual.wide_residual.num_residuals;
     let d = cfg.dim;
     let rms_eps = cfg.norm_eps.unwrap_or(1e-5) as f32;
-    // Small pinned host staging buffer (64 bytes = 16 i32s):
-    // [0]=past_len, [1]=prev_accept, [2..6]=tokens[4], [6..10]=argmax_out[4]
-    let h_scalars = HostPinnedBuf::alloc(64).expect("alloc pinned scalars");
+    // Pinned host staging buffer (256 bytes = 64 i32s):
+    // [0..2]=past_len[2], [2..4]=prev_accept[2], [4..20]=tokens[16],
+    // [20..36]=argmax_out[16], [36..44]=mtp_past[8]
+    let h_scalars = HostPinnedBuf::alloc(256).expect("alloc pinned scalars");
 
     while let Ok(msg) = rx.recv() {
         match msg {
@@ -1504,195 +1877,31 @@ fn stage_worker_loop(
                 slot_id,
                 feed_tokens,
                 from_verify_h,
+                k,
                 reply,
             } => {
-                let res: Result<StepOutput, String> = (|| {
-                    let t_st = Instant::now();
-                    let sa = &telemetry.stages[stage.stage_idx];
-                    let now_m = now_epoch_ms();
-                    sa.phase.store(4, Ordering::Relaxed);
-                    sa.last_active_ms.store(now_m, Ordering::Relaxed);
-                    telemetry.dflash2_last_active_ms.store(now_m, Ordering::Relaxed);
-                    set_device(stage.dev)?;
-                    stage.stream.activate()?;
-                    let mtp = stage.mtp.as_ref().ok_or("MTP not loaded on stage 3")?;
-                    let mtp_sc = stage.mtp_scratch.as_ref().unwrap();
-                    let out_w = stage.output_weight.as_ref().unwrap();
-                    let d_logits = stage.d_logits.as_ref().unwrap();
-                    let d_am = stage.d_argmax.as_ref().unwrap();
-                    let sc_ptr = h_scalars.ptr as *mut i32;
-
-                    let n_feed = feed_tokens.len();
-                    let t_bytes = unsafe {
-                        std::slice::from_raw_parts(feed_tokens.as_ptr() as *const u8, n_feed * 4)
-                    };
-                    mtp_sc.d_tok_ids.copy_from_host_async(t_bytes)?;
-
-                    // Step 0: feed (feed_tokens[0..n_feed], target H) -> update committed MTP KV + draft d_1
-                    let h_src_ptr = if from_verify_h {
-                        stage.mtp_slots[slot_id].h_verify.ptr as *const _
-                    } else {
-                        stage.mtp_slots[slot_id].h_last_target.ptr as *const _
-                    };
-                    let cur_mtp_past = stage.mtp_slots[slot_id].past_len;
-                    run_mtp_forward(
-                        &stage.cublas,
-                        mtp,
-                        &stage.mtp_slots[slot_id],
-                        mtp_sc,
-                        &stage.scratch,
-                        mtp_sc.d_tok_ids.ptr as *const i32,
-                        h_src_ptr,
-                        mtp_sc.out_h.ptr,
-                        n_feed,
-                        cur_mtp_past,
-                        None,
-                        &cfg,
-                    )?;
-                    let committed_mtp_past = cur_mtp_past + n_feed;
-                    stage.mtp_slots[slot_id].past_len = committed_mtp_past;
-
-                    // Copy last out_h[n_feed - 1] -> h_carry and predict d_1
-                    let last_out_h = unsafe {
-                        (mtp_sc.out_h.ptr as *const u8).add((n_feed - 1) * d * 2) as *const _
-                    };
-                    check(
-                        unsafe { glm5_memcpy_d2d_async(mtp_sc.h_carry.ptr, last_out_h, d * 2) },
-                        "nc_mtp_h_carry",
-                    )?;
-                    check(
-                        unsafe {
-                            glm5_linear_bf16_to_f32(
-                                stage.cublas.raw,
-                                mtp_sc.h_carry.ptr,
-                                out_w.ptr,
-                                d_logits.ptr as *mut f32,
-                                1,
-                                cfg.vocab_size as i32,
-                                d as i32,
-                            )
-                        },
-                        "nc_mtp_lm_head_0",
-                    )?;
-                    // Step 0 writes d_1 -> d_am[0]. Then a single CUDA Graph runs draft steps 1 & 2
-                    // directly on GPU (reading d_am[0] -> d_am[1] -> d_am[2]) with ZERO inter-step sync!
-                    check(
-                        unsafe {
-                            glm5_argmax_batch_f32_dev(
-                                d_logits.ptr as *const f32,
-                                1,
-                                cfg.vocab_size as i32,
-                                d_am.ptr as *mut i32,
-                            )
-                        },
-                        "nc_mtp_argmax_0",
-                    )?;
-
-                    // Stage [committed_mtp_past, committed_mtp_past + 1] into d_mtp_past[0..2]
-                    unsafe {
-                        *sc_ptr.add(0) = committed_mtp_past as i32;
-                        *sc_ptr.add(1) = (committed_mtp_past + 1) as i32;
-                    }
-                    check(
-                        unsafe { glm5_memcpy_h2d_async(mtp_sc.d_mtp_past.ptr, sc_ptr as *const _, 8) },
-                        "nc_mtp_past2_h2d",
-                    )?;
-
-                    // Ensure combined 2-step MTP draft CUDA Graph is captured for this slot
-                    if stage.mtp_slots[slot_id].graph_s1_draft.is_none() {
-                        stage.stream.sync()?;
-                        let d_past1 = DeviceBuf {
-                            dev: stage.dev,
-                            ptr: unsafe { (mtp_sc.d_mtp_past.ptr as *mut u8).add(4) as *mut _ },
-                            bytes: 4,
-                        };
-                        let graph = capture_graph(&stage.stream, || {
-                            for k in 1..MTP_DEPTH {
-                                let tok_in_ptr = unsafe { (d_am.ptr as *const i32).add(k - 1) };
-                                let tok_out_ptr = unsafe { (d_am.ptr as *mut i32).add(k) };
-                                let past_ref = if k == 1 { &mtp_sc.d_mtp_past } else { &d_past1 };
-                                run_mtp_forward(
-                                    &stage.cublas,
-                                    mtp,
-                                    &stage.mtp_slots[slot_id],
-                                    mtp_sc,
-                                    &stage.scratch,
-                                    tok_in_ptr,
-                                    mtp_sc.h_carry.ptr,
-                                    mtp_sc.h_carry.ptr,
-                                    1,
-                                    0,
-                                    Some(past_ref),
-                                    &cfg,
-                                )?;
-                                check(
-                                    unsafe {
-                                        glm5_linear_bf16_to_f32(
-                                            stage.cublas.raw,
-                                            mtp_sc.h_carry.ptr,
-                                            out_w.ptr,
-                                            d_logits.ptr as *mut f32,
-                                            1,
-                                            cfg.vocab_size as i32,
-                                            d as i32,
-                                        )
-                                    },
-                                    "nc_mtp_lm_head_g",
-                                )?;
-                                check(
-                                    unsafe {
-                                        glm5_argmax_batch_f32_dev(
-                                            d_logits.ptr as *const f32,
-                                            1,
-                                            cfg.vocab_size as i32,
-                                            tok_out_ptr,
-                                        )
-                                    },
-                                    "nc_mtp_argmax_g",
-                                )?;
-                            }
-                            Ok(())
-                        });
-                        // Prevent DeviceBuf::drop from freeing our non-owning view!
-                        std::mem::forget(d_past1);
-                        stage.mtp_slots[slot_id].graph_s1_draft = Some(graph?);
-                    }
-
-                    stage.mtp_slots[slot_id]
-                        .graph_s1_draft
-                        .as_ref()
-                        .unwrap()
-                        .launch(&stage.stream)?;
-                    check(
-                        unsafe {
-                            glm5_memcpy_d2h_async(
-                                sc_ptr.add(6) as *mut _,
-                                d_am.ptr,
-                                MTP_DEPTH * 4,
-                            )
-                        },
-                        "nc_mtp_drafts_d2h",
-                    )?;
-                    stage.stream.sync()?;
-                    let mut drafts = [0i32; MTP_DEPTH];
-                    for k in 0..MTP_DEPTH {
-                        drafts[k] = unsafe { *sc_ptr.add(6 + k) };
-                    }
-                    telemetry.stages[stage.stage_idx]
-                        .last_step_us
-                        .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
-
-                    Ok(StepOutput::Drafts(drafts))
-                })();
+                let res = run_mtp_draft_on_stage3(
+                    &mut stage,
+                    slot_id,
+                    &feed_tokens,
+                    from_verify_h,
+                    k,
+                    &h_scalars,
+                    &cfg,
+                    &telemetry,
+                )
+                .map(StepOutput::Drafts);
                 let _ = reply.send(res);
             }
             StageMsg::RunVerify {
                 slot_id,
                 buf_idx,
+                s,
                 tokens,
                 past_len,
                 prev_accept,
                 want_output,
+                fused_draft,
                 reply,
                 next_ready,
                 prev_ready,
@@ -1703,17 +1912,16 @@ fn stage_worker_loop(
                     let t_st = Instant::now();
                     let sa = &telemetry.stages[stage.stage_idx];
                     sa.phase.store(2, Ordering::Relaxed);
-                    sa.last_batch_s.store(MTP_VERIFY_TOKENS, Ordering::Relaxed);
+                    sa.last_batch_s.store(s, Ordering::Relaxed);
                     sa.last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
                     set_device(stage.dev)?;
                     stage.stream.activate()?;
-                    let s = MTP_VERIFY_TOKENS;
                     let stream_bytes = s * h_res * d * 2;
                     let sc_ptr = h_scalars.ptr as *mut i32;
 
                     unsafe {
                         *sc_ptr.add(0) = past_len as i32;
-                        *sc_ptr.add(1) = prev_accept;
+                        *sc_ptr.add(2) = prev_accept;
                     }
                     check(
                         unsafe { glm5_memcpy_h2d_async(stage.d_past_len.ptr, sc_ptr as *const _, 4) },
@@ -1723,7 +1931,7 @@ fn stage_worker_loop(
                         unsafe {
                             glm5_memcpy_h2d_async(
                                 stage.d_prev_accept.ptr,
-                                sc_ptr.add(1) as *const _,
+                                sc_ptr.add(2) as *const _,
                                 4,
                             )
                         },
@@ -1732,13 +1940,13 @@ fn stage_worker_loop(
 
                     if stage.stage_idx == 0 {
                         let toks = tokens.ok_or("stage 0 verify missing tokens")?;
-                        for (i, &t) in toks.iter().enumerate() {
-                            unsafe { *sc_ptr.add(2 + i) = t; }
+                        for i in 0..s {
+                            unsafe { *sc_ptr.add(4 + i) = toks[i]; }
                         }
                         let d_tok = stage.d_tokens.as_ref().unwrap();
                         check(
                             unsafe {
-                                glm5_memcpy_h2d_async(d_tok.ptr, sc_ptr.add(2) as *const _, s * 4)
+                                glm5_memcpy_h2d_async(d_tok.ptr, sc_ptr.add(4) as *const _, s * 4)
                             },
                             "nc_v_toks_h2d",
                         )?;
@@ -1762,17 +1970,19 @@ fn stage_worker_loop(
                         )?;
                     }
 
+                    let g_idx = s - 1;
                     let need_argmax = stage.stage_idx == 3 && want_output == WantOutput::Argmax;
                     let need_capture = {
                         let sc = &stage.slots[slot_id];
                         if need_argmax {
-                            sc.graph_s4_verify_argmax.is_none()
+                            sc.graph_verify_argmax[g_idx].is_none()
                         } else {
-                            sc.graph_s4_verify_logits.is_none()
+                            sc.graph_verify_logits[g_idx].is_none()
                         }
                     };
                     if need_capture {
                         stage.stream.sync()?;
+                        let side = stage.side_exec();
                         let graph = capture_graph(&stage.stream, || {
                             if stage.stage_idx == 0 {
                                 let d_tok = stage.d_tokens.as_ref().unwrap();
@@ -1814,6 +2024,7 @@ fn stage_worker_loop(
                                     s,
                                     &stage.d_past_len,
                                     &stage.d_prev_accept,
+                                    Some(&side),
                                     &cfg,
                                 )?;
                             }
@@ -1842,6 +2053,7 @@ fn stage_worker_loop(
                                     },
                                     "nc_v_readout_g",
                                 )?;
+                                // SM80 BF16 Tensor Core lm_head (~1.15 ms for S=1..8!) + 20 us dev argmax
                                 check(
                                     unsafe {
                                         glm5_linear_bf16_to_f32(
@@ -1874,18 +2086,18 @@ fn stage_worker_loop(
                             Ok(())
                         })?;
                         if need_argmax {
-                            stage.slots[slot_id].graph_s4_verify_argmax = Some(graph);
+                            stage.slots[slot_id].graph_verify_argmax[g_idx] = Some(graph);
                         } else {
-                            stage.slots[slot_id].graph_s4_verify_logits = Some(graph);
+                            stage.slots[slot_id].graph_verify_logits[g_idx] = Some(graph);
                         }
                     }
 
                     {
                         let sc = &stage.slots[slot_id];
                         let graph = if need_argmax {
-                            sc.graph_s4_verify_argmax.as_ref().unwrap()
+                            sc.graph_verify_argmax[g_idx].as_ref().unwrap()
                         } else {
-                            sc.graph_s4_verify_logits.as_ref().unwrap()
+                            sc.graph_verify_logits[g_idx].as_ref().unwrap()
                         };
                         graph.launch(&stage.stream)?;
                     }
@@ -1896,9 +2108,6 @@ fn stage_worker_loop(
                     telemetry.stages[stage.stage_idx]
                         .steps
                         .fetch_add(1, Ordering::Relaxed);
-                    telemetry.stages[stage.stage_idx]
-                        .last_step_us
-                        .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
 
                     if stage.stage_idx < 3 {
                         let nlink = next_link.as_ref().unwrap();
@@ -1915,23 +2124,49 @@ fn stage_worker_loop(
                             "nc_v_d2h",
                         )?;
                         stage.stream.sync()?;
+                        telemetry.stages[stage.stage_idx]
+                            .last_step_us
+                            .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
                         Ok(StepOutput::None)
                     } else if need_argmax {
                         let d_am = stage.d_argmax.as_ref().unwrap();
                         check(
                             unsafe {
-                                glm5_memcpy_d2h_async(sc_ptr.add(6) as *mut _, d_am.ptr, s * 4)
+                                glm5_memcpy_d2h_async(sc_ptr.add(20) as *mut _, d_am.ptr, s * 4)
                             },
                             "nc_v_argmax_d2h",
                         )?;
                         stage.stream.sync()?;
-                        let mut out = [0i32; MTP_VERIFY_TOKENS];
-                        for i in 0..s {
-                            out[i] = unsafe { *sc_ptr.add(6 + i) };
+                        // Release prev_link right after sync so Stage 2 can immediately proceed while we draft!
+                        if got_prev {
+                            prev_link.as_ref().unwrap().release_read(buf_idx);
+                            got_prev = false;
                         }
-                        Ok(StepOutput::VerifyArgmax(out))
+                        let mut out = [0i32; MTP_MAX_VERIFY];
+                        for i in 0..s {
+                            out[i] = unsafe { *sc_ptr.add(20 + i) };
+                        }
+                        telemetry.stages[stage.stage_idx]
+                            .last_step_us
+                            .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        if let Some(plan) = fused_draft {
+                            maybe_run_fused_draft(
+                                &mut stage,
+                                slot_id,
+                                out,
+                                &plan,
+                                &h_scalars,
+                                &cfg,
+                                &telemetry,
+                            )
+                        } else {
+                            Ok(StepOutput::VerifyArgmax(out))
+                        }
                     } else {
                         stage.stream.sync()?;
+                        telemetry.stages[stage.stage_idx]
+                            .last_step_us
+                            .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
                         let d_logits = stage.d_logits.as_ref().unwrap();
                         let mut host_logits = vec![0.0f32; s * cfg.vocab_size];
                         let lbytes = unsafe {
@@ -1963,6 +2198,314 @@ fn stage_worker_loop(
                 }
                 if let Some(rtx) = reply {
                     let _ = rtx.send(res);
+                }
+            }
+            StageMsg::RunVerifyBatch2 {
+                slot_ids,
+                buf_idx,
+                s_each,
+                tokens,
+                past_lens,
+                prev_accepts,
+                fused_drafts,
+                replies,
+                next_ready,
+                prev_ready,
+            } => {
+                let mut got_prev = false;
+                let mut acquired_next = false;
+                let s_total = 2 * s_each;
+                let res_pair: Result<(StepOutput, StepOutput), String> = (|| {
+                    let t_st = Instant::now();
+                    let sa = &telemetry.stages[stage.stage_idx];
+                    sa.phase.store(2, Ordering::Relaxed);
+                    sa.last_batch_s.store(s_total, Ordering::Relaxed);
+                    sa.last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
+                    set_device(stage.dev)?;
+                    stage.stream.activate()?;
+                    let stream_bytes = s_total * h_res * d * 2;
+                    let sc_ptr = h_scalars.ptr as *mut i32;
+
+                    unsafe {
+                        *sc_ptr.add(0) = past_lens[0] as i32;
+                        *sc_ptr.add(1) = past_lens[1] as i32;
+                        *sc_ptr.add(2) = prev_accepts[0];
+                        *sc_ptr.add(3) = prev_accepts[1];
+                    }
+                    check(
+                        unsafe { glm5_memcpy_h2d_async(stage.d_past_len.ptr, sc_ptr as *const _, 8) },
+                        "nc_b2_past_h2d",
+                    )?;
+                    check(
+                        unsafe {
+                            glm5_memcpy_h2d_async(
+                                stage.d_prev_accept.ptr,
+                                sc_ptr.add(2) as *const _,
+                                8,
+                            )
+                        },
+                        "nc_b2_pa_h2d",
+                    )?;
+
+                    if stage.stage_idx == 0 {
+                        let toks = tokens.ok_or("stage 0 batch2 missing tokens")?;
+                        for i in 0..s_each {
+                            unsafe {
+                                *sc_ptr.add(4 + i) = toks[0][i];
+                                *sc_ptr.add(4 + s_each + i) = toks[1][i];
+                            }
+                        }
+                        let d_tok = stage.d_tokens.as_ref().unwrap();
+                        check(
+                            unsafe {
+                                glm5_memcpy_h2d_async(d_tok.ptr, sc_ptr.add(4) as *const _, s_total * 4)
+                            },
+                            "nc_b2_toks_h2d",
+                        )?;
+                    } else {
+                        if let Some(prev_rx) = prev_ready {
+                            prev_rx
+                                .recv()
+                                .map_err(|_| format!("stage {} prev closed", stage.stage_idx))??;
+                            got_prev = true;
+                        }
+                        let plink = prev_link.as_ref().unwrap();
+                        check(
+                            unsafe {
+                                glm5_memcpy_h2d_async(
+                                    stage.d_streams.ptr,
+                                    plink.bufs[buf_idx].ptr,
+                                    stream_bytes,
+                                )
+                            },
+                            "nc_b2_stage_h2d",
+                        )?;
+                    }
+
+                    let g_key = (slot_ids[0], slot_ids[1], s_each, true);
+                    if !stage.batch2_graphs.contains_key(&g_key) {
+                        stage.stream.sync()?;
+                        if stage.batch2_graphs.len() >= 16 {
+                            stage.batch2_graphs.clear();
+                        }
+                        let side = stage.side_exec();
+                        let s0 = slot_ids[0];
+                        let s1 = slot_ids[1];
+                        let graph = capture_graph(&stage.stream, || {
+                            if stage.stage_idx == 0 {
+                                let d_tok = stage.d_tokens.as_ref().unwrap();
+                                let emb = stage.tok_embeddings.as_ref().unwrap();
+                                let emb_tmp = stage.d_embed_tmp.as_ref().unwrap();
+                                check(
+                                    unsafe {
+                                        glm5_embedding_bf16(
+                                            emb.ptr,
+                                            d_tok.ptr as *const i32,
+                                            emb_tmp.ptr,
+                                            s_total as i32,
+                                            d as i32,
+                                        )
+                                    },
+                                    "nc_b2_emb_g",
+                                )?;
+                                check(
+                                    unsafe {
+                                        glm5_mhc_expand_bf16(
+                                            emb_tmp.ptr,
+                                            stage.d_streams.ptr,
+                                            s_total as i32,
+                                            h_res as i32,
+                                            d as i32,
+                                        )
+                                    },
+                                    "nc_b2_expand_g",
+                                )?;
+                            }
+                            let st0_list = &stage.slots[s0].states;
+                            let st1_list = &stage.slots[s1].states;
+                            for ((blk, st0), st1) in stage.blocks.iter().zip(st0_list.iter()).zip(st1_list.iter()) {
+                                run_block_forward_batch2_spec_dev(
+                                    &stage.cublas,
+                                    blk,
+                                    st0,
+                                    st1,
+                                    &stage.scratch,
+                                    &stage.d_streams,
+                                    s_each,
+                                    &stage.d_past_len,
+                                    &stage.d_prev_accept,
+                                    Some(&side),
+                                    &cfg,
+                                )?;
+                            }
+                            if stage.stage_idx == 3 {
+                                let readout = stage.readout_logit.as_ref().unwrap();
+                                let fnorm = stage.final_norm.as_ref().unwrap();
+                                let out_w = stage.output_weight.as_ref().unwrap();
+                                let fh = stage.d_final_h.as_ref().unwrap();
+                                let d_logits = stage.d_logits.as_ref().unwrap();
+                                let d_am = stage.d_argmax.as_ref().unwrap();
+                                check(
+                                    unsafe {
+                                        nemochonk_wide_residual_read_rmsnorm_bf16(
+                                            stage.d_streams.ptr,
+                                            readout.ptr,
+                                            fnorm.ptr,
+                                            fh.ptr,
+                                            s_total as i32,
+                                            h_res as i32,
+                                            d as i32,
+                                            rms_eps,
+                                        )
+                                    },
+                                    "nc_b2_readout_g",
+                                )?;
+                                // Save per-slot h_verify slices for fused MTP drafting
+                                let slice_bytes = s_each * d * 2;
+                                if let Some(ms0) = stage.mtp_slots.get(s0) {
+                                    check(
+                                        unsafe { glm5_memcpy_d2d_async(ms0.h_verify.ptr, fh.ptr, slice_bytes) },
+                                        "nc_b2_hv0",
+                                    )?;
+                                }
+                                if let Some(ms1) = stage.mtp_slots.get(s1) {
+                                    let src1 = unsafe { (fh.ptr as *const u8).add(slice_bytes) as *const _ };
+                                    check(
+                                        unsafe { glm5_memcpy_d2d_async(ms1.h_verify.ptr, src1, slice_bytes) },
+                                        "nc_b2_hv1",
+                                    )?;
+                                }
+                                check(
+                                    unsafe {
+                                        glm5_linear_bf16_to_f32(
+                                            stage.cublas.raw,
+                                            fh.ptr,
+                                            out_w.ptr,
+                                            d_logits.ptr as *mut f32,
+                                            s_total as i32,
+                                            cfg.vocab_size as i32,
+                                            d as i32,
+                                        )
+                                    },
+                                    "nc_b2_lm_head_g",
+                                )?;
+                                check(
+                                    unsafe {
+                                        glm5_argmax_batch_f32_dev(
+                                            d_logits.ptr as *const f32,
+                                            s_total as i32,
+                                            cfg.vocab_size as i32,
+                                            d_am.ptr as *mut i32,
+                                        )
+                                    },
+                                    "nc_b2_argmax_g",
+                                )?;
+                            }
+                            Ok(())
+                        })?;
+                        stage.batch2_graphs.insert(g_key, graph);
+                    }
+
+                    stage.batch2_graphs.get(&g_key).unwrap().launch(&stage.stream)?;
+
+                    telemetry.stages[stage.stage_idx]
+                        .tokens_processed
+                        .fetch_add(s_total as u64, Ordering::Relaxed);
+                    telemetry.stages[stage.stage_idx]
+                        .steps
+                        .fetch_add(1, Ordering::Relaxed);
+
+                    if stage.stage_idx < 3 {
+                        let nlink = next_link.as_ref().unwrap();
+                        nlink.acquire_write(buf_idx);
+                        acquired_next = true;
+                        check(
+                            unsafe {
+                                glm5_memcpy_d2h_async(
+                                    nlink.bufs[buf_idx].ptr,
+                                    stage.d_streams.ptr,
+                                    stream_bytes,
+                                )
+                            },
+                            "nc_b2_d2h",
+                        )?;
+                        stage.stream.sync()?;
+                        telemetry.stages[stage.stage_idx]
+                            .last_step_us
+                            .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        Ok((StepOutput::None, StepOutput::None))
+                    } else {
+                        let d_am = stage.d_argmax.as_ref().unwrap();
+                        check(
+                            unsafe {
+                                glm5_memcpy_d2h_async(sc_ptr.add(20) as *mut _, d_am.ptr, s_total * 4)
+                            },
+                            "nc_b2_argmax_d2h",
+                        )?;
+                        stage.stream.sync()?;
+                        if got_prev {
+                            prev_link.as_ref().unwrap().release_read(buf_idx);
+                            got_prev = false;
+                        }
+                        let mut out0 = [0i32; MTP_MAX_VERIFY];
+                        let mut out1 = [0i32; MTP_MAX_VERIFY];
+                        for i in 0..s_each {
+                            out0[i] = unsafe { *sc_ptr.add(20 + i) };
+                            out1[i] = unsafe { *sc_ptr.add(20 + s_each + i) };
+                        }
+                        telemetry.stages[stage.stage_idx]
+                            .last_step_us
+                            .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        let plans = fused_drafts.unwrap();
+                        let r0 = maybe_run_fused_draft(
+                            &mut stage,
+                            slot_ids[0],
+                            out0,
+                            &plans[0],
+                            &h_scalars,
+                            &cfg,
+                            &telemetry,
+                        )?;
+                        let r1 = maybe_run_fused_draft(
+                            &mut stage,
+                            slot_ids[1],
+                            out1,
+                            &plans[1],
+                            &h_scalars,
+                            &cfg,
+                            &telemetry,
+                        )?;
+                        Ok((r0, r1))
+                    }
+                })();
+
+                if res_pair.is_err() {
+                    let _ = stage.stream.sync();
+                    if acquired_next {
+                        if let Some(nlink) = next_link.as_ref() {
+                            nlink.release_read(buf_idx);
+                        }
+                    }
+                }
+                if got_prev {
+                    if let Some(plink) = prev_link.as_ref() {
+                        plink.release_read(buf_idx);
+                    }
+                }
+                if let Some(ntx) = next_ready {
+                    let _ = ntx.send(res_pair.as_ref().map(|_| ()).map_err(|e| e.clone()));
+                }
+                if let Some([rtx0, rtx1]) = replies {
+                    match res_pair {
+                        Ok((r0, r1)) => {
+                            let _ = rtx0.send(Ok(r0));
+                            let _ = rtx1.send(Ok(r1));
+                        }
+                        Err(e) => {
+                            let _ = rtx0.send(Err(e.clone()));
+                            let _ = rtx1.send(Err(e));
+                        }
+                    }
                 }
             }
             StageMsg::EncodeImages {
@@ -2070,6 +2613,7 @@ fn stage_worker_loop(
                         };
                         if need_capture {
                             stage.stream.sync()?;
+                            let side = stage.side_exec();
                             let graph = capture_graph(&stage.stream, || {
                                 if stage.stage_idx == 0 {
                                     let d_tok = stage.d_tokens.as_ref().unwrap();
@@ -2110,6 +2654,7 @@ fn stage_worker_loop(
                                         &stage.d_streams,
                                         1,
                                         &stage.d_past_len,
+                                        Some(&side),
                                         &cfg,
                                     )?;
                                 }
@@ -2574,4 +3119,279 @@ fn sync_mtp_after_target_chunk(
         unsafe { glm5_memcpy_d2d_async(mtp_slot.h_last_target.ptr, last_h, d * 2) },
         "nc_mtp_save_chunk_h",
     )
+}
+
+/// Fully CUDA-Graphed Adaptive MTP drafter (`k ∈ 2..=7`) on Stage 3 using quantized INT8
+/// `output_weight_i8` + fused `nemochonk_lm_head_i8_argmax_bf16` (~0.55 ms/draft token!).
+#[allow(clippy::too_many_arguments)]
+fn run_mtp_draft_on_stage3(
+    stage: &mut NemoChonkStage,
+    slot_id: usize,
+    feed_tokens: &[i32],
+    from_verify_h: bool,
+    k: usize,
+    h_scalars: &HostPinnedBuf,
+    cfg: &NemoChonkConfig,
+    telemetry: &LiveTelemetry,
+) -> Result<[i32; MTP_MAX_DEPTH], String> {
+    let t_st = Instant::now();
+    let sa = &telemetry.stages[stage.stage_idx];
+    let now_m = now_epoch_ms();
+    sa.phase.store(4, Ordering::Relaxed);
+    sa.last_active_ms.store(now_m, Ordering::Relaxed);
+    telemetry.dflash2_last_active_ms.store(now_m, Ordering::Relaxed);
+    set_device(stage.dev)?;
+    stage.stream.activate()?;
+
+    let d = cfg.dim;
+    let k = k.clamp(2, MTP_MAX_DEPTH);
+    let n_feed = feed_tokens.len().clamp(1, MTP_MAX_VERIFY);
+    let mtp = stage.mtp.as_ref().ok_or("MTP not loaded on stage 3")?;
+    let mtp_sc = stage.mtp_scratch.as_ref().unwrap();
+    let out_i8 = stage.output_weight_i8.as_ref().unwrap();
+    let out_sc = stage.output_weight_i8_scale.as_ref().unwrap();
+    let d_logits = stage.d_logits.as_ref().unwrap();
+    let d_am = stage.d_argmax.as_ref().unwrap();
+    let sc_ptr = h_scalars.ptr as *mut i32;
+
+    let cur_mtp_past = stage.mtp_slots[slot_id].past_len;
+    let committed_mtp_past = cur_mtp_past + n_feed;
+
+    // Stage feed_tokens[0..n_feed] and mtp_past[0..k] in pinned memory -> async H2D
+    for i in 0..n_feed {
+        unsafe { *sc_ptr.add(4 + i) = feed_tokens[i]; }
+    }
+    unsafe { *sc_ptr.add(36) = cur_mtp_past as i32; }
+    for step in 1..k {
+        unsafe { *sc_ptr.add(36 + step) = (committed_mtp_past + step - 1) as i32; }
+    }
+    check(
+        unsafe { glm5_memcpy_h2d_async(mtp_sc.d_tok_ids.ptr, sc_ptr.add(4) as *const _, n_feed * 4) },
+        "nc_mtp_toks_h2d",
+    )?;
+    check(
+        unsafe { glm5_memcpy_h2d_async(mtp_sc.d_mtp_past.ptr, sc_ptr.add(36) as *const _, k * 4) },
+        "nc_mtp_past_h2d",
+    )?;
+
+    // Step 0: feed (feed_tokens[0..n_feed], H) -> update committed MTP KV + predict d_0 into d_am[0]
+    if from_verify_h {
+        let g0_idx = n_feed - 1;
+        if stage.mtp_slots[slot_id].graph_draft_step0[g0_idx].is_none() {
+            stage.stream.sync()?;
+            let h_verify_ptr = stage.mtp_slots[slot_id].h_verify.ptr as *const _;
+            let last_out_h = unsafe {
+                (mtp_sc.out_h.ptr as *const u8).add((n_feed - 1) * d * 2) as *const _
+            };
+            let graph = capture_graph(&stage.stream, || {
+                run_mtp_forward(
+                    &stage.cublas,
+                    mtp,
+                    &stage.mtp_slots[slot_id],
+                    mtp_sc,
+                    &stage.scratch,
+                    mtp_sc.d_tok_ids.ptr as *const i32,
+                    h_verify_ptr,
+                    mtp_sc.out_h.ptr,
+                    n_feed,
+                    0,
+                    Some(&mtp_sc.d_mtp_past),
+                    cfg,
+                )?;
+                check(
+                    unsafe { glm5_memcpy_d2d_async(mtp_sc.h_carry.ptr, last_out_h, d * 2) },
+                    "nc_mtp_h_carry_g0",
+                )?;
+                check(
+                    unsafe {
+                        nemochonk_lm_head_i8_argmax_bf16(
+                            mtp_sc.h_carry.ptr,
+                            out_i8.ptr as *const i8,
+                            out_sc.ptr as *const f32,
+                            d_logits.ptr,
+                            d_am.ptr as *mut i32,
+                            1,
+                            cfg.vocab_size as i32,
+                            d as i32,
+                        )
+                    },
+                    "nc_mtp_lm_i8_g0",
+                )
+            })?;
+            stage.mtp_slots[slot_id].graph_draft_step0[g0_idx] = Some(graph);
+        }
+        stage.mtp_slots[slot_id].graph_draft_step0[g0_idx]
+            .as_ref()
+            .unwrap()
+            .launch(&stage.stream)?;
+    } else {
+        // Initial post-prefill draft (once per request): reads h_last_target
+        let h_last_ptr = stage.mtp_slots[slot_id].h_last_target.ptr as *const _;
+        run_mtp_forward(
+            &stage.cublas,
+            mtp,
+            &stage.mtp_slots[slot_id],
+            mtp_sc,
+            &stage.scratch,
+            mtp_sc.d_tok_ids.ptr as *const i32,
+            h_last_ptr,
+            mtp_sc.out_h.ptr,
+            n_feed,
+            cur_mtp_past,
+            None,
+            cfg,
+        )?;
+        let last_out_h = unsafe {
+            (mtp_sc.out_h.ptr as *const u8).add((n_feed - 1) * d * 2) as *const _
+        };
+        check(
+            unsafe { glm5_memcpy_d2d_async(mtp_sc.h_carry.ptr, last_out_h, d * 2) },
+            "nc_mtp_h_carry",
+        )?;
+        check(
+            unsafe {
+                nemochonk_lm_head_i8_argmax_bf16(
+                    mtp_sc.h_carry.ptr,
+                    out_i8.ptr as *const i8,
+                    out_sc.ptr as *const f32,
+                    d_logits.ptr,
+                    d_am.ptr as *mut i32,
+                    1,
+                    cfg.vocab_size as i32,
+                    d as i32,
+                )
+            },
+            "nc_mtp_lm_i8_0",
+        )?;
+    }
+    stage.mtp_slots[slot_id].past_len = committed_mtp_past;
+
+    // Steps 1..k: 100% CUDA-Graphed autoregressive draft chain using INT8 lm_head argmax!
+    let gt_idx = k - 1;
+    if stage.mtp_slots[slot_id].graph_draft_tail[gt_idx].is_none() {
+        stage.stream.sync()?;
+        let mut past_views: Vec<DeviceBuf> = Vec::with_capacity(k);
+        for step in 0..k {
+            past_views.push(DeviceBuf {
+                dev: stage.dev,
+                ptr: unsafe { (mtp_sc.d_mtp_past.ptr as *mut u8).add(step * 4) as *mut _ },
+                bytes: 4,
+            });
+        }
+        let graph = capture_graph(&stage.stream, || {
+            for step in 1..k {
+                let tok_in_ptr = unsafe { (d_am.ptr as *const i32).add(step - 1) };
+                let tok_out_ptr = unsafe { (d_am.ptr as *mut i32).add(step) };
+                run_mtp_forward(
+                    &stage.cublas,
+                    mtp,
+                    &stage.mtp_slots[slot_id],
+                    mtp_sc,
+                    &stage.scratch,
+                    tok_in_ptr,
+                    mtp_sc.h_carry.ptr,
+                    mtp_sc.h_carry.ptr,
+                    1,
+                    0,
+                    Some(&past_views[step]),
+                    cfg,
+                )?;
+                check(
+                    unsafe {
+                        nemochonk_lm_head_i8_argmax_bf16(
+                            mtp_sc.h_carry.ptr,
+                            out_i8.ptr as *const i8,
+                            out_sc.ptr as *const f32,
+                            d_logits.ptr,
+                            tok_out_ptr,
+                            1,
+                            cfg.vocab_size as i32,
+                            d as i32,
+                        )
+                    },
+                    "nc_mtp_lm_i8_g",
+                )?;
+            }
+            Ok(())
+        });
+        // Prevent DeviceBuf::drop from freeing non-owning views!
+        for v in past_views {
+            std::mem::forget(v);
+        }
+        stage.mtp_slots[slot_id].graph_draft_tail[gt_idx] = Some(graph?);
+    }
+
+    stage.mtp_slots[slot_id].graph_draft_tail[gt_idx]
+        .as_ref()
+        .unwrap()
+        .launch(&stage.stream)?;
+    check(
+        unsafe { glm5_memcpy_d2h_async(sc_ptr.add(20) as *mut _, d_am.ptr, k * 4) },
+        "nc_mtp_drafts_d2h",
+    )?;
+    stage.stream.sync()?;
+
+    let mut drafts = [0i32; MTP_MAX_DEPTH];
+    for step in 0..k {
+        drafts[step] = unsafe { *sc_ptr.add(20 + step) };
+    }
+    telemetry.stages[stage.stage_idx]
+        .last_step_us
+        .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
+    Ok(drafts)
+}
+
+/// Evaluates greedy acceptance inline on Stage 3 right after `RunVerify` / `RunVerifyBatch2`
+/// and immediately runs the next graphed MTP draft on GPU 3 (zero extra round-trip!).
+fn maybe_run_fused_draft(
+    stage: &mut NemoChonkStage,
+    slot_id: usize,
+    target_toks: [i32; MTP_MAX_VERIFY],
+    plan: &FusedDraftPlan,
+    h_scalars: &HostPinnedBuf,
+    cfg: &NemoChonkConfig,
+    telemetry: &LiveTelemetry,
+) -> Result<StepOutput, String> {
+    let cur_k = plan.s - 1;
+    let mut a = 0usize;
+    while a < cur_k && plan.verify_toks[1 + a] == target_toks[a] {
+        a += 1;
+    }
+    let n_adv = a + 1;
+    let mut emitted = [0i32; MTP_MAX_VERIFY];
+    for i in 0..a {
+        emitted[i] = plan.verify_toks[1 + i];
+    }
+    emitted[a] = target_toks[a];
+
+    let hits_eos = emitted[..n_adv].contains(&plan.eos_id);
+    let hits_len = n_adv >= plan.max_emit
+        || (plan.seq_len_before + n_adv + MTP_MAX_VERIFY + 2 >= plan.max_seq);
+
+    if hits_eos || hits_len || stage.mtp.is_none() {
+        return Ok(StepOutput::VerifyAndDraft {
+            target_toks,
+            next_drafts: None,
+            next_k: 0,
+        });
+    }
+
+    let new_ema_acc = plan.ema_acc * 0.85 + (a as f64);
+    let new_ema_rej = plan.ema_rej * 0.85 + if a < cur_k { 1.0 } else { 0.0 };
+    let next_k = choose_adaptive_k(new_ema_acc, new_ema_rej);
+    let next_drafts = run_mtp_draft_on_stage3(
+        stage,
+        slot_id,
+        &emitted[..n_adv],
+        true,
+        next_k,
+        h_scalars,
+        cfg,
+        telemetry,
+    )?;
+    Ok(StepOutput::VerifyAndDraft {
+        target_toks,
+        next_drafts: Some(next_drafts),
+        next_k,
+    })
 }

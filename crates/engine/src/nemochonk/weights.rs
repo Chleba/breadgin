@@ -11,12 +11,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Number of layer slots (including empty spacers).
 pub const N_SLOTS: usize = 72;
-/// MoE-balanced, decoder-block-aligned PP4 split for 4 GPUs (port plan §5.2):
-/// - Stage 0: slots  0..20 (11 blocks: 9 GDP, 2 DSA, 7 MoE, 2 dense) + tok_embeddings
-/// - Stage 1: slots 20..36 ( 9 blocks: 7 GDP, 2 DSA, 7 MoE, 0 dense)
-/// - Stage 2: slots 36..52 ( 9 blocks: 7 GDP, 2 DSA, 7 MoE, 0 dense)
-/// - Stage 3: slots 52..72 (11 blocks: 9 GDP, 2 DSA, 7 MoE, 2 dense) + readout/norm/output/MTP
-pub const PP4_SPLITS: [usize; 4] = [20, 16, 16, 20];
+/// Compute- and VRAM-balanced, decoder-block-aligned PP4 split for 4 GPUs:
+/// Equalizes all 4 stages at ~7.8-8.2 ms/step with Tensor-Core LM head + __dp4a INT8 MTP:
+/// - Stage 0: slots  0..20 (11 blocks: 9 GDP, 2 DSA, 7 MoE, 2 dense) + tok_embeddings + ViT
+/// - Stage 1: slots 20..38 (10 blocks: 8 GDP, 2 DSA, 8 MoE, 0 dense)
+/// - Stage 2: slots 38..56 (10 blocks: 8 GDP, 2 DSA, 8 MoE, 0 dense)
+/// - Stage 3: slots 56..72 ( 9 blocks: 7 GDP, 2 DSA, 5 MoE, 2 dense) + LM head + MTP (1 DSA + 1 MoE)
+pub const PP4_SPLITS: [usize; 4] = [20, 18, 18, 16];
 
 /// Per-slot architecture kind (see `nemochonk::CANONICAL_SLOT_KINDS`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -412,18 +413,20 @@ mod tests {
         assert_eq!(SlotPlan::stage_of_slot(0), 0);
         assert_eq!(SlotPlan::stage_of_slot(19), 0);
         assert_eq!(SlotPlan::stage_of_slot(20), 1);
-        assert_eq!(SlotPlan::stage_of_slot(35), 1);
-        assert_eq!(SlotPlan::stage_of_slot(36), 2);
-        assert_eq!(SlotPlan::stage_of_slot(51), 2);
-        assert_eq!(SlotPlan::stage_of_slot(52), 3);
+        assert_eq!(SlotPlan::stage_of_slot(37), 1);
+        assert_eq!(SlotPlan::stage_of_slot(38), 2);
+        assert_eq!(SlotPlan::stage_of_slot(55), 2);
+        assert_eq!(SlotPlan::stage_of_slot(56), 3);
         assert_eq!(SlotPlan::stage_of_slot(71), 3);
         assert_eq!(SlotPlan::slots_for_stage(0), (0, 20));
-        assert_eq!(SlotPlan::slots_for_stage(1), (20, 36));
-        assert_eq!(SlotPlan::slots_for_stage(2), (36, 52));
-        assert_eq!(SlotPlan::slots_for_stage(3), (52, 72));
-        // Balanced: every stage owns exactly 7 MoE slots and 2 FullDsaMoe slots,
+        assert_eq!(SlotPlan::slots_for_stage(1), (20, 38));
+        assert_eq!(SlotPlan::slots_for_stage(2), (38, 56));
+        assert_eq!(SlotPlan::slots_for_stage(3), (56, 72));
+        // Compute+VRAM balanced split [20, 18, 18, 16] equalizing all 4 stages (~7.8-8.2 ms each),
         // and no stage starts on a continuation slot ('_' or 'D').
         let plan = SlotPlan::from_canonical();
+        let expected_moe = [7usize, 8, 8, 5];
+        let expected_dsa = [2usize, 2, 2, 2];
         for stage in 0..4 {
             let (lo, hi) = SlotPlan::slots_for_stage(stage);
             assert!(
@@ -441,8 +444,8 @@ mod tests {
                 .iter()
                 .filter(|k| matches!(k, SlotKind::FullDsaMoe))
                 .count();
-            assert_eq!(moe_cnt, 7, "stage {} MoE count", stage);
-            assert_eq!(dsa_cnt, 2, "stage {} DSA count", stage);
+            assert_eq!(moe_cnt, expected_moe[stage], "stage {} MoE count", stage);
+            assert_eq!(dsa_cnt, expected_dsa[stage], "stage {} DSA count", stage);
         }
     }
 

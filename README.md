@@ -65,23 +65,25 @@ Point `glm53f-sm80 serve` or `glm53f-sm80 generate` at a [`mistralai/NemoChonk-N
 
 - **Native MXFP4 Tensor Core & Register-LUT Kernels (`cuda/nemochonk_kernels.cu`):**
   - 1-register bit-table FP4 E2M1 decode (`0xC8643210u`) + IEEE UE8M0 scaling, zero-copy mmap H2D loader (`53.94 GiB` across 4 GPUs in `14.1 s` warm).
-  - Single-launch GPU-bucketed BF16 WMMA `16×16×16` Tensor Core MXFP4 MoE prefill (`48.1×` kernel speedup, `cos=1.000000` vs CPU oracle); 128-bit `uint4` vectorized decode W1 + zero-skip W2 (`7.5×` speedup); Split-K Sparse MQA (`3.4×` speedup); 3-Householder FP32-state GDP + Mamba2 gated RMSNorm.
-- **Per-Slot CUDA Graphs + Native MTP-3 Speculative Decoding:**
-  - `S=1` decode & `S=4` MTP-3 verify CUDA Graphs with device-scalar `d_past_len` (0..1M ctx without re-capture) and `d_prev_accept` zero-roundtrip GDP rollback/commit; built-in `mtp_layers.0.*` drafter (`1.75 GiB` on GPU 3, 1-graph combined draft steps 1&2).
+  - Single-launch GPU-bucketed BF16 WMMA `16×16×16` Tensor Core MXFP4 MoE (`S >= 8`, `48.1×` speedup, `cos=1.000000`), decode-once grouped unique-expert MXFP4 (`2 <= S <= 7`), 128-bit `uint4` vectorized `S=1`, barrier-free warp-independent 3-Householder GDP scan, shared-K multi-query DSA indexer (`4×–8×` less HBM traffic), Split-K Sparse MQA (`S <= 16`), vertically fused GDP/DSA input GEMMs, and side-stream shared-expert overlap.
+- **Per-Slot CUDA Graphs + Fused GPU-3 Adaptive MTP + `__dp4a` INT8 Draft LM-Head:**
+  - `S=1` decode & adaptive `K ∈ {3, 4}` verify CUDA Graphs with device-scalar `d_past_len` (0..1M ctx without re-capture) and `d_prev_accept` zero-roundtrip GDP rollback/commit; built-in `mtp_layers.0.*` drafter (`100%` graphed Step `0..K-1`) using a hardware **`__dp4a` INT8 `lm_head` + fused argmax** (`~0.55 ms`/draft) while target verification uses exact BF16 Tensor Core `lm_head` (**zero quality loss**).
+  - Opportunistic **`B=2` continuous micro-batching CUDA Graphs** pair concurrent users into `S=8` WMMA passes (sharing all 40 blocks' BF16 weights + LM head across 2 users) with **zero B=1 overhead**, balanced across `[20, 18, 18, 16]` (`7.3–8.2 ms` per GPU).
 - **Native 30-Layer Pixtral Vision ViT (`nemochonk/vision.rs`):**
   - Pure-Rust `mistral-common` preprocessor + 30L BF16 ViT on GPU 0 (`3.08 GiB`, `~61.6 ms` per 448×224 image), 2D RoPE, bidirectional MHA, `[D, 2, 2]` patch merger, OpenAI `image_url` & CLI `--image` support, per-slot isolated image embeddings for concurrent multimodal requests.
-- **Concurrent 4-GPU Pipeline Overlap & Live Web `/dashboard`:**
-  - Double-buffered pinned-host `XferLink` backpressure lets all 4 GPUs execute independent requests simultaneously; live `/dashboard` dynamically renders NemoChonk's `28 × 512` MoE expert heatmap, `MTP-3` tok/step, `Pixtral ViT` status, and 40-block `GDP`/`DSA` wave grid.
+- **Concurrent 4-GPU Pipeline Overlap, Pipelined Prefill & Live Web `/dashboard`:**
+  - Double-buffered pinned-host `XferLink` backpressure overlaps both independent requests and consecutive micro-chunks of long prompts across all 4 GPUs simultaneously; live `/dashboard` dynamically renders NemoChonk's `28 × 512` MoE expert heatmap, `MTP` tok/step, `Pixtral ViT` status, and 40-block `GDP`/`DSA` wave grid.
   - Full Tekken v15 chat format (`[MODEL_SETTINGS]`, `reasoning_effort`, `[THINK]`→`reasoning_content`, `[TOOL_CALLS]`/`[ARGS]`/`[TOOL_RESULTS]`).
-- **Verified Benchmarks (4× CMP 170HX 64 GiB, full stack MXFP4+BF16 + Pixtral ViT + MTP-3):**
+- **Verified Benchmarks (4× CMP 170HX 64 GiB, full stack MXFP4+BF16 + Pixtral ViT + MTP + `__dp4a` INT8 draft):**
 
 | Metric | Value | Notes |
 |---|---|---|
-| **B=1 Greedy Decode (MTP-3)** | **91.9 – 93.1 tok/s** | 3.38 tok/step (~80% draft acceptance); `65–69 tok/s` long reasoning; `48.9 tok/s` stochastic `temp=0.6` |
-| **4 Concurrent Requests (MTP-3)** | **208.9 tok/s aggregate** | `52.2–61.6 tok/s` per stream (`187.5 tok/s` with thinking enabled, `2.89×` scaling) |
-| **8 Concurrent Requests (MTP-3)** | **221.4 tok/s aggregate** | `27.7–32.1 tok/s` per stream; 8-way mixed (text + stochastic + SSE + 2× concurrent vision): `165.4 tok/s` |
-| **3K-Token Prefill / Short TTFT** | **1,295.7 tok/s** / **94.8 ms** | `18.2×` prefill speedup over naive baseline; `CHONK-4291` needle retrieved via DSA top-2048 |
-| **Auto KV Pool (`--max-num-seqs 8`)** | **8 × 1,048,576 (8.39M KV tok)** | VRAM: `42.9 / 37.5 / 37.5 / 53.8 GiB` (~11.5 GiB headroom on GPU 3); scales up to 16–32 slots |
+| **B=1 Greedy Decode (MTP)** | **95.1 tok/s** | `60–73 tok/s` chat/code with reasoning; `48.9 tok/s` stochastic `temp=0.6` |
+| **2 Concurrent Requests (`B=2`)** | **177.9 tok/s aggregate** | `93.8 + 89.0 tok/s` per stream (`1.87×` scaling via `B=2` CUDA Graphs) |
+| **4 Concurrent Requests** | **288.6 tok/s aggregate** | `72.2–86.4 tok/s` per stream simultaneously (`3.03×` scaling) |
+| **8 Concurrent Requests** | **301.4 tok/s aggregate** *(peak `341.4`)* | `37.7–44.0 tok/s` per stream across all 8 parallel users simultaneously |
+| **3K-Token Pipelined Prefill / Short TTFT** | **3,382.9 tok/s** (`758 ms`) / **94.8 ms** | `47.6×` prefill speedup over naive baseline (`2.61×` over non-pipelined); `CHONK-4291` retrieved |
+| **Auto KV Pool (`--max-num-seqs 8`)** | **8 × 1,048,576 (8.39M KV tok)** | Balanced `[20, 18, 18, 16]` VRAM: `43.1 / 40.0 / 40.0 / 50.2 GiB` (`15.3 GiB` headroom on GPU 3) |
 
 See [docs/NEMOCHONK_ARCH_SPEC.md](docs/NEMOCHONK_ARCH_SPEC.md) and [docs/NEMOCHONK_PORT_PLAN.md](docs/NEMOCHONK_PORT_PLAN.md) for architecture details and full verification history.
 

@@ -189,6 +189,16 @@ Source: `~/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Prev
     - **Peak throughput (greedy MTP-3 code):** `N=1`: **`91.9 tok/s`** → `N=4`: **`208.9 tok/s`** aggregate (`52.2–61.6 tok/s` per stream) → `N=8`: **`221.4 tok/s`** aggregate (`27.7–32.1 tok/s` per stream simultaneously).
     - **Reasoning throughput (thinking enabled):** `N=1`: `64.8 tok/s` → `N=4`: **`187.5 tok/s`** aggregate (`2.89×` scaling) → `N=8`: **`187.5 tok/s`** aggregate.
     - **8-way mixed concurrency (3 greedy + 2 stochastic `temp=0.6` + 1 SSE stream + 2 simultaneous Pixtral ViT `image_url`):** 8/8 HTTP 200, **`165.4 tok/s`** aggregate, exact math (`1952`) & vision isolation (red circle left / blue square right), zero deadlocks.
+- [x] **Phase 2.5 — Full-Stack Turbo Pass (`__dp4a` INT8 draft LM head, fused QKV, side-stream MoE, `B=2` micro-batching, pipelined prefill, balanced `[20, 18, 18, 16]` — GPU-verified 2026-12-18):**
+  - **CUDA kernels (`cuda/nemochonk_kernels.cu`):** hardware `__dp4a` INT8×INT8 `lm_head` + fused argmax (`0.55 ms`/draft, 3 KiB smem, 100% SM occupancy; exact BF16 Tensor Core `lm_head` preserved for target verification), decode-once grouped unique-expert MXFP4 (`2 <= S <= 7`) + WMMA Tensor Core MXFP4 lowered to `S >= 8`, barrier-free warp-independent 3-Householder GDP scan (`0 __syncthreads()`/tok), shared-K multi-query DSA indexer (`4×–8×` less HBM traffic), Split-K MQA extended to `S <= 16`, vectorized fused-projection split kernels.
+  - **Model & Pipeline (`weights.rs`, `model.rs`, `pipeline.rs`):** rebalanced `PP4_SPLITS = [20, 18, 18, 16]` equalizing all 4 GPUs (`7.89 / 8.24 / 8.10 / 7.29 ms` per step), vertically fused GDP (`[18528, 3072]`) & DSA (`[4752, 3072]`) input projections (zero extra VRAM), side-stream shared-expert overlap inside CUDA Graphs, 100% graphed MTP Step `0..K-1` + fused GPU-3 greedy verify+draft, pipelined multi-chunk prefill, and opportunistic **`B=2` continuous micro-batching CUDA Graphs** (`s_total = 8` WMMA).
+  - **Verified parity:** `cos = 1.000000` (Block 0 & Block 3 prefill/decode/WMMA), 67/67 workspace unit tests passing.
+  - **Verified live 8× 1M-ctx benchmarks (VRAM `43.1 / 40.0 / 40.0 / 50.2 GiB`, `15.3 GiB` headroom on GPU 3):**
+    - `N = 1`: **`95.1 tok/s`**
+    - `N = 2` (`B=2`): **`177.9 tok/s`** aggregate (`93.8 + 89.0 tok/s` per stream, `1.87×` scaling)
+    - `N = 4`: **`288.6 tok/s`** aggregate (`+38.2%` vs `208.9`, `72.2–86.4 tok/s` per stream)
+    - `N = 8`: **`301.4 tok/s`** aggregate *(peak **`341.4 tok/s`**)* (`+36.1%` vs `221.4`, `37.7–44.0 tok/s` per stream across all 8 users!)
+    - 3K-token pipelined prefill: **`3,382.9 tok/s` (`757.9 ms` TTFT)** (`+2.61×` vs `1,295.7 tok/s`), `CHONK-4291` retrieved.
 - [ ] **Optional FP8 KV cache + FP8 indexer** & single-GPU serving mode (`--tp 1 --pp 1`).
 
 ---

@@ -606,6 +606,32 @@ int nemochonk_moe_mxfp4_clamped_relu2_bf16(
     void* y_bf16,                      // [S, latent_dim]
     int S, int topk, int latent_dim, int inter_dim, float clamp_scale);
 
+// Quantize BF16 [N, K] -> INT8 [N, K] + FP32 per-row scales [N] (used for fast MTP draft lm_head)
+int nemochonk_quantize_bf16_to_i8_rowwise(
+    const void* w_bf16, int8_t* w_i8, float* scales_f32, int N, int K);
+
+// Fused INT8 W8A16 LM-Head + Argmax (scratch_buf >= S * 1024 * 8 bytes; zero 1 MiB logit write!)
+int nemochonk_lm_head_i8_argmax_bf16(
+    const void* x_bf16, const int8_t* w_i8, const float* scales_f32,
+    void* scratch_buf, int32_t* out_argmax, int S, int N, int K);
+
+// Fused exact BF16 LM-Head + Argmax (reads W ONCE across up to 8 verify tokens, zero logit write!)
+int nemochonk_lm_head_bf16_argmax(
+    const void* x_bf16, const void* w_bf16,
+    void* scratch_buf, int32_t* out_argmax, int S, int N, int K);
+
+// Vectorized split for fused GDP input projection [S, q+k+v+gate+decay+beta]
+int nemochonk_split_gdp_in_bf16(
+    const void* fused_bf16,
+    void* q_bf16, void* k_bf16, void* v_bf16, void* gate_bf16, void* decay_bf16, void* beta_bf16,
+    int S, int q_dim, int k_dim, int v_dim, int o_dim, int decay_dim, int beta_dim);
+
+// Vectorized split for fused DSA input projection [S, fused_stride] -> q, k, v, idx_k_raw, idx_w
+int nemochonk_split_dsa_in_bf16(
+    const void* fused_bf16,
+    void* q_bf16, void* k_bf16, void* v_bf16, void* idx_k_raw_bf16, void* idx_w_bf16,
+    int S, int q_dim, int kv_dim, int idx_d, int idx_h, int fused_stride);
+
 #ifdef __cplusplus
 }
 #endif

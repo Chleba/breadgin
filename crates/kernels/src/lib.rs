@@ -491,6 +491,34 @@ extern "C" {
         y_bf16: *mut c_void,
         s: i32, topk: i32, latent_dim: i32, inter_dim: i32, clamp_scale: f32,
     ) -> i32;
+
+    pub fn nemochonk_quantize_bf16_to_i8_rowwise(
+        w_bf16: *const c_void, w_i8: *mut i8, scales_f32: *mut f32, n: i32, k: i32,
+    ) -> i32;
+
+    pub fn nemochonk_lm_head_i8_argmax_bf16(
+        x_bf16: *const c_void, w_i8: *const i8, scales_f32: *const f32,
+        scratch_buf: *mut c_void, out_argmax: *mut i32, s: i32, n: i32, k: i32,
+    ) -> i32;
+
+    pub fn nemochonk_lm_head_bf16_argmax(
+        x_bf16: *const c_void, w_bf16: *const c_void,
+        scratch_buf: *mut c_void, out_argmax: *mut i32, s: i32, n: i32, k: i32,
+    ) -> i32;
+
+    pub fn nemochonk_split_gdp_in_bf16(
+        fused_bf16: *const c_void,
+        q_bf16: *mut c_void, k_bf16: *mut c_void, v_bf16: *mut c_void,
+        gate_bf16: *mut c_void, decay_bf16: *mut c_void, beta_bf16: *mut c_void,
+        s: i32, q_dim: i32, k_dim: i32, v_dim: i32, o_dim: i32, decay_dim: i32, beta_dim: i32,
+    ) -> i32;
+
+    pub fn nemochonk_split_dsa_in_bf16(
+        fused_bf16: *const c_void,
+        q_bf16: *mut c_void, k_bf16: *mut c_void, v_bf16: *mut c_void,
+        idx_k_raw_bf16: *mut c_void, idx_w_bf16: *mut c_void,
+        s: i32, q_dim: i32, kv_dim: i32, idx_d: i32, idx_h: i32, fused_stride: i32,
+    ) -> i32;
 }
 
 #[inline]

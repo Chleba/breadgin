@@ -130,6 +130,42 @@ impl ConsolidatedShards {
         DeviceBuf::from_bytes(dev, bytes)
     }
 
+    /// Vertically concatenate multiple BF16 `[rows_i, cols]` tensors into a single contiguous
+    /// GPU matrix `[aligned_total_rows, cols]` (zero-padded to a multiple of `pad_rows_to_mult`).
+    pub fn upload_concat_bf16(
+        &self,
+        dev: i32,
+        names: &[&str],
+        pad_rows_to_mult: usize,
+        cols: usize,
+    ) -> Result<(DeviceBuf, usize), String> {
+        let mut total_bytes = 0usize;
+        let mut slices = Vec::with_capacity(names.len());
+        for &name in names {
+            let (bytes, meta) = self.get_bytes(name)?;
+            if meta.dtype != "BF16" {
+                return Err(format!("tensor '{}' dtype {} != BF16", name, meta.dtype));
+            }
+            total_bytes += bytes.len();
+            slices.push(bytes);
+        }
+        let row_bytes = cols * 2;
+        let raw_rows = total_bytes / row_bytes;
+        let padded_rows = if pad_rows_to_mult > 1 {
+            raw_rows.div_ceil(pad_rows_to_mult) * pad_rows_to_mult
+        } else {
+            raw_rows
+        };
+        let mut buf = vec![0u8; padded_rows * row_bytes];
+        let mut off = 0usize;
+        for s in slices {
+            buf[off..off + s.len()].copy_from_slice(s);
+            off += s.len();
+        }
+        let dev_buf = DeviceBuf::from_bytes(dev, &buf)?;
+        Ok((dev_buf, padded_rows))
+    }
+
     /// Direct H2D upload of an F32 tensor.
     pub fn upload_f32(&self, dev: i32, name: &str) -> Result<DeviceBuf, String> {
         let (bytes, meta) = self.get_bytes(name)?;
@@ -171,13 +207,11 @@ impl WideResidualConnWeights {
 }
 
 pub struct GdpWeights {
-    pub wq: DeviceBuf,       // [3072, 3072] BF16
-    pub wk: DeviceBuf,       // [9216, 3072] BF16
-    pub wv: DeviceBuf,       // [4608, 3072] BF16
-    pub wo_gate: DeviceBuf,  // [1536, 3072] BF16
+    /// Vertically fused `[wq; wk; wv; wo_gate; w_decay; w_beta]` = `[18528, 3072]` BF16
+    /// (1 fat GEMM instead of 6 separate launches per GDP block — zero extra VRAM!)
+    pub w_in_fused: DeviceBuf,
+    pub fused_out_dim: usize,
     pub wo: DeviceBuf,       // [3072, 1536] BF16
-    pub w_decay: DeviceBuf,  // [24, 3072] BF16
-    pub w_beta: DeviceBuf,   // [72, 3072] BF16
     pub q_conv1d: DeviceBuf, // [3072, 4] BF16
     pub k_conv1d: DeviceBuf, // [9216, 4] BF16
     pub v_conv1d: DeviceBuf, // [4608, 4] BF16
@@ -187,16 +221,24 @@ pub struct GdpWeights {
 }
 
 impl GdpWeights {
-    fn load(shards: &ConsolidatedShards, dev: i32, slot: usize) -> Result<Self, String> {
+    fn load(shards: &ConsolidatedShards, dev: i32, slot: usize, dim: usize) -> Result<Self, String> {
         let p = format!("layers.{}.attention", slot);
+        let n_wq = format!("{}.wq.weight", p);
+        let n_wk = format!("{}.wk.weight", p);
+        let n_wv = format!("{}.wv.weight", p);
+        let n_wg = format!("{}.wo_gate.weight", p);
+        let n_wd = format!("{}.w_decay.weight", p);
+        let n_wb = format!("{}.w_beta.weight", p);
+        let (w_in_fused, fused_out_dim) = shards.upload_concat_bf16(
+            dev,
+            &[&n_wq, &n_wk, &n_wv, &n_wg, &n_wd, &n_wb],
+            16,
+            dim,
+        )?;
         Ok(Self {
-            wq: shards.upload_bf16(dev, &format!("{}.wq.weight", p))?,
-            wk: shards.upload_bf16(dev, &format!("{}.wk.weight", p))?,
-            wv: shards.upload_bf16(dev, &format!("{}.wv.weight", p))?,
-            wo_gate: shards.upload_bf16(dev, &format!("{}.wo_gate.weight", p))?,
+            w_in_fused,
+            fused_out_dim,
             wo: shards.upload_bf16(dev, &format!("{}.wo.weight", p))?,
-            w_decay: shards.upload_bf16(dev, &format!("{}.w_decay.weight", p))?,
-            w_beta: shards.upload_bf16(dev, &format!("{}.w_beta.weight", p))?,
             q_conv1d: shards.upload_bf16(dev, &format!("{}.q_conv1d.weight", p))?,
             k_conv1d: shards.upload_bf16(dev, &format!("{}.k_conv1d.weight", p))?,
             v_conv1d: shards.upload_bf16(dev, &format!("{}.v_conv1d.weight", p))?,
@@ -208,38 +250,44 @@ impl GdpWeights {
 }
 
 pub struct DsaMqaWeights {
-    pub wq: DeviceBuf,             // [4096, 3072] BF16
-    pub wk: DeviceBuf,             // [256, 3072] BF16
-    pub wv: DeviceBuf,             // [256, 3072] BF16
-    pub wo: DeviceBuf,             // [3072, 4096] BF16
-    pub idx_q_norm_w: DeviceBuf,   // [3072] BF16
-    pub idx_q_norm_b: DeviceBuf,   // [3072] BF16
-    pub idx_wq_b: DeviceBuf,       // [512, 3072] BF16
-    pub idx_wk: DeviceBuf,         // [128, 3072] BF16
-    pub idx_k_norm_w: DeviceBuf,   // [128] BF16
-    pub idx_k_norm_b: DeviceBuf,   // [128] BF16
-    pub idx_weights_proj: DeviceBuf, // [4, 3072] BF16
+    /// Vertically fused `[wq; wk; wv; idx_wk; idx_weights_proj]` padded to mult-of-16 (`[4752, 3072]` BF16)
+    pub w_in_fused: DeviceBuf,
+    pub fused_out_dim: usize,
+    pub wo: DeviceBuf,           // [3072, 4096] BF16
+    pub idx_q_norm_w: DeviceBuf, // [3072] BF16
+    pub idx_q_norm_b: DeviceBuf, // [3072] BF16
+    pub idx_wq_b: DeviceBuf,     // [512, 3072] BF16
+    pub idx_k_norm_w: DeviceBuf, // [128] BF16
+    pub idx_k_norm_b: DeviceBuf, // [128] BF16
 }
 
 impl DsaMqaWeights {
-    fn load(shards: &ConsolidatedShards, dev: i32, slot: usize) -> Result<Self, String> {
-        Self::load_prefix(shards, dev, &format!("layers.{}.attention", slot))
+    fn load(shards: &ConsolidatedShards, dev: i32, slot: usize, dim: usize) -> Result<Self, String> {
+        Self::load_prefix(shards, dev, &format!("layers.{}.attention", slot), dim)
     }
 
-    pub fn load_prefix(shards: &ConsolidatedShards, dev: i32, p: &str) -> Result<Self, String> {
+    pub fn load_prefix(
+        shards: &ConsolidatedShards,
+        dev: i32,
+        p: &str,
+        dim: usize,
+    ) -> Result<Self, String> {
+        let n_wq = format!("{}.wq.weight", p);
+        let n_wk = format!("{}.wk.weight", p);
+        let n_wv = format!("{}.wv.weight", p);
+        let n_ik = format!("{}.indexer.wk.weight", p);
+        let n_iw = format!("{}.indexer.weights_proj.weight", p);
+        let (w_in_fused, fused_out_dim) =
+            shards.upload_concat_bf16(dev, &[&n_wq, &n_wk, &n_wv, &n_ik, &n_iw], 16, dim)?;
         Ok(Self {
-            wq: shards.upload_bf16(dev, &format!("{}.wq.weight", p))?,
-            wk: shards.upload_bf16(dev, &format!("{}.wk.weight", p))?,
-            wv: shards.upload_bf16(dev, &format!("{}.wv.weight", p))?,
+            w_in_fused,
+            fused_out_dim,
             wo: shards.upload_bf16(dev, &format!("{}.wo.weight", p))?,
             idx_q_norm_w: shards.upload_bf16(dev, &format!("{}.indexer.q_input_norm.weight", p))?,
             idx_q_norm_b: shards.upload_bf16(dev, &format!("{}.indexer.q_input_norm.bias", p))?,
             idx_wq_b: shards.upload_bf16(dev, &format!("{}.indexer.wq_b.weight", p))?,
-            idx_wk: shards.upload_bf16(dev, &format!("{}.indexer.wk.weight", p))?,
             idx_k_norm_w: shards.upload_bf16(dev, &format!("{}.indexer.k_norm.weight", p))?,
             idx_k_norm_b: shards.upload_bf16(dev, &format!("{}.indexer.k_norm.bias", p))?,
-            idx_weights_proj: shards
-                .upload_bf16(dev, &format!("{}.indexer.weights_proj.weight", p))?,
         })
     }
 }
@@ -394,8 +442,8 @@ impl BlockWeights {
         let attn_conn =
             WideResidualConnWeights::load(shards, dev, &format!("layers.{}.attention_connection", s))?;
         let mixer = match spec.mixer {
-            BlockMixerKind::Gdp => MixerWeights::Gdp(GdpWeights::load(shards, dev, s)?),
-            BlockMixerKind::FullDsa => MixerWeights::Dsa(DsaMqaWeights::load(shards, dev, s)?),
+            BlockMixerKind::Gdp => MixerWeights::Gdp(GdpWeights::load(shards, dev, s, cfg.dim)?),
+            BlockMixerKind::FullDsa => MixerWeights::Dsa(DsaMqaWeights::load(shards, dev, s, cfg.dim)?),
         };
         let ffn = match spec.ffn {
             BlockFfnKind::None => FfnWeights::None,
@@ -422,8 +470,10 @@ impl BlockWeights {
     }
 }
 
-pub const MTP_DEPTH: usize = 3;
-pub const MTP_VERIFY_TOKENS: usize = MTP_DEPTH + 1;
+/// Maximum adaptive MTP draft depth (`K ∈ 2..=7`) and verify length (`S = K + 1 ∈ 3..=8`).
+pub const MTP_MAX_DEPTH: usize = 7;
+pub const MTP_MAX_VERIFY: usize = MTP_MAX_DEPTH + 1; // 8
+pub const MTP_DEFAULT_DEPTH: usize = 4;
 
 /// Single-layer sequential MTP drafter (`mtp_layers.0.*`, 1.75 GiB native MXFP4+BF16 on GPU 3).
 /// Exact match to `vllm/models/mistral/mistral_large5/nvidia/mtp.py`.
@@ -466,7 +516,7 @@ impl MtpWeights {
         let linear = shards.upload_bf16(dev, "mtp_linear.weight")?;
         let final_norm = shards.upload_bf16(dev, "mtp_norm.weight")?;
         let attn_norm = shards.upload_bf16(dev, &format!("{}.attention_norm.weight", p))?;
-        let dsa = DsaMqaWeights::load_prefix(shards, dev, &format!("{}.attention", p))?;
+        let dsa = DsaMqaWeights::load_prefix(shards, dev, &format!("{}.attention", p), cfg.dim)?;
         let ffn_norm = shards.upload_bf16(dev, &format!("{}.ffn_norm.weight", p))?;
         let shortcut_norm = shards.upload_bf16(dev, &format!("{}.shortcut_moe_pre_norm.weight", p))?;
         let gate = shards.upload_bf16(dev, &format!("{}.gate.weight", p))?;
@@ -523,20 +573,20 @@ impl MtpWeights {
 }
 
 pub struct MtpScratch {
-    pub d_tok_ids: DeviceBuf,   // [max_tokens] I32
-    pub emb_raw: DeviceBuf,     // [max_tokens, 3072] BF16
-    pub emb_norm: DeviceBuf,    // [max_tokens, 3072] BF16
-    pub h_norm: DeviceBuf,      // [max_tokens, 3072] BF16
-    pub cat_eh: DeviceBuf,      // [max_tokens, 6144] BF16
-    pub residual: DeviceBuf,    // [max_tokens, 3072] BF16
-    pub out_h: DeviceBuf,       // [max_tokens, 3072] BF16
-    pub h_carry: DeviceBuf,     // [1, 3072] BF16 (last target H carried across chunks / draft steps)
-    pub d_mtp_past: DeviceBuf,  // [2] I32 device scalars for draft steps 1 & 2 CUDA Graph
+    pub d_tok_ids: DeviceBuf,  // [max_tokens] I32
+    pub emb_raw: DeviceBuf,    // [max_tokens, 3072] BF16
+    pub emb_norm: DeviceBuf,   // [max_tokens, 3072] BF16
+    pub h_norm: DeviceBuf,     // [max_tokens, 3072] BF16
+    pub cat_eh: DeviceBuf,     // [max_tokens, 6144] BF16
+    pub residual: DeviceBuf,   // [max_tokens, 3072] BF16
+    pub out_h: DeviceBuf,      // [max_tokens, 3072] BF16
+    pub h_carry: DeviceBuf,    // [1, 3072] BF16 (last target H carried across chunks / draft steps)
+    pub d_mtp_past: DeviceBuf, // [MTP_MAX_DEPTH + 1] I32 device scalars for fully-graphed draft steps 0..K-1
 }
 
 impl MtpScratch {
     pub fn new(dev: i32, max_tokens: usize, cfg: &NemoChonkConfig) -> Result<Self, String> {
-        let t = max_tokens.max(MTP_VERIFY_TOKENS);
+        let t = max_tokens.max(MTP_MAX_VERIFY);
         let d = cfg.dim;
         Ok(Self {
             d_tok_ids: DeviceBuf::alloc(dev, t * 4)?,
@@ -547,7 +597,7 @@ impl MtpScratch {
             residual: DeviceBuf::alloc(dev, t * d * 2)?,
             out_h: DeviceBuf::alloc(dev, t * d * 2)?,
             h_carry: DeviceBuf::alloc_zeroed(dev, d * 2)?,
-            d_mtp_past: DeviceBuf::alloc_zeroed(dev, 8)?,
+            d_mtp_past: DeviceBuf::alloc_zeroed(dev, (MTP_MAX_DEPTH + 1) * 4)?,
         })
     }
 }
@@ -556,8 +606,11 @@ pub struct MtpSlotState {
     pub dsa: DsaMqaLayerState,
     pub past_len: usize,
     pub h_last_target: DeviceBuf, // [1, 3072] BF16 last committed target H (preserved per slot!)
-    pub h_verify: DeviceBuf,      // [MTP_VERIFY_TOKENS, 3072] BF16 per-slot verify H (safe under parallel requests!)
-    pub graph_s1_draft: Option<CudaGraphExec>,
+    pub h_verify: DeviceBuf,      // [MTP_MAX_VERIFY, 3072] BF16 per-slot verify H (safe under parallel requests!)
+    /// Fully-graphed Step 0 (feeding `n_feed ∈ 1..=8` tokens from `h_verify` -> `d_am[0]`), indexed by `n_feed - 1`
+    pub graph_draft_step0: [Option<CudaGraphExec>; MTP_MAX_VERIFY],
+    /// Fully-graphed draft steps `1..k` using INT8 fused lm_head argmax (`k ∈ 2..=7`), indexed by `k - 1`
+    pub graph_draft_tail: [Option<CudaGraphExec>; MTP_MAX_DEPTH],
 }
 
 impl MtpSlotState {
@@ -566,8 +619,9 @@ impl MtpSlotState {
             dsa: DsaMqaLayerState::new(dev, max_seq, cfg)?,
             past_len: 0,
             h_last_target: DeviceBuf::alloc_zeroed(dev, cfg.dim * 2)?,
-            h_verify: DeviceBuf::alloc_zeroed(dev, MTP_VERIFY_TOKENS * cfg.dim * 2)?,
-            graph_s1_draft: None,
+            h_verify: DeviceBuf::alloc_zeroed(dev, MTP_MAX_VERIFY * cfg.dim * 2)?,
+            graph_draft_step0: std::array::from_fn(|_| None),
+            graph_draft_tail: std::array::from_fn(|_| None),
         })
     }
 
@@ -594,11 +648,11 @@ pub struct GdpLayerState {
     pub conv_k: DeviceBuf,      // [9216, 4] BF16
     pub conv_v: DeviceBuf,      // [4608, 4] BF16
     pub ssm_state: DeviceBuf,   // [24, 64, 128] F32
-    // Speculative step snapshots [MTP_VERIFY_TOKENS, ...] for O(1) GDP rollback
-    pub conv_q_hist: DeviceBuf, // [4, 3072, 4] BF16
-    pub conv_k_hist: DeviceBuf, // [4, 9216, 4] BF16
-    pub conv_v_hist: DeviceBuf, // [4, 4608, 4] BF16
-    pub ssm_hist: DeviceBuf,    // [4, 24, 64, 128] F32
+    // Speculative step snapshots [MTP_MAX_VERIFY, ...] for O(1) GDP rollback up to K=7
+    pub conv_q_hist: DeviceBuf, // [8, 3072, 4] BF16
+    pub conv_k_hist: DeviceBuf, // [8, 9216, 4] BF16
+    pub conv_v_hist: DeviceBuf, // [8, 4608, 4] BF16
+    pub ssm_hist: DeviceBuf,    // [8, 24, 64, 128] F32
 }
 
 impl GdpLayerState {
@@ -613,10 +667,10 @@ impl GdpLayerState {
             conv_k: DeviceBuf::alloc_zeroed(dev, k_dim * k_len * 2)?,
             conv_v: DeviceBuf::alloc_zeroed(dev, v_dim * k_len * 2)?,
             ssm_state: DeviceBuf::alloc_zeroed(dev, state_elems * 4)?,
-            conv_q_hist: DeviceBuf::alloc_zeroed(dev, MTP_VERIFY_TOKENS * q_dim * k_len * 2)?,
-            conv_k_hist: DeviceBuf::alloc_zeroed(dev, MTP_VERIFY_TOKENS * k_dim * k_len * 2)?,
-            conv_v_hist: DeviceBuf::alloc_zeroed(dev, MTP_VERIFY_TOKENS * v_dim * k_len * 2)?,
-            ssm_hist: DeviceBuf::alloc_zeroed(dev, MTP_VERIFY_TOKENS * state_elems * 4)?,
+            conv_q_hist: DeviceBuf::alloc_zeroed(dev, MTP_MAX_VERIFY * q_dim * k_len * 2)?,
+            conv_k_hist: DeviceBuf::alloc_zeroed(dev, MTP_MAX_VERIFY * k_dim * k_len * 2)?,
+            conv_v_hist: DeviceBuf::alloc_zeroed(dev, MTP_MAX_VERIFY * v_dim * k_len * 2)?,
+            ssm_hist: DeviceBuf::alloc_zeroed(dev, MTP_MAX_VERIFY * state_elems * 4)?,
         })
     }
 
@@ -719,10 +773,10 @@ pub struct StageSlotCache {
     pub graph_s1_logits: Option<CudaGraphExec>,
     /// Per-slot captured CUDA Graph for S=1 decode + device argmax (stage 3 greedy)
     pub graph_s1_argmax: Option<CudaGraphExec>,
-    /// Per-slot captured CUDA Graph for S=4 MTP verify (stages 0..2, or stage 3 logits)
-    pub graph_s4_verify_logits: Option<CudaGraphExec>,
-    /// Per-slot captured CUDA Graph for S=4 MTP verify + device argmax[4] (stage 3 greedy)
-    pub graph_s4_verify_argmax: Option<CudaGraphExec>,
+    /// Per-slot captured CUDA Graphs for adaptive MTP verify (`s ∈ 2..=8`, indexed by `s - 1`)
+    pub graph_verify_logits: [Option<CudaGraphExec>; MTP_MAX_VERIFY],
+    /// Per-slot captured CUDA Graphs for adaptive MTP verify + fused BF16 argmax (`s ∈ 2..=8`)
+    pub graph_verify_argmax: [Option<CudaGraphExec>; MTP_MAX_VERIFY],
 }
 
 impl StageSlotCache {
@@ -747,8 +801,8 @@ impl StageSlotCache {
             active_img_embeds: None,
             graph_s1_logits: None,
             graph_s1_argmax: None,
-            graph_s4_verify_logits: None,
-            graph_s4_verify_argmax: None,
+            graph_verify_logits: std::array::from_fn(|_| None),
+            graph_verify_argmax: std::array::from_fn(|_| None),
         })
     }
 
@@ -800,6 +854,7 @@ pub struct NemoChonkScratch {
     pub extra_out: DeviceBuf,      // [T, 3072] BF16 (shared_out)
 
     // GDP scratch
+    pub gdp_fused_in: DeviceBuf,   // [T, 18528] BF16 (single fused GEMM output)
     pub gdp_q_raw: DeviceBuf,      // [T, 3072] BF16
     pub gdp_k_raw: DeviceBuf,      // [T, 9216] BF16
     pub gdp_v_raw: DeviceBuf,      // [T, 4608] BF16
@@ -815,6 +870,7 @@ pub struct NemoChonkScratch {
     pub gdp_normed: DeviceBuf,     // [T, 1536] BF16
 
     // DSA scratch
+    pub dsa_fused_in: DeviceBuf,   // [T, 4752] BF16 (single fused GEMM output)
     pub dsa_q: DeviceBuf,          // [T, 4096] BF16
     pub dsa_k: DeviceBuf,          // [T, 256] BF16
     pub dsa_v: DeviceBuf,          // [T, 256] BF16
@@ -826,7 +882,7 @@ pub struct NemoChonkScratch {
     pub dsa_idx_w: DeviceBuf,      // [T, 4] BF16
     pub dsa_topk_idx: DeviceBuf,   // [T, 2048] I32
     pub dsa_idx_scores: DeviceBuf, // [idx_score_tile, max_seq] F32
-    pub dsa_split_f32: DeviceBuf,  // [4, 16, 8, 258] F32 (Split-K MQA for S <= 4)
+    pub dsa_split_f32: DeviceBuf,  // [16, 16, 8, 258] F32 (Split-K MQA for S <= 16)
 
     // Dense FFN & MoE scratch
     pub dense_inter: DeviceBuf,      // [T, 12288] BF16
@@ -863,6 +919,9 @@ impl NemoChonkScratch {
         let idx_q = cfg.dsa.n_heads * cfg.dsa.head_dim;
         let idx_k = cfg.dsa.head_dim;
 
+        let gdp_fused_dim = (q_gdp + k_gdp + v_gdp + o_gdp + h_gdp + b_gdp).div_ceil(16) * 16;
+        let dsa_fused_dim = (q_dsa + 2 * kv_dsa + idx_k + cfg.dsa.n_heads).div_ceil(16) * 16;
+
         // Cap indexer score buffer to <= 64 MiB (e.g. 16 queries @ 1M ctx = 64 MiB)
         let idx_score_tile = ((64 * 1024 * 1024) / (max_seq.max(1) * 4)).clamp(1, t);
 
@@ -876,6 +935,7 @@ impl NemoChonkScratch {
             sublayer_out: DeviceBuf::alloc(dev, t * d * 2)?,
             extra_out: DeviceBuf::alloc(dev, t * d * 2)?,
 
+            gdp_fused_in: DeviceBuf::alloc(dev, t * gdp_fused_dim * 2)?,
             gdp_q_raw: DeviceBuf::alloc(dev, t * q_gdp * 2)?,
             gdp_k_raw: DeviceBuf::alloc(dev, t * k_gdp * 2)?,
             gdp_v_raw: DeviceBuf::alloc(dev, t * v_gdp * 2)?,
@@ -890,6 +950,7 @@ impl NemoChonkScratch {
             gdp_out: DeviceBuf::alloc(dev, t * o_gdp * 2)?,
             gdp_normed: DeviceBuf::alloc(dev, t * o_gdp * 2)?,
 
+            dsa_fused_in: DeviceBuf::alloc(dev, t * dsa_fused_dim * 2)?,
             dsa_q: DeviceBuf::alloc(dev, t * q_dsa * 2)?,
             dsa_k: DeviceBuf::alloc(dev, t * kv_dsa * 2)?,
             dsa_v: DeviceBuf::alloc(dev, t * kv_dsa * 2)?,
@@ -901,7 +962,7 @@ impl NemoChonkScratch {
             dsa_idx_w: DeviceBuf::alloc(dev, t * cfg.dsa.n_heads * 2)?,
             dsa_topk_idx: DeviceBuf::alloc(dev, t * cfg.dsa.topk * 4)?,
             dsa_idx_scores: DeviceBuf::alloc(dev, idx_score_tile * max_seq.max(1) * 4)?,
-            dsa_split_f32: DeviceBuf::alloc(dev, 4 * cfg.n_heads * 8 * (cfg.head_dim + 2) * 4)?,
+            dsa_split_f32: DeviceBuf::alloc(dev, 16 * cfg.n_heads * 8 * (cfg.head_dim + 2) * 4)?,
 
             dense_inter: DeviceBuf::alloc(dev, t * cfg.hidden_dim * 2)?,
             router_logits: DeviceBuf::alloc(dev, t * cfg.moe.num_experts * 4)?,
@@ -931,6 +992,16 @@ impl NemoChonkScratch {
 // Per-Block Forward Execution (matches NEMOCHONK_ARCH_SPEC.md §3)
 // ---------------------------------------------------------------------------
 
+/// Optional side-stream execution context for overlapping independent shared-expert
+/// BF16 GEMMs concurrently with routed MXFP4 MoE (100% CUDA-Graph-capture-safe!).
+pub struct SideExec<'a> {
+    pub main_stream: &'a CudaStream,
+    pub side_stream: &'a CudaStream,
+    pub side_cublas: &'a CublasHandle,
+    pub ev_main_to_side: &'a CudaEvent,
+    pub ev_side_to_main: &'a CudaEvent,
+}
+
 pub fn run_block_forward(
     cublas: &CublasHandle,
     block: &BlockWeights,
@@ -941,10 +1012,13 @@ pub fn run_block_forward(
     past_len: usize,
     cfg: &NemoChonkConfig,
 ) -> Result<(), String> {
-    run_block_forward_inner(cublas, block, state, sc, streams_bf16, s, past_len, None, None, cfg)
+    run_block_forward_inner(
+        cublas, block, state, None, sc, streams_bf16, s, past_len, None, None, None, cfg,
+    )
 }
 
 /// CUDA-Graph-safe block forward reading `past_len` from device scalar `d_past_len` (S <= sc.idx_score_tile).
+#[allow(clippy::too_many_arguments)]
 pub fn run_block_forward_dev(
     cublas: &CublasHandle,
     block: &BlockWeights,
@@ -953,12 +1027,26 @@ pub fn run_block_forward_dev(
     streams_bf16: &DeviceBuf,
     s: usize,
     d_past_len: &DeviceBuf,
+    side: Option<&SideExec<'_>>,
     cfg: &NemoChonkConfig,
 ) -> Result<(), String> {
-    run_block_forward_inner(cublas, block, state, sc, streams_bf16, s, 0, Some(d_past_len), None, cfg)
+    run_block_forward_inner(
+        cublas,
+        block,
+        state,
+        None,
+        sc,
+        streams_bf16,
+        s,
+        0,
+        Some(d_past_len),
+        None,
+        side,
+        cfg,
+    )
 }
 
-/// CUDA-Graph-safe speculative verify block forward (S = MTP_VERIFY_TOKENS = 4):
+/// CUDA-Graph-safe speculative verify block forward (`s ∈ 2..=8`):
 /// uses device-scalar `d_past_len` for DSA and `d_prev_accept` for zero-roundtrip GDP rollback/commit.
 #[allow(clippy::too_many_arguments)]
 pub fn run_block_forward_spec_dev(
@@ -970,18 +1058,53 @@ pub fn run_block_forward_spec_dev(
     s: usize,
     d_past_len: &DeviceBuf,
     d_prev_accept: &DeviceBuf,
+    side: Option<&SideExec<'_>>,
     cfg: &NemoChonkConfig,
 ) -> Result<(), String> {
     run_block_forward_inner(
         cublas,
         block,
         state,
+        None,
         sc,
         streams_bf16,
         s,
         0,
         Some(d_past_len),
         Some(d_prev_accept),
+        side,
+        cfg,
+    )
+}
+
+/// CUDA-Graph-safe 2-user micro-batched speculative verify (`s_each` tokens per slot, `2 * s_each` total).
+/// Shares ALL BF16 GDP/DSA/Shared/Dense weights and deduplicated MXFP4 experts across both slots!
+#[allow(clippy::too_many_arguments)]
+pub fn run_block_forward_batch2_spec_dev(
+    cublas: &CublasHandle,
+    block: &BlockWeights,
+    state0: &BlockState,
+    state1: &BlockState,
+    sc: &NemoChonkScratch,
+    streams_bf16: &DeviceBuf, // [2 * s_each, 3, 3072] BF16
+    s_each: usize,
+    d_past_len2: &DeviceBuf,    // [2] I32
+    d_prev_accept2: &DeviceBuf, // [2] I32
+    side: Option<&SideExec<'_>>,
+    cfg: &NemoChonkConfig,
+) -> Result<(), String> {
+    run_block_forward_inner(
+        cublas,
+        block,
+        state0,
+        Some(state1),
+        sc,
+        streams_bf16,
+        s_each,
+        0,
+        Some(d_past_len2),
+        Some(d_prev_accept2),
+        side,
         cfg,
     )
 }
@@ -991,15 +1114,18 @@ fn run_block_forward_inner(
     cublas: &CublasHandle,
     block: &BlockWeights,
     state: &BlockState,
+    state1: Option<&BlockState>,
     sc: &NemoChonkScratch,
-    streams_bf16: &DeviceBuf, // [S, 3, 3072] BF16 (mutated in place)
-    s: usize,
+    streams_bf16: &DeviceBuf, // [S_total, 3, 3072] BF16 (mutated in place)
+    s_per_slot: usize,
     past_len: usize,
     d_past_len: Option<&DeviceBuf>,
     d_prev_accept: Option<&DeviceBuf>,
+    side: Option<&SideExec<'_>>,
     cfg: &NemoChonkConfig,
 ) -> Result<(), String> {
-    let s_i = s as i32;
+    let s_total = if state1.is_some() { 2 * s_per_slot } else { s_per_slot };
+    let s_i = s_total as i32;
     let d_i = cfg.dim as i32;
     let h_res = cfg.residual.wide_residual.num_residuals as i32;
     let max_forget = cfg.residual.wide_residual.retention.max_forget as f32;
@@ -1047,13 +1173,19 @@ fn run_block_forward_inner(
         }
     }
 
-    // 2. Mixer (GDP or DSA Sparse MQA) -> sc.sublayer_out [S, 3072]
-    match (&block.mixer, state) {
-        (MixerWeights::Gdp(w), BlockState::Gdp(st)) => {
-            run_gdp_forward(cublas, w, st, sc, s, d_prev_accept, cfg)?;
+    // 2. Mixer (GDP or DSA Sparse MQA) -> sc.sublayer_out [S_total, 3072]
+    match (&block.mixer, state, state1) {
+        (MixerWeights::Gdp(w), BlockState::Gdp(st0), None) => {
+            run_gdp_forward(cublas, w, st0, None, sc, s_per_slot, d_prev_accept, cfg)?;
         }
-        (MixerWeights::Dsa(w), BlockState::Dsa(st)) => {
-            run_dsa_mqa_forward(cublas, w, st, sc, s, past_len, d_past_len, cfg)?;
+        (MixerWeights::Gdp(w), BlockState::Gdp(st0), Some(BlockState::Gdp(st1))) => {
+            run_gdp_forward(cublas, w, st0, Some(st1), sc, s_per_slot, d_prev_accept, cfg)?;
+        }
+        (MixerWeights::Dsa(w), BlockState::Dsa(st0), None) => {
+            run_dsa_mqa_forward(cublas, w, st0, None, sc, s_per_slot, past_len, d_past_len, cfg)?;
+        }
+        (MixerWeights::Dsa(w), BlockState::Dsa(st0), Some(BlockState::Dsa(st1))) => {
+            run_dsa_mqa_forward(cublas, w, st0, Some(st1), sc, s_per_slot, past_len, d_past_len, cfg)?;
         }
         _ => return Err("block mixer / state mismatch".to_string()),
     }
@@ -1178,6 +1310,54 @@ fn run_block_forward_inner(
                 "nc_wide_read_moe_shared",
             )?;
 
+            // Launch independent shared expert on side_stream concurrently with routed MXFP4 MoE!
+            if let Some(sx) = side {
+                sx.ev_main_to_side.record(sx.main_stream)?;
+                sx.ev_main_to_side.wait_on(sx.side_stream)?;
+                sx.side_stream.activate()?;
+                check(
+                    unsafe {
+                        glm5_linear_bf16(
+                            sx.side_cublas.raw,
+                            sc.ffn_in.ptr,
+                            moe.shared_w1.ptr,
+                            sc.shared_inter.ptr,
+                            s_i,
+                            inter_i,
+                            d_i,
+                        )
+                    },
+                    "nc_moe_shared_w1",
+                )?;
+                check(
+                    unsafe {
+                        nemochonk_clamped_relu2_bf16(
+                            sc.shared_inter.ptr,
+                            sc.shared_inter.ptr,
+                            s_i * inter_i,
+                            clamp_scale,
+                        )
+                    },
+                    "nc_moe_shared_relu2",
+                )?;
+                check(
+                    unsafe {
+                        glm5_linear_bf16(
+                            sx.side_cublas.raw,
+                            sc.shared_inter.ptr,
+                            moe.shared_w2.ptr,
+                            sc.extra_out.ptr,
+                            s_i,
+                            d_i,
+                            inter_i,
+                        )
+                    },
+                    "nc_moe_shared_w2",
+                )?;
+                sx.ev_side_to_main.record(sx.side_stream)?;
+                sx.main_stream.activate()?;
+            }
+
             // Router logits [S, 512] FP32 from pre-mixer sc.shortcut_in
             check(
                 unsafe {
@@ -1280,46 +1460,50 @@ fn run_block_forward_inner(
                 "nc_moe_up_proj",
             )?;
 
-            // Shared expert: ffn_in [S, 3072] -> [S, 4096] -> clamped_relu2 -> [S, 3072]
-            check(
-                unsafe {
-                    glm5_linear_bf16(
-                        cublas.raw,
-                        sc.ffn_in.ptr,
-                        moe.shared_w1.ptr,
-                        sc.shared_inter.ptr,
-                        s_i,
-                        inter_i,
-                        d_i,
-                    )
-                },
-                "nc_moe_shared_w1",
-            )?;
-            check(
-                unsafe {
-                    nemochonk_clamped_relu2_bf16(
-                        sc.shared_inter.ptr,
-                        sc.shared_inter.ptr,
-                        s_i * inter_i,
-                        clamp_scale,
-                    )
-                },
-                "nc_moe_shared_relu2",
-            )?;
-            check(
-                unsafe {
-                    glm5_linear_bf16(
-                        cublas.raw,
-                        sc.shared_inter.ptr,
-                        moe.shared_w2.ptr,
-                        sc.extra_out.ptr,
-                        s_i,
-                        d_i,
-                        inter_i,
-                    )
-                },
-                "nc_moe_shared_w2",
-            )?;
+            if let Some(sx) = side {
+                sx.ev_side_to_main.wait_on(sx.main_stream)?;
+            } else {
+                // Fallback single-stream shared expert (used in unit tests without SideExec)
+                check(
+                    unsafe {
+                        glm5_linear_bf16(
+                            cublas.raw,
+                            sc.ffn_in.ptr,
+                            moe.shared_w1.ptr,
+                            sc.shared_inter.ptr,
+                            s_i,
+                            inter_i,
+                            d_i,
+                        )
+                    },
+                    "nc_moe_shared_w1",
+                )?;
+                check(
+                    unsafe {
+                        nemochonk_clamped_relu2_bf16(
+                            sc.shared_inter.ptr,
+                            sc.shared_inter.ptr,
+                            s_i * inter_i,
+                            clamp_scale,
+                        )
+                    },
+                    "nc_moe_shared_relu2",
+                )?;
+                check(
+                    unsafe {
+                        glm5_linear_bf16(
+                            cublas.raw,
+                            sc.shared_inter.ptr,
+                            moe.shared_w2.ptr,
+                            sc.extra_out.ptr,
+                            s_i,
+                            d_i,
+                            inter_i,
+                        )
+                    },
+                    "nc_moe_shared_w2",
+                )?;
+            }
 
             // Fused add (routed_out + shared_out) + wide-residual write
             check(
@@ -1345,16 +1529,20 @@ fn run_block_forward_inner(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_gdp_forward(
     cublas: &CublasHandle,
     w: &GdpWeights,
-    st: &GdpLayerState,
+    st0: &GdpLayerState,
+    st1: Option<&GdpLayerState>,
     sc: &NemoChonkScratch,
-    s: usize,
+    s_per_slot: usize,
     d_prev_accept: Option<&DeviceBuf>,
     cfg: &NemoChonkConfig,
 ) -> Result<(), String> {
-    let s_i = s as i32;
+    let s_total = if st1.is_some() { 2 * s_per_slot } else { s_per_slot };
+    let s_tot_i = s_total as i32;
+    let s_each_i = s_per_slot as i32;
     let d_i = cfg.dim as i32;
     let h_i = cfg.gdp.n_v_heads as i32;
     let dk_i = cfg.gdp.qk_head_dim as i32;
@@ -1367,104 +1555,44 @@ fn run_gdp_forward(
     let o_dim = h_i * dv_i;
     let rms_eps = cfg.norm_eps.unwrap_or(1e-5) as f32;
 
-    // Input projections
+    // 1 single fused GEMM for [wq; wk; wv; wo_gate; w_decay; w_beta] (18528 x 3072) + vectorized split!
     check(
-        unsafe { glm5_linear_bf16(cublas.raw, sc.mixer_in.ptr, w.wq.ptr, sc.gdp_q_raw.ptr, s_i, q_dim, d_i) },
-        "nc_gdp_wq",
+        unsafe {
+            glm5_linear_bf16(
+                cublas.raw,
+                sc.mixer_in.ptr,
+                w.w_in_fused.ptr,
+                sc.gdp_fused_in.ptr,
+                s_tot_i,
+                w.fused_out_dim as i32,
+                d_i,
+            )
+        },
+        "nc_gdp_w_in_fused",
     )?;
     check(
-        unsafe { glm5_linear_bf16(cublas.raw, sc.mixer_in.ptr, w.wk.ptr, sc.gdp_k_raw.ptr, s_i, k_dim, d_i) },
-        "nc_gdp_wk",
-    )?;
-    check(
-        unsafe { glm5_linear_bf16(cublas.raw, sc.mixer_in.ptr, w.wv.ptr, sc.gdp_v_raw.ptr, s_i, v_dim, d_i) },
-        "nc_gdp_wv",
-    )?;
-    check(
-        unsafe { glm5_linear_bf16(cublas.raw, sc.mixer_in.ptr, w.wo_gate.ptr, sc.gdp_gate.ptr, s_i, o_dim, d_i) },
-        "nc_gdp_wo_gate",
-    )?;
-    check(
-        unsafe { glm5_linear_bf16(cublas.raw, sc.mixer_in.ptr, w.w_decay.ptr, sc.gdp_decay_raw.ptr, s_i, h_i, d_i) },
-        "nc_gdp_w_decay",
-    )?;
-    check(
-        unsafe { glm5_linear_bf16(cublas.raw, sc.mixer_in.ptr, w.w_beta.ptr, sc.gdp_beta_raw.ptr, s_i, h_i * hh_i, d_i) },
-        "nc_gdp_w_beta",
+        unsafe {
+            nemochonk_split_gdp_in_bf16(
+                sc.gdp_fused_in.ptr,
+                sc.gdp_q_raw.ptr,
+                sc.gdp_k_raw.ptr,
+                sc.gdp_v_raw.ptr,
+                sc.gdp_gate.ptr,
+                sc.gdp_decay_raw.ptr,
+                sc.gdp_beta_raw.ptr,
+                s_tot_i,
+                q_dim,
+                k_dim,
+                v_dim,
+                o_dim,
+                h_i,
+                h_i * hh_i,
+            )
+        },
+        "nc_gdp_split_in",
     )?;
 
-    // Independent causal conv1d + SiLU on Q, K, V (widths differ: 3072 / 9216 / 4608)
-    if let Some(d_pa) = d_prev_accept {
-        check(
-            unsafe {
-                glm5_causal_conv1d_silu_spec_d_bf16(
-                    sc.gdp_q_raw.ptr,
-                    w.q_conv1d.ptr,
-                    st.conv_q.ptr,
-                    st.conv_q_hist.ptr,
-                    d_pa.ptr as *const i32,
-                    sc.gdp_q.ptr,
-                    s_i,
-                    q_dim,
-                    kconv_i,
-                )
-            },
-            "nc_gdp_conv_q_spec",
-        )?;
-        check(
-            unsafe {
-                glm5_causal_conv1d_silu_spec_d_bf16(
-                    sc.gdp_k_raw.ptr,
-                    w.k_conv1d.ptr,
-                    st.conv_k.ptr,
-                    st.conv_k_hist.ptr,
-                    d_pa.ptr as *const i32,
-                    sc.gdp_k.ptr,
-                    s_i,
-                    k_dim,
-                    kconv_i,
-                )
-            },
-            "nc_gdp_conv_k_spec",
-        )?;
-        check(
-            unsafe {
-                glm5_causal_conv1d_silu_spec_d_bf16(
-                    sc.gdp_v_raw.ptr,
-                    w.v_conv1d.ptr,
-                    st.conv_v.ptr,
-                    st.conv_v_hist.ptr,
-                    d_pa.ptr as *const i32,
-                    sc.gdp_v.ptr,
-                    s_i,
-                    v_dim,
-                    kconv_i,
-                )
-            },
-            "nc_gdp_conv_v_spec",
-        )?;
-    } else {
-        check(
-            unsafe {
-                glm5_causal_conv1d_silu_bf16(sc.gdp_q_raw.ptr, w.q_conv1d.ptr, st.conv_q.ptr, sc.gdp_q.ptr, s_i, q_dim, kconv_i)
-            },
-            "nc_gdp_conv_q",
-        )?;
-        check(
-            unsafe {
-                glm5_causal_conv1d_silu_bf16(sc.gdp_k_raw.ptr, w.k_conv1d.ptr, st.conv_k.ptr, sc.gdp_k.ptr, s_i, k_dim, kconv_i)
-            },
-            "nc_gdp_conv_k",
-        )?;
-        check(
-            unsafe {
-                glm5_causal_conv1d_silu_bf16(sc.gdp_v_raw.ptr, w.v_conv1d.ptr, st.conv_v.ptr, sc.gdp_v.ptr, s_i, v_dim, kconv_i)
-            },
-            "nc_gdp_conv_v",
-        )?;
-    }
-
-    // FP32 gates + 3-Householder register-resident recurrence
+    // FP32 gates for all s_total tokens in 1 launch
     check(
         unsafe {
             nemochonk_gdp_gates_f32(
@@ -1474,7 +1602,7 @@ fn run_gdp_forward(
                 w.dt_bias.ptr,
                 sc.gdp_g_f32.ptr as *mut f32,
                 sc.gdp_beta_f32.ptr as *mut f32,
-                s_i,
+                s_tot_i,
                 h_i,
                 hh_i,
                 0,
@@ -1483,51 +1611,97 @@ fn run_gdp_forward(
         },
         "nc_gdp_gates",
     )?;
-    if let Some(d_pa) = d_prev_accept {
-        check(
-            unsafe {
-                nemochonk_gdp_recurrent_spec_d_bf16(
-                    sc.gdp_q.ptr,
-                    sc.gdp_k.ptr,
-                    sc.gdp_v.ptr,
-                    sc.gdp_g_f32.ptr as *const f32,
-                    sc.gdp_beta_f32.ptr as *const f32,
-                    st.ssm_state.ptr as *mut f32,
-                    st.ssm_hist.ptr as *mut f32,
-                    d_pa.ptr as *const i32,
-                    sc.gdp_out.ptr,
-                    s_i,
-                    h_i,
-                    dk_i,
-                    dv_i,
-                    hh_i,
-                )
-            },
-            "nc_gdp_recurrent_spec",
-        )?;
-    } else {
-        check(
-            unsafe {
-                nemochonk_gdp_recurrent_bf16(
-                    sc.gdp_q.ptr,
-                    sc.gdp_k.ptr,
-                    sc.gdp_v.ptr,
-                    sc.gdp_g_f32.ptr as *const f32,
-                    sc.gdp_beta_f32.ptr as *const f32,
-                    st.ssm_state.ptr as *mut f32,
-                    sc.gdp_out.ptr,
-                    s_i,
-                    h_i,
-                    dk_i,
-                    dv_i,
-                    hh_i,
-                )
-            },
-            "nc_gdp_recurrent",
-        )?;
+
+    // Per-slot causal conv1d + 3-Householder recurrent scan (loops 1x for B=1, 2x for B=2)
+    let slot_list: [(usize, &GdpLayerState); 2] = match st1 {
+        Some(s1) => [(0, st0), (1, s1)],
+        None => [(0, st0), (0, st0)],
+    };
+    let n_slots = if st1.is_some() { 2 } else { 1 };
+    for b in 0..n_slots {
+        let st = slot_list[b].1;
+        let tok_off = b * s_per_slot;
+        let q_raw_p = unsafe { (sc.gdp_q_raw.ptr as *const u8).add(tok_off * q_dim as usize * 2) as *const c_void };
+        let k_raw_p = unsafe { (sc.gdp_k_raw.ptr as *const u8).add(tok_off * k_dim as usize * 2) as *const c_void };
+        let v_raw_p = unsafe { (sc.gdp_v_raw.ptr as *const u8).add(tok_off * v_dim as usize * 2) as *const c_void };
+        let q_p = unsafe { (sc.gdp_q.ptr as *mut u8).add(tok_off * q_dim as usize * 2) as *mut c_void };
+        let k_p = unsafe { (sc.gdp_k.ptr as *mut u8).add(tok_off * k_dim as usize * 2) as *mut c_void };
+        let v_p = unsafe { (sc.gdp_v.ptr as *mut u8).add(tok_off * v_dim as usize * 2) as *mut c_void };
+        let g_p = unsafe { (sc.gdp_g_f32.ptr as *const f32).add(tok_off * h_i as usize) };
+        let beta_p = unsafe { (sc.gdp_beta_f32.ptr as *const f32).add(tok_off * (h_i * hh_i) as usize) };
+        let out_p = unsafe { (sc.gdp_out.ptr as *mut u8).add(tok_off * o_dim as usize * 2) as *mut c_void };
+
+        if let Some(d_pa) = d_prev_accept {
+            let d_pa_b = unsafe { (d_pa.ptr as *const i32).add(b) };
+            check(
+                unsafe {
+                    glm5_causal_conv1d_silu_spec_d_bf16(
+                        q_raw_p, w.q_conv1d.ptr, st.conv_q.ptr, st.conv_q_hist.ptr,
+                        d_pa_b, q_p, s_each_i, q_dim, kconv_i,
+                    )
+                },
+                "nc_gdp_conv_q_spec",
+            )?;
+            check(
+                unsafe {
+                    glm5_causal_conv1d_silu_spec_d_bf16(
+                        k_raw_p, w.k_conv1d.ptr, st.conv_k.ptr, st.conv_k_hist.ptr,
+                        d_pa_b, k_p, s_each_i, k_dim, kconv_i,
+                    )
+                },
+                "nc_gdp_conv_k_spec",
+            )?;
+            check(
+                unsafe {
+                    glm5_causal_conv1d_silu_spec_d_bf16(
+                        v_raw_p, w.v_conv1d.ptr, st.conv_v.ptr, st.conv_v_hist.ptr,
+                        d_pa_b, v_p, s_each_i, v_dim, kconv_i,
+                    )
+                },
+                "nc_gdp_conv_v_spec",
+            )?;
+            check(
+                unsafe {
+                    nemochonk_gdp_recurrent_spec_d_bf16(
+                        q_p, k_p, v_p, g_p, beta_p,
+                        st.ssm_state.ptr as *mut f32, st.ssm_hist.ptr as *mut f32,
+                        d_pa_b, out_p, s_each_i, h_i, dk_i, dv_i, hh_i,
+                    )
+                },
+                "nc_gdp_recurrent_spec",
+            )?;
+        } else {
+            check(
+                unsafe {
+                    glm5_causal_conv1d_silu_bf16(q_raw_p, w.q_conv1d.ptr, st.conv_q.ptr, q_p, s_each_i, q_dim, kconv_i)
+                },
+                "nc_gdp_conv_q",
+            )?;
+            check(
+                unsafe {
+                    glm5_causal_conv1d_silu_bf16(k_raw_p, w.k_conv1d.ptr, st.conv_k.ptr, k_p, s_each_i, k_dim, kconv_i)
+                },
+                "nc_gdp_conv_k",
+            )?;
+            check(
+                unsafe {
+                    glm5_causal_conv1d_silu_bf16(v_raw_p, w.v_conv1d.ptr, st.conv_v.ptr, v_p, s_each_i, v_dim, kconv_i)
+                },
+                "nc_gdp_conv_v",
+            )?;
+            check(
+                unsafe {
+                    nemochonk_gdp_recurrent_bf16(
+                        q_p, k_p, v_p, g_p, beta_p,
+                        st.ssm_state.ptr as *mut f32, out_p, s_each_i, h_i, dk_i, dv_i, hh_i,
+                    )
+                },
+                "nc_gdp_recurrent",
+            )?;
+        }
     }
 
-    // Mamba2 gated RMSNorm (`norm_before_gate=False`, SiLU, per-channel `[1536]` weight) + wo
+    // Mamba2 gated RMSNorm (`norm_before_gate=False`, SiLU, per-channel `[1536]` weight) + wo for all s_total!
     check(
         unsafe {
             nemochonk_rmsnorm_gated_mamba2_bf16(
@@ -1535,7 +1709,7 @@ fn run_gdp_forward(
                 sc.gdp_gate.ptr,
                 w.o_norm.ptr,
                 sc.gdp_normed.ptr,
-                s_i,
+                s_tot_i,
                 h_i,
                 dv_i,
                 rms_eps,
@@ -1545,7 +1719,7 @@ fn run_gdp_forward(
     )?;
     check(
         unsafe {
-            glm5_linear_bf16(cublas.raw, sc.gdp_normed.ptr, w.wo.ptr, sc.sublayer_out.ptr, s_i, d_i, o_dim)
+            glm5_linear_bf16(cublas.raw, sc.gdp_normed.ptr, w.wo.ptr, sc.sublayer_out.ptr, s_tot_i, d_i, o_dim)
         },
         "nc_gdp_wo",
     )?;
@@ -1556,14 +1730,17 @@ fn run_gdp_forward(
 fn run_dsa_mqa_forward(
     cublas: &CublasHandle,
     w: &DsaMqaWeights,
-    st: &DsaMqaLayerState,
+    st0: &DsaMqaLayerState,
+    st1: Option<&DsaMqaLayerState>,
     sc: &NemoChonkScratch,
-    s: usize,
+    s_per_slot: usize,
     past_len: usize,
     d_past_len: Option<&DeviceBuf>,
     cfg: &NemoChonkConfig,
 ) -> Result<(), String> {
-    let s_i = s as i32;
+    let s_total = if st1.is_some() { 2 * s_per_slot } else { s_per_slot };
+    let s_tot_i = s_total as i32;
+    let s_each_i = s_per_slot as i32;
     let d_i = cfg.dim as i32;
     let h_q = cfg.n_heads as i32;
     let hd = cfg.head_dim as i32;
@@ -1576,28 +1753,49 @@ fn run_dsa_mqa_forward(
     let topk = cfg.dsa.topk as i32;
     let attn_scale = (cfg.head_dim as f32).powf(-0.5);
 
-    if past_len + s > st.max_seq {
+    if past_len + s_per_slot > st0.max_seq {
         return Err(format!(
             "DSA KV cache overflow: past_len={} + s={} > max_seq={}",
-            past_len, s, st.max_seq
+            past_len, s_per_slot, st0.max_seq
         ));
     }
 
-    // Main QKV projections
+    // 1 single fused GEMM for [wq; wk; wv; idx_wk; idx_weights_proj] + vectorized split!
     check(
-        unsafe { glm5_linear_bf16(cublas.raw, sc.mixer_in.ptr, w.wq.ptr, sc.dsa_q.ptr, s_i, q_dim, d_i) },
-        "nc_dsa_wq",
+        unsafe {
+            glm5_linear_bf16(
+                cublas.raw,
+                sc.mixer_in.ptr,
+                w.w_in_fused.ptr,
+                sc.dsa_fused_in.ptr,
+                s_tot_i,
+                w.fused_out_dim as i32,
+                d_i,
+            )
+        },
+        "nc_dsa_w_in_fused",
     )?;
     check(
-        unsafe { glm5_linear_bf16(cublas.raw, sc.mixer_in.ptr, w.wk.ptr, sc.dsa_k.ptr, s_i, kv_dim, d_i) },
-        "nc_dsa_wk",
-    )?;
-    check(
-        unsafe { glm5_linear_bf16(cublas.raw, sc.mixer_in.ptr, w.wv.ptr, sc.dsa_v.ptr, s_i, kv_dim, d_i) },
-        "nc_dsa_wv",
+        unsafe {
+            nemochonk_split_dsa_in_bf16(
+                sc.dsa_fused_in.ptr,
+                sc.dsa_q.ptr,
+                sc.dsa_k.ptr,
+                sc.dsa_v.ptr,
+                sc.dsa_idx_k_raw.ptr,
+                sc.dsa_idx_w.ptr,
+                s_tot_i,
+                q_dim,
+                kv_dim,
+                idx_d,
+                idx_h,
+                w.fused_out_dim as i32,
+            )
+        },
+        "nc_dsa_split_in",
     )?;
 
-    // Lightning Indexer Q, K (with LayerNorm+bias), and head weights
+    // Lightning Indexer Q (with input LayerNorm+bias) & K LayerNorm across all s_total tokens
     check(
         unsafe {
             glm5_layernorm_bf16(
@@ -1605,7 +1803,7 @@ fn run_dsa_mqa_forward(
                 w.idx_q_norm_w.ptr,
                 w.idx_q_norm_b.ptr,
                 sc.dsa_idx_q_in.ptr,
-                s_i,
+                s_tot_i,
                 d_i,
                 idx_eps,
             )
@@ -1614,15 +1812,9 @@ fn run_dsa_mqa_forward(
     )?;
     check(
         unsafe {
-            glm5_linear_bf16(cublas.raw, sc.dsa_idx_q_in.ptr, w.idx_wq_b.ptr, sc.dsa_idx_q.ptr, s_i, idx_q_dim, d_i)
+            glm5_linear_bf16(cublas.raw, sc.dsa_idx_q_in.ptr, w.idx_wq_b.ptr, sc.dsa_idx_q.ptr, s_tot_i, idx_q_dim, d_i)
         },
         "nc_dsa_idx_wq_b",
-    )?;
-    check(
-        unsafe {
-            glm5_linear_bf16(cublas.raw, sc.mixer_in.ptr, w.idx_wk.ptr, sc.dsa_idx_k_raw.ptr, s_i, idx_d, d_i)
-        },
-        "nc_dsa_idx_wk",
     )?;
     check(
         unsafe {
@@ -1631,126 +1823,99 @@ fn run_dsa_mqa_forward(
                 w.idx_k_norm_w.ptr,
                 w.idx_k_norm_b.ptr,
                 sc.dsa_idx_k.ptr,
-                s_i,
+                s_tot_i,
                 idx_d,
                 idx_eps,
             )
         },
         "nc_dsa_idx_k_norm",
     )?;
-    check(
-        unsafe {
-            glm5_linear_bf16(cublas.raw, sc.mixer_in.ptr, w.idx_weights_proj.ptr, sc.dsa_idx_w.ptr, s_i, idx_h, d_i)
-        },
-        "nc_dsa_idx_w",
-    )?;
 
-    // Append K, V, and idx_K into BF16 caches + run Lightning Indexer top-2048
-    if let Some(d_pl) = d_past_len {
-        check(
-            unsafe {
-                nemochonk_dsa_append_caches_dev_bf16(
-                    st.k_cache.ptr,
-                    st.v_cache.ptr,
-                    st.idx_k_cache.ptr,
-                    sc.dsa_k.ptr,
-                    sc.dsa_v.ptr,
-                    sc.dsa_idx_k.ptr,
-                    d_pl.ptr as *const i32,
-                    s_i,
-                    hd,
-                    idx_d,
-                )
-            },
-            "nc_dsa_append_caches_dev",
-        )?;
-        check(
-            unsafe {
-                nemochonk_dsa_indexer_topk_dev_bf16(
-                    sc.dsa_idx_q.ptr,
-                    sc.dsa_idx_w.ptr,
-                    st.idx_k_cache.ptr,
-                    sc.dsa_topk_idx.ptr as *mut i32,
-                    sc.dsa_idx_scores.ptr as *mut f32,
-                    s_i,
-                    d_pl.ptr as *const i32,
-                    sc.max_seq as i32,
-                    idx_h,
-                    idx_d,
-                    topk,
-                )
-            },
-            "nc_dsa_indexer_topk_dev",
-        )?;
-    } else {
-        check(
-            unsafe {
-                nemochonk_dsa_append_caches_bf16(
-                    st.k_cache.ptr,
-                    st.v_cache.ptr,
-                    st.idx_k_cache.ptr,
-                    sc.dsa_k.ptr,
-                    sc.dsa_v.ptr,
-                    sc.dsa_idx_k.ptr,
-                    past_len as i32,
-                    s_i,
-                    hd,
-                    idx_d,
-                )
-            },
-            "nc_dsa_append_caches",
-        )?;
+    // Per-slot KV append + Lightning Indexer + Sparse MQA Attention (1x for B=1, 2x for B=2)
+    let slot_list: [(usize, &DsaMqaLayerState); 2] = match st1 {
+        Some(s1) => [(0, st0), (1, s1)],
+        None => [(0, st0), (0, st0)],
+    };
+    let n_slots = if st1.is_some() { 2 } else { 1 };
+    for b in 0..n_slots {
+        let st = slot_list[b].1;
+        let tok_off = b * s_per_slot;
+        let q_p = unsafe { (sc.dsa_q.ptr as *const u8).add(tok_off * q_dim as usize * 2) as *const c_void };
+        let k_p = unsafe { (sc.dsa_k.ptr as *const u8).add(tok_off * kv_dim as usize * 2) as *const c_void };
+        let v_p = unsafe { (sc.dsa_v.ptr as *const u8).add(tok_off * kv_dim as usize * 2) as *const c_void };
+        let idx_q_p = unsafe { (sc.dsa_idx_q.ptr as *const u8).add(tok_off * idx_q_dim as usize * 2) as *const c_void };
+        let idx_k_p = unsafe { (sc.dsa_idx_k.ptr as *const u8).add(tok_off * idx_d as usize * 2) as *const c_void };
+        let idx_w_p = unsafe { (sc.dsa_idx_w.ptr as *const u8).add(tok_off * idx_h as usize * 2) as *const c_void };
+        let topk_p = unsafe { (sc.dsa_topk_idx.ptr as *mut i32).add(tok_off * topk as usize) };
+        let attn_out_p = unsafe { (sc.dsa_attn_out.ptr as *mut u8).add(tok_off * q_dim as usize * 2) as *mut c_void };
 
-        // Run indexer top-k in tiles <= sc.idx_score_tile so score scratch stays bounded (<=64 MiB)
-        let mut off = 0usize;
-        while off < s {
-            let tile = (s - off).min(sc.idx_score_tile);
-            let q_ptr = unsafe { (sc.dsa_idx_q.ptr as *const u8).add(off * idx_q_dim as usize * 2) as *const c_void };
-            let w_ptr = unsafe { (sc.dsa_idx_w.ptr as *const u8).add(off * idx_h as usize * 2) as *const c_void };
-            let out_ptr = unsafe { (sc.dsa_topk_idx.ptr as *mut i32).add(off * topk as usize) };
+        if let Some(d_pl) = d_past_len {
+            let d_pl_b = unsafe { (d_pl.ptr as *const i32).add(b) };
             check(
                 unsafe {
-                    nemochonk_dsa_indexer_topk_bf16(
-                        q_ptr,
-                        w_ptr,
-                        st.idx_k_cache.ptr,
-                        out_ptr,
-                        sc.dsa_idx_scores.ptr as *mut f32,
-                        tile as i32,
-                        (past_len + off) as i32,
-                        idx_h,
-                        idx_d,
-                        topk,
+                    nemochonk_dsa_append_caches_dev_bf16(
+                        st.k_cache.ptr, st.v_cache.ptr, st.idx_k_cache.ptr,
+                        k_p, v_p, idx_k_p, d_pl_b, s_each_i, hd, idx_d,
                     )
                 },
-                "nc_dsa_indexer_topk",
+                "nc_dsa_append_caches_dev",
             )?;
-            off += tile;
+            check(
+                unsafe {
+                    nemochonk_dsa_indexer_topk_dev_bf16(
+                        idx_q_p, idx_w_p, st.idx_k_cache.ptr,
+                        topk_p, sc.dsa_idx_scores.ptr as *mut f32,
+                        s_each_i, d_pl_b, sc.max_seq as i32, idx_h, idx_d, topk,
+                    )
+                },
+                "nc_dsa_indexer_topk_dev",
+            )?;
+        } else {
+            check(
+                unsafe {
+                    nemochonk_dsa_append_caches_bf16(
+                        st.k_cache.ptr, st.v_cache.ptr, st.idx_k_cache.ptr,
+                        k_p, v_p, idx_k_p, past_len as i32, s_each_i, hd, idx_d,
+                    )
+                },
+                "nc_dsa_append_caches",
+            )?;
+            let mut off = 0usize;
+            while off < s_per_slot {
+                let tile = (s_per_slot - off).min(sc.idx_score_tile);
+                let q_tile = unsafe { (idx_q_p as *const u8).add(off * idx_q_dim as usize * 2) as *const c_void };
+                let w_tile = unsafe { (idx_w_p as *const u8).add(off * idx_h as usize * 2) as *const c_void };
+                let out_tile = unsafe { topk_p.add(off * topk as usize) };
+                check(
+                    unsafe {
+                        nemochonk_dsa_indexer_topk_bf16(
+                            q_tile, w_tile, st.idx_k_cache.ptr,
+                            out_tile, sc.dsa_idx_scores.ptr as *mut f32,
+                            tile as i32, (past_len + off) as i32, idx_h, idx_d, topk,
+                        )
+                    },
+                    "nc_dsa_indexer_topk",
+                )?;
+                off += tile;
+            }
         }
+
+        check(
+            unsafe {
+                nemochonk_sparse_mqa_attn_bf16(
+                    q_p, st.k_cache.ptr, st.v_cache.ptr,
+                    topk_p as *const i32, attn_out_p, sc.dsa_split_f32.ptr as *mut f32,
+                    s_each_i, h_q, hd, topk, attn_scale,
+                )
+            },
+            "nc_sparse_mqa_attn",
+        )?;
     }
 
-    // Sparse MQA attention over selected top-2048 indices + wo
+    // Output projection for all s_total tokens in 1 fat GEMM!
     check(
         unsafe {
-            nemochonk_sparse_mqa_attn_bf16(
-                sc.dsa_q.ptr,
-                st.k_cache.ptr,
-                st.v_cache.ptr,
-                sc.dsa_topk_idx.ptr as *const i32,
-                sc.dsa_attn_out.ptr,
-                sc.dsa_split_f32.ptr as *mut f32,
-                s_i,
-                h_q,
-                hd,
-                topk,
-                attn_scale,
-            )
-        },
-        "nc_sparse_mqa_attn",
-    )?;
-    check(
-        unsafe {
-            glm5_linear_bf16(cublas.raw, sc.dsa_attn_out.ptr, w.wo.ptr, sc.sublayer_out.ptr, s_i, d_i, q_dim)
+            glm5_linear_bf16(cublas.raw, sc.dsa_attn_out.ptr, w.wo.ptr, sc.sublayer_out.ptr, s_tot_i, d_i, q_dim)
         },
         "nc_dsa_wo",
     )?;
@@ -1820,7 +1985,7 @@ pub fn run_mtp_forward(
     )?;
 
     // 3. Sparse MQA attention -> residual += attn_out
-    run_dsa_mqa_forward(cublas, &mtp.dsa, &mtp_st.dsa, sc, s, past_len, d_past_len, cfg)?;
+    run_dsa_mqa_forward(cublas, &mtp.dsa, &mtp_st.dsa, None, sc, s, past_len, d_past_len, cfg)?;
     check(
         unsafe { glm5_add_bf16(mtp_sc.residual.ptr, sc.sublayer_out.ptr, mtp_sc.residual.ptr, s_i * d_i) },
         "nc_mtp_attn_res",
@@ -1929,7 +2094,7 @@ pub fn run_mtp_forward(
 }
 
 // ---------------------------------------------------------------------------
-// Per-Stage Container (4 stages across GPUs 0..3 using balanced 20/16/16/20 split)
+// Per-Stage Container (4 stages across GPUs 0..3 using balanced 20/21/22/9 split)
 // ---------------------------------------------------------------------------
 
 pub struct NemoChonkStage {
@@ -1937,31 +2102,51 @@ pub struct NemoChonkStage {
     pub dev: i32,
     pub cublas: CublasHandle,
     pub stream: CudaStream,
+    /// Side stream + cuBLAS + events for concurrent shared-expert overlap inside CUDA Graphs
+    pub side_stream: CudaStream,
+    pub side_cublas: CublasHandle,
+    pub ev_main_to_side: CudaEvent,
+    pub ev_side_to_main: CudaEvent,
     pub blocks: Vec<BlockWeights>,
-    pub tok_embeddings: Option<DeviceBuf>, // stage 0: [262144, 3072] BF16
-    pub readout_logit: Option<DeviceBuf>,  // stage 3: [3] BF16
-    pub final_norm: Option<DeviceBuf>,     // stage 3: [3072] BF16
-    pub output_weight: Option<DeviceBuf>,  // stage 3: [262144, 3072] BF16
-    pub d_tokens: Option<DeviceBuf>,       // stage 0: [max_chunk_tokens] I32
-    pub d_embed_tmp: Option<DeviceBuf>,    // stage 0: [max_chunk_tokens, 3072] BF16
-    pub d_final_h: Option<DeviceBuf>,      // stage 3: [max_chunk_tokens, 3072] BF16
-    pub d_logits: Option<DeviceBuf>,       // stage 3: [MTP_VERIFY_TOKENS, 262144] F32
-    pub d_argmax: Option<DeviceBuf>,       // stage 3: [MTP_VERIFY_TOKENS] I32
-    pub d_past_len: DeviceBuf,             // [1] I32 device scalar for CUDA Graph decode/verify
-    pub d_prev_accept: DeviceBuf,          // [1] I32 device scalar for zero-roundtrip GDP spec commit
-    pub d_streams: DeviceBuf,              // [max_chunk_tokens, 3, 3072] BF16
+    pub tok_embeddings: Option<DeviceBuf>,        // stage 0: [262144, 3072] BF16
+    pub readout_logit: Option<DeviceBuf>,         // stage 3: [3] BF16
+    pub final_norm: Option<DeviceBuf>,            // stage 3: [3072] BF16
+    pub output_weight: Option<DeviceBuf>,         // stage 3: [262144, 3072] BF16 (exact target!)
+    pub output_weight_i8: Option<DeviceBuf>,      // stage 3: [262144, 3072] INT8 (fast MTP draft!)
+    pub output_weight_i8_scale: Option<DeviceBuf>,// stage 3: [262144] F32
+    pub d_tokens: Option<DeviceBuf>,              // stage 0: [max_chunk_tokens] I32
+    pub d_embed_tmp: Option<DeviceBuf>,           // stage 0: [max_chunk_tokens, 3072] BF16
+    pub d_final_h: Option<DeviceBuf>,             // stage 3: [max_chunk_tokens, 3072] BF16
+    pub d_logits: Option<DeviceBuf>,              // stage 3: [2 * MTP_MAX_VERIFY, 262144] F32 (also argmax scratch)
+    pub d_argmax: Option<DeviceBuf>,              // stage 3: [2 * MTP_MAX_VERIFY] I32
+    pub d_past_len: DeviceBuf,                    // [2] I32 device scalars for B=1 / B=2 graphs
+    pub d_prev_accept: DeviceBuf,                 // [2] I32 device scalars for B=1 / B=2 spec GDP commit
+    pub d_streams: DeviceBuf,                     // [max_chunk_tokens, 3, 3072] BF16
     pub scratch: NemoChonkScratch,
     pub slots: Vec<StageSlotCache>,
+    /// Bounded cache (<= 16 entries) of 2-user micro-batched verify CUDA Graphs: (slot0, slot1, s_each, argmax)
+    pub batch2_graphs: HashMap<(usize, usize, usize, bool), CudaGraphExec>,
     // Stage 0 optional Pixtral Vision Encoder (30-layer BF16 ViT, 3.08 GiB on GPU 0)
     pub vision: Option<NemoChonkVision>,
     pub d_img_idx: Option<DeviceBuf>, // stage 0: [max_chunk_tokens] I32
-    // Stage 3 optional MTP depth-3 speculative drafter
+    // Stage 3 optional Adaptive MTP (K=2..7) speculative drafter
     pub mtp: Option<MtpWeights>,
     pub mtp_scratch: Option<MtpScratch>,
     pub mtp_slots: Vec<MtpSlotState>,
 }
 
 impl NemoChonkStage {
+    #[inline]
+    pub fn side_exec(&self) -> SideExec<'_> {
+        SideExec {
+            main_stream: &self.stream,
+            side_stream: &self.side_stream,
+            side_cublas: &self.side_cublas,
+            ev_main_to_side: &self.ev_main_to_side,
+            ev_side_to_main: &self.ev_side_to_main,
+        }
+    }
+
     pub fn load_stage(
         shards: &ConsolidatedShards,
         cfg: &NemoChonkConfig,
@@ -1975,6 +2160,11 @@ impl NemoChonkStage {
         let stream = CudaStream::new(dev)?;
         let cublas = CublasHandle::new(dev)?;
         cublas.set_stream(&stream)?;
+        let side_stream = CudaStream::new(dev)?;
+        let side_cublas = CublasHandle::new(dev)?;
+        side_cublas.set_stream(&side_stream)?;
+        let ev_main_to_side = CudaEvent::new(dev)?;
+        let ev_side_to_main = CudaEvent::new(dev)?;
         stream.activate()?;
 
         let (slot_lo, slot_hi) = SlotPlan::slots_for_stage(stage_idx);
@@ -1999,19 +2189,44 @@ impl NemoChonkStage {
             (None, None, None)
         };
 
-        let (readout_logit, final_norm, output_weight, d_final_h, d_logits, d_argmax) =
-            if stage_idx == 3 {
-                (
-                    Some(shards.upload_bf16(dev, "wide_residual_readout.read_logit")?),
-                    Some(shards.upload_bf16(dev, "norm.weight")?),
-                    Some(shards.upload_bf16(dev, "output.weight")?),
-                    Some(DeviceBuf::alloc(dev, max_chunk_tokens * cfg.dim * 2)?),
-                    Some(DeviceBuf::alloc(dev, MTP_VERIFY_TOKENS * cfg.vocab_size * 4)?),
-                    Some(DeviceBuf::alloc(dev, MTP_VERIFY_TOKENS * 4)?),
-                )
-            } else {
-                (None, None, None, None, None, None)
-            };
+        let (
+            readout_logit,
+            final_norm,
+            output_weight,
+            output_weight_i8,
+            output_weight_i8_scale,
+            d_final_h,
+            d_logits,
+            d_argmax,
+        ) = if stage_idx == 3 {
+            let out_w = shards.upload_bf16(dev, "output.weight")?;
+            let out_i8 = DeviceBuf::alloc(dev, cfg.vocab_size * cfg.dim)?;
+            let out_sc = DeviceBuf::alloc(dev, cfg.vocab_size * 4)?;
+            check(
+                unsafe {
+                    nemochonk_quantize_bf16_to_i8_rowwise(
+                        out_w.ptr,
+                        out_i8.ptr as *mut i8,
+                        out_sc.ptr as *mut f32,
+                        cfg.vocab_size as i32,
+                        cfg.dim as i32,
+                    )
+                },
+                "nc_quant_lm_head_i8",
+            )?;
+            (
+                Some(shards.upload_bf16(dev, "wide_residual_readout.read_logit")?),
+                Some(shards.upload_bf16(dev, "norm.weight")?),
+                Some(out_w),
+                Some(out_i8),
+                Some(out_sc),
+                Some(DeviceBuf::alloc(dev, max_chunk_tokens * cfg.dim * 2)?),
+                Some(DeviceBuf::alloc(dev, 2 * MTP_MAX_VERIFY * cfg.vocab_size * 4)?),
+                Some(DeviceBuf::alloc(dev, 2 * MTP_MAX_VERIFY * 4)?),
+            )
+        } else {
+            (None, None, None, None, None, None, None, None)
+        };
 
         let enable_vision = stage_idx == 0
             && cfg.vision_encoder.is_some()
@@ -2041,8 +2256,8 @@ impl NemoChonkStage {
         };
 
         let h_res = cfg.residual.wide_residual.num_residuals;
-        let d_past_len = DeviceBuf::alloc_zeroed(dev, 4)?;
-        let d_prev_accept = DeviceBuf::alloc_zeroed(dev, 4)?;
+        let d_past_len = DeviceBuf::alloc_zeroed(dev, 8)?;
+        let d_prev_accept = DeviceBuf::alloc_zeroed(dev, 8)?;
         let d_streams = DeviceBuf::alloc(dev, max_chunk_tokens * h_res * cfg.dim * 2)?;
         let scratch = NemoChonkScratch::new(dev, max_chunk_tokens, max_seq, cfg)?;
         let mut slots = Vec::with_capacity(num_slots);
@@ -2056,11 +2271,17 @@ impl NemoChonkStage {
             dev,
             cublas,
             stream,
+            side_stream,
+            side_cublas,
+            ev_main_to_side,
+            ev_side_to_main,
             blocks,
             tok_embeddings,
             readout_logit,
             final_norm,
             output_weight,
+            output_weight_i8,
+            output_weight_i8_scale,
             d_tokens,
             d_embed_tmp,
             d_final_h,
@@ -2071,6 +2292,7 @@ impl NemoChonkStage {
             d_streams,
             scratch,
             slots,
+            batch2_graphs: HashMap::new(),
             vision,
             d_img_idx,
             mtp,
@@ -2420,7 +2642,7 @@ mod tests {
             let t1 = std::time::Instant::now();
             for _ in 0..iters {
                 if let (MixerWeights::Gdp(w), BlockState::Gdp(st)) = (&b0.mixer, &st0) {
-                    run_gdp_forward(&cublas, w, st, &sc, s, None, &cfg).unwrap();
+                    run_gdp_forward(&cublas, w, st, None, &sc, s, None, &cfg).unwrap();
                 }
             }
             stream.sync().unwrap();
@@ -2438,7 +2660,7 @@ mod tests {
             let t3 = std::time::Instant::now();
             for _ in 0..iters {
                 if let (MixerWeights::Dsa(w), BlockState::Dsa(st)) = (&b3.mixer, &st3) {
-                    run_dsa_mqa_forward(&cublas, w, st, &sc, s, past, None, &cfg).unwrap();
+                    run_dsa_mqa_forward(&cublas, w, st, None, &sc, s, past, None, &cfg).unwrap();
                 }
             }
             stream.sync().unwrap();
