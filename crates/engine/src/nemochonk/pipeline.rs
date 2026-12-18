@@ -197,6 +197,142 @@ enum StepOutput {
     None,
 }
 
+/// Max consecutive decode steps allowed to bypass a waiting prefill chunk before
+/// one prefill chunk is guaranteed a slot (prevents prefill starvation under heavy decode load).
+const MAX_DECODES_BEFORE_PREFILL: usize = 4;
+/// Global in-flight prefill chunks across the 4-stage pipeline when no decoders are active.
+const PREFILL_INFLIGHT_IDLE: usize = 6;
+/// Global in-flight prefill chunks when >= 1 decoder is active (keeps decode steps responsive
+/// instead of queuing behind 6x512-token prefill chunks). Override via
+/// `NEMOCHONK_PREFILL_INFLIGHT_WITH_DECODE`.
+const DEFAULT_PREFILL_INFLIGHT_WITH_DECODE: usize = 2;
+/// Prefill chunk size when >= 1 decoder is active (shrinks per-stage prefill bubble from ~135 ms
+/// to ~35 ms while staying well inside WMMA MXFP4 Tensor Core S>=8 regime). Override via
+/// `NEMOCHONK_PREFILL_CHUNK_WITH_DECODE`.
+const DEFAULT_PREFILL_CHUNK_WITH_DECODE: usize = 128;
+
+struct SchedState {
+    active_decoders: usize,
+    waiting_decode: usize,
+    inflight_prefill: usize,
+    decodes_since_prefill: usize,
+}
+
+/// Lockstep-safe decode-priority prefill scheduler shared across all slots in `NemoChonkPipeline`.
+///
+/// Never nests locks with `enqueue_mu`: callers acquire/release `PrefillScheduler` strictly
+/// before or after `enqueue_mu`, and Stage 3 drops `PrefillPermit` automatically upon chunk
+/// completion — making self-deadlock and lock-ordering deadlocks impossible.
+struct PrefillScheduler {
+    state: Mutex<SchedState>,
+    cv: Condvar,
+    inflight_with_decode: usize,
+}
+
+struct PrefillPermit {
+    sched: Arc<PrefillScheduler>,
+}
+
+impl Drop for PrefillPermit {
+    fn drop(&mut self) {
+        let mut g = self.sched.state.lock().unwrap();
+        g.inflight_prefill = g.inflight_prefill.saturating_sub(1);
+        self.sched.cv.notify_all();
+    }
+}
+
+struct DecoderGuard {
+    sched: Arc<PrefillScheduler>,
+}
+
+impl Drop for DecoderGuard {
+    fn drop(&mut self) {
+        let mut g = self.sched.state.lock().unwrap();
+        g.active_decoders = g.active_decoders.saturating_sub(1);
+        self.sched.cv.notify_all();
+    }
+}
+
+struct DecodeEnqueueGuard {
+    sched: Arc<PrefillScheduler>,
+}
+
+impl Drop for DecodeEnqueueGuard {
+    fn drop(&mut self) {
+        let mut g = self.sched.state.lock().unwrap();
+        g.waiting_decode = g.waiting_decode.saturating_sub(1);
+        g.decodes_since_prefill = g.decodes_since_prefill.saturating_add(1);
+        self.sched.cv.notify_all();
+    }
+}
+
+impl PrefillScheduler {
+    fn new(inflight_with_decode: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(SchedState {
+                active_decoders: 0,
+                waiting_decode: 0,
+                inflight_prefill: 0,
+                decodes_since_prefill: 0,
+            }),
+            cv: Condvar::new(),
+            inflight_with_decode: inflight_with_decode.max(1),
+        })
+    }
+
+    fn active_decoders(&self) -> usize {
+        self.state.lock().unwrap().active_decoders
+    }
+
+    fn enter_decoder(self: &Arc<Self>) -> DecoderGuard {
+        let mut g = self.state.lock().unwrap();
+        g.active_decoders += 1;
+        drop(g);
+        DecoderGuard {
+            sched: Arc::clone(self),
+        }
+    }
+
+    fn begin_decode_enqueue(self: &Arc<Self>) -> DecodeEnqueueGuard {
+        let mut g = self.state.lock().unwrap();
+        g.waiting_decode += 1;
+        drop(g);
+        DecodeEnqueueGuard {
+            sched: Arc::clone(self),
+        }
+    }
+
+    /// Block until a global prefill chunk slot is available. Yields to waiting decoders
+    /// (up to `MAX_DECODES_BEFORE_PREFILL` consecutive decode steps for fairness) and caps
+    /// global in-flight prefill chunks to `inflight_with_decode` whenever any decoder is active.
+    /// Returns `(permit, decoders_active_now)`.
+    fn acquire_prefill_permit(self: &Arc<Self>) -> (PrefillPermit, bool) {
+        let mut g = self.state.lock().unwrap();
+        loop {
+            let dec_active = g.active_decoders > 0;
+            let cap = if dec_active {
+                self.inflight_with_decode
+            } else {
+                PREFILL_INFLIGHT_IDLE
+            };
+            let yield_to_decode =
+                g.waiting_decode > 0 && g.decodes_since_prefill < MAX_DECODES_BEFORE_PREFILL;
+            if g.inflight_prefill < cap && !yield_to_decode {
+                g.inflight_prefill += 1;
+                g.decodes_since_prefill = 0;
+                drop(g);
+                return (
+                    PrefillPermit {
+                        sched: Arc::clone(self),
+                    },
+                    dec_active,
+                );
+            }
+            g = self.cv.wait(g).unwrap();
+        }
+    }
+}
+
 enum StageMsg {
     RunChunk {
         slot_id: usize,
@@ -209,6 +345,7 @@ enum StageMsg {
         reply: Option<mpsc::SyncSender<Result<StepOutput, String>>>,
         next_ready: Option<mpsc::SyncSender<Result<(), String>>>,
         prev_ready: Option<mpsc::Receiver<Result<(), String>>>,
+        prefill_permit: Option<PrefillPermit>, // Stage 3 only: released on chunk completion
     },
     EncodeImages {
         slot_id: usize,
@@ -303,6 +440,9 @@ pub struct NemoChonkPipeline {
     /// Opportunistic 2-user micro-batcher for concurrent greedy MTP verify (zero B=1 overhead!)
     batch_mu: Mutex<Option<PendingVerify>>,
     batch_cv: Condvar,
+    /// Decode-priority prefill scheduler (prevents long prefills from starving active decoders)
+    sched: Arc<PrefillScheduler>,
+    prefill_chunk_with_decode: usize,
     stage_txs: [mpsc::Sender<StageMsg>; 4],
     _links: [Arc<XferLink>; 3],
     _workers: Vec<JoinHandle<()>>,
@@ -484,13 +624,26 @@ impl NemoChonkPipeline {
             workers.push(h);
         }
 
+        let prefill_inflight_with_decode = std::env::var("NEMOCHONK_PREFILL_INFLIGHT_WITH_DECODE")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_PREFILL_INFLIGHT_WITH_DECODE)
+            .clamp(1, PREFILL_INFLIGHT_IDLE);
+        let prefill_chunk_with_decode = std::env::var("NEMOCHONK_PREFILL_CHUNK_WITH_DECODE")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_PREFILL_CHUNK_WITH_DECODE)
+            .clamp(16, max_chunk_tokens);
+
         let stage_txs: [mpsc::Sender<StageMsg>; 4] = txs.try_into().unwrap();
         eprintln!(
-            "[nemochonk] Ready in {:.2}s (4 stages, 53.94 GiB{}{} native MXFP4+BF16, max_seq={})",
+            "[nemochonk] Ready in {:.2}s (4 stages, 53.94 GiB{}{} native MXFP4+BF16, max_seq={}, decode-prio prefill={}x{})",
             t0.elapsed().as_secs_f64(),
             if has_vision { " + ViT(3.1G)" } else { "" },
             if has_mtp { " + MTP-7/INT8(4.1G)" } else { "" },
-            eff_max_seq
+            eff_max_seq,
+            prefill_inflight_with_decode,
+            prefill_chunk_with_decode,
         );
 
         Ok(Self {
@@ -506,6 +659,8 @@ impl NemoChonkPipeline {
             enqueue_mu: Mutex::new(0),
             batch_mu: Mutex::new(None),
             batch_cv: Condvar::new(),
+            sched: PrefillScheduler::new(prefill_inflight_with_decode),
+            prefill_chunk_with_decode,
             stage_txs,
             _links: links,
             _workers: workers,
@@ -601,6 +756,7 @@ impl NemoChonkPipeline {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn enqueue_chunk(
         &self,
         slot_id: usize,
@@ -609,6 +765,7 @@ impl NemoChonkPipeline {
         past_len: usize,
         want_output: WantOutput,
         sync_mtp: bool,
+        prefill_permit: Option<PrefillPermit>,
     ) -> Result<mpsc::Receiver<Result<StepOutput, String>>, String> {
         let s = tokens.len();
         let (r01_tx, r01_rx) = mpsc::sync_channel(1);
@@ -617,6 +774,11 @@ impl NemoChonkPipeline {
         let (out_tx, out_rx) = mpsc::sync_channel(1);
 
         {
+            let _decode_prio = if prefill_permit.is_none() {
+                Some(self.sched.begin_decode_enqueue())
+            } else {
+                None
+            };
             let mut parity = self.enqueue_mu.lock().unwrap();
             let buf_idx = *parity;
             *parity ^= 1;
@@ -633,6 +795,7 @@ impl NemoChonkPipeline {
                     reply: None,
                     next_ready: Some(r01_tx),
                     prev_ready: None,
+                    prefill_permit: None,
                 })
                 .map_err(|_| "stage 0 closed".to_string())?;
             self.stage_txs[1]
@@ -647,6 +810,7 @@ impl NemoChonkPipeline {
                     reply: None,
                     next_ready: Some(r12_tx),
                     prev_ready: Some(r01_rx),
+                    prefill_permit: None,
                 })
                 .map_err(|_| "stage 1 closed".to_string())?;
             self.stage_txs[2]
@@ -661,6 +825,7 @@ impl NemoChonkPipeline {
                     reply: None,
                     next_ready: Some(r23_tx),
                     prev_ready: Some(r12_rx),
+                    prefill_permit: None,
                 })
                 .map_err(|_| "stage 2 closed".to_string())?;
             self.stage_txs[3]
@@ -675,6 +840,7 @@ impl NemoChonkPipeline {
                     reply: Some(out_tx),
                     next_ready: None,
                     prev_ready: Some(r23_rx),
+                    prefill_permit,
                 })
                 .map_err(|_| "stage 3 closed".to_string())?;
         }
@@ -691,7 +857,8 @@ impl NemoChonkPipeline {
         want_output: WantOutput,
         sync_mtp: bool,
     ) -> Result<StepOutput, String> {
-        let out_rx = self.enqueue_chunk(slot_id, tokens, img_idx, past_len, want_output, sync_mtp)?;
+        let out_rx =
+            self.enqueue_chunk(slot_id, tokens, img_idx, past_len, want_output, sync_mtp, None)?;
         out_rx.recv().map_err(|_| "stage 3 reply dropped".to_string())?
     }
 
@@ -712,6 +879,7 @@ impl NemoChonkPipeline {
         let (out_tx, out_rx) = mpsc::sync_channel(1);
 
         {
+            let _decode_prio = self.sched.begin_decode_enqueue();
             let mut parity = self.enqueue_mu.lock().unwrap();
             let buf_idx = *parity;
             *parity ^= 1;
@@ -798,6 +966,7 @@ impl NemoChonkPipeline {
         let (r12_tx, r12_rx) = mpsc::sync_channel(1);
         let (r23_tx, r23_rx) = mpsc::sync_channel(1);
 
+        let _decode_prio = self.sched.begin_decode_enqueue();
         let mut parity = self.enqueue_mu.lock().unwrap();
         let buf_idx = *parity;
         *parity ^= 1;
@@ -877,7 +1046,7 @@ impl NemoChonkPipeline {
     ) -> Result<StepOutput, String> {
         let can_batch = want_output == WantOutput::Argmax
             && fused_draft.is_some()
-            && self.active_requests.load(Ordering::Relaxed) >= 2;
+            && self.sched.active_decoders() >= 2;
         if !can_batch {
             return self.run_verify_single(
                 slot_id,
@@ -1056,20 +1225,43 @@ impl NemoChonkPipeline {
             .total_prefilled_tokens
             .fetch_add(to_prefill.len() as u64, Ordering::Relaxed);
 
-        // Pipelined multi-chunk prefill: overlaps consecutive micro-chunks across all 4 GPUs!
-        let pipe_chunk = if to_prefill.len() >= 4096 {
-            self.max_chunk_tokens.min(512)
-        } else if to_prefill.len() >= 768 {
-            self.max_chunk_tokens.min(256)
-        } else {
-            self.max_chunk_tokens
-        };
+        // Pipelined multi-chunk prefill with decode-priority admission:
+        // - When no decoders are active: up to 6x512-token chunks in flight (~3,700 tok/s).
+        // - When >=1 decoder is active: dynamically shrinks chunk size (default 128) and caps
+        //   global in-flight prefill chunks (default 2) so active decoders never stall behind a
+        //   800ms FIFO backlog of 6x512 prefill chunks.
         let mut offset = 0usize;
         let mut final_out = StepOutput::None;
         let mut pending: VecDeque<(usize, mpsc::Receiver<Result<StepOutput, String>>)> =
             VecDeque::new();
         let mut enq_seq = slot.meta.seq_len;
         while offset < to_prefill.len() {
+            // Non-blocking drain of already-completed chunks so live seq_len stays fresh
+            while let Some((_, prx)) = pending.front() {
+                match prx.try_recv() {
+                    Ok(res) => {
+                        let (done_seq, _) = pending.pop_front().unwrap();
+                        final_out = res?;
+                        slot.meta.seq_len = done_seq;
+                        sl_tel.seq_len.store(done_seq, Ordering::Relaxed);
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        return Err("stage 3 prefill reply dropped".to_string());
+                    }
+                }
+            }
+
+            let (permit, decoders_active) = self.sched.acquire_prefill_permit();
+            let pipe_chunk = if decoders_active {
+                self.prefill_chunk_with_decode
+            } else if to_prefill.len() >= 4096 {
+                self.max_chunk_tokens.min(512)
+            } else if to_prefill.len() >= 768 {
+                self.max_chunk_tokens.min(256)
+            } else {
+                self.max_chunk_tokens
+            };
             let chunk_len = (to_prefill.len() - offset).min(pipe_chunk);
             let is_last = offset + chunk_len == to_prefill.len();
             let want = if is_last {
@@ -1088,17 +1280,11 @@ impl NemoChonkPipeline {
                 enq_seq,
                 want,
                 true,
+                Some(permit),
             )?;
             enq_seq += chunk_len;
             offset += chunk_len;
             pending.push_back((enq_seq, rx));
-            // Keep up to 6 chunks in flight across the 4-stage pipeline
-            while pending.len() >= 6 {
-                let (done_seq, prx) = pending.pop_front().unwrap();
-                final_out = prx.recv().map_err(|_| "stage 3 prefill reply dropped".to_string())??;
-                slot.meta.seq_len = done_seq;
-                sl_tel.seq_len.store(done_seq, Ordering::Relaxed);
-            }
         }
         while let Some((done_seq, prx)) = pending.pop_front() {
             final_out = prx.recv().map_err(|_| "stage 3 prefill reply dropped".to_string())??;
@@ -1234,13 +1420,6 @@ impl NemoChonkPipeline {
         self.reset_slot(&mut slot.meta)?;
         slot.cache_state.live_tokens.clear();
 
-        let pipe_chunk = if prompt_ids.len() >= 4096 {
-            self.max_chunk_tokens.min(512)
-        } else if prompt_ids.len() >= 768 {
-            self.max_chunk_tokens.min(256)
-        } else {
-            self.max_chunk_tokens
-        };
         let mut offset = 0usize;
         let mut final_out = StepOutput::None;
         let run_res: Result<(), String> = (|| {
@@ -1248,6 +1427,29 @@ impl NemoChonkPipeline {
                 VecDeque::new();
             let mut enq_seq = slot.meta.seq_len;
             while offset < prompt_ids.len() {
+                while let Some((_, prx)) = pending.front() {
+                    match prx.try_recv() {
+                        Ok(res) => {
+                            let (done_seq, _) = pending.pop_front().unwrap();
+                            final_out = res?;
+                            slot.meta.seq_len = done_seq;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            return Err("stage 3 mm prefill dropped".to_string());
+                        }
+                    }
+                }
+                let (permit, decoders_active) = self.sched.acquire_prefill_permit();
+                let pipe_chunk = if decoders_active {
+                    self.prefill_chunk_with_decode
+                } else if prompt_ids.len() >= 4096 {
+                    self.max_chunk_tokens.min(512)
+                } else if prompt_ids.len() >= 768 {
+                    self.max_chunk_tokens.min(256)
+                } else {
+                    self.max_chunk_tokens
+                };
                 let chunk_len = (prompt_ids.len() - offset).min(pipe_chunk);
                 let is_last = offset + chunk_len == prompt_ids.len();
                 let want = if is_last {
@@ -1266,15 +1468,11 @@ impl NemoChonkPipeline {
                     enq_seq,
                     want,
                     false, // skip MTP sync for multimodal prompt (uses fast S=1 CUDA Graph decode)
+                    Some(permit),
                 )?;
                 enq_seq += chunk_len;
                 offset += chunk_len;
                 pending.push_back((enq_seq, rx));
-                while pending.len() >= 6 {
-                    let (done_seq, prx) = pending.pop_front().unwrap();
-                    final_out = prx.recv().map_err(|_| "stage 3 mm prefill dropped".to_string())??;
-                    slot.meta.seq_len = done_seq;
-                }
             }
             while let Some((done_seq, prx)) = pending.pop_front() {
                 final_out = prx.recv().map_err(|_| "stage 3 mm prefill dropped".to_string())??;
@@ -1337,6 +1535,7 @@ impl NemoChonkPipeline {
         EosF: Fn(i32) -> bool,
         TokF: FnMut(&[i32]) -> bool,
     {
+        let _decoder_guard = self.sched.enter_decoder();
         let mut rng_state = params
             .seed
             .unwrap_or_else(|| now_epoch_ms().wrapping_mul(6364136223846793005).wrapping_add(1));
@@ -2550,6 +2749,7 @@ fn stage_worker_loop(
                 reply,
                 next_ready,
                 prev_ready,
+                prefill_permit: _prefill_permit,
             } => {
                 let mut got_prev = false;
                 let mut acquired_next = false;
@@ -3396,4 +3596,86 @@ fn maybe_run_fused_draft(
         next_drafts: Some(next_drafts),
         next_k,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn prefill_scheduler_throttles_with_active_decoders_and_restores_idle_cap() {
+        let sched = PrefillScheduler::new(2);
+
+        // Idle mode: up to PREFILL_INFLIGHT_IDLE (6) permits admitted immediately
+        let mut idle_permits = Vec::new();
+        for _ in 0..PREFILL_INFLIGHT_IDLE {
+            let (p, dec_active) = sched.acquire_prefill_permit();
+            assert!(!dec_active);
+            idle_permits.push(p);
+        }
+        assert_eq!(sched.state.lock().unwrap().inflight_prefill, PREFILL_INFLIGHT_IDLE);
+        idle_permits.clear();
+        assert_eq!(sched.state.lock().unwrap().inflight_prefill, 0);
+
+        // Active decoder mode: cap drops to 2 and decoders_active == true
+        let dec = sched.enter_decoder();
+        assert_eq!(sched.active_decoders(), 1);
+        let (p1, a1) = sched.acquire_prefill_permit();
+        let (p2, a2) = sched.acquire_prefill_permit();
+        assert!(a1 && a2);
+        assert_eq!(sched.state.lock().unwrap().inflight_prefill, 2);
+
+        // A 3rd prefill thread must block until a permit drops or decoder exits
+        let sched_c = Arc::clone(&sched);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let h = thread::spawn(move || {
+            let (_p3, dec_active) = sched_c.acquire_prefill_permit();
+            let _ = tx.send(dec_active);
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(25)).is_err());
+
+        // Dropping 1 permit unblocks the waiting prefiller (still under decode mode)
+        drop(p1);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), true);
+        h.join().unwrap();
+        drop(p2);
+
+        // Exiting decoder restores idle mode immediately
+        drop(dec);
+        assert_eq!(sched.active_decoders(), 0);
+        let (_p4, dec_active) = sched.acquire_prefill_permit();
+        assert!(!dec_active);
+    }
+
+    #[test]
+    fn prefill_scheduler_yields_to_waiting_decoder_without_starving_prefill() {
+        let sched = PrefillScheduler::new(2);
+        let _dec = sched.enter_decoder();
+
+        // While a decoder is waiting to enqueue (and fairness count < MAX_DECODES_BEFORE_PREFILL),
+        // prefill yields to the decoder.
+        let dq = sched.begin_decode_enqueue();
+        let sched_c = Arc::clone(&sched);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let h = thread::spawn(move || {
+            let (_p, _) = sched_c.acquire_prefill_permit();
+            let _ = tx.send(());
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(25)).is_err());
+
+        // Once the decode enqueue finishes, prefill proceeds immediately
+        drop(dq);
+        rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        h.join().unwrap();
+
+        // Fairness bound: after MAX_DECODES_BEFORE_PREFILL consecutive decode enqueues,
+        // prefill is NOT starved even while another decoder is waiting.
+        for _ in 0..MAX_DECODES_BEFORE_PREFILL {
+            let _g = sched.begin_decode_enqueue();
+        }
+        let _dq_hold = sched.begin_decode_enqueue();
+        let (_p_fair, dec_active) = sched.acquire_prefill_permit();
+        assert!(dec_active);
+    }
 }
