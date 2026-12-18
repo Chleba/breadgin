@@ -207,7 +207,7 @@ impl DashboardSource {
     }
     fn spec_enabled(&self) -> bool {
         match self {
-            Self::Glm(p) => p.has_dflash2,
+            Self::Glm(p) => p.has_dflash2 || p.has_mtp,
             Self::NemoChonk(p) => p.has_mtp,
         }
     }
@@ -225,12 +225,14 @@ impl DashboardSource {
     }
     fn spec_label(&self) -> &'static str {
         match self {
+            Self::Glm(p) if p.has_mtp => "MTP",
             Self::Glm(_) => "DFlash2 K=7",
             Self::NemoChonk(_) => "MTP-3",
         }
     }
     fn arch_subtitle(&self) -> String {
         match self {
+            Self::Glm(p) if p.family_id == "qwen4" => "Real-time stage waves across GDN linear attention, QSA sparse attention, 256-expert MoE & MTP/DFlash2".to_string(),
             Self::Glm(_) => "Real-time stage waves across KDA linear attention, DSA sparse MLA, 288-expert MoE, Vision ViT & DFlash2".to_string(),
             Self::NemoChonk(_) => "Real-time stage waves across GDP linear attention, DSA sparse MQA, 512-expert MXFP4 MoE, Pixtral ViT & MTP-3".to_string(),
         }

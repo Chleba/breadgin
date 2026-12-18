@@ -1134,6 +1134,7 @@ impl NemoChonkPipeline {
             cached_tokens,
             has_images: false,
             has_dflash: self.has_mtp,
+            mtp_prime_row: 0,
         })
     }
 
@@ -1318,6 +1319,7 @@ impl NemoChonkPipeline {
             cached_tokens: 0,
             has_images: true,
             has_dflash: false,
+            mtp_prime_row: 0,
         })
     }
 

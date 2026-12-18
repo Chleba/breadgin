@@ -140,7 +140,7 @@ enum Cmd {
         host: String,
         #[arg(long, default_value_t = 8000)]
         port: u16,
-        /// Advertised model id (default: derived from the loaded family — "glm-5.3-flash" for GLM, "qwen4-35b-a3b" for qwen4)
+        /// Advertised model id (default: derived from the loaded family — "glm-5.3-flash" for GLM, "qwen4-35b-a3b" for qwen4, "nemochonk-nano-95b" for NemoChonk)
         #[arg(long, default_value = "")]
         served_model_name: String,
         /// Maximum context length per slot (0 = auto-size to fill VRAM via --gpu-memory-utilization, up to 1M+)
@@ -1734,7 +1734,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 if no_vision {
                     std::env::set_var("NEMOCHONK_NO_VISION", "1");
                 }
-                if no_dflash2 {
+                if no_dflash2 || drafter.eq_ignore_ascii_case("none") {
                     std::env::set_var("NEMOCHONK_NO_MTP", "1");
                 }
                 return nemochonk_server::run_nemochonk_generate(
@@ -2104,7 +2104,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 if no_vision {
                     std::env::set_var("NEMOCHONK_NO_VISION", "1");
                 }
-                if no_dflash2 {
+                if no_dflash2 || drafter.eq_ignore_ascii_case("none") {
                     std::env::set_var("NEMOCHONK_NO_MTP", "1");
                 }
                 return nemochonk_server::run_nemochonk_server(

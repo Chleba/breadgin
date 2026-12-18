@@ -74,9 +74,10 @@ fn main() {
     // force a rebuild: `touch cuda/glm5_kernels.cu crates/kernels/src/lib.rs
     // crates/engine/src/lib.rs` (or `cargo clean -p glm5-kernels -p glm5-engine`).
     println!("cargo:rerun-if-changed={}", cuda_dir.join("glm5_kernels.cu").display());
+    println!("cargo:rerun-if-changed={}", cuda_dir.join("nemochonk_kernels.cu").display());
     println!("cargo:rerun-if-changed={}", cuda_dir.join("glm5_kernels.h").display());
     println!("cargo:rerun-if-changed={}", cuda_dir.join("Makefile").display());
-    println!("cargo:rerun-if-changed={}", cuda_dir.join(format!("libglm5_{}.a", cuda_arch)).display());
+    println!("cargo:rerun-if-changed={}", cuda_dir.join(format!("lib{}.a", lib_name)).display());
 
     let status = Command::new("make")
         .arg("-C")

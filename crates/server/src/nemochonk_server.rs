@@ -5,7 +5,7 @@
 //! production GLM path stays byte-identical.
 
 use crate::dashboard::{DashboardHub, DASHBOARD_HTML};
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -803,6 +803,11 @@ pub async fn run_nemochonk_server(
     max_num_seqs: usize,
     max_chunk_tokens: usize,
 ) -> Result<(), String> {
+    let served_model_name = if served_model_name.is_empty() {
+        "nemochonk-nano-95b".to_string()
+    } else {
+        served_model_name
+    };
     let num_slots = max_num_seqs.max(1);
     let tokenizer = Arc::new(NemoChonkTokenizer::load(model_dir)?);
     let pipeline = Arc::new(NemoChonkPipeline::load(
@@ -837,6 +842,7 @@ pub async fn run_nemochonk_server(
         .route("/v1/completions", post(nc_completions_handler))
         .route("/api/telemetry", get(nc_telemetry_handler))
         .route("/api/telemetry/reset", post(nc_telemetry_reset_handler))
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state);
 
     let addr = format!("{}:{}", host, port);

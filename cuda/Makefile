@@ -17,10 +17,7 @@ OBJ = glm5_kernels_$(ARCH_TAG).o
 NVCC_FLAGS = -arch=$(CUDA_ARCH) -O3 -Xcompiler -fPIC -std=c++17
 
 NEMOCHONK_OBJ = nemochonk_kernels_$(ARCH_TAG).o
-OBJS = $(OBJ)
-ifeq ($(CUDA_ARCH),sm_80)
-OBJS += $(NEMOCHONK_OBJ)
-endif
+OBJS = $(OBJ) $(NEMOCHONK_OBJ)
 
 all: $(LIB_NAME) verify_elf
 
