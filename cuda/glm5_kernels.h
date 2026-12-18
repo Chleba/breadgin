@@ -36,6 +36,7 @@ int glm5_stream_create(glm5_stream_t* stream);
 int glm5_stream_destroy(glm5_stream_t stream);
 int glm5_stream_sync(glm5_stream_t stream);
 int glm5_set_stream(glm5_stream_t stream);
+glm5_stream_t glm5_get_stream(void);
 
 int glm5_event_create(glm5_event_t* ev);
 int glm5_event_destroy(glm5_event_t ev);
@@ -463,6 +464,88 @@ int glm5_dflash2_select_tokens(
     float* d_cand_logits,    // [num_steps, top_k]
     int32_t* d_out_ids,      // [num_steps]
     int32_t* out_draft_ids_host);
+
+// ============================================================================
+// NemoChonk-Nano-95B (Mistral Large 5) Native sm_80 Kernels
+// ============================================================================
+
+// 3-stream Wide Residual read + RMSNorm: streams [S, H, D] BF16 -> out [S, D] BF16
+int nemochonk_wide_residual_read_rmsnorm_bf16(
+    const void* streams_bf16,
+    const void* read_logit_bf16,
+    const void* norm_w_bf16,
+    void* out_bf16,
+    int S, int H, int D, float eps);
+
+// Fused dual read + RMSNorm (e.g. mixer_in + shortcut_in in one pass over streams)
+int nemochonk_wide_residual_read2_rmsnorm_bf16(
+    const void* streams_bf16,
+    const void* read_logit1_bf16, const void* norm_w1_bf16, void* out1_bf16,
+    const void* read_logit2_bf16, const void* norm_w2_bf16, void* out2_bf16,
+    int S, int H, int D, float eps);
+
+// 3-stream Wide Residual write (in-place safe; optional extra_update added to update)
+int nemochonk_wide_residual_write_bf16(
+    const void* streams_in_bf16,
+    const void* update_bf16,
+    const void* extra_update_bf16,
+    const void* write_logit_bf16,
+    const void* retention_logit_bf16,
+    void* streams_out_bf16,
+    float max_forget, int S, int H, int D);
+
+// Clamped squared ReLU: round_bf16(relu(clamp_scale * tanh(x / clamp_scale))^2)
+int nemochonk_clamped_relu2_bf16(const void* x_bf16, void* out_bf16, int n_elems, float clamp_scale);
+
+// Mamba2 gated RMSNorm (norm_before_gate=false, silu, group_size=head_dim, per-channel [H*D] weight)
+int nemochonk_rmsnorm_gated_mamba2_bf16(
+    const void* x_bf16, const void* gate_bf16, const void* weight_bf16, void* out_bf16,
+    int S, int num_heads, int head_dim, float eps);
+
+// GDP FP32 gates: softplus log-decay [S, H] + beta sigmoid [S, H*U]
+int nemochonk_gdp_gates_f32(
+    const void* decay_raw_bf16, const void* beta_raw_bf16,
+    const void* a_log_bf16, const void* dt_bias_bf16,
+    float* g_out_f32, float* beta_out_f32,
+    int S, int H, int num_hh, int has_lower_bound, float lower_bound);
+
+// GDP 3-Householder recurrent scan: state_f32 [H, d_v, d_k] updated in place
+int nemochonk_gdp_recurrent_bf16(
+    const void* q_bf16, const void* k_bf16, const void* v_bf16,
+    const float* g_f32, const float* beta_f32,
+    float* state_f32, void* out_bf16,
+    int S, int H, int d_k, int d_v, int num_hh);
+
+// DSA Sparse-MQA cache append (K [S, head_dim], V [S, head_dim], idx_K [S, idx_head_dim])
+int nemochonk_dsa_append_caches_bf16(
+    void* k_cache_bf16, void* v_cache_bf16, void* idx_k_cache_bf16,
+    const void* k_in_bf16, const void* v_in_bf16, const void* idx_k_in_bf16,
+    int past_len, int S, int head_dim, int idx_head_dim);
+
+// DSA NoPE Lightning Indexer top-K (scratch_scores_f32: [S, past_len + S] when past_len + S > topk)
+int nemochonk_dsa_indexer_topk_bf16(
+    const void* q_idx_bf16, const void* weights_raw_bf16, const void* k_idx_cache_bf16,
+    int32_t* topk_indices_out, float* scratch_scores_f32,
+    int S, int past_len, int n_heads, int head_dim, int topk);
+
+// DSA Sparse MQA attention (16 Q heads x 256, 1 KV head x 256, top-2048, BF16 KV)
+int nemochonk_sparse_mqa_attn_bf16(
+    const void* q_bf16, const void* k_cache_bf16, const void* v_cache_bf16,
+    const int32_t* topk_indices, void* out_bf16,
+    int S, int n_heads, int head_dim, int topk, float scale);
+
+// Native packed MXFP4 2-matrix clamped-ReLU2 latent MoE (512 experts, top-10, 768->4096->768)
+int nemochonk_moe_mxfp4_clamped_relu2_bf16(
+    const void* x_bf16,                // [S, latent_dim]
+    const int32_t* d_topk_idx,         // [S, topk]
+    const float* d_topk_w,             // [S, topk]
+    const uint8_t* const* d_w1_p_ptrs, // [E] each [inter_dim, latent_dim/2]
+    const uint8_t* const* d_w1_s_ptrs, // [E] each [inter_dim, latent_dim/32]
+    const uint8_t* const* d_w2_p_ptrs, // [E] each [latent_dim, inter_dim/2]
+    const uint8_t* const* d_w2_s_ptrs, // [E] each [latent_dim, inter_dim/32]
+    void* scratch_inter_bf16,          // [S, topk, inter_dim]
+    void* y_bf16,                      // [S, latent_dim]
+    int S, int topk, int latent_dim, int inter_dim, float clamp_scale);
 
 #ifdef __cplusplus
 }

@@ -489,7 +489,7 @@ pub struct SlotPool {
 }
 
 impl SlotPool {
-    fn new(num_slots: usize) -> Self {
+    pub(crate) fn new(num_slots: usize) -> Self {
         Self {
             inner: Mutex::new(SlotPoolInner {
                 free: (0..num_slots).rev().collect(),
@@ -612,6 +612,25 @@ pub struct SlotLease {
     pub prefix_match: PrefixMatch,
     pub cache_state: SlotCacheState,
     pub committed: bool,
+}
+
+impl SlotLease {
+    pub(crate) fn new(
+        pool: Arc<SlotPool>,
+        active_requests: Arc<AtomicUsize>,
+        meta: SlotMeta,
+        prefix_match: PrefixMatch,
+        cache_state: SlotCacheState,
+    ) -> Self {
+        Self {
+            pool,
+            active_requests,
+            meta,
+            prefix_match,
+            cache_state,
+            committed: false,
+        }
+    }
 }
 
 impl Drop for SlotLease {

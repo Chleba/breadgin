@@ -1,5 +1,6 @@
 mod backend_adapter;
 mod dashboard;
+mod nemochonk_server;
 
 use axum::{
     extract::{DefaultBodyLimit, State},
@@ -1517,6 +1518,18 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             model_dir, dflash2_dir, no_dflash2, no_vision, images, prompt, chat, thinking, max_tokens,
             temperature, top_p, max_seq_len, profiler, report_html, report_jsonl,
         } => {
+            if nemochonk_server::is_nemochonk_model_dir(&model_dir) {
+                return nemochonk_server::run_nemochonk_generate(
+                    &model_dir,
+                    prompt,
+                    chat,
+                    thinking,
+                    max_tokens,
+                    temperature,
+                    top_p,
+                    max_seq_len,
+                );
+            }
             let level = ProfilerLevel::from_str_opt(&profiler)?;
             let df_path = resolve_dflash2_dir(&model_dir, &dflash2_dir, no_dflash2);
             let df_opt = df_path.as_deref();
@@ -1820,6 +1833,19 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             model_dir, dflash2_dir, no_dflash2, no_vision, host, port, served_model_name,
             max_seq_len, gpu_memory_utilization, max_num_seqs, max_chunk_tokens, profiler, sandbox,
         } => {
+            if nemochonk_server::is_nemochonk_model_dir(&model_dir) {
+                return nemochonk_server::run_nemochonk_server(
+                    &model_dir,
+                    &host,
+                    port,
+                    served_model_name,
+                    max_seq_len,
+                    gpu_memory_utilization,
+                    max_num_seqs,
+                    max_chunk_tokens,
+                )
+                .await;
+            }
             let level = ProfilerLevel::from_str_opt(&profiler)?;
             let sandbox_mode = SandboxMode::from_str_opt(&sandbox)?;
             let sb_status = detect_sandbox_status(sandbox_mode);

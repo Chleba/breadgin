@@ -1,6 +1,6 @@
 # NemoChonk-Nano-95B Port Plan — `glm53f-sm80` engine
 
-Status: **Phase 0 + Phase 0.5 complete (ready for Phase 1 SM 8.0 kernels)** · Created 2026-12-18 · Updated 2026-12-18 · Branch: `nemochonk-port`
+Status: **Phase 1 code & SM 8.0 build complete (awaiting GPU maintenance window for parity & live serving)** · Created 2026-12-18 · Updated 2026-12-18 · Branch: `nemochonk-port`
 
 Detailed architectural equations, exact 60,861-tensor schema, tekken v15 wire format, and
 Phase 1 CUDA kernel blueprint: [NEMOCHONK_ARCH_SPEC.md](file:///home/chleba/glm5.3-flash-sm80/docs/NEMOCHONK_ARCH_SPEC.md).
@@ -144,18 +144,18 @@ Source: `~/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Prev
 - [x] **Added `nemochonk/cpu_oracle.rs`:** pure-CPU FP32/BF16 reference oracle for WideResidual, ClampedReLU2, GDP (3-Householder + Mamba2 gated norm), DSA-MQA + Lightning Indexer, MoE router, and packed MXFP4 matmul, validated against real Block 0 (slots 0+1) and Slot 5 weights.
 - [x] **Documented full spec in [NEMOCHONK_ARCH_SPEC.md](file:///home/chleba/glm5.3-flash-sm80/docs/NEMOCHONK_ARCH_SPEC.md).**
 
-### Phase 1 — GPU kernels & PP4 serving (needs maintenance window for GPU verification) ← next
-- [ ] **Core CUDA kernels (`sm_80`):**
-  - `nemochonk_wide_residual_write_read_rmsnorm_bf16` (3-stream fused write + up to 2 reads + RMSNorm)
+### Phase 1 — GPU kernels & PP4 serving (build complete; GPU checks await maintenance window) ← current
+- [x] **Core CUDA kernels (`cuda/nemochonk_kernels.cu`, `sm_80` cubin SASS verified via `cuobjdump`):**
+  - `nemochonk_wide_residual_read_rmsnorm_bf16` / `read2_rmsnorm` / `write_bf16`
   - `nemochonk_clamped_relu2_bf16` (`relu(16 * tanh(x / 16))^2`)
   - `nemochonk_rmsnorm_gated_mamba2_bf16` (`RMSNorm(x * silu(gate)) * w`, `group_size=64`, per-channel `[1536]` weight)
-  - `nemochonk_gdp_gates` (FP32 softplus log-decay + FP32 beta sigmoid) + `nemochonk_gdp_recurrent` (decode + chunked prefill, 3 Householder steps, `H=24, d_k=128, d_v=64`, FP32 state)
-  - `nemochonk_dsa_indexer_topk` (NoPE, 4×128, top-2048, BF16 K cache) + `nemochonk_sparse_mqa_attn` (16×256 Q, 1×256 KV, top-2048, BF16 KV)
-  - `nemochonk_moe_mxfp4_clamped_relu2` (packed MXFP4 E2M1 + UE8M0 scales, 512 experts, top-10, `768→4096→768`, GPU dedup)
-- [ ] **Kernel parity gates:** test every new kernel against `nemochonk/cpu_oracle.rs` on real layer weights (slots 0, 1, 5, 7).
-- [ ] **PP4 runner (`nemochonk/model.rs` + `nemochonk/pipeline.rs`):** 40-block 4-stage pipeline (`20/16/16/20`), streaming mmap loader (direct MXFP4 H2D + BF16 H2D, ignoring `qscale_weight`), per-slot GDP + DSA caches, prefix caching.
-- [ ] **Server/CLI/Profiler wiring:** auto-detect `params.json` (`nemochonk`) vs `config.json` (`glm5`) via `EngineKind` enum in `crates/server/src/main.rs` + `NemoChonkBackend` for `infer-kit` + parameterized `glm5-profiler` (28 MoE layers, 512 experts).
-- [ ] **End-to-end validation:** greedy decode parity checks, `reasoning_effort` (`low`/`high`/`max`) & tool-call tests, long-context needle test (up to 1M), tok/s & TTFT benchmark vs GLM-5.3-Flash baseline.
+  - `nemochonk_gdp_gates_f32` + `nemochonk_gdp_recurrent_bf16` (register-resident `d_k=128, d_v=64`, 3 Householder steps, FP32 state)
+  - `nemochonk_dsa_append_caches_bf16` + `nemochonk_dsa_indexer_topk_bf16` (NoPE `4×128`, 4-pass radix top-2048) + `nemochonk_sparse_mqa_attn_bf16` (16×256 Q, 1×256 KV, online softmax)
+  - `nemochonk_moe_mxfp4_clamped_relu2_bf16` (native packed MXFP4 E2M1 + IEEE UE8M0 in-register decode, 512 experts, top-10, `768→4096→768`, deterministic zero-atomic W2 reduction)
+- [x] **PP4 runner (`nemochonk/model.rs` + `nemochonk/pipeline.rs`):** 40-block 4-stage pipeline (`20/16/16/20`), zero-copy mmap H2D loader (direct MXFP4 + BF16, ignoring `qscale_weight`), auto-sized BF16 KV up to 1M ctx, per-slot GDP + DSA caches, live prefix matching, expert histogram telemetry.
+- [x] **Server/CLI/Profiler wiring:** auto-detect `params.json` + `consolidated.safetensors.index.json` in `crates/server/src/main.rs` → isolated `crates/server/src/nemochonk_server.rs` (OpenAI SSE + non-streaming `/v1/chat/completions`, `/v1/completions`, `reasoning_effort`, `[THINK]`, v15 tool calls, `/api/telemetry`, plus `NemoChonkBackend` for `infer-kit`) + parameterized `glm5-profiler` (`new_with_moe_shape`).
+- [ ] **GPU maintenance-window kernel parity gate:** run `cargo test --release -p glm5-engine nemochonk::model::tests::gpu_block0_and_slot5_parity_vs_cpu_oracle -- --ignored --nocapture` and verify tight agreement vs `cpu_oracle.rs`.
+- [ ] **GPU maintenance-window end-to-end validation:** `glm53f-sm80 generate` & `serve` greedy decode sanity, `reasoning_effort` (`low`/`high`/`max`) & tool-call checks, long-context test (up to 1M), tok/s & TTFT benchmark vs GLM-5.3-Flash baseline.
 
 ### Phase 2 — Performance & Multimodal/Speculative extras
 - [ ] **MTP speculative decoding:** 1-layer depth-3 sequential drafter (`mtp_layers.0` Sparse-MQA + shortcut latent MXFP4 MoE + `mtp_linear`/`mtp_norm_{e,h}` on Stage 3, reusing target `tok_embeddings`/`output`), plus speculative rollback for GDP conv/recurrent states.

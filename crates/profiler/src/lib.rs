@@ -153,8 +153,11 @@ pub struct Profiler {
     max_trace_per_device: usize,
 
     pub device_ledgers: HashMap<usize, DeviceMemoryLedger>,
-    /// 42 routed layers (layers 3..44) x 288 experts activation counts
-    pub heatmap: Vec<[u64; NUM_EXPERTS]>,
+    pub first_routed_layer: usize,
+    pub num_routed_layers: usize,
+    pub num_experts: usize,
+    /// Per-routed-layer x per-expert activation counts (defaults to GLM 42x288; configurable for NemoChonk)
+    pub heatmap: Vec<Vec<u64>>,
     pub step_records: Vec<LayerStepStats>,
     pub trace_events: HashMap<usize, Vec<TraceEvent>>,
     pub dropped_events: HashMap<usize, u64>,
@@ -165,6 +168,24 @@ pub struct Profiler {
 
 impl Profiler {
     pub fn new(level: ProfilerLevel, model_id: impl Into<String>, max_trace_per_device: usize) -> Self {
+        Self::new_with_moe_shape(
+            level,
+            model_id,
+            max_trace_per_device,
+            FIRST_ROUTED_LAYER,
+            NUM_ROUTED_LAYERS,
+            NUM_EXPERTS,
+        )
+    }
+
+    pub fn new_with_moe_shape(
+        level: ProfilerLevel,
+        model_id: impl Into<String>,
+        max_trace_per_device: usize,
+        first_routed_layer: usize,
+        num_routed_layers: usize,
+        num_experts: usize,
+    ) -> Self {
         Self {
             level,
             model_id: model_id.into(),
@@ -173,7 +194,10 @@ impl Profiler {
             sample_stride: 4,
             max_trace_per_device: max_trace_per_device.max(64),
             device_ledgers: HashMap::new(),
-            heatmap: vec![[0u64; NUM_EXPERTS]; NUM_ROUTED_LAYERS],
+            first_routed_layer,
+            num_routed_layers,
+            num_experts,
+            heatmap: vec![vec![0u64; num_experts]; num_routed_layers],
             step_records: Vec::new(),
             trace_events: HashMap::new(),
             dropped_events: HashMap::new(),
@@ -249,8 +273,11 @@ impl Profiler {
         let mut unique_set: HashSet<usize> = HashSet::with_capacity(routed_assignments.len());
         for &e in routed_assignments {
             unique_set.insert(e);
-            if layer >= FIRST_ROUTED_LAYER && layer < FIRST_ROUTED_LAYER + NUM_ROUTED_LAYERS && e < NUM_EXPERTS {
-                self.heatmap[layer - FIRST_ROUTED_LAYER][e] += 1;
+            if layer >= self.first_routed_layer
+                && layer < self.first_routed_layer + self.num_routed_layers
+                && e < self.num_experts
+            {
+                self.heatmap[layer - self.first_routed_layer][e] += 1;
             }
         }
 
@@ -602,7 +629,7 @@ impl Profiler {
                     r,
                     g,
                     b,
-                    li + FIRST_ROUTED_LAYER,
+                    li + self.first_routed_layer,
                     ei,
                     cnt
                 ));

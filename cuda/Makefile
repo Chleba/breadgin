@@ -13,18 +13,25 @@ CUDA_ARCH ?= sm_80
 # Explicit native SASS cubin compilation (no PTX-only fallback)
 NVCC_FLAGS = -arch=$(CUDA_ARCH) -O3 -Xcompiler -fPIC -std=c++17
 
+OBJS = glm5_kernels.o nemochonk_kernels.o
+
 all: libglm5_sm80.a verify_elf
 
 glm5_kernels.o: glm5_kernels.cu glm5_kernels.h
 	$(NVCC) $(NVCC_FLAGS) -c glm5_kernels.cu -o glm5_kernels.o
 
-libglm5_sm80.a: glm5_kernels.o
-	$(AR) rcs libglm5_sm80.a glm5_kernels.o
+nemochonk_kernels.o: nemochonk_kernels.cu glm5_kernels.h
+	$(NVCC) $(NVCC_FLAGS) -c nemochonk_kernels.cu -o nemochonk_kernels.o
 
-verify_elf: glm5_kernels.o
+libglm5_sm80.a: $(OBJS)
+	$(AR) rcs libglm5_sm80.a $(OBJS)
+
+verify_elf: $(OBJS)
 	@echo "=== Verifying native $(CUDA_ARCH) ELF cubin with cuobjdump ==="
-	$(CUOBJDUMP) --list-elf glm5_kernels.o | grep -q "$(CUDA_ARCH).cubin" || (echo "ERROR: missing $(CUDA_ARCH) ELF cubin!" && exit 1)
-	$(CUOBJDUMP) --list-elf glm5_kernels.o
+	@for obj in $(OBJS); do \
+	  $(CUOBJDUMP) --list-elf $$obj | grep -q "$(CUDA_ARCH).cubin" || (echo "ERROR: missing $(CUDA_ARCH) ELF cubin in $$obj!" && exit 1); \
+	  $(CUOBJDUMP) --list-elf $$obj; \
+	done
 
 clean:
-	rm -f glm5_kernels.o libglm5_sm80.a
+	rm -f $(OBJS) libglm5_sm80.a

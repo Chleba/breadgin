@@ -1,0 +1,877 @@
+//! OpenAI-compatible HTTP/SSE server & `infer-kit` `InferenceBackend` adapter
+//! for NemoChonk-Nano-95B (`mistral_large5`).
+//!
+//! Kept isolated from the GLM-5.3-Flash serving handlers in `main.rs` so the
+//! production GLM path stays byte-identical.
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use glm5_engine::chat::ChatMessage;
+use glm5_engine::model::SamplingParams;
+use glm5_engine::nemochonk::chat::{
+    parse_tool_calls_v15, split_reasoning_v15, NemoChonkChatTemplate, ReasoningEffort,
+};
+use glm5_engine::nemochonk::pipeline::{NemoChonkPipeline, NemoChonkTokenizer};
+use glm5_engine::pipeline::{PrefillReady, SlotLease};
+use infer_kit::backend::{
+    BackendMessage, GenOutput, GenParams, InferenceBackend, ParsedToolCalls, PrefillMeta,
+    ToolCallInfo,
+};
+use serde::Deserialize;
+use std::convert::Infallible;
+use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::Semaphore;
+use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::StreamExt as _;
+
+/// Detect a NemoChonk / Mistral Large 5 consolidated checkpoint directory.
+pub fn is_nemochonk_model_dir(model_dir: &Path) -> bool {
+    model_dir.join("params.json").is_file()
+        && model_dir.join("consolidated.safetensors.index.json").is_file()
+}
+
+fn unix_ts() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// `infer-kit` InferenceBackend adapter for NemoChonk-Nano-95B
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+pub struct PreparedNemoChonkPrompt {
+    pub ids: Vec<i32>,
+}
+
+#[allow(dead_code)]
+pub struct NemoChonkBackend<'a> {
+    pub pipeline: &'a Arc<NemoChonkPipeline>,
+    pub tokenizer: &'a Arc<NemoChonkTokenizer>,
+    pub tools: Option<&'a [serde_json::Value]>,
+}
+
+#[allow(dead_code)]
+fn backend_to_chat_messages(messages: &[BackendMessage]) -> Vec<ChatMessage> {
+    messages
+        .iter()
+        .map(|m| ChatMessage {
+            role: m.role.clone(),
+            content: m.content.clone(),
+            reasoning_content: m.reasoning_content.clone(),
+            tool_calls: m.tool_calls.clone(),
+            tool_call_id: m.tool_call_id.clone(),
+            name: m.name.clone(),
+        })
+        .collect()
+}
+
+#[allow(dead_code)]
+fn to_sampling_params(p: &GenParams) -> SamplingParams {
+    SamplingParams {
+        temperature: p.temperature,
+        top_p: p.top_p,
+        min_p: p.min_p,
+        top_k: p.top_k,
+        repetition_penalty: p.repetition_penalty,
+        seed: p.seed,
+        think_budget: p.think_budget,
+    }
+}
+
+impl<'a> InferenceBackend for NemoChonkBackend<'a> {
+    type Slot = SlotLease;
+    type PreparedPrompt = PreparedNemoChonkPrompt;
+    type PrefillState = PrefillReady;
+
+    fn max_seq_per_slot(&self) -> usize {
+        self.pipeline.max_seq_per_slot
+    }
+
+    fn normalize_effort(&self, raw_effort: Option<&str>, thinking: bool) -> (&'static str, bool) {
+        if !thinking {
+            return ("low", false);
+        }
+        match raw_effort.map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("low") => ("low", true),
+            Some("max") | Some("xhigh") => ("max", true),
+            _ => ("high", true),
+        }
+    }
+
+    fn prepare_prompt(
+        &self,
+        messages: &[BackendMessage],
+        raw_effort: Option<&str>,
+        enable_thinking: bool,
+    ) -> Result<Self::PreparedPrompt, String> {
+        let effort = if !enable_thinking {
+            None
+        } else {
+            let (norm, _) = self.normalize_effort(raw_effort, true);
+            Some(ReasoningEffort::parse(norm)?)
+        };
+        let tpl = NemoChonkChatTemplate {
+            reasoning_effort: effort,
+        };
+        let chat_msgs = backend_to_chat_messages(messages);
+        let prompt_str = tpl.render(&chat_msgs, self.tools)?;
+        let ids = self.tokenizer.encode(&prompt_str)?;
+        Ok(PreparedNemoChonkPrompt { ids })
+    }
+
+    fn prompt_len(&self, prompt: &Self::PreparedPrompt) -> usize {
+        prompt.ids.len()
+    }
+
+    fn encode_text(&self, text: &str) -> Result<Vec<i32>, String> {
+        self.tokenizer.encode(text)
+    }
+
+    fn decode_tokens(&self, ids: &[i32]) -> Result<String, String> {
+        self.tokenizer.decode(ids)
+    }
+
+    fn split_reasoning(&self, raw: &str, _started_in_think: bool) -> (Option<String>, String) {
+        split_reasoning_v15(raw)
+    }
+
+    fn parse_tool_calls(&self, visible: &str) -> ParsedToolCalls {
+        let (clean_content, calls) = parse_tool_calls_v15(visible);
+        ParsedToolCalls {
+            clean_content,
+            calls: calls
+                .into_iter()
+                .map(|c| ToolCallInfo {
+                    name: c.name,
+                    arguments: c.arguments,
+                })
+                .collect(),
+        }
+    }
+
+    fn acquire_slot(&self, prompt: &Self::PreparedPrompt, _prefer_spec: bool) -> Self::Slot {
+        self.pipeline.acquire_slot_for_prompt(&prompt.ids)
+    }
+
+    fn try_acquire_extra_slot(&self) -> Option<Self::Slot> {
+        self.pipeline.try_acquire_extra_slot()
+    }
+
+    fn slot_id(&self, slot: &Self::Slot) -> usize {
+        slot.meta.slot_id
+    }
+
+    fn prefill_only(
+        &self,
+        slot: &mut Self::Slot,
+        prompt: &Self::PreparedPrompt,
+        _want_spec: bool,
+        _save_ckpt: bool,
+    ) -> Result<(Self::PrefillState, PrefillMeta), String> {
+        let pre = self.pipeline.prefill_only(slot, &prompt.ids, true)?;
+        let meta = PrefillMeta {
+            cached_tokens: pre.cached_tokens,
+            has_images: false,
+            has_spec: false,
+        };
+        Ok((pre, meta))
+    }
+
+    fn clone_slot_prefix(
+        &self,
+        src: &Self::Slot,
+        dst: &mut Self::Slot,
+        _prompt: &Self::PreparedPrompt,
+        _meta: &PrefillMeta,
+        _save_dst_ckpt0: bool,
+    ) -> Result<(), String> {
+        self.pipeline.clone_slot_prefix(src, dst)
+    }
+
+    fn decode_from_prefilled(
+        &self,
+        slot: &mut Self::Slot,
+        prompt: &Self::PreparedPrompt,
+        prefill: &Self::PrefillState,
+        max_new: usize,
+        params: &GenParams,
+        on_tokens: &mut dyn FnMut(&[i32]) -> bool,
+    ) -> Result<GenOutput, String> {
+        let sp = to_sampling_params(params);
+        let out = self.pipeline.decode_from_prefilled(
+            slot,
+            &prompt.ids,
+            prefill,
+            max_new,
+            &sp,
+            |t| self.tokenizer.is_eos(t),
+            |toks| on_tokens(toks),
+        )?;
+        Ok(GenOutput {
+            gen_ids: out.gen_ids,
+            finish_reason: out.finish_reason,
+            cached_tokens: out.cached_tokens,
+        })
+    }
+
+    fn generate_slot(
+        &self,
+        slot: &mut Self::Slot,
+        prompt: &Self::PreparedPrompt,
+        max_new: usize,
+        params: &GenParams,
+        on_tokens: &mut dyn FnMut(&[i32]) -> bool,
+    ) -> Result<GenOutput, String> {
+        let sp = to_sampling_params(params);
+        let out = self.pipeline.generate_slot(
+            slot,
+            &prompt.ids,
+            max_new,
+            &sp,
+            |t| self.tokenizer.is_eos(t),
+            |toks| on_tokens(toks),
+        )?;
+        Ok(GenOutput {
+            gen_ids: out.gen_ids,
+            finish_reason: out.finish_reason,
+            cached_tokens: out.cached_tokens,
+        })
+    }
+
+    fn record_deep_request(&self) {
+        self.pipeline
+            .telemetry
+            .deep_requests
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_deep_candidate(&self) {
+        self.pipeline
+            .telemetry
+            .deep_candidates_run
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_deep_consensus_skip(&self) {
+        self.pipeline
+            .telemetry
+            .deep_consensus_skips
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_deep_refinement(&self) {
+        self.pipeline
+            .telemetry
+            .deep_refinements
+            .fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI-Compatible Axum HTTP/SSE Server for NemoChonk-Nano-95B
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct NcServerState {
+    pipeline: Arc<NemoChonkPipeline>,
+    tokenizer: Arc<NemoChonkTokenizer>,
+    admission: Arc<Semaphore>,
+    served_model_name: String,
+    max_seq_len: usize,
+}
+
+fn default_max_tokens() -> usize {
+    4096
+}
+fn default_temp() -> f32 {
+    1.0
+}
+fn default_top_p() -> f32 {
+    1.0
+}
+fn default_min_p() -> f32 {
+    0.005
+}
+
+#[derive(Debug, Deserialize)]
+struct NcChatReq {
+    #[serde(default)]
+    model: Option<String>,
+    messages: Vec<ChatMessage>,
+    #[serde(default)]
+    tools: Option<Vec<serde_json::Value>>,
+    #[serde(default = "default_max_tokens")]
+    max_tokens: usize,
+    #[serde(default)]
+    max_completion_tokens: Option<usize>,
+    #[serde(default = "default_temp")]
+    temperature: f32,
+    #[serde(default = "default_top_p")]
+    top_p: f32,
+    #[serde(default)]
+    min_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    repetition_penalty: Option<f32>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NcCompletionReq {
+    #[serde(default)]
+    model: Option<String>,
+    prompt: String,
+    #[serde(default = "default_max_tokens")]
+    max_tokens: usize,
+    #[serde(default = "default_temp")]
+    temperature: f32,
+    #[serde(default = "default_top_p")]
+    top_p: f32,
+    #[serde(default)]
+    min_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    repetition_penalty: Option<f32>,
+    #[serde(default)]
+    seed: Option<u64>,
+}
+
+async fn nc_health_handler(State(st): State<NcServerState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "status": "ok",
+        "engine": "nemochonk-sm80",
+        "model": st.served_model_name,
+        "max_seq_len": st.max_seq_len,
+        "active_requests": st.pipeline.active_requests(),
+    }))
+}
+
+async fn nc_models_handler(State(st): State<NcServerState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "object": "list",
+        "data": [{
+            "id": st.served_model_name,
+            "object": "model",
+            "created": unix_ts(),
+            "owned_by": "nemochonk-sm80",
+            "max_model_len": st.max_seq_len,
+        }]
+    }))
+}
+
+async fn nc_telemetry_handler(State(st): State<NcServerState>) -> impl IntoResponse {
+    let t = &st.pipeline.telemetry;
+    let hist = st.pipeline.read_expert_hist().unwrap_or_default();
+    Json(serde_json::json!({
+        "engine": "nemochonk-sm80",
+        "model": st.served_model_name,
+        "max_seq_len": st.max_seq_len,
+        "active_requests": st.pipeline.active_requests(),
+        "total_requests": t.total_requests.load(Ordering::Relaxed),
+        "total_prompt_tokens": t.total_prompt_tokens.load(Ordering::Relaxed),
+        "total_generated_tokens": t.total_generated_tokens.load(Ordering::Relaxed),
+        "last_ttft_ms": t.last_ttft_ms_x10.load(Ordering::Relaxed) as f64 / 10.0,
+        "last_prefill_tps": t.last_prefill_tps_x10.load(Ordering::Relaxed) as f64 / 10.0,
+        "last_decode_tps": t.last_decode_tps_x10.load(Ordering::Relaxed) as f64 / 10.0,
+        "stages": t.stages_meta,
+        "moe_layers": hist.len(),
+        "num_experts": st.pipeline.config.moe.num_experts,
+    }))
+}
+
+async fn nc_telemetry_reset_handler(State(st): State<NcServerState>) -> impl IntoResponse {
+    match st.pipeline.reset_telemetry() {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"status": "reset"}))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e})),
+        ),
+    }
+}
+
+async fn nc_chat_completions_handler(
+    State(st): State<NcServerState>,
+    Json(req): Json<NcChatReq>,
+) -> Response {
+    let effort = match req.reasoning_effort.as_deref() {
+        Some("none") | Some("off") => None,
+        Some(other) => match ReasoningEffort::parse(&other.to_ascii_lowercase()) {
+            Ok(e) => Some(e),
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": {"message": err}})),
+                )
+                    .into_response();
+            }
+        },
+        None => Some(ReasoningEffort::High),
+    };
+    let tpl = NemoChonkChatTemplate {
+        reasoning_effort: effort,
+    };
+    let prompt_str = match tpl.render(&req.messages, req.tools.as_deref()) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": {"message": e}})),
+            )
+                .into_response();
+        }
+    };
+    let prompt_ids = match st.tokenizer.encode(&prompt_str) {
+        Ok(ids) => ids,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": {"message": e}})),
+            )
+                .into_response();
+        }
+    };
+
+    let max_new = req.max_completion_tokens.unwrap_or(req.max_tokens);
+    let sp = SamplingParams {
+        temperature: req.temperature,
+        top_p: req.top_p,
+        min_p: req.min_p.unwrap_or_else(default_min_p),
+        top_k: req.top_k.unwrap_or(0),
+        repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
+        seed: req.seed,
+        think_budget: None,
+    };
+    let model_name = req.model.unwrap_or_else(|| st.served_model_name.clone());
+    let req_id = format!("chatcmpl-nc-{}", unix_ts());
+    let created = unix_ts();
+    let prompt_tokens = prompt_ids.len();
+
+    let permit = match st.admission.clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error": {"message": "server shutting down"}})),
+            )
+                .into_response();
+        }
+    };
+
+    if req.stream {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let pipe = Arc::clone(&st.pipeline);
+        let tok = Arc::clone(&st.tokenizer);
+        let model_c = model_name.clone();
+        let req_id_c = req_id.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut lease = pipe.acquire_slot_for_prompt(&prompt_ids);
+            let mut acc_ids: Vec<i32> = Vec::new();
+            let mut emitted_reason_len = 0usize;
+            let mut emitted_vis_len = 0usize;
+
+            let res = pipe.generate_slot(
+                &mut lease,
+                &prompt_ids,
+                max_new,
+                &sp,
+                |t| tok.is_eos(t),
+                |new_toks| {
+                    acc_ids.extend_from_slice(new_toks);
+                    if let Ok(full) = tok.decode(&acc_ids) {
+                        let (r_opt, vis) = split_reasoning_v15(&full);
+                        if let Some(r) = r_opt {
+                            if r.len() > emitted_reason_len {
+                                let delta = &r[emitted_reason_len..];
+                                emitted_reason_len = r.len();
+                                let chunk = serde_json::json!({
+                                    "id": req_id_c,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": model_c,
+                                    "choices": [{"index": 0, "delta": {"reasoning_content": delta}, "finish_reason": null}]
+                                });
+                                if tx.send(chunk.to_string()).is_err() {
+                                    return false;
+                                }
+                            }
+                        }
+                        if !vis.contains("[TOOL_CALLS]") && vis.len() > emitted_vis_len {
+                            let delta = &vis[emitted_vis_len..];
+                            emitted_vis_len = vis.len();
+                            let chunk = serde_json::json!({
+                                "id": req_id_c,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_c,
+                                "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": null}]
+                            });
+                            if tx.send(chunk.to_string()).is_err() {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                },
+            );
+
+            let (finish_reason, completion_tokens, tool_calls_json) = match res {
+                Ok(out) => {
+                    let full = tok.decode(&out.gen_ids).unwrap_or_default();
+                    let (_r, vis) = split_reasoning_v15(&full);
+                    let (_clean, calls) = parse_tool_calls_v15(&vis);
+                    let tc_json = if calls.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            calls
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, c)| {
+                                    serde_json::json!({
+                                        "index": i,
+                                        "id": format!("callnc{:03}", i),
+                                        "type": "function",
+                                        "function": {"name": c.name, "arguments": c.arguments}
+                                    })
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                    };
+                    let fr = if tc_json.is_some() {
+                        "tool_calls"
+                    } else {
+                        out.finish_reason
+                    };
+                    (fr, out.gen_ids.len(), tc_json)
+                }
+                Err(_) => ("stop", acc_ids.len(), None),
+            };
+            if let Some(tcs) = tool_calls_json {
+                let chunk = serde_json::json!({
+                    "id": req_id_c,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_c,
+                    "choices": [{"index": 0, "delta": {"tool_calls": tcs}, "finish_reason": null}]
+                });
+                let _ = tx.send(chunk.to_string());
+            }
+            let done_chunk = serde_json::json!({
+                "id": req_id_c,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model_c,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                }
+            });
+            let _ = tx.send(done_chunk.to_string());
+            let _ = tx.send("[DONE]".to_string());
+        });
+
+        let stream = UnboundedReceiverStream::new(rx)
+            .map(|data| Ok::<Event, Infallible>(Event::default().data(data)));
+        return Sse::new(stream)
+            .keep_alive(KeepAlive::default())
+            .into_response();
+    }
+
+    let pipe = Arc::clone(&st.pipeline);
+    let tok = Arc::clone(&st.tokenizer);
+    let gen_res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mut lease = pipe.acquire_slot_for_prompt(&prompt_ids);
+        pipe.generate_slot(&mut lease, &prompt_ids, max_new, &sp, |t| tok.is_eos(t), |_| true)
+    })
+    .await;
+
+    match gen_res {
+        Ok(Ok(out)) => {
+            let raw = st.tokenizer.decode(&out.gen_ids).unwrap_or_default();
+            let (reasoning, vis) = split_reasoning_v15(&raw);
+            let (clean_content, calls) = parse_tool_calls_v15(&vis);
+            let finish_reason = if !calls.is_empty() {
+                "tool_calls"
+            } else {
+                out.finish_reason
+            };
+            let mut msg_obj = serde_json::json!({
+                "role": "assistant",
+                "content": if clean_content.is_empty() && !calls.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::Value::String(clean_content)
+                }
+            });
+            if let Some(r) = reasoning {
+                msg_obj["reasoning_content"] = serde_json::Value::String(r);
+            }
+            if !calls.is_empty() {
+                msg_obj["tool_calls"] = serde_json::Value::Array(
+                    calls
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, c)| {
+                            serde_json::json!({
+                                "id": format!("callnc{:03}", i),
+                                "type": "function",
+                                "function": {"name": c.name, "arguments": c.arguments}
+                            })
+                        })
+                        .collect(),
+                );
+            }
+            Json(serde_json::json!({
+                "id": req_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": model_name,
+                "choices": [{
+                    "index": 0,
+                    "message": msg_obj,
+                    "finish_reason": finish_reason,
+                }],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": out.gen_ids.len(),
+                    "total_tokens": prompt_tokens + out.gen_ids.len(),
+                }
+            }))
+            .into_response()
+        }
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": {"message": e}})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": {"message": e.to_string()}})),
+        )
+            .into_response(),
+    }
+}
+
+async fn nc_completions_handler(
+    State(st): State<NcServerState>,
+    Json(req): Json<NcCompletionReq>,
+) -> Response {
+    let prompt_ids = match st.tokenizer.encode(&req.prompt) {
+        Ok(ids) => ids,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": {"message": e}})),
+            )
+                .into_response();
+        }
+    };
+    let sp = SamplingParams {
+        temperature: req.temperature,
+        top_p: req.top_p,
+        min_p: req.min_p.unwrap_or_else(default_min_p),
+        top_k: req.top_k.unwrap_or(0),
+        repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
+        seed: req.seed,
+        think_budget: None,
+    };
+    let model_name = req.model.unwrap_or_else(|| st.served_model_name.clone());
+    let prompt_tokens = prompt_ids.len();
+    let max_new = req.max_tokens;
+    let permit = match st.admission.clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error": {"message": "server shutting down"}})),
+            )
+                .into_response();
+        }
+    };
+    let pipe = Arc::clone(&st.pipeline);
+    let tok = Arc::clone(&st.tokenizer);
+    let res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mut lease = pipe.acquire_slot_for_prompt(&prompt_ids);
+        pipe.generate_slot(&mut lease, &prompt_ids, max_new, &sp, |t| tok.is_eos(t), |_| true)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(out)) => {
+            let text = st.tokenizer.decode(&out.gen_ids).unwrap_or_default();
+            Json(serde_json::json!({
+                "id": format!("cmpl-nc-{}", unix_ts()),
+                "object": "text_completion",
+                "created": unix_ts(),
+                "model": model_name,
+                "choices": [{
+                    "index": 0,
+                    "text": text,
+                    "finish_reason": out.finish_reason,
+                }],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": out.gen_ids.len(),
+                    "total_tokens": prompt_tokens + out.gen_ids.len(),
+                }
+            }))
+            .into_response()
+        }
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": {"message": e}})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": {"message": e.to_string()}})),
+        )
+            .into_response(),
+    }
+}
+
+/// Entrypoint invoked by `main.rs` when `Cmd::Serve` detects a NemoChonk checkpoint.
+pub async fn run_nemochonk_server(
+    model_dir: &Path,
+    host: &str,
+    port: u16,
+    served_model_name: String,
+    max_seq_len: usize,
+    gpu_memory_utilization: f64,
+    max_num_seqs: usize,
+    max_chunk_tokens: usize,
+) -> Result<(), String> {
+    let num_slots = max_num_seqs.max(1);
+    let tokenizer = Arc::new(NemoChonkTokenizer::load(model_dir)?);
+    let pipeline = Arc::new(NemoChonkPipeline::load(
+        model_dir,
+        num_slots,
+        max_seq_len,
+        max_chunk_tokens,
+        gpu_memory_utilization,
+    )?);
+    let eff_max_seq = pipeline.max_seq_per_slot;
+    let state = NcServerState {
+        pipeline,
+        tokenizer,
+        admission: Arc::new(Semaphore::new(num_slots)),
+        served_model_name,
+        max_seq_len: eff_max_seq,
+    };
+
+    let app = Router::new()
+        .route("/health", get(nc_health_handler))
+        .route("/v1/models", get(nc_models_handler))
+        .route("/v1/chat/completions", post(nc_chat_completions_handler))
+        .route("/v1/completions", post(nc_completions_handler))
+        .route("/api/telemetry", get(nc_telemetry_handler))
+        .route("/api/telemetry/reset", post(nc_telemetry_reset_handler))
+        .with_state(state);
+
+    let addr = format!("{}:{}", host, port);
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .map_err(|e| format!("bind {}: {}", addr, e))?;
+    eprintln!(
+        "[nemochonk-sm80] OpenAI-compatible native SM80 PP4 server listening on http://{} \
+         (max_seq_len={}, slots={}, native MXFP4+BF16)",
+        addr, eff_max_seq, num_slots
+    );
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+            eprintln!("[nemochonk-sm80] Shutdown signal received...");
+        })
+        .await
+        .map_err(|e| format!("nemochonk server error: {}", e))
+}
+
+/// Entrypoint invoked by `main.rs` when `Cmd::Generate` detects a NemoChonk checkpoint.
+pub fn run_nemochonk_generate(
+    model_dir: &Path,
+    prompt: String,
+    chat: bool,
+    thinking: bool,
+    max_tokens: usize,
+    temperature: f32,
+    top_p: f32,
+    max_seq_len: usize,
+) -> Result<(), String> {
+    let tok = NemoChonkTokenizer::load(model_dir)?;
+    let pipe = NemoChonkPipeline::load(model_dir, 1, max_seq_len, 512, 0.95)?;
+    let input_text = if chat {
+        let tpl = NemoChonkChatTemplate {
+            reasoning_effort: if thinking {
+                Some(ReasoningEffort::High)
+            } else {
+                None
+            },
+        };
+        tpl.render(
+            &[ChatMessage {
+                role: "user".into(),
+                content: serde_json::Value::String(prompt),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            }],
+            None,
+        )?
+    } else {
+        prompt
+    };
+    let prompt_ids = tok.encode(&input_text)?;
+    let sp = SamplingParams {
+        temperature,
+        top_p,
+        min_p: 0.005,
+        top_k: 0,
+        repetition_penalty: 1.0,
+        seed: None,
+        think_budget: None,
+    };
+    let mut lease = pipe.acquire_slot_for_prompt(&prompt_ids);
+    let t_all = std::time::Instant::now();
+    let out = pipe.generate_slot(
+        &mut lease,
+        &prompt_ids,
+        max_tokens,
+        &sp,
+        |t| tok.is_eos(t),
+        |_| true,
+    )?;
+    let dec_s = (t_all.elapsed().as_secs_f64() - out.prefill_ms / 1000.0).max(1e-6);
+    println!("{}", tok.decode(&out.gen_ids)?);
+    eprintln!(
+        "[nemochonk generate] prefill={:.1} ms | decode={} toks in {:.2}s ({:.2} tok/s)",
+        out.prefill_ms,
+        out.gen_ids.len(),
+        dec_s,
+        out.gen_ids.len() as f64 / dec_s
+    );
+    Ok(())
+}
