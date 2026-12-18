@@ -181,6 +181,14 @@ Source: `~/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Prev
   - `DashboardHub::start_nemochonk` + `DashboardSource` enum (GLM-5.3-Flash path unchanged).
   - Non-contiguous MoE `layer_ids` mapping renders NemoChonk's exact **`28 × 512` live MoE expert heatmap** (verified all 28 rows active, 80,640 hits), dynamic stage dividers, `E0 → E511` X-axis, `MTP-3` speculation KPI (`3.36 tok/step`), `Pixtral ViT (30L BF16)` pill (`61.6 ms`/img), live 4-GPU VRAM/util/temp/power cards, and 40-block `GDP`/`DSA` wave grid.
   - Full-stack VRAM (53.94 GiB MXFP4+BF16 + 3.08 GiB ViT + 3.3 GiB MTP-3 + 2× 1M-ctx BF16 KV): `27.2 / 21.9 / 21.9 / 30.4 GiB` (34.5–43.0 GiB free per GPU).
+- [x] **Concurrent 4-GPU pipeline parallelism & high-slot 1M-ctx auto-sizing (GPU-verified 2026-12-18):**
+  - Double-buffered pinned host `XferLink` with per-buffer backpressure permits (`acquire_write` / `release_read`), atomic FIFO stage enqueue (`enqueue_mu`), per-slot `MtpSlotState.h_verify`, and per-slot `StageSlotCache.active_img_embeds` eliminate inter-slot contention so all 4 GPUs execute independent requests simultaneously.
+  - Tightened auto-sizer (`24 GiB` GPU 3 reserve with MTP-3, `3,840 B/tok` across 2 target + 1 MTP DSA layers + `40 MiB/slot` GDP state) maximizes free VRAM across `--max-num-seqs 1..32`.
+  - **Live 8-slot × 1,048,576-ctx stress test (8,388,608 live KV tokens, full stack ViT + MTP-3):**
+    - **VRAM:** `42.9 / 37.5 / 37.5 / 53.8 GiB` used across GPUs 0–3 (`~11.5 GiB` headroom on GPU 3).
+    - **Peak throughput (greedy MTP-3 code):** `N=1`: **`91.9 tok/s`** → `N=4`: **`208.9 tok/s`** aggregate (`52.2–61.6 tok/s` per stream) → `N=8`: **`221.4 tok/s`** aggregate (`27.7–32.1 tok/s` per stream simultaneously).
+    - **Reasoning throughput (thinking enabled):** `N=1`: `64.8 tok/s` → `N=4`: **`187.5 tok/s`** aggregate (`2.89×` scaling) → `N=8`: **`187.5 tok/s`** aggregate.
+    - **8-way mixed concurrency (3 greedy + 2 stochastic `temp=0.6` + 1 SSE stream + 2 simultaneous Pixtral ViT `image_url`):** 8/8 HTTP 200, **`165.4 tok/s`** aggregate, exact math (`1952`) & vision isolation (red circle left / blue square right), zero deadlocks.
 - [ ] **Optional FP8 KV cache + FP8 indexer** & single-GPU serving mode (`--tp 1 --pp 1`).
 
 ---

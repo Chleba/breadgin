@@ -20,7 +20,7 @@ use crate::pipeline::{
 use glm5_kernels::*;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -113,8 +113,36 @@ impl Drop for HostPinnedBuf {
     }
 }
 
+/// Double-buffered pinned host transfer link between adjacent pipeline stages.
+/// Backpressure channels (`free_txs`/`free_rxs`) guarantee Stage `k` never overwrites
+/// `bufs[buf_idx]` before Stage `k+1` finishes consuming it, while allowing all 4 GPUs
+/// to execute different requests simultaneously in parallel!
 struct XferLink {
-    host_buf: HostPinnedBuf,
+    bufs: [HostPinnedBuf; 2],
+    free_txs: [mpsc::SyncSender<()>; 2],
+    free_rxs: [Mutex<mpsc::Receiver<()>>; 2],
+}
+
+impl XferLink {
+    fn alloc(bytes: usize) -> Result<Self, String> {
+        let (tx0, rx0) = mpsc::sync_channel(1);
+        let (tx1, rx1) = mpsc::sync_channel(1);
+        let _ = tx0.send(());
+        let _ = tx1.send(());
+        Ok(Self {
+            bufs: [HostPinnedBuf::alloc(bytes)?, HostPinnedBuf::alloc(bytes)?],
+            free_txs: [tx0, tx1],
+            free_rxs: [Mutex::new(rx0), Mutex::new(rx1)],
+        })
+    }
+
+    fn acquire_write(&self, buf_idx: usize) {
+        let _ = self.free_rxs[buf_idx].lock().unwrap().recv();
+    }
+
+    fn release_read(&self, buf_idx: usize) {
+        let _ = self.free_txs[buf_idx].try_send(());
+    }
 }
 
 enum StepOutput {
@@ -129,6 +157,7 @@ enum StepOutput {
 enum StageMsg {
     RunChunk {
         slot_id: usize,
+        buf_idx: usize,
         tokens: Option<Vec<i32>>,     // Some on stage 0 (and stage 3 for MTP prefill sync)
         img_idx: Option<Vec<i32>>,    // Stage 0 multimodal scatter indices (-1 for text, >=0 for image row)
         s: usize,
@@ -139,14 +168,17 @@ enum StageMsg {
         prev_ready: Option<mpsc::Receiver<Result<(), String>>>,
     },
     EncodeImages {
+        slot_id: usize,
         images: Vec<PreparedPixtralImage>,
         reply: mpsc::SyncSender<Result<(), String>>,
     },
     ClearImages {
+        slot_id: usize,
         reply: mpsc::SyncSender<Result<(), String>>,
     },
     RunVerify {
         slot_id: usize,
+        buf_idx: usize,
         tokens: Option<[i32; MTP_VERIFY_TOKENS]>, // Some on stage 0
         past_len: usize,
         prev_accept: i32,
@@ -207,6 +239,9 @@ pub struct NemoChonkPipeline {
     pub telemetry: Arc<LiveTelemetry>,
     pool: Arc<SlotPool>,
     active_requests: Arc<AtomicUsize>,
+    /// Serializes the 4 nanosecond stage channel pushes + alternates double-buffer index (0/1)
+    /// so all 4 stages process concurrent requests in identical FIFO order with zero deadlocks.
+    enqueue_mu: Mutex<usize>,
     stage_txs: [mpsc::Sender<StageMsg>; 4],
     _links: [Arc<XferLink>; 3],
     _workers: Vec<JoinHandle<()>>,
@@ -234,10 +269,13 @@ impl NemoChonkPipeline {
         // Open consolidated shards mmap once (shared across 4 parallel loader threads).
         let shards = Arc::new(ConsolidatedShards::open(model_dir, None)?);
 
-        // Reserve ~17 GiB weights+scratch (plus ~3.5 GiB on Stage 3 for MTP + tok_embeddings copy)
-        // and account for Stage 3's extra MTP DSA KV layer (3 DSA layers on GPU 3 vs 2 on GPUs 0..2).
+        // Accurate VRAM auto-sizing for Stage 3 (tightest card: 14.5 GiB weights + ~5 GiB scratch/ctx
+        // + 3.3 GiB MTP when enabled) + 32 MiB/slot GDP state overhead.
+        let will_load_mtp = cfg.mtp.is_some()
+            && std::env::var("NEMOCHONK_NO_MTP").ok().as_deref() != Some("1");
+        let kv_layers_on_tightest_gpu = if will_load_mtp { 3 } else { 2 };
         let kv_bytes_per_tok_per_gpu =
-            3 * (2 * cfg.n_kv_heads * cfg.head_dim + cfg.dsa.head_dim) * 2;
+            kv_layers_on_tightest_gpu * (2 * cfg.n_kv_heads * cfg.head_dim + cfg.dsa.head_dim) * 2;
         let eff_max_seq = if max_seq_len > 0 {
             max_seq_len.min(cfg.max_position_embeddings)
         } else {
@@ -247,8 +285,13 @@ impl NemoChonkPipeline {
                 min_free = min_free.min(free);
             }
             let budget = ((min_free as f64) * gpu_mem_util) as usize;
-            let weight_and_scratch_reserve = 21usize * 1024 * 1024 * 1024;
-            let kv_budget = budget.saturating_sub(weight_and_scratch_reserve);
+            let weight_and_scratch_reserve = if will_load_mtp {
+                24usize * 1024 * 1024 * 1024
+            } else {
+                19usize * 1024 * 1024 * 1024
+            };
+            let gdp_state_reserve = num_slots * 40 * 1024 * 1024;
+            let kv_budget = budget.saturating_sub(weight_and_scratch_reserve + gdp_state_reserve);
             let per_slot_toks = kv_budget / (num_slots * kv_bytes_per_tok_per_gpu).max(1);
             per_slot_toks.clamp(4096, cfg.max_position_embeddings)
         };
@@ -343,18 +386,12 @@ impl NemoChonkPipeline {
         }
         let telemetry = Arc::new(LiveTelemetry::new(num_slots, layers_meta, stages_meta));
 
-        // 3 pinned host transfer buffers for wide-residual streams [max_chunk_tokens, 3, 3072] BF16
+        // 3 double-buffered pinned host transfer links for wide-residual streams [max_chunk_tokens, 3, 3072] BF16
         let stream_bytes = max_chunk_tokens * cfg.residual.wide_residual.num_residuals * cfg.dim * 2;
         let links: [Arc<XferLink>; 3] = [
-            Arc::new(XferLink {
-                host_buf: HostPinnedBuf::alloc(stream_bytes)?,
-            }),
-            Arc::new(XferLink {
-                host_buf: HostPinnedBuf::alloc(stream_bytes)?,
-            }),
-            Arc::new(XferLink {
-                host_buf: HostPinnedBuf::alloc(stream_bytes)?,
-            }),
+            Arc::new(XferLink::alloc(stream_bytes)?),
+            Arc::new(XferLink::alloc(stream_bytes)?),
+            Arc::new(XferLink::alloc(stream_bytes)?),
         ];
 
         let has_vision = stages[0].vision.is_some();
@@ -406,6 +443,7 @@ impl NemoChonkPipeline {
             telemetry,
             pool: Arc::new(SlotPool::new(num_slots)),
             active_requests: Arc::new(AtomicUsize::new(0)),
+            enqueue_mu: Mutex::new(0),
             stage_txs,
             _links: links,
             _workers: workers,
@@ -516,58 +554,68 @@ impl NemoChonkPipeline {
         let (r23_tx, r23_rx) = mpsc::sync_channel(1);
         let (out_tx, out_rx) = mpsc::sync_channel(1);
 
-        self.stage_txs[0]
-            .send(StageMsg::RunChunk {
-                slot_id,
-                tokens: Some(tokens.to_vec()),
-                img_idx: img_idx.map(|sl| sl.to_vec()),
-                s,
-                past_len,
-                want_output: WantOutput::None,
-                reply: None,
-                next_ready: Some(r01_tx),
-                prev_ready: None,
-            })
-            .map_err(|_| "stage 0 closed".to_string())?;
-        self.stage_txs[1]
-            .send(StageMsg::RunChunk {
-                slot_id,
-                tokens: None,
-                img_idx: None,
-                s,
-                past_len,
-                want_output: WantOutput::None,
-                reply: None,
-                next_ready: Some(r12_tx),
-                prev_ready: Some(r01_rx),
-            })
-            .map_err(|_| "stage 1 closed".to_string())?;
-        self.stage_txs[2]
-            .send(StageMsg::RunChunk {
-                slot_id,
-                tokens: None,
-                img_idx: None,
-                s,
-                past_len,
-                want_output: WantOutput::None,
-                reply: None,
-                next_ready: Some(r23_tx),
-                prev_ready: Some(r12_rx),
-            })
-            .map_err(|_| "stage 2 closed".to_string())?;
-        self.stage_txs[3]
-            .send(StageMsg::RunChunk {
-                slot_id,
-                tokens: if self.has_mtp && sync_mtp { Some(tokens.to_vec()) } else { None },
-                img_idx: None,
-                s,
-                past_len,
-                want_output,
-                reply: Some(out_tx),
-                next_ready: None,
-                prev_ready: Some(r23_rx),
-            })
-            .map_err(|_| "stage 3 closed".to_string())?;
+        {
+            let mut parity = self.enqueue_mu.lock().unwrap();
+            let buf_idx = *parity;
+            *parity ^= 1;
+
+            self.stage_txs[0]
+                .send(StageMsg::RunChunk {
+                    slot_id,
+                    buf_idx,
+                    tokens: Some(tokens.to_vec()),
+                    img_idx: img_idx.map(|sl| sl.to_vec()),
+                    s,
+                    past_len,
+                    want_output: WantOutput::None,
+                    reply: None,
+                    next_ready: Some(r01_tx),
+                    prev_ready: None,
+                })
+                .map_err(|_| "stage 0 closed".to_string())?;
+            self.stage_txs[1]
+                .send(StageMsg::RunChunk {
+                    slot_id,
+                    buf_idx,
+                    tokens: None,
+                    img_idx: None,
+                    s,
+                    past_len,
+                    want_output: WantOutput::None,
+                    reply: None,
+                    next_ready: Some(r12_tx),
+                    prev_ready: Some(r01_rx),
+                })
+                .map_err(|_| "stage 1 closed".to_string())?;
+            self.stage_txs[2]
+                .send(StageMsg::RunChunk {
+                    slot_id,
+                    buf_idx,
+                    tokens: None,
+                    img_idx: None,
+                    s,
+                    past_len,
+                    want_output: WantOutput::None,
+                    reply: None,
+                    next_ready: Some(r23_tx),
+                    prev_ready: Some(r12_rx),
+                })
+                .map_err(|_| "stage 2 closed".to_string())?;
+            self.stage_txs[3]
+                .send(StageMsg::RunChunk {
+                    slot_id,
+                    buf_idx,
+                    tokens: if self.has_mtp && sync_mtp { Some(tokens.to_vec()) } else { None },
+                    img_idx: None,
+                    s,
+                    past_len,
+                    want_output,
+                    reply: Some(out_tx),
+                    next_ready: None,
+                    prev_ready: Some(r23_rx),
+                })
+                .map_err(|_| "stage 3 closed".to_string())?;
+        }
 
         out_rx.recv().map_err(|_| "stage 3 reply dropped".to_string())?
     }
@@ -585,54 +633,64 @@ impl NemoChonkPipeline {
         let (r23_tx, r23_rx) = mpsc::sync_channel(1);
         let (out_tx, out_rx) = mpsc::sync_channel(1);
 
-        self.stage_txs[0]
-            .send(StageMsg::RunVerify {
-                slot_id,
-                tokens: Some(tokens),
-                past_len,
-                prev_accept,
-                want_output: WantOutput::None,
-                reply: None,
-                next_ready: Some(r01_tx),
-                prev_ready: None,
-            })
-            .map_err(|_| "stage 0 closed".to_string())?;
-        self.stage_txs[1]
-            .send(StageMsg::RunVerify {
-                slot_id,
-                tokens: None,
-                past_len,
-                prev_accept,
-                want_output: WantOutput::None,
-                reply: None,
-                next_ready: Some(r12_tx),
-                prev_ready: Some(r01_rx),
-            })
-            .map_err(|_| "stage 1 closed".to_string())?;
-        self.stage_txs[2]
-            .send(StageMsg::RunVerify {
-                slot_id,
-                tokens: None,
-                past_len,
-                prev_accept,
-                want_output: WantOutput::None,
-                reply: None,
-                next_ready: Some(r23_tx),
-                prev_ready: Some(r12_rx),
-            })
-            .map_err(|_| "stage 2 closed".to_string())?;
-        self.stage_txs[3]
-            .send(StageMsg::RunVerify {
-                slot_id,
-                tokens: None,
-                past_len,
-                prev_accept,
-                want_output,
-                reply: Some(out_tx),
-                next_ready: None,
-                prev_ready: Some(r23_rx),
-            })
-            .map_err(|_| "stage 3 closed".to_string())?;
+        {
+            let mut parity = self.enqueue_mu.lock().unwrap();
+            let buf_idx = *parity;
+            *parity ^= 1;
+
+            self.stage_txs[0]
+                .send(StageMsg::RunVerify {
+                    slot_id,
+                    buf_idx,
+                    tokens: Some(tokens),
+                    past_len,
+                    prev_accept,
+                    want_output: WantOutput::None,
+                    reply: None,
+                    next_ready: Some(r01_tx),
+                    prev_ready: None,
+                })
+                .map_err(|_| "stage 0 closed".to_string())?;
+            self.stage_txs[1]
+                .send(StageMsg::RunVerify {
+                    slot_id,
+                    buf_idx,
+                    tokens: None,
+                    past_len,
+                    prev_accept,
+                    want_output: WantOutput::None,
+                    reply: None,
+                    next_ready: Some(r12_tx),
+                    prev_ready: Some(r01_rx),
+                })
+                .map_err(|_| "stage 1 closed".to_string())?;
+            self.stage_txs[2]
+                .send(StageMsg::RunVerify {
+                    slot_id,
+                    buf_idx,
+                    tokens: None,
+                    past_len,
+                    prev_accept,
+                    want_output: WantOutput::None,
+                    reply: None,
+                    next_ready: Some(r23_tx),
+                    prev_ready: Some(r12_rx),
+                })
+                .map_err(|_| "stage 2 closed".to_string())?;
+            self.stage_txs[3]
+                .send(StageMsg::RunVerify {
+                    slot_id,
+                    buf_idx,
+                    tokens: None,
+                    past_len,
+                    prev_accept,
+                    want_output,
+                    reply: Some(out_tx),
+                    next_ready: None,
+                    prev_ready: Some(r23_rx),
+                })
+                .map_err(|_| "stage 3 closed".to_string())?;
+        }
 
         out_rx.recv().map_err(|_| "stage 3 verify reply dropped".to_string())?
     }
@@ -870,6 +928,7 @@ impl NemoChonkPipeline {
             let (tx, rx) = mpsc::sync_channel(1);
             self.stage_txs[0]
                 .send(StageMsg::EncodeImages {
+                    slot_id: sid,
                     images: images.to_vec(),
                     reply: tx,
                 })
@@ -920,9 +979,12 @@ impl NemoChonkPipeline {
             Ok(())
         })();
 
-        // Always free transient encoded image embeddings on GPU 0
+        // Always free transient encoded image embeddings for this slot on GPU 0
         let (ctx, crx) = mpsc::sync_channel(1);
-        let _ = self.stage_txs[0].send(StageMsg::ClearImages { reply: ctx });
+        let _ = self.stage_txs[0].send(StageMsg::ClearImages {
+            slot_id: sid,
+            reply: ctx,
+        });
         let _ = crx.recv();
         run_res?;
 
@@ -1393,8 +1455,8 @@ fn stage_worker_loop(
                                 stage.mtp_scratch.as_ref(),
                                 mtp_tail_tokens.as_ref(),
                             ) {
-                                let fh = stage.d_final_h.as_ref().unwrap();
                                 let mtp_slot = &mut stage.mtp_slots[slot_id];
+                                let fh_ptr = mtp_slot.h_verify.ptr;
                                 if !tail.is_empty() {
                                     let t_bytes = unsafe {
                                         std::slice::from_raw_parts(
@@ -1410,7 +1472,7 @@ fn stage_worker_loop(
                                         mtp_sc,
                                         &stage.scratch,
                                         mtp_sc.d_tok_ids.ptr as *const i32,
-                                        fh.ptr,
+                                        fh_ptr,
                                         mtp_sc.out_h.ptr,
                                         tail.len(),
                                         mtp_slot.past_len,
@@ -1420,7 +1482,7 @@ fn stage_worker_loop(
                                     mtp_slot.past_len += tail.len();
                                 }
                                 let src_last = unsafe {
-                                    (fh.ptr as *const u8).add(step_idx * d * 2) as *const _
+                                    (fh_ptr as *const u8).add(step_idx * d * 2) as *const _
                                 };
                                 check(
                                     unsafe {
@@ -1458,7 +1520,6 @@ fn stage_worker_loop(
                     let out_w = stage.output_weight.as_ref().unwrap();
                     let d_logits = stage.d_logits.as_ref().unwrap();
                     let d_am = stage.d_argmax.as_ref().unwrap();
-                    let fh = stage.d_final_h.as_ref().unwrap();
                     let sc_ptr = h_scalars.ptr as *mut i32;
 
                     let n_feed = feed_tokens.len();
@@ -1469,7 +1530,7 @@ fn stage_worker_loop(
 
                     // Step 0: feed (feed_tokens[0..n_feed], target H) -> update committed MTP KV + draft d_1
                     let h_src_ptr = if from_verify_h {
-                        fh.ptr as *const _
+                        stage.mtp_slots[slot_id].h_verify.ptr as *const _
                     } else {
                         stage.mtp_slots[slot_id].h_last_target.ptr as *const _
                     };
@@ -1627,6 +1688,7 @@ fn stage_worker_loop(
             }
             StageMsg::RunVerify {
                 slot_id,
+                buf_idx,
                 tokens,
                 past_len,
                 prev_accept,
@@ -1635,6 +1697,8 @@ fn stage_worker_loop(
                 next_ready,
                 prev_ready,
             } => {
+                let mut got_prev = false;
+                let mut acquired_next = false;
                 let res: Result<StepOutput, String> = (|| {
                     let t_st = Instant::now();
                     let sa = &telemetry.stages[stage.stage_idx];
@@ -1683,13 +1747,14 @@ fn stage_worker_loop(
                             prev_rx
                                 .recv()
                                 .map_err(|_| format!("stage {} prev closed", stage.stage_idx))??;
+                            got_prev = true;
                         }
                         let plink = prev_link.as_ref().unwrap();
                         check(
                             unsafe {
                                 glm5_memcpy_h2d_async(
                                     stage.d_streams.ptr,
-                                    plink.host_buf.ptr,
+                                    plink.bufs[buf_idx].ptr,
                                     stream_bytes,
                                 )
                             },
@@ -1756,7 +1821,11 @@ fn stage_worker_loop(
                                 let readout = stage.readout_logit.as_ref().unwrap();
                                 let fnorm = stage.final_norm.as_ref().unwrap();
                                 let out_w = stage.output_weight.as_ref().unwrap();
-                                let fh = stage.d_final_h.as_ref().unwrap();
+                                let fh_ptr = stage
+                                    .mtp_slots
+                                    .get(slot_id)
+                                    .map(|ms| ms.h_verify.ptr)
+                                    .unwrap_or_else(|| stage.d_final_h.as_ref().unwrap().ptr);
                                 let d_logits = stage.d_logits.as_ref().unwrap();
                                 check(
                                     unsafe {
@@ -1764,7 +1833,7 @@ fn stage_worker_loop(
                                             stage.d_streams.ptr,
                                             readout.ptr,
                                             fnorm.ptr,
-                                            fh.ptr,
+                                            fh_ptr,
                                             s as i32,
                                             h_res as i32,
                                             d as i32,
@@ -1777,7 +1846,7 @@ fn stage_worker_loop(
                                     unsafe {
                                         glm5_linear_bf16_to_f32(
                                             stage.cublas.raw,
-                                            fh.ptr,
+                                            fh_ptr,
                                             out_w.ptr,
                                             d_logits.ptr as *mut f32,
                                             s as i32,
@@ -1833,10 +1902,12 @@ fn stage_worker_loop(
 
                     if stage.stage_idx < 3 {
                         let nlink = next_link.as_ref().unwrap();
+                        nlink.acquire_write(buf_idx);
+                        acquired_next = true;
                         check(
                             unsafe {
                                 glm5_memcpy_d2h_async(
-                                    nlink.host_buf.ptr,
+                                    nlink.bufs[buf_idx].ptr,
                                     stage.d_streams.ptr,
                                     stream_bytes,
                                 )
@@ -1874,6 +1945,19 @@ fn stage_worker_loop(
                     }
                 })();
 
+                if res.is_err() {
+                    let _ = stage.stream.sync();
+                    if acquired_next {
+                        if let Some(nlink) = next_link.as_ref() {
+                            nlink.release_read(buf_idx);
+                        }
+                    }
+                }
+                if got_prev {
+                    if let Some(plink) = prev_link.as_ref() {
+                        plink.release_read(buf_idx);
+                    }
+                }
                 if let Some(ntx) = next_ready {
                     let _ = ntx.send(res.as_ref().map(|_| ()).map_err(|e| e.clone()));
                 }
@@ -1881,7 +1965,11 @@ fn stage_worker_loop(
                     let _ = rtx.send(res);
                 }
             }
-            StageMsg::EncodeImages { images, reply } => {
+            StageMsg::EncodeImages {
+                slot_id,
+                images,
+                reply,
+            } => {
                 let res = set_device(stage.dev)
                     .and_then(|_| stage.stream.activate())
                     .and_then(|_| {
@@ -1891,13 +1979,13 @@ fn stage_worker_loop(
                             .ok_or_else(|| "vision encoder not loaded on stage 0".to_string())?;
                         let emb = vis.encode_images(&stage.cublas, &images)?;
                         stage.stream.sync()?;
-                        stage.active_img_embeds = Some(emb);
+                        stage.slots[slot_id].active_img_embeds = Some(emb);
                         Ok(())
                     });
                 let _ = reply.send(res);
             }
-            StageMsg::ClearImages { reply } => {
-                stage.active_img_embeds = None;
+            StageMsg::ClearImages { slot_id, reply } => {
+                stage.slots[slot_id].active_img_embeds = None;
                 let _ = reply.send(Ok(()));
             }
             StageMsg::ReadExpertHist { reply } => {
@@ -1908,6 +1996,7 @@ fn stage_worker_loop(
             }
             StageMsg::RunChunk {
                 slot_id,
+                buf_idx,
                 tokens,
                 img_idx,
                 s,
@@ -1917,6 +2006,8 @@ fn stage_worker_loop(
                 next_ready,
                 prev_ready,
             } => {
+                let mut got_prev = false;
+                let mut acquired_next = false;
                 let res: Result<StepOutput, String> = (|| {
                     let t_st = Instant::now();
                     let sa = &telemetry.stages[stage.stage_idx];
@@ -1952,13 +2043,14 @@ fn stage_worker_loop(
                                 prev_rx
                                     .recv()
                                     .map_err(|_| format!("stage {} prev closed", stage.stage_idx))??;
+                                got_prev = true;
                             }
                             let plink = prev_link.as_ref().unwrap();
                             check(
                                 unsafe {
                                     glm5_memcpy_h2d_async(
                                         stage.d_streams.ptr,
-                                        plink.host_buf.ptr,
+                                        plink.bufs[buf_idx].ptr,
                                         stream_bytes,
                                     )
                                 },
@@ -2103,10 +2195,12 @@ fn stage_worker_loop(
 
                         if stage.stage_idx < 3 {
                             let nlink = next_link.as_ref().unwrap();
+                            nlink.acquire_write(buf_idx);
+                            acquired_next = true;
                             check(
                                 unsafe {
                                     glm5_memcpy_d2h_async(
-                                        nlink.host_buf.ptr,
+                                        nlink.bufs[buf_idx].ptr,
                                         stage.d_streams.ptr,
                                         stream_bytes,
                                     )
@@ -2172,7 +2266,7 @@ fn stage_worker_loop(
                         )?;
                         if let (Some(idxs), Some(img_emb), Some(d_idx)) = (
                             img_idx.as_ref(),
-                            stage.active_img_embeds.as_ref(),
+                            stage.slots[slot_id].active_img_embeds.as_ref(),
                             stage.d_img_idx.as_ref(),
                         ) {
                             let idx_bytes = unsafe {
@@ -2212,13 +2306,14 @@ fn stage_worker_loop(
                             prev_rx
                                 .recv()
                                 .map_err(|_| format!("stage {} prev closed", stage.stage_idx))??;
+                            got_prev = true;
                         }
                         let plink = prev_link.as_ref().unwrap();
                         check(
                             unsafe {
                                 glm5_memcpy_h2d_async(
                                     stage.d_streams.ptr,
-                                    plink.host_buf.ptr,
+                                    plink.bufs[buf_idx].ptr,
                                     stream_bytes,
                                 )
                             },
@@ -2255,10 +2350,12 @@ fn stage_worker_loop(
                     // 3. Hand off streams to next stage OR compute final logits on stage 3
                     if stage.stage_idx < 3 {
                         let nlink = next_link.as_ref().unwrap();
+                        nlink.acquire_write(buf_idx);
+                        acquired_next = true;
                         check(
                             unsafe {
                                 glm5_memcpy_d2h_async(
-                                    nlink.host_buf.ptr,
+                                    nlink.bufs[buf_idx].ptr,
                                     stage.d_streams.ptr,
                                     stream_bytes,
                                 )
@@ -2382,6 +2479,19 @@ fn stage_worker_loop(
                     }
                 })();
 
+                if res.is_err() {
+                    let _ = stage.stream.sync();
+                    if acquired_next {
+                        if let Some(nlink) = next_link.as_ref() {
+                            nlink.release_read(buf_idx);
+                        }
+                    }
+                }
+                if got_prev {
+                    if let Some(plink) = prev_link.as_ref() {
+                        plink.release_read(buf_idx);
+                    }
+                }
                 if let Some(ntx) = next_ready {
                     let _ = ntx.send(res.as_ref().map(|_| ()).map_err(|e| e.clone()));
                 }

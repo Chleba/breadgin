@@ -556,6 +556,7 @@ pub struct MtpSlotState {
     pub dsa: DsaMqaLayerState,
     pub past_len: usize,
     pub h_last_target: DeviceBuf, // [1, 3072] BF16 last committed target H (preserved per slot!)
+    pub h_verify: DeviceBuf,      // [MTP_VERIFY_TOKENS, 3072] BF16 per-slot verify H (safe under parallel requests!)
     pub graph_s1_draft: Option<CudaGraphExec>,
 }
 
@@ -565,6 +566,7 @@ impl MtpSlotState {
             dsa: DsaMqaLayerState::new(dev, max_seq, cfg)?,
             past_len: 0,
             h_last_target: DeviceBuf::alloc_zeroed(dev, cfg.dim * 2)?,
+            h_verify: DeviceBuf::alloc_zeroed(dev, MTP_VERIFY_TOKENS * cfg.dim * 2)?,
             graph_s1_draft: None,
         })
     }
@@ -711,6 +713,8 @@ pub enum BlockState {
 pub struct StageSlotCache {
     pub states: Vec<BlockState>,
     pub past_len: usize,
+    /// Stage 0 transient projected image embeddings for this slot during multimodal prefill
+    pub active_img_embeds: Option<DeviceBuf>,
     /// Per-slot captured CUDA Graph for S=1 decode (stages 0..2, or stage 3 logits-only)
     pub graph_s1_logits: Option<CudaGraphExec>,
     /// Per-slot captured CUDA Graph for S=1 decode + device argmax (stage 3 greedy)
@@ -740,6 +744,7 @@ impl StageSlotCache {
         Ok(Self {
             states,
             past_len: 0,
+            active_img_embeds: None,
             graph_s1_logits: None,
             graph_s1_argmax: None,
             graph_s4_verify_logits: None,
@@ -1949,8 +1954,7 @@ pub struct NemoChonkStage {
     pub slots: Vec<StageSlotCache>,
     // Stage 0 optional Pixtral Vision Encoder (30-layer BF16 ViT, 3.08 GiB on GPU 0)
     pub vision: Option<NemoChonkVision>,
-    pub d_img_idx: Option<DeviceBuf>,        // stage 0: [max_chunk_tokens] I32
-    pub active_img_embeds: Option<DeviceBuf>, // stage 0: transient [total_img_toks, 3072] BF16 during prefill
+    pub d_img_idx: Option<DeviceBuf>, // stage 0: [max_chunk_tokens] I32
     // Stage 3 optional MTP depth-3 speculative drafter
     pub mtp: Option<MtpWeights>,
     pub mtp_scratch: Option<MtpScratch>,
@@ -2069,7 +2073,6 @@ impl NemoChonkStage {
             slots,
             vision,
             d_img_idx,
-            active_img_embeds: None,
             mtp,
             mtp_scratch,
             mtp_slots,
