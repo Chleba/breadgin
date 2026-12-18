@@ -1,16 +1,22 @@
 //! NemoChonk weight-name mapping: consolidated shard index → per-slot kinds and
-//! PP4 (4-stage pipeline) assignments with an 18/18/18/18 layer split.
+//! PP4 (4-stage pipeline) assignments with a MoE-balanced 20/16/16/20 slot split
+//! (11/9/9/11 decoder blocks; exactly 7 MoE + 2 DSA layers per GPU).
 //!
 //! Tensor naming follows the checkpoint's `layer_naming_convention: "megatron"`:
 //! `layers.<slot>.*`, plus globals `tok_embeddings.weight`, `norm.weight`,
-//! `output.weight`, `mtp_*`, and vision tensors (deferred, not assigned).
+//! `output.weight`, `wide_residual_readout.read_logit`, `mtp_*`, and vision
+//! tensors (deferred to Phase 2).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Number of layer slots (including empty spacers).
 pub const N_SLOTS: usize = 72;
-/// Pipeline-parallel split for 4 GPUs (port plan §5.2).
-pub const PP4_SPLITS: [usize; 4] = [18, 18, 18, 18];
+/// MoE-balanced, decoder-block-aligned PP4 split for 4 GPUs (port plan §5.2):
+/// - Stage 0: slots  0..20 (11 blocks: 9 GDP, 2 DSA, 7 MoE, 2 dense) + tok_embeddings
+/// - Stage 1: slots 20..36 ( 9 blocks: 7 GDP, 2 DSA, 7 MoE, 0 dense)
+/// - Stage 2: slots 36..52 ( 9 blocks: 7 GDP, 2 DSA, 7 MoE, 0 dense)
+/// - Stage 3: slots 52..72 (11 blocks: 9 GDP, 2 DSA, 7 MoE, 2 dense) + readout/norm/output/MTP
+pub const PP4_SPLITS: [usize; 4] = [20, 16, 16, 20];
 
 /// Per-slot architecture kind (see `nemochonk::CANONICAL_SLOT_KINDS`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -99,7 +105,7 @@ impl SlotPlan {
         self.kinds.iter().map(|k| k.to_char()).collect()
     }
 
-    /// Pipeline stage owning `slot` under the 18/18/18/18 split.
+    /// Pipeline stage owning `slot` under the balanced 20/16/16/20 split.
     pub fn stage_of_slot(slot: usize) -> usize {
         assert!(slot < N_SLOTS);
         let mut acc = 0;
@@ -188,6 +194,9 @@ fn expected_suffixes(kind: SlotKind, num_experts: usize) -> Vec<String> {
             push("attention.indexer.q_input_norm.weight");
             push("attention.indexer.q_input_norm.bias");
             push("attention_norm.weight");
+            push("attention_connection.reader.read_logit");
+            push("attention_connection.writer.write_logit");
+            push("attention_connection.writer.discount.retention_logit");
         }
     }
     if matches!(kind, SlotKind::GdpMoe | SlotKind::FullDsaMoe) {
@@ -283,17 +292,22 @@ pub fn assign_stages(
         }
     }
 
-    // Completeness: every expected tensor for every non-empty slot must exist.
+    // Completeness & exactness: every expected tensor for every non-empty slot
+    // must exist, and no unexpected layer tensor may appear.
+    let mut expected_layer_tensors: HashSet<String> = HashSet::new();
     for (slot, kind) in plan.kinds.iter().enumerate() {
         for suffix in expected_suffixes(*kind, num_experts) {
             let name = format!("layers.{}.{}", slot, suffix);
             if !weight_map.contains_key(&name) {
                 return Err(format!("missing expected tensor {}", name));
             }
+            expected_layer_tensors.insert(name);
         }
     }
-    // And everything in the map must have been claimed by the rules above.
     for name in weight_map.keys() {
+        if name.starts_with("layers.") && !expected_layer_tensors.contains(name.as_str()) {
+            return Err(format!("unexpected layer tensor {}", name));
+        }
         if !is_deferred(name) && !claimed.contains(name.as_str()) {
             return Err(format!("tensor {} not claimed by any assignment rule", name));
         }
@@ -396,15 +410,40 @@ mod tests {
     #[test]
     fn stage_boundaries() {
         assert_eq!(SlotPlan::stage_of_slot(0), 0);
-        assert_eq!(SlotPlan::stage_of_slot(17), 0);
-        assert_eq!(SlotPlan::stage_of_slot(18), 1);
+        assert_eq!(SlotPlan::stage_of_slot(19), 0);
+        assert_eq!(SlotPlan::stage_of_slot(20), 1);
         assert_eq!(SlotPlan::stage_of_slot(35), 1);
         assert_eq!(SlotPlan::stage_of_slot(36), 2);
-        assert_eq!(SlotPlan::stage_of_slot(53), 2);
-        assert_eq!(SlotPlan::stage_of_slot(54), 3);
+        assert_eq!(SlotPlan::stage_of_slot(51), 2);
+        assert_eq!(SlotPlan::stage_of_slot(52), 3);
         assert_eq!(SlotPlan::stage_of_slot(71), 3);
-        assert_eq!(SlotPlan::slots_for_stage(0), (0, 18));
-        assert_eq!(SlotPlan::slots_for_stage(3), (54, 72));
+        assert_eq!(SlotPlan::slots_for_stage(0), (0, 20));
+        assert_eq!(SlotPlan::slots_for_stage(1), (20, 36));
+        assert_eq!(SlotPlan::slots_for_stage(2), (36, 52));
+        assert_eq!(SlotPlan::slots_for_stage(3), (52, 72));
+        // Balanced: every stage owns exactly 7 MoE slots and 2 FullDsaMoe slots,
+        // and no stage starts on a continuation slot ('_' or 'D').
+        let plan = SlotPlan::from_canonical();
+        for stage in 0..4 {
+            let (lo, hi) = SlotPlan::slots_for_stage(stage);
+            assert!(
+                !matches!(plan.kinds[lo], SlotKind::Empty | SlotKind::DenseFfn),
+                "stage {} starts mid-block at slot {} ({:?})",
+                stage,
+                lo,
+                plan.kinds[lo]
+            );
+            let moe_cnt = plan.kinds[lo..hi]
+                .iter()
+                .filter(|k| matches!(k, SlotKind::GdpMoe | SlotKind::FullDsaMoe))
+                .count();
+            let dsa_cnt = plan.kinds[lo..hi]
+                .iter()
+                .filter(|k| matches!(k, SlotKind::FullDsaMoe))
+                .count();
+            assert_eq!(moe_cnt, 7, "stage {} MoE count", stage);
+            assert_eq!(dsa_cnt, 2, "stage {} DSA count", stage);
+        }
     }
 
     #[test]

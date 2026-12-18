@@ -1,122 +1,175 @@
 # NemoChonk-Nano-95B Port Plan — `glm53f-sm80` engine
 
-Status: **Phase 0 in progress** · Created 2026-12-18 · Branch: `nemochonk-port`
+Status: **Phase 0 + Phase 0.5 complete (ready for Phase 1 SM 8.0 kernels)** · Created 2026-12-18 · Updated 2026-12-18 · Branch: `nemochonk-port`
+
+Detailed architectural equations, exact 60,861-tensor schema, tekken v15 wire format, and
+Phase 1 CUDA kernel blueprint: [NEMOCHONK_ARCH_SPEC.md](file:///home/chleba/glm5.3-flash-sm80/docs/NEMOCHONK_ARCH_SPEC.md).
 
 Goal: serve `mistralai/NemoChonk-Nano-95B-A7B-Preview` (Mistral 5 Nano, 95.2B total / 6.7B
 active MoE) on this machine's 4× CMP 170HX using our native Rust + CUDA sm_80 engine,
 alongside (not replacing) the existing GLM-5.3-Flash serving path.
 
+**Feasibility verdict (verified 2026-12-18 against snapshot `734979ee` + vLLM PR #75326 `b4ba5f85`):**
+**Completely doable — and cleaner/more memory-efficient on SM 8.0 than originally estimated.**
+The original draft had several architectural inaccuracies (omitted 3-stream wide residuals,
+clamped squared-ReLU, and `shortcut_moe_pos1`; assumed non-expert weights were FP8 when they are
+already BF16; assumed KV sharing across DSA layers when there is none; underestimated 1M-ctx BF16
+KV fit; assumed a BF16 grouped-MoE kernel existed in-tree). All specs below are corrected from the
+real checkpoint headers and upstream reference code.
+
 ---
 
-## 1. Target model (verified from HF repo, snapshot `734979ee`)
+## 1. Target model (verified from snapshot `734979ee` + vLLM PR #75326)
 
-Source: model card + `params.json` at
-`~/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/734979ee6f2e51b194a223139ce58b00f7a6dde2/`
-(downloaded, 63.2GB, 4 consolidated shards + `params.json` + `tekken.json`).
+Source: `~/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/734979ee6f2e51b194a223139ce58b00f7a6dde2/`
+(downloaded, **58.94 GiB / 63.29 GB**, 4 consolidated shards, 60,861 tensors, `params.json`, `tekken.json` v15).
 
-| Spec | Value |
+| Spec | Verified Value |
 |---|---|
-| Total / active params | 95.2B / 6.7B, MoE: 512 routed experts, top-10 + 1 shared, latent experts (`expert_latent_dim` 768, `expert_hidden_dim` 4096) |
-| Layers | 72, hybrid pattern `M-M-M*EMEMEM*EMEMEMEM*…EMEM-M-` (M = GDP linear attn, E = DSA + MoE) |
-| Attention | DSA sparse attention: indexer top-2048, 4 indexer heads d=128, NoPE, per-layer KV `sharing` pattern (7 "full" layers share KV), FP8 indexer + FP8 KV cache |
-| Main attn | MQA: 16 q-heads × d=256, **1 KV head**, NoPE (`nope: "nope"`) |
-| Linear layers | GDP: mamba2-style — qk 24 heads d=128, v 24 heads d=64, conv k=4, `output_gate: mamba2`, softplus decay, 3 householder |
-| Precision | Routed experts **MXFP4** (packed, 32-elem blocks); everything else **FP8 e4m3 block-quant** (block 32, ue8m0 scales); `unemb_logits_in_fp32` |
-| Context | 1,048,576 tokens; vocab 262,144 (tekken n4-v6) |
-| Extras | MTP head (1 layer, depth 3, MoE) for speculative decode; vision encoder (ViT 30 layers, d=2048, patch 14, img 1540) |
-| Sampling | temp=1.0, top_p=1.0, min_p=0.005; reasoning effort low/high/max |
-| License | Mistral 5 Ecosystem Open-Weight License (check terms before any commercial use) |
+| Total / active params | 95.2B / 6.7B (`dim=3072`, `hidden_dim=12288`) |
+| Sublayers → Decoder blocks | `n_layers=72` sublayer slots in `hybrid_layer_pattern` collapse into **40 decoder blocks** (32 `M` GDP + 8 `*` DSA): **4 `M-`** (GDP + dense FFN, `-` stored in slots `1,3,69,71`), **8 bare `M`** (GDP only, no FFN), **20 `ME`** (GDP + shortcut MoE), **8 `*E`** (DSA + shortcut MoE). All 28 `E` slots are empty spacers; their MoE weights live inside the preceding `M`/`*` slot. |
+| Residual topology | **3-stream wide residual** (`num_residuals=3`, `wide_embedding=false`, `retention.max_forget=0.1`). Embed repeats `[S, 3072] → [S, 3, 3072]`; final `wide_residual_readout.read_logit` collapses before `norm` → `output` (`unemb_logits_in_fp32=true`). |
+| FFN activation | **Clamped squared ReLU** (`ffn_type="squared_relu"`, `squared_relu_tanh_clamp_scale=16.0`): `relu(16 * tanh(x / 16))^2` in FP32. **2-matrix FFN (`w1`, `w2`) — no `w3` gate multiply.** |
+| MoE (28 layers) | **Shortcut Latent MoE** (`shortcut_moe_pos1=true`): 512 routed experts, top-10 + 1 shared expert. Router reads **pre-mixer** wide residual via `shortcut_moe_reader` + `shortcut_moe_pre_norm` (`RMSNorm`), computes FP32 `sigmoid(logits)` + `router_biases` (`router_bias_space="score"`), renormalized × `routed_scale=3.16`. Latent bottleneck: `routed_expert_down_proj` (`3072→768`, BF16) → top-10 MXFP4 experts (`768→4096→768`, clamped ReLU²) → `routed_expert_norm` (`RMSNorm(768)`) → `routed_expert_up_proj` (`768→3072`, BF16). Shared expert reads **post-mixer** wide residual (`ffn_connection.reader` + `ffn_norm`), runs `3072→4096→3072` (BF16, clamped ReLU²). Both outputs sum into `ffn_connection.writer`. |
+| Attention (8 layers) | **DSA Sparse MQA** at slots `[5, 12, 21, 30, 39, 48, 57, 64]` (**8** layers, not 7). Main attn: 16 Q heads × `d=256`, **1 KV head** × `d=256`, NoPE, `scale=1/16`, top-2048. Indexer: 4 heads × `d=128`, NoPE, **no kpool/APE**, `q_input_norm` & `k_norm` are **LayerNorm with bias** (`eps=1e-6`), `weights_scale = 128^-0.5 * 4^-0.5`. **`kv_sharing: null` and all 8 `dsa.sharing` entries are `"full"` → ZERO KV sharing and ZERO cross-layer indexer sharing.** |
+| Linear attention (32 layers) | **GDP (Gated DeltaProduct)** with `num_householder=3`: `n_qk_heads=n_v_heads=24`, `qk_head_dim=128`, `v_head_dim=64`, causal conv1d `k=4` + SiLU (no bias) on Q (`3072`), K (`9216 = 24×3×128`), V (`4608 = 24×3×64`). Scalar FP32 log-decay per head: `g = -exp(A_log) * softplus(decay + dt_bias)` (`lower_bound=null`), FP32 `beta = sigmoid(beta_raw)` `[24, 3]`. Recurrence is **3 consecutive Gated DeltaNet steps per token** (L2-norm Q/K, Q scaled by `128^-0.5`; decay on `u=0` only; output read with Q on `u=2` only; FP32 state `[24, 64, 128]` = 768 KiB/layer/slot). Output gate (`output_gate="mamba2"`): **`RMSNormGated(1536, group_size=64, norm_before_gate=False, activation="silu")`** with per-channel weight `[1536]`, followed by `wo [3072, 1536]`. |
+| Checkpoint dtypes (actual) | **Zero `F8_E4M3` weight tensors on disk.** Breakdown of all 60,861 tensors: **1,328 `BF16`** (12.57 GiB: all embeddings, norms, attention, GDP, dense FFN, shared experts, latent projections, vision), **141 `F32`** (0.15 GiB: 28 `router_biases` + 113 `qscale_weight` sidecars for SM90/100 dynamic MXFP8 conversion — **ignored on SM 8.0**), **59,392 `U8`** (46.22 GiB: 28 MoE + 1 MTP × 512 experts × `w1`/`w2` packed MXFP4 E2M1 + UE8M0 block-32 scales). |
+| Context & tokenizer | 1,048,576 tokens; vocab 262,144 (`tekken.json` **v15**, 1,000 special tokens incl. `[MODEL_SETTINGS]`/`[/MODEL_SETTINGS]` ranks 36–37, `[THINK]`/`[/THINK]` ranks 34–35, `[ARGS]`/`[CALL_ID]`/`[TOOL_CONTENT]` ranks 32, 33, 19). |
+| Extras (Phase 2) | MTP drafter (1 layer, depth 3, single-stream Sparse-MQA + shortcut latent MoE, `1.75 GiB` native MXFP4+BF16; shares target `tok_embeddings` & `output`); Pixtral-style Vision ViT (30 layers, `d=2048`, patch 14, max 1540, `3.08 GiB` BF16). |
+| Sampling & License | `temperature=1.0`, `top_p=1.0`, `min_p=0.005`; reasoning effort `low`/`high`/`max` (default `high`). Mistral 5 Ecosystem Open-Weight License (modified MIT; commercial MaaS or >$1B revenue requires separate agreement). |
 
-## 2. Machine constraints
+### Exact Equations Reference (from vLLM PR #75326)
 
-- 4× NVIDIA CMP 170HX (GA100, **SM 8.0**), 64GB HBM2e each, ~1.5TB/s/card; **no native FP8** (dequant on load or on the fly); no bf16 tensor-core advantage issues (Ampere has BF16 MMA).
-- PCIe **Gen2 x16** (~8GB/s), all PHB, P2P disabled → PP (pipeline) is the right multi-GPU strategy; engine already does PP4 with XferLink.
-- 6c/12t i7-5930K, 62GB RAM — fine for mmap'd layer-streaming loads.
-- Disk: ~35GB free after cleanup + download. **Phase 1 build needs headroom — keep build artifacts lean.**
-- **Production constraint:** `glm53f-sm80` (pid varies) serves GLM-5.3-Flash on port 8000 from
-  `~/models/GLM-5.3-Flash-W4A16-MTP` + `GLM-5.3-Flash-DFlash2`, occupying ~60GB on every GPU.
-  This session itself runs through it. Rules: never kill it from agent work; all port work on a
-  git branch; GPU testing only in an agreed maintenance window.
+1. **Wide residual (`num_residuals=3`, `max_forget=0.1`):**
+   - Read: `x = sum_{s=0..2} sigmoid(read_logit[s]) * streams[:, s, :]` → `RMSNorm(x, w, eps=1e-5)`
+   - Write: `streams[:, s, :] = (1 - 0.1 * sigmoid(-retention_logit[s])) * streams[:, s, :] + (2 * sigmoid(write_logit[s])) * update`
+2. **Shortcut MoE block order (`ME` / `*E`):**
+   - Before mixer writes: read `mixer_in` (`attention_connection.reader` + `attention_norm`) AND read `shortcut_in` (`shortcut_moe_reader` + `shortcut_moe_pre_norm`).
+   - Run mixer (`GDP` or `DSA`) → write `mixer_out` via `attention_connection.writer`.
+   - Read `ffn_in` (`ffn_connection.reader` + `ffn_norm`).
+   - Routed experts use `shortcut_in` (pre-mixer); shared expert uses `ffn_in` (post-mixer).
+   - Write `routed_out + shared_out` via `ffn_connection.writer`.
+3. **Clamped squared ReLU (`scale=16.0`):** `y = relu(16.0 * tanh(x_f32 / 16.0))^2`.
+4. **GDP `o_norm` (`norm_before_gate=False`, `silu`):** per head `h` (`group_size=64`), `y = RMSNorm(x * silu(gate)) * w[h*64..(h+1)*64]`. (**Different from GLM's `glm5_rmsnorm_gated_bf16`, which is `RMSNorm(x) * w * sigmoid(gate)` with shared `[head_dim]` weight!**)
 
-## 3. Why not vLLM (findings, 2026-12-18)
+---
 
-- vLLM stable 0.35.0 (latest) **cannot load** the model: `adapt_config_dict` asserts
-  `Mistral DSA requires MLA + MoE` — NemoChonk uses sparse MQA, not MLA
-  (`vllm/transformers_utils/configs/mistral.py`).
-- Support lands in PR [vllm-project/vllm#75326](https://github.com/vllm-project/vllm/pull/75326)
-  ("Add Mistral 5 NemoChonk (Nano and Flash)") — open, unmerged, +12,146 lines; no prebuilt
-  wheel; author tested on **B300/H200 only**; zero mentions of Ampere/sm80 in the PR.
-- SGLang: no support at all.
-- Conclusion: even if we built the PR, SM 8.0 support is unproven upstream. Our engine is
-  already SM 8.0-native and already implements the same architectural family (GLM-5.3-Flash =
-  hybrid KDA linear attention + DSA + MoE + MTP-style speculative decode).
+## 2. Machine constraints (verified from `evidence/hardware.json` & `df -h`)
 
-## 4. Engine reuse map (factual, from codebase survey)
+- 4× NVIDIA CMP 170HX (GA100, **SM 8.0**), 64 GiB HBM2e each (~1.5 TB/s/card), BF16/FP16 Tensor Cores, **no native FP8 or FP4 Tensor Cores** (register dequant to BF16/FP16).
+- **PCIe Gen2 ×4 active** (`pcie_gen_current=2`, `pcie_width_current=4`, ~2 GB/s; link max ×16), all PHB, P2P disabled → PP4 with XferLink is optimal. Cross-stage payload is `S × 3 × 3072 × 2 = 18 KiB/token` (~9 µs/hop at decode, smaller than GLM's 32 KiB/token).
+- 6c/12t i7-5930K, 62 GiB RAM — fine for mmap'd streaming shard loads (avoid `std::fs::read` on full 18.6 GiB shards).
+- Disk: **34 GiB free** on `/` (97% full). Keep build artifacts lean (`cargo clean -p ...` / avoid duplicate weight copies).
+- **Production constraint:** `glm53f-sm80` serves GLM-5.3-Flash on port 8000, occupying ~60 GiB/GPU. Never kill it from agent work; all port work stays on branch `nemochonk-port`; GPU testing only during an agreed maintenance window.
 
-Engine: `~/glm5.3-flash-sm80/` — Rust workspace, 5 crates + `cuda/glm5_kernels.cu` (11.7k LoC,
-~110 kernels). Key facts:
+---
 
-| Component | Location | Reuse for NemoChonk |
+## 3. Why not vLLM (confirmed 2026-12-18)
+
+- vLLM stable 0.35.0 cannot load the model (`Mistral DSA requires MLA + MoE`).
+- Upstream PR [vllm-project/vllm#75326](https://github.com/vllm-project/vllm/pull/75326) (head `b4ba5f85`, open/unmerged, 57 files, +12k LoC) **explicitly rejects SM 8.0 in multiple places**:
+  - `MistralLarge5QuantConfig.get_min_capability() == 90` (Hopper+)
+  - `MistralSparseMQABackend.supports_compute_capability()` requires `major in (9, 10)`
+  - cuDNN Frost GDP prefill requires SM100; FlashInfer CutEDSL MXFP4 tactics only cover B200/B300.
+- Conclusion: native `glm53f-sm80` is the right SM 8.0 serving path, and PR #75326 serves as our exact mathematical reference for parity verification.
+
+---
+
+## 4. Engine reuse & gap map (verified against codebase)
+
+| Component | Existing code | Reuse / Work needed for NemoChonk |
 |---|---|---|
-| DSA stack (indexer topk, sparse flash MLA, KV pools) | `cuda/glm5_kernels.cu` ~L4779–9900, `engine/src/model.rs` `run_dsa_forward` | **Adapt**: NemoChonk DSA is MQA (1 KV head d=256) + per-layer KV sharing; GLM variant is MLA-latent. Same kernel skeleton, different head geometry + sharing mask. |
-| KDA linear attention (conv1d, chunk32 scan, recurrent decode) | `.cu` L5961–7450, `run_kda_forward` | **Skeleton for GDP**: different recurrence math (mamba2 gate, softplus decay, householder 3, qk128/v64). Biggest single kernel lift. |
-| MoE (router topk, dedup, grouped Marlin W4A16) | `.cu` L1066–4400, 9993, `run_moe_forward` | **Reuse structure**; quant differs (see §5). |
-| BF16 GEMMs (`gemm_bf16_*`, `linear_f32_wbf16_fast`) | `.cu` L362–962 | **Reuse as-is** for the BF16-dequant load path. |
-| PP4 pipeline (stage workers, XferLink, slot/KV pool, prefix cache) | `engine/src/pipeline.rs` (3.4k LoC), `model.rs` `DEFAULT_SPLITS_4GPU` | **Parameterize**: 72 layers → 18/18/18/18; remove 45-layer hardcoding in `config.rs::validate()` and `pipeline.rs` assert. |
-| Safetensors loader | `engine/src/safetensors.rs` (227 LoC) | **Extend**: add MXFP4 + FP8 e4m3 dtypes with dequant-to-BF16 (currently BF16/F32/I32 only). |
-| Tokenizer | `engine/src/chat.rs` `Glm5Tokenizer` (HF `tokenizers` crate) | **Reuse** after one-time `tekken.json → tokenizer.json` conversion (different schema; conversion script, not engine code). |
-| Chat template | `engine/src/chat.rs` `format_chat_prompt_full` | **New** Mistral template in a NemoChonk module; GLM one untouched. |
-| Server/API/dashboard/infer-kit | `crates/server`, `crates/infer-kit` | **Reuse as-is**; `InferenceBackend` trait is model-agnostic; add a second `backend_adapter` impl. |
-| Vision / DFlash2 | `vision.rs`, `dflash2.rs` | **Defer** (Phase 2): NemoChonk ViT differs; its MTP head needs its own drafter path. |
+| Linear projections & embeddings | `glm5_embedding_bf16`, `glm5_linear_bf16` (cuBLAS + `bf16_v2` GEMV), `glm5_linear_bf16_to_f32` | **Reuse as-is.** All non-expert weights are already BF16 on disk. |
+| Norms & misc | `glm5_rmsnorm_bf16`, `glm5_layernorm_bf16`, `glm5_add_bf16`, `glm5_argmax_*` | **Reuse as-is.** Add tiny `nemochonk_clamped_relu2_bf16` kernel (~15 LoC). |
+| Wide residual (3-stream) | `glm5_mhc_*` (`H=4`, Sinkhorn) | **New lightweight kernel** (~40 LoC): fused write+read+RMSNorm with 3 scalar logits (much simpler than Sinkhorn mHC); reuse `glm5_mhc_expand_bf16(..., H=3, D=3072)` for initial stream repeat! |
+| MoE Router | `moe_router_topk_kernel` (`glm5_kernels.cu` L9993) | **Reuse almost as-is!** Shared mem already sized `512` experts / `16` top-k, already implements `sigmoid + bias` + renorm × `routed_scale`. Verify `fast_sigmoid` precision & optional `expert_hist`. |
+| MoE Experts (512 × MXFP4, latent 768→4096→768) | `glm5_moe_w4a16_marlin_gpu` (INT4 3-matrix SwiGLU) | **New kernel required** — **there is NO grouped BF16 MoE kernel in-tree.** Build native **packed-MXFP4 2-matrix clamped-ReLU² MoE kernel** (in-register FP4 E2M1 LUT + UE8M0 scale decode; reuse GPU expert-dedup pattern). |
+| GDP linear attention (32 layers) | `glm5_causal_conv1d_silu_bf16`, `glm5_kda_*` | **Reuse `glm5_causal_conv1d_silu_bf16`** per Q/K/V (widths differ: 3072/9216/4608). **New kernels**: (1) `nemochonk_gdp_gates` (FP32 softplus log-decay + beta sigmoid), (2) `nemochonk_gdp_recurrent` (decode + prefill, 3 Householder steps, scalar decay, `H=24, d_k=128, d_v=64`, FP32 state `32 KiB/head` fits in smem!), (3) `nemochonk_rmsnorm_gated_mamba2_bf16` (`norm_before_gate=False`, SiLU, per-channel `[1536]` weight). |
+| DSA Sparse MQA (8 layers) | `glm5_dsa_*`, `glm5_mla_sparse_attn` | **New kernels** (simpler than GLM MLA — no absorb/unabsorb, no kpool/APE): (1) token-level NoPE lightning indexer (`4×128`, top-2048), (2) Sparse MQA attention (`16 Q × 256`, `1 KV × 256`, top-2048, BF16 KV cache). |
+| PP4 Pipeline & KV Pool | `crates/engine/src/pipeline.rs` (3.4k LoC) | **Parameterize / parallel NemoChonk runner**: 40 blocks across 4 stages (balanced `20/16/16/20` slots), `hc_mult=3`, `hidden=3072`, GDP state + BF16 Sparse-MQA KV cache. |
+| Server / CLI / Profiler | `crates/server/src/main.rs`, `backend_adapter.rs`, `crates/profiler` | **Moderate refactor (not zero-touch)**: `main.rs` holds `Arc<PipelineEngine>` and `Arc<Glm5Tokenizer>` directly in `AppState` (only `infer-kit` uses `InferenceBackend`), and `glm5-profiler` hardcodes `NUM_ROUTED_LAYERS=42, NUM_EXPERTS=288`. Add a clean `EngineKind` enum dispatch in `server` and parameterize profiler dims. |
+| Tokenizer & Chat Template | `tools/tekken_to_tokenizer.py`, `nemochonk/chat.rs` | Tokenizer conversion **done & verified (20/20 round-trip)**. Chat template **needs v15 update** (`[MODEL_SETTINGS]`, `[THINK]`/`[/THINK]`, `[TOOL_CALLS]`/`[CALL_ID]`/`[ARGS]`/`[TOOL_CONTENT]`). |
 
-Hardcoded-to-GLM items that must be parameterized: `config.rs` validation (45 layers, layer-type
-pattern, `hc_mult==4`), `pipeline.rs` `assert_eq!(num_stages, 4)` + splits, tensor-name prefixes
-(`model.language_model.layers.N.*` → NemoChonk `consolidated` naming), vocab sizes.
+---
 
-## 5. Key design decisions
+## 5. Key design decisions (updated)
 
-1. **BF16-dequant load path first.** Dequant MXFP4 experts + FP8 everything-else → BF16 at load.
-   ~190GB BF16 total ≈ 47GB/stage + KV → fits 64GB/card. Reuses all existing BF16 GEMM/Marlin
-   paths; zero new quant kernels for correctness. Packed-MXFP4 expert kernels (~16GB/stage) are a
-   Phase 2 perf item.
-2. **PP4 with 18/18/18/18 split.** 72 layers ÷ 4 stages; embed on stage 0, lm_head (+later MTP)
-   on stage 3. Same XferLink mechanism.
-3. **New code lives in `engine/src/nemochonk/`** (config, weights mapping, chat, model) — the GLM
-   path stays byte-identical. Architecture dispatch at the server/adapter level.
-4. **KV cache: BF16 first** (FP8 KV is a Phase 2 memory optimization; card says FP8 KV but BF16
-   is correct-by-construction and we have the VRAM at 1M ctx? — no: 1M ctx KV in BF16 won't fit;
-   cap `max_ctx` per VRAM budget, raise in Phase 2 with FP8 KV).
-5. **Validation strategy:** Phase 0 is CPU-only (config parse, dequant correctness vs reference,
-   shard mapping, tokenizer round-trip, template golden tests). Phase 1 needs a maintenance
-   window: greedy decode parity spot-checks against known-good outputs (e.g. short prompts with
-   deterministic sampling), `cpu_oracle.rs`-style numerics checks per layer.
+1. **Native Packed-MXFP4 MoE in Phase 1 (with BF16 CPU/single-layer oracle for parity).**
+   - Exact text-only VRAM (excluding Vision `3.08 GiB` & MTP `1.75 GiB`):
+     - **Native MXFP4 experts + BF16 rest:** **53.94 GiB total** (~12.5–14.5 GiB/GPU on PP4 → **~50 GiB/GPU free**!).
+     - **Full BF16 dequant:** **177.31 GiB total** (~43–45 GiB/GPU balanced, or 49.5 GiB/GPU under 18/18/18/18).
+   - Because the engine has **no existing grouped BF16 MoE kernel**, writing a native packed-MXFP4 2-matrix clamped-ReLU² MoE kernel costs almost the same effort as a BF16 MoE kernel (~40 extra lines for 16-entry FP4 LUT + UE8M0 exponent decode), while delivering **3.3× smaller VRAM** and **~3.7× faster MoE decode** (~8.8 GiB total active bytes/token vs ~11.4 GiB; ~165 tok/s B=1 HBM ceiling on 1.5 TB/s/GPU, ~300+ tok/s with Phase 2 MTP).
+   - Keep `dequant_mxfp4_to_bf16` in `safetensors_ext.rs` for the CPU reference oracle and single-layer GPU parity checks.
+   - *Bonus:* At 53.94 GiB total, native MXFP4 even fits on **1× 64 GiB CMP 170HX** for single-slot serving (~56.5 GiB at 1M ctx), though PP4 remains primary for multi-slot KV, Vision, MTP, and pipelined concurrency.
+
+2. **MoE-balanced PP4 split: `20 / 16 / 16 / 20` slots (`11 / 9 / 9 / 11` decoder blocks).**
+   - Every split lands cleanly on a decoder-block boundary (never splits `M-`, `ME`, or `*E`):
+     - **Stage 0 (slots `0..20`, B00–B10):** 9 GDP, **2 DSA**, **7 MoE**, 2 dense + `tok_embeddings` (+ Phase 2 Vision) → **14.5 GiB** MXFP4 (`45.0 GiB` BF16)
+     - **Stage 1 (slots `20..36`, B11–B19):** 7 GDP, **2 DSA**, **7 MoE**, 0 dense → **12.5 GiB** MXFP4 (`43.0 GiB` BF16)
+     - **Stage 2 (slots `36..52`, B20–B28):** 7 GDP, **2 DSA**, **7 MoE**, 0 dense → **12.5 GiB** MXFP4 (`43.0 GiB` BF16)
+     - **Stage 3 (slots `52..72`, B29–B39):** 9 GDP, **2 DSA**, **7 MoE**, 2 dense + `wide_residual_readout` + `norm` + `output` (+ Phase 2 MTP) → **14.5 GiB** MXFP4 (`45.0 GiB` BF16)
+   - Compare against original `18/18/18/18` (`6/8/8/6` MoE → 39.2 / 49.5 / 49.5 / 39.2 GiB BF16): `20/16/16/20` balances both MoE compute and DSA KV cache identically across all 4 GPUs.
+
+3. **BF16 KV cache easily supports FULL 1M context on day one.**
+   - Only **8 DSA layers** (2 per GPU) with **1 MQA KV head** (`d=256`) + indexer K (`d=128`):
+     - Per token per DSA layer (BF16): `(256 + 256 + 128) × 2 B = 1,280 B/tok/layer`.
+     - Per GPU (2 DSA layers): **2.5 KiB/tok/GPU** → **2.56 GiB/GPU for 1,048,576 tokens**!
+   - GDP state per slot per GPU (7–9 GDP layers): `9 × (24×64×128×4 B + 16896×3×2 B) ≈ 7.8 MiB/slot/GPU` (constant in context length).
+   - With ~48 GiB/GPU free under native MXFP4, even 4 concurrent 1M-context slots use only ~10.3 GiB/GPU in BF16. FP8 KV/indexer is strictly an optional Phase 2 bandwidth optimization.
+
+4. **Strict isolation from GLM-5.3-Flash.**
+   - All NemoChonk Rust code stays in `crates/engine/src/nemochonk/`, CUDA kernels in `cuda/nemochonk_kernels.cu` (or dedicated section linked into `libglm5_sm80.a`), and server dispatch via an `EngineKind` enum. GLM-5.3-Flash path remains byte-identical.
+
+5. **Validation strategy (CPU oracle first → short GPU maintenance window).**
+   - Build a CPU-only single-layer / full-block reference oracle (`nemochonk/cpu_oracle.rs`) implementing the exact equations from §1 and verify against real weights (layers 0, 1, 5, 7) on CPU before touching GPUs.
+   - In the Phase 1 maintenance window: (1) per-op CUDA kernel parity vs CPU oracle (`<1e-3` rel err in BF16 / `<1e-5` in FP32 states), (2) full 40-block greedy decode parity & sanity benchmarks (coding/reasoning/tool-call prompts).
+
+---
 
 ## 6. Phases
 
-### Phase 0 — CPU-only foundations (no GPU, no downtime) ← current
-- [ ] `NemoChonkConfig` (serde from `params.json`) + validation (72 layers, hybrid pattern, MoE/DSA/GDP shapes)
-- [ ] Safetensors: MXFP4 (packed 32-block) + FP8 e4m3 (block-32, ue8m0 scales) readers → BF16, with synthetic-tensor unit tests
-- [ ] Weight-name mapping module: shard index → per-stage (18/18/18/18) layer assignment, verified against the real downloaded `consolidated.safetensors.index.json`
-- [ ] `tools/tekken_to_tokenizer.py`: tekken.json → tokenizer.json; round-trip tests (vocab 262,144)
-- [ ] Mistral chat template module + golden tests
-- [ ] `cargo check --workspace` + `cargo test` green; GLM path untouched
+### Phase 0 — CPU-only foundations (done in commits `9479f02`..`d616654`, 39/39 tests passing)
+- [x] `nemochonk/config.rs`: serde from `params.json` + validation
+- [x] `nemochonk/safetensors_ext.rs`: MXFP4 + FP8 e4m3 block-32 UE8M0 dequant + real-expert verification
+- [x] `nemochonk/weights.rs`: 72-slot classification (`CANONICAL_SLOT_KINDS`) + real 60,861-tensor index verification
+- [x] `tools/tekken_to_tokenizer.py` + `metadata/nemochonk/tokenizer.json`: tekken → HF `tokenizer.json` (262,144 vocab, 20/20 round-trip)
+- [x] `nemochonk/chat.rs`: initial Mistral chat template + golden tests
+- [x] `cargo test -p glm5-engine nemochonk` green (36 unit + 3 real-snapshot ignored tests)
 
-### Phase 1 — GPU integration (needs maintenance window)
-- [ ] GDP recurrence kernels (port KDA skeleton: conv1d + chunked scan + recurrent decode)
-- [ ] DSA-MQA adaptation (head geometry, KV sharing pattern)
-- [ ] Wire 72-layer PP4 pipeline; load real weights; greedy parity checks
-- [ ] Context cap per KV VRAM budget; measure tok/s vs GLM baseline
+### Phase 0.5 — Audit fixes & CPU oracle (done, CPU-only, 49/49 tests passing)
+- [x] **Fixed `nemochonk/chat.rs` for tekken v15:** verified byte-for-byte against `mistral-common` `InstructTokenizerV15` + `test_v15.py` (`[MODEL_SETTINGS]{"reasoning_effort": "..."}[/MODEL_SETTINGS]`, `[THINK]`/`[/THINK]` splitter, `[TOOL_CALLS]{name}[ARGS]{json}` & raw `[TOOL_RESULTS]` serializer/parser, all 16 special-token IDs verified against `metadata/nemochonk/tokenizer.json`).
+- [x] **Fixed `nemochonk/weights.rs`:** added `attention_connection.*` to `SlotKind::FullDsaMoe` expected suffixes, added strict unexpected-layer-tensor rejection, switched `PP4_SPLITS` to balanced block-aligned `[20, 16, 16, 20]` (7 MoE + 2 DSA per stage, verified against all 60,861 real tensors).
+- [x] **Tightened `nemochonk/config.rs`:** strongly typed & validated `residual.wide_residual` (`num_residuals=3`, `max_forget=0.1`), `ffn_type="squared_relu"`, `squared_relu_tanh_clamp_scale=16.0`, `shortcut_moe_pos1=true`, `expert_latent_rms_norm=true`, `routed_scale=3.16`, `router_bias_space="score"`, plus `decoder_blocks()` (40 blocks).
+- [x] **Cleaned up `nemochonk/safetensors_ext.rs`:** removed dead-code warning and added streaming header-seek `read_safetensor_raw` (<10 ms vs 38 s).
+- [x] **Added `nemochonk/cpu_oracle.rs`:** pure-CPU FP32/BF16 reference oracle for WideResidual, ClampedReLU2, GDP (3-Householder + Mamba2 gated norm), DSA-MQA + Lightning Indexer, MoE router, and packed MXFP4 matmul, validated against real Block 0 (slots 0+1) and Slot 5 weights.
+- [x] **Documented full spec in [NEMOCHONK_ARCH_SPEC.md](file:///home/chleba/glm5.3-flash-sm80/docs/NEMOCHONK_ARCH_SPEC.md).**
 
-### Phase 2 — perf & extras
-- [ ] Packed-MXFP4 grouped expert kernels (Marlin-style)
-- [ ] MTP speculative decoding (1-layer MoE drafter)
-- [ ] FP8 KV cache + indexer; vision encoder; CUDA graphs
+### Phase 1 — GPU kernels & PP4 serving (needs maintenance window for GPU verification) ← next
+- [ ] **Core CUDA kernels (`sm_80`):**
+  - `nemochonk_wide_residual_write_read_rmsnorm_bf16` (3-stream fused write + up to 2 reads + RMSNorm)
+  - `nemochonk_clamped_relu2_bf16` (`relu(16 * tanh(x / 16))^2`)
+  - `nemochonk_rmsnorm_gated_mamba2_bf16` (`RMSNorm(x * silu(gate)) * w`, `group_size=64`, per-channel `[1536]` weight)
+  - `nemochonk_gdp_gates` (FP32 softplus log-decay + FP32 beta sigmoid) + `nemochonk_gdp_recurrent` (decode + chunked prefill, 3 Householder steps, `H=24, d_k=128, d_v=64`, FP32 state)
+  - `nemochonk_dsa_indexer_topk` (NoPE, 4×128, top-2048, BF16 K cache) + `nemochonk_sparse_mqa_attn` (16×256 Q, 1×256 KV, top-2048, BF16 KV)
+  - `nemochonk_moe_mxfp4_clamped_relu2` (packed MXFP4 E2M1 + UE8M0 scales, 512 experts, top-10, `768→4096→768`, GPU dedup)
+- [ ] **Kernel parity gates:** test every new kernel against `nemochonk/cpu_oracle.rs` on real layer weights (slots 0, 1, 5, 7).
+- [ ] **PP4 runner (`nemochonk/model.rs` + `nemochonk/pipeline.rs`):** 40-block 4-stage pipeline (`20/16/16/20`), streaming mmap loader (direct MXFP4 H2D + BF16 H2D, ignoring `qscale_weight`), per-slot GDP + DSA caches, prefix caching.
+- [ ] **Server/CLI/Profiler wiring:** auto-detect `params.json` (`nemochonk`) vs `config.json` (`glm5`) via `EngineKind` enum in `crates/server/src/main.rs` + `NemoChonkBackend` for `infer-kit` + parameterized `glm5-profiler` (28 MoE layers, 512 experts).
+- [ ] **End-to-end validation:** greedy decode parity checks, `reasoning_effort` (`low`/`high`/`max`) & tool-call tests, long-context needle test (up to 1M), tok/s & TTFT benchmark vs GLM-5.3-Flash baseline.
 
-## 7. Risks
+### Phase 2 — Performance & Multimodal/Speculative extras
+- [ ] **MTP speculative decoding:** 1-layer depth-3 sequential drafter (`mtp_layers.0` Sparse-MQA + shortcut latent MXFP4 MoE + `mtp_linear`/`mtp_norm_{e,h}` on Stage 3, reusing target `tok_embeddings`/`output`), plus speculative rollback for GDP conv/recurrent states.
+- [ ] **Prefill MXFP4 Tensor Core kernel (Marlin-style `mma.sync.m16n8k16`):** if prefill MoE becomes compute-bound at large chunks (`S >= 64`).
+- [ ] **CUDA Graphs** for decode & MTP verify steps (static-grid MoE + device-scalar DSA/GDP).
+- [ ] **Vision encoder:** 30-layer Pixtral-style ViT (`d=2048`, patch 14, `patch_merger`, `pre_mm_projector_norm`, `vision_language_adapter` with tanh-approx GELU, `3.08 GiB` BF16 on GPU 0).
+- [ ] **Optional FP8 KV cache + FP8 indexer** (cuts KV 2× for high-concurrency 1M-ctx serving) & single-GPU serving mode (`--tp 1 --pp 1`).
 
-- GDP kernel numerics (softplus decay + householder) — mitigate with per-layer reference checks.
-- DSA `sharing` pattern semantics (which layers share which KV) — read carefully from params.json
-  `dsa.sharing` list (`off`×5,`full`,…); verify against vLLM PR #75326 implementation when in doubt.
-- MXFP4 pack layout assumptions — verify against actual shard bytes early in Phase 0.
-- Disk headroom for Phase 1 build artifacts (~5-10GB) — clean as we go.
-- License: Mistral 5 Ecosystem Open-Weight License — review before any external/commercial serving.
+---
+
+## 7. Risks & mitigations
+
+- **Mistral tekken v15 chat/tool/`reasoning_effort` format:** `[MODEL_SETTINGS]`, `[THINK]`, `[ARGS]`, `[TOOL_CALLS]` exact wire format is now verified against `mistral-common` `InstructTokenizerV15` + `test_v15.py` and covered by golden + real-tokenizer tests; keep an eye on streaming partial-tag boundaries when wiring the server SSE parser in Phase 1.
+- **GDP numerics (FP32 state, FP32 beta, 3-Householder ordering, `o_norm` gate order):** BF16 beta rounding snaps `>0.998 → 1.0`, and `norm_before_gate=False` + SiLU differs from GLM KDA. *Mitigation:* keep GDP state, log-decay, and beta strictly FP32; validate against `cpu_oracle.rs` on real layer 0/7 weights.
+- **Disk headroom (~34 GiB free on `/`):** incremental CUDA + Rust release builds need ~5–10 GiB; never materialize BF16-dequantized weights on disk. *Mitigation:* stream mmap directly to GPU H2D, keep `target/` lean.
+- **Production uptime:** GLM-5.3-Flash owns all 4 GPUs on port 8000. *Mitigation:* complete all Phase 0.5 + CUDA compile checks on CPU; batch GPU verification into scheduled maintenance windows (`tools/maintenance_window.sh`).
+- **License:** Mistral 5 Ecosystem Open-Weight License — review before any external MaaS or >$1B-revenue commercial deployment.

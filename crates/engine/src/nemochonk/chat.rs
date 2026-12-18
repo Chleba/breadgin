@@ -1,15 +1,24 @@
-//! Mistral chat template for NemoChonk (tekken format).
+//! Mistral tekken v15 chat template, reasoning splitter, and tool-call parser
+//! for NemoChonk-Nano-95B.
 //!
-//! Follows the standard Mistral tekken conventions (mistral-common):
-//!   `<s>[SYSTEM_PROMPT]system[/SYSTEM_PROMPT][INST]user[/INST]assistant</s>...`
+//! Verified byte-for-byte against `mistralai/mistral-common` `InstructTokenizerV15`
+//! (`tests/unit/tokens/tokenizers/instruct/test_v15.py`) and NemoChonk's
+//! `tekken.json` (`version: "v15"`, `model_settings_builder.reasoning_effort`).
 //!
-//! NOTE (Phase 0 assumption, verify against mistral-common in Phase 1): the
-//! exact spacing inside the `[INST]`/`[/INST]` wrappers and the mechanism for
-//! injecting `reasoning_effort` could not be verified offline (no
-//! mistral-common install). This implementation uses the compact form
-//! `[INST]{content}[/INST]` and appends `reasoning_effort: <level>` as the
-//! last line of the system prompt. Both are centralized here so a correction
-//! is a one-line change plus golden-test update.
+//! Wire format:
+//! ```text
+//! <s>
+//! [SYSTEM_PROMPT]{system}[/SYSTEM_PROMPT]                               (optional)
+//! [AVAILABLE_TOOLS]{tools_json}[/AVAILABLE_TOOLS]                       (optional)
+//! [MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]         (optional)
+//! [INST]{user}[/INST]{assistant}</s>
+//! ```
+//! Assistant tool calls (v13/v15 — no `[CALL_ID]`):
+//!   `[TOOL_CALLS]{name}[ARGS]{arguments_json}` (repeated per call)
+//! Tool results (v13/v15 — raw content, no JSON wrapper):
+//!   `[TOOL_RESULTS]{content}[/TOOL_RESULTS]`
+//! Assistant reasoning:
+//!   `[THINK]{reasoning}[/THINK]{visible_content}`
 //!
 //! The GLM template in `crate::chat` is untouched.
 
@@ -18,6 +27,10 @@ use std::fmt::Write as _;
 
 pub const BOS: &str = "<s>";
 pub const EOS: &str = "</s>";
+pub const THINK_START: &str = "[THINK]";
+pub const THINK_END: &str = "[/THINK]";
+pub const TOOL_CALLS_TAG: &str = "[TOOL_CALLS]";
+pub const ARGS_TAG: &str = "[ARGS]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReasoningEffort {
@@ -51,17 +64,59 @@ pub struct NemoChonkChatTemplate {
 
 impl Default for NemoChonkChatTemplate {
     fn default() -> Self {
-        // Model card default: High.
+        // Matches tekken.json `model_settings_builder.reasoning_effort.default = "high"`.
         Self {
             reasoning_effort: Some(ReasoningEffort::High),
         }
     }
 }
 
+/// Serialize a `serde_json::Value` using Python `json.dumps(..., ensure_ascii=False)`
+/// formatting (`", "` between items and `": "` after keys), matching `mistral-common`.
+fn json_dumps_py(v: &serde_json::Value, out: &mut String) {
+    match v {
+        serde_json::Value::Null => out.push_str("null"),
+        serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        serde_json::Value::Number(n) => {
+            let _ = write!(out, "{}", n);
+        }
+        serde_json::Value::String(s) => {
+            out.push_str(&serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string()));
+        }
+        serde_json::Value::Array(arr) => {
+            out.push('[');
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                json_dumps_py(item, out);
+            }
+            out.push(']');
+        }
+        serde_json::Value::Object(map) => {
+            out.push('{');
+            for (i, (k, val)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string()));
+                out.push_str(": ");
+                json_dumps_py(val, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn json_dumps_py_str(v: &serde_json::Value) -> String {
+    let mut s = String::new();
+    json_dumps_py(v, &mut s);
+    s
+}
+
 impl NemoChonkChatTemplate {
-    /// Render an OpenAI-style message list into the final prompt string
-    /// (including BOS). `tools` (OpenAI JSON schema) is rendered as an
-    /// `[AVAILABLE_TOOLS]` block right after the system prompt.
+    /// Render an OpenAI-style message list into the exact Mistral tekken v15
+    /// prompt string (including BOS).
     pub fn render(
         &self,
         messages: &[ChatMessage],
@@ -71,88 +126,172 @@ impl NemoChonkChatTemplate {
         out.push_str(BOS);
 
         let mut saw_system = false;
+        let mut emitted_preamble = false;
+
+        let emit_tools_and_settings = |out: &mut String| -> Result<(), String> {
+            if let Some(tools) = tools {
+                if !tools.is_empty() {
+                    let arr = serde_json::Value::Array(tools.to_vec());
+                    out.push_str("[AVAILABLE_TOOLS]");
+                    json_dumps_py(&arr, out);
+                    out.push_str("[/AVAILABLE_TOOLS]");
+                }
+            }
+            if let Some(effort) = self.reasoning_effort {
+                let _ = write!(
+                    out,
+                    "[MODEL_SETTINGS]{{\"reasoning_effort\": \"{}\"}}[/MODEL_SETTINGS]",
+                    effort.as_str()
+                );
+            }
+            Ok(())
+        };
+
         for msg in messages {
             match msg.role.as_str() {
                 "system" => {
                     if saw_system {
                         return Err("multiple system messages are not supported".to_string());
                     }
+                    if emitted_preamble {
+                        return Err("system message must appear before conversation turns".to_string());
+                    }
                     saw_system = true;
                     let text = extract_text(&msg.content)?;
                     out.push_str("[SYSTEM_PROMPT]");
                     out.push_str(&text);
-                    if let Some(effort) = self.reasoning_effort {
-                        let _ = write!(out, "\nreasoning_effort: {}", effort.as_str());
-                    }
                     out.push_str("[/SYSTEM_PROMPT]");
                 }
                 "user" => {
+                    if !emitted_preamble {
+                        emit_tools_and_settings(&mut out)?;
+                        emitted_preamble = true;
+                    }
                     let text = extract_text(&msg.content)?;
                     out.push_str("[INST]");
                     out.push_str(&text);
                     out.push_str("[/INST]");
                 }
                 "assistant" => {
+                    if !emitted_preamble {
+                        emit_tools_and_settings(&mut out)?;
+                        emitted_preamble = true;
+                    }
+                    if let Some(rc) = msg.reasoning_content.as_deref() {
+                        if !rc.is_empty() {
+                            out.push_str(THINK_START);
+                            out.push_str(rc);
+                            out.push_str(THINK_END);
+                        }
+                    }
                     let text = extract_text(&msg.content)?;
                     out.push_str(&text);
                     if let Some(tcs) = &msg.tool_calls {
-                        out.push_str("[TOOL_CALLS]");
-                        let arr: Vec<serde_json::Value> = tcs
-                            .iter()
-                            .map(|tc| {
-                                let fn_obj = tc.get("function").unwrap_or(tc);
-                                let name = fn_obj
-                                    .get("name")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or_default();
-                                let args = match fn_obj.get("arguments") {
-                                    Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
-                                        serde_json::from_str::<serde_json::Value>(s)
-                                            .unwrap_or(serde_json::json!({}))
+                        for tc in tcs {
+                            let fn_obj = tc.get("function").unwrap_or(tc);
+                            let name = fn_obj
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            let args_str = match fn_obj.get("arguments") {
+                                Some(serde_json::Value::String(s)) => {
+                                    let trimmed = s.trim();
+                                    if trimmed.is_empty() {
+                                        "{}".to_string()
+                                    } else if let Ok(parsed) =
+                                        serde_json::from_str::<serde_json::Value>(trimmed)
+                                    {
+                                        json_dumps_py_str(&parsed)
+                                    } else {
+                                        s.clone()
                                     }
-                                    Some(v @ serde_json::Value::Object(_)) => v.clone(),
-                                    _ => serde_json::json!({}),
-                                };
-                                serde_json::json!({"name": name, "arguments": args})
-                            })
-                            .collect();
-                        let _ = write!(out, "{}", serde_json::to_string(&arr).unwrap_or_default());
+                                }
+                                Some(v) if !v.is_null() => json_dumps_py_str(v),
+                                _ => "{}".to_string(),
+                            };
+                            out.push_str(TOOL_CALLS_TAG);
+                            out.push_str(name);
+                            out.push_str(ARGS_TAG);
+                            out.push_str(&args_str);
+                        }
                     }
                     out.push_str(EOS);
                 }
                 "tool" | "function" => {
+                    if !emitted_preamble {
+                        emit_tools_and_settings(&mut out)?;
+                        emitted_preamble = true;
+                    }
                     let text = extract_text(&msg.content)?;
-                    let call_id = msg.tool_call_id.as_deref().unwrap_or_default();
-                    let payload = serde_json::json!({
-                        "content": text,
-                        "call_id": call_id,
-                    });
                     out.push_str("[TOOL_RESULTS]");
-                    let _ = write!(out, "{}", serde_json::to_string(&payload).unwrap_or_default());
+                    out.push_str(&text);
                     out.push_str("[/TOOL_RESULTS]");
                 }
                 other => return Err(format!("unsupported message role '{}'", other)),
             }
         }
 
-        if let Some(tools) = tools {
-            if !tools.is_empty() {
-                // [AVAILABLE_TOOLS] block goes right after BOS / system prompt.
-                let rendered = serde_json::to_string(tools)
-                    .map_err(|e| format!("serialize tools: {}", e))?;
-                let block = format!("[AVAILABLE_TOOLS]{}[/AVAILABLE_TOOLS]", rendered);
-                // Insert after the system prompt if present, else right after BOS.
-                if let Some(pos) = out.find("[/SYSTEM_PROMPT]") {
-                    let pos = pos + "[/SYSTEM_PROMPT]".len();
-                    out.insert_str(pos, &block);
-                } else {
-                    out.insert_str(BOS.len(), &block);
-                }
-            }
+        if !emitted_preamble {
+            emit_tools_and_settings(&mut out)?;
         }
 
         Ok(out)
     }
+}
+
+/// Split Mistral tekken v15 assistant output into `(reasoning_content, visible_content)`.
+///
+/// Handles:
+/// - `[THINK]reasoning[/THINK]answer` -> `(Some("reasoning"), "answer")`
+/// - Unclosed `[THINK]reasoning` (truncated mid-thought) -> `(Some("reasoning"), "")`
+/// - Plain `answer` without `[THINK]` -> `(None, "answer")`
+pub fn split_reasoning_v15(raw: &str) -> (Option<String>, String) {
+    let trimmed_start = raw.trim_start_matches('\n');
+    if let Some(rest) = trimmed_start.strip_prefix(THINK_START) {
+        if let Some(end_idx) = rest.find(THINK_END) {
+            let thought = rest[..end_idx].to_string();
+            let visible = rest[end_idx + THINK_END.len()..].to_string();
+            return (Some(thought), visible);
+        }
+        return (Some(rest.to_string()), String::new());
+    }
+    (None, raw.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedV15ToolCall {
+    pub name: String,
+    pub arguments: String,
+}
+
+/// Parse Mistral tekken v13/v15 tool calls from assistant visible output:
+/// `{prefix}[TOOL_CALLS]{name}[ARGS]{json}[TOOL_CALLS]{name2}[ARGS]{json2}`
+pub fn parse_tool_calls_v15(visible: &str) -> (String, Vec<ParsedV15ToolCall>) {
+    let Some(first_pos) = visible.find(TOOL_CALLS_TAG) else {
+        return (visible.to_string(), Vec::new());
+    };
+    let clean_content = visible[..first_pos].to_string();
+    let mut calls = Vec::new();
+    let mut rest = &visible[first_pos..];
+    while let Some(after_tag) = rest.strip_prefix(TOOL_CALLS_TAG) {
+        let next_call = after_tag.find(TOOL_CALLS_TAG);
+        let segment = match next_call {
+            Some(idx) => &after_tag[..idx],
+            None => after_tag,
+        };
+        if let Some(args_pos) = segment.find(ARGS_TAG) {
+            let name = segment[..args_pos].trim().to_string();
+            let arguments = segment[args_pos + ARGS_TAG.len()..].trim().to_string();
+            if !name.is_empty() {
+                calls.push(ParsedV15ToolCall { name, arguments });
+            }
+        }
+        rest = match next_call {
+            Some(idx) => &after_tag[idx..],
+            None => "",
+        };
+    }
+    (clean_content, calls)
 }
 
 /// Extract plain text from an OpenAI content field (string or multimodal array).
@@ -169,12 +308,7 @@ fn extract_text(content: &serde_json::Value) -> Result<String, String> {
                 } else if let Some(obj) = item.as_object() {
                     let typ = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     match typ {
-                        "text" => {
-                            if let Some(t) = obj.get("text").and_then(|v| v.as_str()) {
-                                acc.push_str(t);
-                            }
-                        }
-                        "" => {
+                        "text" | "" => {
                             if let Some(t) = obj.get("text").and_then(|v| v.as_str()) {
                                 acc.push_str(t);
                             }
@@ -211,129 +345,176 @@ mod tests {
     }
 
     #[test]
-    fn golden_single_user_turn() {
-        let t = NemoChonkChatTemplate { reasoning_effort: None };
-        let out = t.render(&[msg("user", json!("How many primes are there below 100?"))], None).unwrap();
-        assert_eq!(
-            out,
-            "<s>[INST]How many primes are there below 100?[/INST]"
-        );
+    fn golden_single_user_turn_no_settings() {
+        let t = NemoChonkChatTemplate {
+            reasoning_effort: None,
+        };
+        let out = t
+            .render(&[msg("user", json!("How many primes are there below 100?"))], None)
+            .unwrap();
+        assert_eq!(out, "<s>[INST]How many primes are there below 100?[/INST]");
     }
 
     #[test]
-    fn golden_system_and_user() {
-        let t = NemoChonkChatTemplate { reasoning_effort: None };
+    fn golden_v15_default_effort_high_even_without_system() {
+        // Matches mistral-common test_v15.py `_SHARED_NORMAL_TEXT`
+        let t = NemoChonkChatTemplate::default();
         let out = t
             .render(
                 &[
-                    msg("system", json!("You are a helpful assistant.")),
-                    msg("user", json!("Hello")),
+                    msg("user", json!("a")),
+                    msg("assistant", json!("b")),
+                    msg("user", json!("c")),
+                    msg("assistant", json!("d")),
                 ],
                 None,
             )
             .unwrap();
         assert_eq!(
             out,
-            "<s>[SYSTEM_PROMPT]You are a helpful assistant.[/SYSTEM_PROMPT][INST]Hello[/INST]"
+            r#"<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]a[/INST]b</s>[INST]c[/INST]d</s>"#
         );
     }
 
     #[test]
-    fn golden_multi_turn_with_eos() {
-        let t = NemoChonkChatTemplate { reasoning_effort: None };
+    fn golden_v15_system_then_model_settings_then_inst() {
+        // Matches mistral-common test_v15.py `_SYSTEM_TEXT_TEXT`
+        let t = NemoChonkChatTemplate {
+            reasoning_effort: Some(ReasoningEffort::High),
+        };
         let out = t
-            .render(
-                &[
-                    msg("user", json!("Q1")),
-                    msg("assistant", json!("A1")),
-                    msg("user", json!("Q2")),
-                ],
-                None,
-            )
+            .render(&[msg("system", json!("S1")), msg("user", json!("a"))], None)
             .unwrap();
-        assert_eq!(out, "<s>[INST]Q1[/INST]A1</s>[INST]Q2[/INST]");
+        assert_eq!(
+            out,
+            r#"<s>[SYSTEM_PROMPT]S1[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]a[/INST]"#
+        );
     }
 
     #[test]
-    fn golden_reasoning_effort_appended_to_system() {
+    fn golden_v15_system_tools_settings_order() {
+        // Matches mistral-common test_v15.py `_SHARED_SYSTEM_MESSAGE_TOOLS_MULTITURN_TEXT`
         let t = NemoChonkChatTemplate {
             reasoning_effort: Some(ReasoningEffort::Max),
         };
-        let out = t
-            .render(
-                &[
-                    msg("system", json!("Be brief.")),
-                    msg("user", json!("Hi")),
-                ],
-                None,
-            )
-            .unwrap();
-        assert_eq!(
-            out,
-            "<s>[SYSTEM_PROMPT]Be brief.\nreasoning_effort: max[/SYSTEM_PROMPT][INST]Hi[/INST]"
-        );
-    }
-
-    #[test]
-    fn golden_default_effort_is_high() {
-        let t = NemoChonkChatTemplate::default();
-        let out = t.render(&[msg("user", json!("x"))], None).unwrap();
-        // No system message: effort has nowhere to go and is dropped.
-        assert_eq!(out, "<s>[INST]x[/INST]");
-    }
-
-    #[test]
-    fn golden_tool_call_and_result() {
-        let t = NemoChonkChatTemplate { reasoning_effort: None };
-        let mut assistant = msg("assistant", json!(""));
-        assistant.tool_calls = Some(vec![json!({
-            "id": "call_1",
-            "type": "function",
-            "function": {
-                "name": "get_weather",
-                "arguments": "{\"city\": \"Paris\"}"
-            }
-        })]);
-        let mut tool = msg("tool", json!("Sunny, 22C"));
-        tool.tool_call_id = Some("call_1".to_string());
-        let out = t
-            .render(
-                &[msg("user", json!("Weather in Paris?")), assistant, tool],
-                None,
-            )
-            .unwrap();
-        assert_eq!(
-            out,
-            "<s>[INST]Weather in Paris?[/INST][TOOL_CALLS][{\"arguments\":{\"city\":\"Paris\"},\"name\":\"get_weather\"}]</s>[TOOL_RESULTS]{\"call_id\":\"call_1\",\"content\":\"Sunny, 22C\"}[/TOOL_RESULTS]"
-        );
-    }
-
-    #[test]
-    fn golden_available_tools_block() {
-        let t = NemoChonkChatTemplate { reasoning_effort: None };
         let tools = [json!({
             "type": "function",
-            "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}
+            "function": {"name": "tool1", "parameters": {}}
         })];
         let out = t
-            .render(&[msg("user", json!("hi"))], Some(&tools))
+            .render(
+                &[msg("system", json!("SYSTEM")), msg("user", json!("a"))],
+                Some(&tools),
+            )
+            .unwrap();
+        assert!(
+            out.starts_with("<s>[SYSTEM_PROMPT]SYSTEM[/SYSTEM_PROMPT][AVAILABLE_TOOLS]"),
+            "got: {}",
+            out
+        );
+        assert!(
+            out.ends_with(
+                r#"[/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "max"}[/MODEL_SETTINGS][INST]a[/INST]"#
+            ),
+            "got: {}",
+            out
+        );
+    }
+
+    #[test]
+    fn golden_v15_tool_calls_and_results() {
+        // Matches mistral-common test_v15.py `_SHARED_TOOL_CALLS_WITH_TWO_RESULTS_TEXT`
+        let t = NemoChonkChatTemplate {
+            reasoning_effort: Some(ReasoningEffort::High),
+        };
+        let mut assistant = msg("assistant", json!("b1b2"));
+        assistant.tool_calls = Some(vec![
+            json!({
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "t1", "arguments": "{}"}
+            }),
+            json!({
+                "id": "call_2",
+                "type": "function",
+                "function": {"name": "t2", "arguments": "{\"city\": \"Paris\"}"}
+            }),
+        ]);
+        let mut r1 = msg("tool", json!("r1"));
+        r1.tool_call_id = Some("call_1".to_string());
+        let mut r2 = msg("tool", json!("r2"));
+        r2.tool_call_id = Some("call_2".to_string());
+        let out = t
+            .render(&[msg("user", json!("a")), assistant, r1, r2], None)
             .unwrap();
         assert_eq!(
             out,
-            "<s>[AVAILABLE_TOOLS][{\"function\":{\"name\":\"f\",\"parameters\":{\"properties\":{},\"type\":\"object\"}},\"type\":\"function\"}][/AVAILABLE_TOOLS][INST]hi[/INST]"
+            r#"<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]a[/INST]b1b2[TOOL_CALLS]t1[ARGS]{}[TOOL_CALLS]t2[ARGS]{"city": "Paris"}</s>[TOOL_RESULTS]r1[/TOOL_RESULTS][TOOL_RESULTS]r2[/TOOL_RESULTS]"#
+        );
+    }
+
+    #[test]
+    fn golden_v15_think_history_and_output_parsing() {
+        let t = NemoChonkChatTemplate {
+            reasoning_effort: Some(ReasoningEffort::Low),
+        };
+        let mut assistant = msg("assistant", json!("42"));
+        assistant.reasoning_content = Some("Let me calculate.".to_string());
+        let out = t
+            .render(
+                &[msg("user", json!("Answer?")), assistant, msg("user", json!("Sure?"))],
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            r#"<s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]Answer?[/INST][THINK]Let me calculate.[/THINK]42</s>[INST]Sure?[/INST]"#
+        );
+
+        let (r, v) = split_reasoning_v15("[THINK]step 1\nstep 2[/THINK]Final answer");
+        assert_eq!(r.as_deref(), Some("step 1\nstep 2"));
+        assert_eq!(v, "Final answer");
+
+        let (r2, v2) = split_reasoning_v15("[THINK]truncated thought");
+        assert_eq!(r2.as_deref(), Some("truncated thought"));
+        assert_eq!(v2, "");
+
+        let (r3, v3) = split_reasoning_v15("plain answer");
+        assert_eq!(r3, None);
+        assert_eq!(v3, "plain answer");
+    }
+
+    #[test]
+    fn parse_v15_tool_calls_single_and_multi() {
+        let (clean, calls) = parse_tool_calls_v15(
+            r#"Checking weather.[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}[TOOL_CALLS]get_time[ARGS]{"tz": "CET"}"#,
+        );
+        assert_eq!(clean, "Checking weather.");
+        assert_eq!(
+            calls,
+            vec![
+                ParsedV15ToolCall {
+                    name: "get_weather".to_string(),
+                    arguments: r#"{"city": "Paris"}"#.to_string(),
+                },
+                ParsedV15ToolCall {
+                    name: "get_time".to_string(),
+                    arguments: r#"{"tz": "CET"}"#.to_string(),
+                },
+            ]
         );
     }
 
     #[test]
     fn rejects_image_content() {
-        let t = NemoChonkChatTemplate { reasoning_effort: None };
+        let t = NemoChonkChatTemplate {
+            reasoning_effort: None,
+        };
         let content = json!([
             {"type": "text", "text": "look"},
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,xx"}}
         ]);
-        let err = t
-            .render(&[msg("user", content)], None)
-            .unwrap_err();
+        let err = t.render(&[msg("user", content)], None).unwrap_err();
         assert!(err.contains("vision deferred"), "{}", err);
     }
 
@@ -346,9 +527,9 @@ mod tests {
     }
 
     /// Verify the converted tekken tokenizer (metadata/nemochonk/tokenizer.json)
-    /// against the reference check vectors produced by
-    /// tools/tekken_to_tokenizer.py. Run with:
-    /// `cargo test -p glm5-engine nemochonk -- --ignored --nocapture`
+    /// against the reference check vectors AND verify v15 special tokens encode
+    /// to their exact tekken ranks (`[MODEL_SETTINGS]=36`, `[/MODEL_SETTINGS]=37`,
+    /// `[THINK]=34`, `[/THINK]=35`, `[ARGS]=32`, `[TOOL_CALLS]=9`).
     #[test]
     #[ignore]
     fn tokenizer_json_roundtrip() {
@@ -362,6 +543,41 @@ mod tests {
             262144,
             "vocab size must be 262144 (261144 regular + 1000 special)"
         );
+
+        // Verify v15 control token IDs match tekken.json ranks exactly.
+        for (sym, expected_id) in [
+            ("<s>", 1u32),
+            ("</s>", 2),
+            ("[INST]", 3),
+            ("[/INST]", 4),
+            ("[AVAILABLE_TOOLS]", 5),
+            ("[/AVAILABLE_TOOLS]", 6),
+            ("[TOOL_RESULTS]", 7),
+            ("[/TOOL_RESULTS]", 8),
+            ("[TOOL_CALLS]", 9),
+            ("[SYSTEM_PROMPT]", 17),
+            ("[/SYSTEM_PROMPT]", 18),
+            ("[ARGS]", 32),
+            ("[THINK]", 34),
+            ("[/THINK]", 35),
+            ("[MODEL_SETTINGS]", 36),
+            ("[/MODEL_SETTINGS]", 37),
+        ] {
+            let enc = tok.encode(sym, false).unwrap();
+            assert_eq!(enc.get_ids(), &[expected_id], "special token {} id mismatch", sym);
+        }
+
+        // Verify full v15 prompt encodes cleanly with exact special-token boundaries.
+        let tpl = NemoChonkChatTemplate::default();
+        let prompt = tpl
+            .render(&[msg("system", json!("Hi")), msg("user", json!("Test"))], None)
+            .unwrap();
+        let ids = tok.encode(prompt.as_str(), false).unwrap();
+        assert_eq!(ids.get_ids()[0], 1); // <s>
+        assert_eq!(ids.get_ids()[1], 17); // [SYSTEM_PROMPT]
+        assert!(ids.get_ids().contains(&36)); // [MODEL_SETTINGS]
+        assert!(ids.get_ids().contains(&37)); // [/MODEL_SETTINGS]
+        assert_eq!(*ids.get_ids().last().unwrap(), 4); // [/INST]
 
         let vectors: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(format!("{}/tokenizer_check_vectors.json", dir)).unwrap(),
@@ -391,12 +607,11 @@ mod tests {
                     .collect();
                 assert_eq!(ids, expected, "special-token encoding mismatch for {:?}", text);
             }
-            // decode round-trip
             let decoded = tok.decode(&ids, false).unwrap();
             assert_eq!(decoded, text, "decode round-trip failed for {:?}", text);
             checked += 1;
         }
-        println!("tokenizer round-trip OK for {} samples", checked);
+        println!("tokenizer round-trip + v15 special tokens OK for {} samples", checked);
         assert!(checked >= 15);
     }
 }

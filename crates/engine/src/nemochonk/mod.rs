@@ -5,6 +5,7 @@
 
 pub mod chat;
 pub mod config;
+pub mod cpu_oracle;
 pub mod safetensors_ext;
 pub mod weights;
 

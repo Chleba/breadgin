@@ -189,13 +189,53 @@ pub fn dequant_fp8_e4m3_block_to_f32(
     Ok(crate::safetensors::bf16_bytes_to_f32_vec(&bf))
 }
 
+/// Streaming safetensors tensor slice reader: reads ONLY the JSON header and
+/// the requested tensor's byte range via seek (never loads a whole 18 GiB shard).
+pub fn read_safetensor_raw(
+    shard_path: &std::path::Path,
+    tensor_name: &str,
+) -> Result<(String, Vec<usize>, Vec<u8>), String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(shard_path)
+        .map_err(|e| format!("open {}: {}", shard_path.display(), e))?;
+    let mut len_buf = [0u8; 8];
+    f.read_exact(&mut len_buf)
+        .map_err(|e| format!("read header len {}: {}", shard_path.display(), e))?;
+    let hl = u64::from_le_bytes(len_buf);
+    let mut hdr_buf = vec![0u8; hl as usize];
+    f.read_exact(&mut hdr_buf)
+        .map_err(|e| format!("read header {}: {}", shard_path.display(), e))?;
+    let hdr: serde_json::Value = serde_json::from_slice(&hdr_buf)
+        .map_err(|e| format!("parse header {}: {}", shard_path.display(), e))?;
+    let meta = hdr
+        .get(tensor_name)
+        .ok_or_else(|| format!("tensor '{}' not found in {}", tensor_name, shard_path.display()))?;
+    let dtype = meta["dtype"]
+        .as_str()
+        .ok_or_else(|| format!("missing dtype for '{}'", tensor_name))?
+        .to_string();
+    let shape: Vec<usize> = meta["shape"]
+        .as_array()
+        .ok_or_else(|| format!("missing shape for '{}'", tensor_name))?
+        .iter()
+        .map(|v| v.as_u64().unwrap_or(0) as usize)
+        .collect();
+    let offs = meta["data_offsets"]
+        .as_array()
+        .ok_or_else(|| format!("missing data_offsets for '{}'", tensor_name))?;
+    let start = offs[0].as_u64().ok_or("bad start offset")?;
+    let end = offs[1].as_u64().ok_or("bad end offset")?;
+    f.seek(SeekFrom::Start(8 + hl + start))
+        .map_err(|e| format!("seek '{}': {}", tensor_name, e))?;
+    let mut raw = vec![0u8; (end - start) as usize];
+    f.read_exact(&mut raw)
+        .map_err(|e| format!("read '{}': {}", tensor_name, e))?;
+    Ok((dtype, shape, raw))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn bf16_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
-        crate::safetensors::bf16_bytes_to_f32_vec(bytes)
-    }
 
     #[test]
     fn ue8m0_scales() {
@@ -374,39 +414,15 @@ mod tests {
         let wname = "layers.12.experts.0.w1.weight";
         let sname = "layers.12.experts.0.w1.weight_scale";
         let shard = wm[wname].as_str().unwrap();
-
-        // read shard header to locate tensors
-        let bytes = std::fs::read(format!("{}/{}", snap, shard)).unwrap();
-        let hl = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
-        let hdr: serde_json::Value = serde_json::from_slice(&bytes[8..8 + hl]).unwrap();
-        let hdr = hdr.as_object().unwrap();
-        let meta = |n: &str| hdr.get(n).unwrap().clone();
-        let mw = meta(wname);
-        let ms = meta(sname);
-        assert_eq!(mw["dtype"], "U8");
-        let shape_w: Vec<usize> = mw["shape"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_u64().unwrap() as usize)
-            .collect();
-        let off_w: Vec<usize> = mw["data_offsets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_u64().unwrap() as usize)
-            .collect();
-        let off_s: Vec<usize> = ms["data_offsets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_u64().unwrap() as usize)
-            .collect();
-        let packed = &bytes[8 + hl + off_w[0]..8 + hl + off_w[1]];
-        let scales = &bytes[8 + hl + off_s[0]..8 + hl + off_s[1]];
+        let shard_path = std::path::PathBuf::from(format!("{}/{}", snap, shard));
+        let (dt_w, shape_w, packed) = read_safetensor_raw(&shard_path, wname).unwrap();
+        let (dt_s, shape_s, scales) = read_safetensor_raw(&shard_path, sname).unwrap();
+        assert_eq!(dt_w, "U8");
+        assert_eq!(dt_s, "U8");
         assert_eq!(shape_w, vec![4096, 384]); // 768 fp4 values per row, packed
+        assert_eq!(shape_s, vec![4096, 24]);
 
-        // Dequantize just the first row (32 blocks).
+        // Dequantize just the first row (24 blocks = 768 elements).
         let row_packed = &packed[..384];
         let row_scales = &scales[..24];
         let out = dequant_mxfp4_to_f32(row_packed, row_scales, [1, 768]).unwrap();
