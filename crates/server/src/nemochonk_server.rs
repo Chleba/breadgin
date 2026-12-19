@@ -333,6 +333,12 @@ struct NcChatReq {
     stream: bool,
     #[serde(default)]
     reasoning_effort: Option<String>,
+    #[serde(default)]
+    reasoning: Option<serde_json::Value>,
+    #[serde(default)]
+    chat_template_kwargs: Option<serde_json::Value>,
+    #[serde(default)]
+    enable_thinking: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -383,7 +389,11 @@ async fn nc_models_handler(State(st): State<NcServerState>) -> impl IntoResponse
 
 #[derive(Debug, Deserialize)]
 struct NcLoraLoadReq {
+    /// PEFT adapter directory path (accepts both `adapter_dir` and vLLM's `lora_path`).
+    #[serde(alias = "lora_path")]
     adapter_dir: String,
+    #[serde(default, rename = "lora_name")]
+    _lora_name: Option<String>,
 }
 
 async fn nc_lora_status_handler(State(st): State<NcServerState>) -> impl IntoResponse {
@@ -495,19 +505,59 @@ async fn nc_chat_completions_handler(
     State(st): State<NcServerState>,
     Json(req): Json<NcChatReq>,
 ) -> Response {
-    let effort = match req.reasoning_effort.as_deref() {
-        Some("none") | Some("off") => None,
-        Some(other) => match ReasoningEffort::parse(&other.to_ascii_lowercase()) {
-            Ok(e) => Some(e),
-            Err(err) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"error": {"message": err}})),
-                )
-                    .into_response();
-            }
-        },
-        None => Some(ReasoningEffort::High),
+    // Resolve thinking toggle & reasoning effort across OpenAI / vLLM / v5.4 client formats
+    let mut enable_thinking = req.enable_thinking.unwrap_or(true);
+    if let Some(b) = req
+        .chat_template_kwargs
+        .as_ref()
+        .and_then(|k| k.get("enable_thinking"))
+        .and_then(|v| v.as_bool())
+    {
+        enable_thinking = b;
+    }
+    if let Some(b) = req
+        .reasoning
+        .as_ref()
+        .and_then(|r| r.get("enabled"))
+        .and_then(|v| v.as_bool())
+    {
+        enable_thinking = b;
+    }
+    let raw_effort: Option<String> = req
+        .reasoning_effort
+        .clone()
+        .or_else(|| {
+            req.reasoning
+                .as_ref()
+                .and_then(|r| r.get("effort"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        })
+        .or_else(|| {
+            req.chat_template_kwargs
+                .as_ref()
+                .and_then(|k| k.get("reasoning_effort"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        });
+    let effort = if !enable_thinking {
+        None
+    } else {
+        match raw_effort.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("none") | Some("off") => None,
+            Some("xhigh") => Some(ReasoningEffort::Max),
+            Some(other) => match ReasoningEffort::parse(other) {
+                Ok(e) => Some(e),
+                Err(err) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({"error": {"message": err}})),
+                    )
+                        .into_response();
+                }
+            },
+            None => Some(ReasoningEffort::High),
+        }
     };
     let tpl = NemoChonkChatTemplate {
         reasoning_effort: effort,
@@ -927,6 +977,9 @@ pub async fn run_nemochonk_server(
         .route("/v1/lora/status", get(nc_lora_status_handler))
         .route("/v1/lora/load", post(nc_lora_load_handler))
         .route("/v1/lora/unload", post(nc_lora_unload_handler))
+        // vLLM-compatible dynamic LoRA hot-swap aliases (plug-and-play with v5.4 rollout_backends.py)
+        .route("/v1/load_lora_adapter", post(nc_lora_load_handler))
+        .route("/v1/unload_lora_adapter", post(nc_lora_unload_handler))
         .route("/api/telemetry", get(nc_telemetry_handler))
         .route("/api/telemetry/reset", post(nc_telemetry_reset_handler))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))

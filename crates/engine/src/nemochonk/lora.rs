@@ -286,6 +286,7 @@ pub struct LoraStatus {
     pub ranks: Vec<usize>,
     pub use_rslora: bool,
     pub stage_counts: [usize; 4],
+    pub load_ms: f64,
 }
 
 impl LoraStatus {
@@ -298,6 +299,7 @@ impl LoraStatus {
             ranks: Vec::new(),
             use_rslora: false,
             stage_counts: [0; 4],
+            load_ms: 0.0,
         }
     }
 }
@@ -474,6 +476,7 @@ impl LoraAdapter {
             ranks,
             use_rslora: self.config.use_rslora,
             stage_counts,
+            load_ms: 0.0,
         }
     }
 

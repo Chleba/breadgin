@@ -774,12 +774,14 @@ impl NemoChonkPipeline {
 
         // Invalidate KV prefix metadata & reset every slot's GPU state (weights changed!).
         self.invalidate_all_slots()?;
+        let mut status = status;
+        status.load_ms = (t0.elapsed().as_secs_f64() * 1e3 * 10.0).round() / 10.0;
         *self.active_lora.lock().unwrap() = status.clone();
         eprintln!(
             "[nemochonk-lora] Hot-loaded {} ({} targets patched across 4 stages in {:.1} ms, ranks={:?})",
             lora_dir.display(),
             total_patched,
-            t0.elapsed().as_secs_f64() * 1e3,
+            status.load_ms,
             status.ranks
         );
         Ok(status)

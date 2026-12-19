@@ -50,10 +50,24 @@ All native BF16 linear projections in NemoChonk-Nano-95B are supported; quantize
   --lora-dir /path/to/peft_lora_adapter \
   --chat --thinking --prompt "Solve ..."
 
-# Live hot-swap during GRPO rollout collection (zero restart!)
+# Live hot-swap during Universal v5.4 GRPO rollout collection (zero restart!)
 curl -s http://127.0.0.1:8001/v1/lora/status
 curl -s -X POST http://127.0.0.1:8001/v1/lora/load \
   -H 'Content-Type: application/json' \
   -d '{"adapter_dir": "/path/to/checkpoints/cycle_001/lora"}'
 curl -s -X POST http://127.0.0.1:8001/v1/lora/unload
+
+# vLLM-compatible dynamic LoRA aliases (plug-and-play with v5.4 rollout_backends.py!)
+curl -s -X POST http://127.0.0.1:8001/v1/load_lora_adapter \
+  -H 'Content-Type: application/json' \
+  -d '{"lora_name": "cycle_001", "lora_path": "/path/to/checkpoints/cycle_001/lora"}'
+curl -s -X POST http://127.0.0.1:8001/v1/unload_lora_adapter \
+  -H 'Content-Type: application/json' \
+  -d '{"lora_name": "cycle_001"}'
 ```
+
+## Universal `v5.4` Rollout Compatibility
+
+- `/v1/lora/load` & `/v1/load_lora_adapter` return full `LoraStatus` JSON including `load_ms`, `num_targets`, `total_lora_params`, `ranks`, `use_rslora`, and per-stage `stage_counts`.
+- `/v1/chat/completions` resolves reasoning effort across OpenAI, vLLM, and Universal `v5.4` client schemas: `reasoning_effort`, `reasoning.effort`, `chat_template_kwargs.reasoning_effort`, `enable_thinking`, `chat_template_kwargs.enable_thinking`, and maps `"xhigh" → "max"`.
+- Pairs with `ROLLOUT_BACKEND="nemochonk_sm80"` and `LOAD_MODE="nemochonk_mxfp4_pp4"` in `breadwen-35b-a3b/docs/V5_4_UNIVERSAL_PLAN.md` (Co-Resident Zero-Restart GRPO across 4× CMP 170HX 256 GiB VRAM).
