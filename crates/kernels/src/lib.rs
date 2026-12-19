@@ -1120,6 +1120,27 @@ impl DeviceBuf {
         check(unsafe { glm5_memcpy_h2d(self.ptr, data.as_ptr() as *const c_void, data.len()) }, "memcpy_h2d")
     }
 
+    pub fn copy_from_host_at(&self, byte_offset: usize, data: &[u8]) -> Result<(), String> {
+        if data.is_empty() { return Ok(()); }
+        let end = byte_offset
+            .checked_add(data.len())
+            .ok_or_else(|| "copy_from_host_at offset overflow".to_string())?;
+        if end > self.bytes {
+            return Err(format!(
+                "copy_from_host_at overflow: {} + {} > {}",
+                byte_offset,
+                data.len(),
+                self.bytes
+            ));
+        }
+        set_device(self.dev)?;
+        let dst = unsafe { (self.ptr as *mut u8).add(byte_offset) as *mut c_void };
+        check(
+            unsafe { glm5_memcpy_h2d(dst, data.as_ptr() as *const c_void, data.len()) },
+            "memcpy_h2d_at",
+        )
+    }
+
     pub fn copy_from_host_async(&self, data: &[u8]) -> Result<(), String> {
         if data.is_empty() { return Ok(()); }
         if data.len() > self.bytes {

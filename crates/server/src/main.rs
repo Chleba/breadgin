@@ -63,6 +63,9 @@ enum Cmd {
     Generate {
         #[arg(long, env = "GLM5_MODEL_DIR", default_value = "./models/GLM-5.3-Flash-W4A16-MTP")]
         model_dir: PathBuf,
+        /// Optional HuggingFace PEFT LoRA adapter directory (NemoChonk BF16 weight-space merge)
+        #[arg(long, env = "NEMOCHONK_LORA_DIR")]
+        lora_dir: Option<PathBuf>,
         #[arg(long, env = "GLM5_DFLASH2_DIR", default_value = "./models/GLM-5.3-Flash-DFlash2")]
         dflash2_dir: PathBuf,
         #[arg(long, default_value_t = false)]
@@ -123,6 +126,9 @@ enum Cmd {
     Serve {
         #[arg(long, env = "GLM5_MODEL_DIR", default_value = "./models/GLM-5.3-Flash-W4A16-MTP")]
         model_dir: PathBuf,
+        /// Optional HuggingFace PEFT LoRA adapter directory (NemoChonk BF16 weight-space merge)
+        #[arg(long, env = "NEMOCHONK_LORA_DIR")]
+        lora_dir: Option<PathBuf>,
         #[arg(long, env = "GLM5_DFLASH2_DIR", default_value = "./models/GLM-5.3-Flash-DFlash2")]
         dflash2_dir: PathBuf,
         #[arg(long, default_value_t = false)]
@@ -1727,7 +1733,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Cmd::Generate {
-            model_dir, dflash2_dir, no_dflash2, no_vision, images, prompt, chat, thinking, max_tokens,
+            model_dir, lora_dir, dflash2_dir, no_dflash2, no_vision, images, prompt, chat, thinking, max_tokens,
             temperature, top_p, max_seq_len, profiler, report_html, report_jsonl, drafter, mtp_k,
         } => {
             if nemochonk_server::is_nemochonk_model_dir(&model_dir) {
@@ -1739,6 +1745,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 }
                 return nemochonk_server::run_nemochonk_generate(
                     &model_dir,
+                    lora_dir.as_deref(),
                     prompt,
                     images,
                     chat,
@@ -2096,7 +2103,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Cmd::Serve {
-            model_dir, dflash2_dir, no_dflash2, no_vision, host, port, served_model_name,
+            model_dir, lora_dir, dflash2_dir, no_dflash2, no_vision, host, port, served_model_name,
             max_seq_len, gpu_memory_utilization, max_num_seqs, max_chunk_tokens, profiler, sandbox,
             drafter, mtp_k,
         } => {
@@ -2109,6 +2116,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 }
                 return nemochonk_server::run_nemochonk_server(
                     &model_dir,
+                    lora_dir.as_deref(),
                     &host,
                     port,
                     served_model_name,

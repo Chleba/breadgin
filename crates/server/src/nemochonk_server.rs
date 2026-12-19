@@ -363,6 +363,7 @@ async fn nc_health_handler(State(st): State<NcServerState>) -> impl IntoResponse
         "model": st.served_model_name,
         "max_seq_len": st.max_seq_len,
         "active_requests": st.pipeline.active_requests(),
+        "lora": st.pipeline.lora_status(),
     }))
 }
 
@@ -375,8 +376,88 @@ async fn nc_models_handler(State(st): State<NcServerState>) -> impl IntoResponse
             "created": unix_ts(),
             "owned_by": "nemochonk-sm80",
             "max_model_len": st.max_seq_len,
+            "lora": st.pipeline.lora_status(),
         }]
     }))
+}
+
+#[derive(Debug, Deserialize)]
+struct NcLoraLoadReq {
+    adapter_dir: String,
+}
+
+async fn nc_lora_status_handler(State(st): State<NcServerState>) -> impl IntoResponse {
+    Json(st.pipeline.lora_status())
+}
+
+async fn nc_lora_load_handler(
+    State(st): State<NcServerState>,
+    Json(req): Json<NcLoraLoadReq>,
+) -> Response {
+    let dir = std::path::PathBuf::from(req.adapter_dir.trim());
+    if !dir.is_dir() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": {"message": format!("adapter_dir '{}' does not exist or is not a directory", dir.display())}
+            })),
+        )
+            .into_response();
+    }
+    // Drain all active requests across all slots before mutating GPU weights in-place.
+    let n_permits = st.pipeline.num_slots.max(1) as u32;
+    let _drain_guard = match st.admission.clone().acquire_many_owned(n_permits).await {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error": {"message": "server shutting down"}})),
+            )
+                .into_response();
+        }
+    };
+    let pipe = Arc::clone(&st.pipeline);
+    match tokio::task::spawn_blocking(move || pipe.load_lora(&dir)).await {
+        Ok(Ok(status)) => (StatusCode::OK, Json(status)).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": {"message": e}})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": {"message": e.to_string()}})),
+        )
+            .into_response(),
+    }
+}
+
+async fn nc_lora_unload_handler(State(st): State<NcServerState>) -> Response {
+    let n_permits = st.pipeline.num_slots.max(1) as u32;
+    let _drain_guard = match st.admission.clone().acquire_many_owned(n_permits).await {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error": {"message": "server shutting down"}})),
+            )
+                .into_response();
+        }
+    };
+    let pipe = Arc::clone(&st.pipeline);
+    match tokio::task::spawn_blocking(move || pipe.unload_lora()).await {
+        Ok(Ok(status)) => (StatusCode::OK, Json(status)).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": {"message": e}})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": {"message": e.to_string()}})),
+        )
+            .into_response(),
+    }
 }
 
 async fn nc_dashboard_handler() -> Html<&'static str> {
@@ -793,8 +874,10 @@ async fn nc_completions_handler(
 }
 
 /// Entrypoint invoked by `main.rs` when `Cmd::Serve` detects a NemoChonk checkpoint.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_nemochonk_server(
     model_dir: &Path,
+    lora_dir: Option<&Path>,
     host: &str,
     port: u16,
     served_model_name: String,
@@ -810,8 +893,9 @@ pub async fn run_nemochonk_server(
     };
     let num_slots = max_num_seqs.max(1);
     let tokenizer = Arc::new(NemoChonkTokenizer::load(model_dir)?);
-    let pipeline = Arc::new(NemoChonkPipeline::load(
+    let pipeline = Arc::new(NemoChonkPipeline::load_with_lora(
         model_dir,
+        lora_dir,
         num_slots,
         max_seq_len,
         max_chunk_tokens,
@@ -840,6 +924,9 @@ pub async fn run_nemochonk_server(
         .route("/v1/models", get(nc_models_handler))
         .route("/v1/chat/completions", post(nc_chat_completions_handler))
         .route("/v1/completions", post(nc_completions_handler))
+        .route("/v1/lora/status", get(nc_lora_status_handler))
+        .route("/v1/lora/load", post(nc_lora_load_handler))
+        .route("/v1/lora/unload", post(nc_lora_unload_handler))
         .route("/api/telemetry", get(nc_telemetry_handler))
         .route("/api/telemetry/reset", post(nc_telemetry_reset_handler))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
@@ -867,6 +954,7 @@ pub async fn run_nemochonk_server(
 #[allow(clippy::too_many_arguments)]
 pub fn run_nemochonk_generate(
     model_dir: &Path,
+    lora_dir: Option<&Path>,
     prompt: String,
     images: Vec<String>,
     chat: bool,
@@ -877,7 +965,7 @@ pub fn run_nemochonk_generate(
     max_seq_len: usize,
 ) -> Result<(), String> {
     let tok = NemoChonkTokenizer::load(model_dir)?;
-    let pipe = NemoChonkPipeline::load(model_dir, 1, max_seq_len, 512, 0.95)?;
+    let pipe = NemoChonkPipeline::load_with_lora(model_dir, lora_dir, 1, max_seq_len, 512, 0.95)?;
     let (input_text, prep_images) = if chat || !images.is_empty() {
         let tpl = NemoChonkChatTemplate {
             reasoning_effort: if thinking {

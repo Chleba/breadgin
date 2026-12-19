@@ -642,6 +642,15 @@ impl SlotPool {
             .map(|c| (c.live_tokens.len(), c.ckpt_tokens[0].len(), c.ckpt_tokens[1].len()))
             .collect()
     }
+
+    /// Clear all stored KV prefix metadata across every slot (used when live weights
+    /// change via LoRA load/unload so stale KV caches are never reused).
+    pub fn invalidate_all_caches(&self) {
+        let mut g = self.inner.lock().unwrap();
+        for c in &mut g.caches {
+            *c = SlotCacheState::default();
+        }
+    }
 }
 
 pub struct SlotLease {

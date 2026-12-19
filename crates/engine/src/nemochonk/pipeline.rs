@@ -7,6 +7,7 @@
 
 use crate::model::{sample_token_with_params, SamplingParams};
 use crate::nemochonk::config::{BlockFfnKind, BlockMixerKind, NemoChonkConfig};
+use crate::nemochonk::lora::{LoraAdapter, LoraStatus};
 use crate::nemochonk::model::{
     run_block_forward, run_block_forward_batch2_spec_dev, run_block_forward_dev,
     run_block_forward_spec_dev, run_mtp_forward, ConsolidatedShards, NemoChonkStage,
@@ -410,6 +411,13 @@ enum StageMsg {
     ResetExpertHist {
         reply: mpsc::SyncSender<Result<(), String>>,
     },
+    ApplyLora {
+        adapter: Arc<LoraAdapter>,
+        reply: mpsc::SyncSender<Result<usize, String>>,
+    },
+    UnloadLora {
+        reply: mpsc::SyncSender<Result<usize, String>>,
+    },
     Shutdown,
 }
 
@@ -443,16 +451,39 @@ pub struct NemoChonkPipeline {
     /// Decode-priority prefill scheduler (prevents long prefills from starving active decoders)
     sched: Arc<PrefillScheduler>,
     prefill_chunk_with_decode: usize,
+    /// Metadata for the currently active PEFT LoRA adapter (if any)
+    active_lora: Mutex<LoraStatus>,
     stage_txs: [mpsc::Sender<StageMsg>; 4],
     _links: [Arc<XferLink>; 3],
     _workers: Vec<JoinHandle<()>>,
 }
 
 impl NemoChonkPipeline {
-    /// Load NemoChonk-Nano-95B across 4 GPUs (compute+VRAM balanced `[20, 21, 22, 9]` split).
+    /// Load NemoChonk-Nano-95B across 4 GPUs (compute+VRAM balanced `[20, 18, 18, 16]` split).
     /// If `max_seq_len == 0`, auto-sizes BF16 KV cache per slot from free VRAM up to 1,048,576.
     pub fn load(
         model_dir: &Path,
+        num_slots: usize,
+        max_seq_len: usize,
+        max_chunk_tokens: usize,
+        gpu_mem_util: f64,
+    ) -> Result<Self, String> {
+        Self::load_with_lora(
+            model_dir,
+            None,
+            num_slots,
+            max_seq_len,
+            max_chunk_tokens,
+            gpu_mem_util,
+        )
+    }
+
+    /// Load NemoChonk-Nano-95B across 4 GPUs, optionally applying a HuggingFace PEFT LoRA
+    /// adapter directory (`adapter_config.json` + `adapter_model.safetensors`) in-place
+    /// onto BF16 weights before serving.
+    pub fn load_with_lora(
+        model_dir: &Path,
+        lora_dir: Option<&Path>,
         num_slots: usize,
         max_seq_len: usize,
         max_chunk_tokens: usize,
@@ -502,6 +533,12 @@ impl NemoChonkPipeline {
             num_slots, eff_max_seq, max_chunk_tokens
         );
 
+        // Pre-validate optional PEFT LoRA adapter BEFORE loading 54 GiB of weights onto GPUs
+        let initial_lora = match lora_dir {
+            Some(dir) => Some(Arc::new(LoraAdapter::load(dir, &cfg)?)),
+            None => None,
+        };
+
         // Load all 4 stages in parallel across GPUs 0..3
         let mut loaded_stages: Vec<Option<NemoChonkStage>> = vec![None, None, None, None];
         std::thread::scope(|scope| {
@@ -509,16 +546,21 @@ impl NemoChonkPipeline {
             for st_idx in 0..4 {
                 let shards_c = Arc::clone(&shards);
                 let cfg_c = cfg.clone();
+                let lora_c = initial_lora.as_ref().map(Arc::clone);
                 handles.push(scope.spawn(move || {
-                    NemoChonkStage::load_stage(
-                        &shards_c,
+                    let mut st = NemoChonkStage::load_stage(
+                        shards_c,
                         &cfg_c,
                         st_idx,
                         st_idx as i32,
                         max_chunk_tokens,
                         eff_max_seq,
                         num_slots,
-                    )
+                    )?;
+                    if let Some(adapter) = lora_c {
+                        st.apply_lora(&adapter, &cfg_c)?;
+                    }
+                    Ok::<NemoChonkStage, String>(st)
                 }));
             }
             for (st_idx, h) in handles.into_iter().enumerate() {
@@ -635,12 +677,26 @@ impl NemoChonkPipeline {
             .unwrap_or(DEFAULT_PREFILL_CHUNK_WITH_DECODE)
             .clamp(16, max_chunk_tokens);
 
+        let initial_lora_status = initial_lora
+            .as_ref()
+            .map(|a| a.status())
+            .unwrap_or_else(LoraStatus::empty);
+        let lora_banner = if initial_lora_status.loaded {
+            format!(
+                " + LoRA({} targets, ranks={:?})",
+                initial_lora_status.num_targets, initial_lora_status.ranks
+            )
+        } else {
+            String::new()
+        };
+
         let stage_txs: [mpsc::Sender<StageMsg>; 4] = txs.try_into().unwrap();
         eprintln!(
-            "[nemochonk] Ready in {:.2}s (4 stages, 53.94 GiB{}{} native MXFP4+BF16, max_seq={}, decode-prio prefill={}x{})",
+            "[nemochonk] Ready in {:.2}s (4 stages, 53.94 GiB{}{}{} native MXFP4+BF16, max_seq={}, decode-prio prefill={}x{})",
             t0.elapsed().as_secs_f64(),
             if has_vision { " + ViT(3.1G)" } else { "" },
             if has_mtp { " + MTP-7/INT8(4.1G)" } else { "" },
+            lora_banner,
             eff_max_seq,
             prefill_inflight_with_decode,
             prefill_chunk_with_decode,
@@ -661,10 +717,119 @@ impl NemoChonkPipeline {
             batch_cv: Condvar::new(),
             sched: PrefillScheduler::new(prefill_inflight_with_decode),
             prefill_chunk_with_decode,
+            active_lora: Mutex::new(initial_lora_status),
             stage_txs,
             _links: links,
             _workers: workers,
         })
+    }
+
+    /// Return status of the currently active PEFT LoRA adapter (if any).
+    pub fn lora_status(&self) -> LoraStatus {
+        self.active_lora.lock().unwrap().clone()
+    }
+
+    /// Hot-load (or hot-swap) a HuggingFace PEFT LoRA adapter directory in-place across all
+    /// 4 PP4 stages and invalidate all KV prefix caches. Callers on the HTTP server must
+    /// drain in-flight requests (acquire all admission permits) before calling this.
+    pub fn load_lora(&self, lora_dir: &Path) -> Result<LoraStatus, String> {
+        let t0 = Instant::now();
+        let adapter = Arc::new(LoraAdapter::load(lora_dir, &self.config)?);
+        let status = adapter.status();
+
+        // Dispatch ApplyLora to all 4 stage workers in parallel and collect replies.
+        let mut rxs = Vec::with_capacity(4);
+        for st in 0..4 {
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.stage_txs[st]
+                .send(StageMsg::ApplyLora {
+                    adapter: Arc::clone(&adapter),
+                    reply: tx,
+                })
+                .map_err(|_| format!("stage {} channel closed", st))?;
+            rxs.push(rx);
+        }
+        let mut first_err: Option<String> = None;
+        let mut total_patched = 0usize;
+        for (st, rx) in rxs.into_iter().enumerate() {
+            match rx.recv() {
+                Ok(Ok(n)) => total_patched += n,
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(format!("stage {}: {}", st, e));
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(format!("stage {} ApplyLora reply dropped", st));
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            // Roll back all stages to clean base weights so stages never diverge.
+            let _ = self.unload_lora();
+            return Err(err);
+        }
+
+        // Invalidate KV prefix metadata & reset every slot's GPU state (weights changed!).
+        self.invalidate_all_slots()?;
+        *self.active_lora.lock().unwrap() = status.clone();
+        eprintln!(
+            "[nemochonk-lora] Hot-loaded {} ({} targets patched across 4 stages in {:.1} ms, ranks={:?})",
+            lora_dir.display(),
+            total_patched,
+            t0.elapsed().as_secs_f64() * 1e3,
+            status.ranks
+        );
+        Ok(status)
+    }
+
+    /// Unload any active PEFT LoRA adapter across all 4 PP4 stages (restoring exact untouched
+    /// base BF16 weights from mmap) and invalidate all KV prefix caches.
+    pub fn unload_lora(&self) -> Result<LoraStatus, String> {
+        let t0 = Instant::now();
+        let mut rxs = Vec::with_capacity(4);
+        for st in 0..4 {
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.stage_txs[st]
+                .send(StageMsg::UnloadLora { reply: tx })
+                .map_err(|_| format!("stage {} channel closed", st))?;
+            rxs.push(rx);
+        }
+        let mut total_restored = 0usize;
+        for (st, rx) in rxs.into_iter().enumerate() {
+            let n = rx
+                .recv()
+                .map_err(|_| format!("stage {} UnloadLora reply dropped", st))??;
+            total_restored += n;
+        }
+        self.invalidate_all_slots()?;
+        let empty = LoraStatus::empty();
+        *self.active_lora.lock().unwrap() = empty.clone();
+        if total_restored > 0 {
+            eprintln!(
+                "[nemochonk-lora] Unloaded LoRA ({} tensors restored to base BF16 in {:.1} ms)",
+                total_restored,
+                t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        Ok(empty)
+    }
+
+    fn invalidate_all_slots(&self) -> Result<(), String> {
+        self.pool.invalidate_all_caches();
+        for slot_id in 0..self.num_slots {
+            for st in 0..4 {
+                let (tx, rx) = mpsc::sync_channel(1);
+                self.stage_txs[st]
+                    .send(StageMsg::ResetSlot { slot_id, reply: tx })
+                    .map_err(|_| format!("stage {} channel closed", st))?;
+                rx.recv()
+                    .map_err(|_| format!("stage {} reset dropped", st))??;
+            }
+        }
+        Ok(())
     }
 
     pub fn active_requests(&self) -> usize {
@@ -2737,6 +2902,12 @@ fn stage_worker_loop(
             }
             StageMsg::ResetExpertHist { reply } => {
                 let _ = reply.send(stage.reset_expert_hist());
+            }
+            StageMsg::ApplyLora { adapter, reply } => {
+                let _ = reply.send(stage.apply_lora(&adapter, &cfg));
+            }
+            StageMsg::UnloadLora { reply } => {
+                let _ = reply.send(stage.unload_lora(&cfg));
             }
             StageMsg::RunChunk {
                 slot_id,

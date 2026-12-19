@@ -4,6 +4,7 @@
 use crate::nemochonk::config::{
     BlockFfnKind, BlockMixerKind, DecoderBlockSpec, NemoChonkConfig,
 };
+use crate::nemochonk::lora::{merge_lora_bf16_slice, LoraAdapter, LoraTarget};
 use crate::nemochonk::vision::NemoChonkVision;
 use crate::nemochonk::weights::SlotPlan;
 use crate::safetensors::TensorMeta;
@@ -13,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // Consolidated safetensors mmap loader (`consolidated.safetensors.index.json`)
@@ -2133,6 +2135,11 @@ pub struct NemoChonkStage {
     pub mtp: Option<MtpWeights>,
     pub mtp_scratch: Option<MtpScratch>,
     pub mtp_slots: Vec<MtpSlotState>,
+    /// Shared read-only mmap of base safetensors shards (0 extra VRAM/RAM; enables
+    /// exact reversible live LoRA hot-swap and unload back to untouched base weights).
+    pub base_shards: Arc<ConsolidatedShards>,
+    /// Targets currently patched on this stage by an active PEFT LoRA adapter.
+    pub active_lora_targets: Vec<LoraTarget>,
 }
 
 impl NemoChonkStage {
@@ -2148,7 +2155,7 @@ impl NemoChonkStage {
     }
 
     pub fn load_stage(
-        shards: &ConsolidatedShards,
+        shards: Arc<ConsolidatedShards>,
         cfg: &NemoChonkConfig,
         stage_idx: usize,
         dev: i32,
@@ -2176,7 +2183,7 @@ impl NemoChonkStage {
 
         let mut blocks = Vec::with_capacity(stage_specs.len());
         for spec in stage_specs {
-            blocks.push(BlockWeights::load(shards, cfg, spec, dev)?);
+            blocks.push(BlockWeights::load(&shards, cfg, spec, dev)?);
         }
 
         let (tok_embeddings, d_tokens, d_embed_tmp) = if stage_idx == 0 {
@@ -2233,7 +2240,7 @@ impl NemoChonkStage {
             && std::env::var("NEMOCHONK_NO_VISION").ok().as_deref() != Some("1");
         let (vision, d_img_idx) = if enable_vision {
             (
-                Some(NemoChonkVision::load(shards, cfg, dev)?),
+                Some(NemoChonkVision::load(&shards, cfg, dev)?),
                 Some(DeviceBuf::alloc(dev, max_chunk_tokens * 4)?),
             )
         } else {
@@ -2244,7 +2251,7 @@ impl NemoChonkStage {
             && cfg.mtp.is_some()
             && std::env::var("NEMOCHONK_NO_MTP").ok().as_deref() != Some("1");
         let (mtp, mtp_scratch, mtp_slots) = if enable_mtp {
-            let w = MtpWeights::load(shards, cfg, dev)?;
+            let w = MtpWeights::load(&shards, cfg, dev)?;
             let sc = MtpScratch::new(dev, max_chunk_tokens, cfg)?;
             let mut mslots = Vec::with_capacity(num_slots);
             for _ in 0..num_slots {
@@ -2298,7 +2305,299 @@ impl NemoChonkStage {
             mtp,
             mtp_scratch,
             mtp_slots,
+            base_shards: shards,
+            active_lora_targets: Vec::new(),
         })
+    }
+
+    /// Resolve a `LoraTarget` belonging to this stage into `(device_buf, byte_offset)`.
+    /// All GPU pointers remain unchanged so captured CUDA Graphs stay 100% valid.
+    fn resolve_lora_buf(
+        &self,
+        target: LoraTarget,
+        cfg: &NemoChonkConfig,
+    ) -> Result<(&DeviceBuf, usize), String> {
+        let row_bytes = cfg.dim * 2;
+        let row_off_bytes = target.fused_row_offset(cfg) * row_bytes;
+        match target {
+            LoraTarget::GdpWq(slot)
+            | LoraTarget::GdpWk(slot)
+            | LoraTarget::GdpWv(slot)
+            | LoraTarget::GdpWoGate(slot)
+            | LoraTarget::GdpWDecay(slot)
+            | LoraTarget::GdpWBeta(slot) => {
+                let b = self
+                    .blocks
+                    .iter()
+                    .find(|b| b.spec.mixer_slot == slot)
+                    .ok_or_else(|| format!("stage {} does not own slot {}", self.stage_idx, slot))?;
+                match &b.mixer {
+                    MixerWeights::Gdp(w) => Ok((&w.w_in_fused, row_off_bytes)),
+                    _ => Err(format!("slot {} is not a GDP mixer", slot)),
+                }
+            }
+            LoraTarget::GdpWo(slot) => {
+                let b = self
+                    .blocks
+                    .iter()
+                    .find(|b| b.spec.mixer_slot == slot)
+                    .ok_or_else(|| format!("stage {} does not own slot {}", self.stage_idx, slot))?;
+                match &b.mixer {
+                    MixerWeights::Gdp(w) => Ok((&w.wo, 0)),
+                    _ => Err(format!("slot {} is not a GDP mixer", slot)),
+                }
+            }
+            LoraTarget::DsaWq(slot)
+            | LoraTarget::DsaWk(slot)
+            | LoraTarget::DsaWv(slot)
+            | LoraTarget::DsaIdxWk(slot)
+            | LoraTarget::DsaIdxWeightsProj(slot) => {
+                let b = self
+                    .blocks
+                    .iter()
+                    .find(|b| b.spec.mixer_slot == slot)
+                    .ok_or_else(|| format!("stage {} does not own slot {}", self.stage_idx, slot))?;
+                match &b.mixer {
+                    MixerWeights::Dsa(w) => Ok((&w.w_in_fused, row_off_bytes)),
+                    _ => Err(format!("slot {} is not a DSA mixer", slot)),
+                }
+            }
+            LoraTarget::DsaWo(slot) => {
+                let b = self
+                    .blocks
+                    .iter()
+                    .find(|b| b.spec.mixer_slot == slot)
+                    .ok_or_else(|| format!("stage {} does not own slot {}", self.stage_idx, slot))?;
+                match &b.mixer {
+                    MixerWeights::Dsa(w) => Ok((&w.wo, 0)),
+                    _ => Err(format!("slot {} is not a DSA mixer", slot)),
+                }
+            }
+            LoraTarget::DsaIdxWqB(slot) => {
+                let b = self
+                    .blocks
+                    .iter()
+                    .find(|b| b.spec.mixer_slot == slot)
+                    .ok_or_else(|| format!("stage {} does not own slot {}", self.stage_idx, slot))?;
+                match &b.mixer {
+                    MixerWeights::Dsa(w) => Ok((&w.idx_wq_b, 0)),
+                    _ => Err(format!("slot {} is not a DSA mixer", slot)),
+                }
+            }
+            LoraTarget::DenseW1(slot) | LoraTarget::DenseW2(slot) => {
+                let b = self
+                    .blocks
+                    .iter()
+                    .find(|b| b.spec.dense_ffn_slot == Some(slot))
+                    .ok_or_else(|| {
+                        format!(
+                            "stage {} does not own dense FFN slot {}",
+                            self.stage_idx, slot
+                        )
+                    })?;
+                match &b.ffn {
+                    FfnWeights::Dense(d) => match target {
+                        LoraTarget::DenseW1(_) => Ok((&d.w1, 0)),
+                        LoraTarget::DenseW2(_) => Ok((&d.w2, 0)),
+                        _ => unreachable!(),
+                    },
+                    _ => Err(format!("slot {} is not a Dense FFN", slot)),
+                }
+            }
+            LoraTarget::MoeSharedW1(slot)
+            | LoraTarget::MoeSharedW2(slot)
+            | LoraTarget::MoeDownProj(slot)
+            | LoraTarget::MoeUpProj(slot)
+            | LoraTarget::MoeGate(slot) => {
+                let b = self
+                    .blocks
+                    .iter()
+                    .find(|b| b.spec.mixer_slot == slot)
+                    .ok_or_else(|| format!("stage {} does not own slot {}", self.stage_idx, slot))?;
+                match &b.ffn {
+                    FfnWeights::ShortcutMoe(m) => match target {
+                        LoraTarget::MoeSharedW1(_) => Ok((&m.shared_w1, 0)),
+                        LoraTarget::MoeSharedW2(_) => Ok((&m.shared_w2, 0)),
+                        LoraTarget::MoeDownProj(_) => Ok((&m.down_proj, 0)),
+                        LoraTarget::MoeUpProj(_) => Ok((&m.up_proj, 0)),
+                        LoraTarget::MoeGate(_) => Ok((&m.gate, 0)),
+                        _ => unreachable!(),
+                    },
+                    _ => Err(format!("slot {} is not a Shortcut Latent MoE", slot)),
+                }
+            }
+            LoraTarget::MtpLinear
+            | LoraTarget::MtpDsaWq
+            | LoraTarget::MtpDsaWk
+            | LoraTarget::MtpDsaWv
+            | LoraTarget::MtpDsaIdxWk
+            | LoraTarget::MtpDsaIdxWeightsProj
+            | LoraTarget::MtpDsaWo
+            | LoraTarget::MtpDsaIdxWqB
+            | LoraTarget::MtpSharedW1
+            | LoraTarget::MtpSharedW2
+            | LoraTarget::MtpDownProj
+            | LoraTarget::MtpUpProj
+            | LoraTarget::MtpGate => {
+                let mtp = self.mtp.as_ref().ok_or_else(|| {
+                    format!(
+                        "MTP target {:?} requested on stage {}, but MTP is not loaded",
+                        target, self.stage_idx
+                    )
+                })?;
+                match target {
+                    LoraTarget::MtpLinear => Ok((&mtp.linear, 0)),
+                    LoraTarget::MtpDsaWq
+                    | LoraTarget::MtpDsaWk
+                    | LoraTarget::MtpDsaWv
+                    | LoraTarget::MtpDsaIdxWk
+                    | LoraTarget::MtpDsaIdxWeightsProj => Ok((&mtp.dsa.w_in_fused, row_off_bytes)),
+                    LoraTarget::MtpDsaWo => Ok((&mtp.dsa.wo, 0)),
+                    LoraTarget::MtpDsaIdxWqB => Ok((&mtp.dsa.idx_wq_b, 0)),
+                    LoraTarget::MtpSharedW1 => Ok((&mtp.shared_w1, 0)),
+                    LoraTarget::MtpSharedW2 => Ok((&mtp.shared_w2, 0)),
+                    LoraTarget::MtpDownProj => Ok((&mtp.down_proj, 0)),
+                    LoraTarget::MtpUpProj => Ok((&mtp.up_proj, 0)),
+                    LoraTarget::MtpGate => Ok((&mtp.gate, 0)),
+                    _ => unreachable!(),
+                }
+            }
+            LoraTarget::OutputHead => {
+                let out_w = self.output_weight.as_ref().ok_or_else(|| {
+                    format!("output.weight not present on stage {}", self.stage_idx)
+                })?;
+                Ok((out_w, 0))
+            }
+        }
+    }
+
+    fn requantize_output_head_i8(&self, cfg: &NemoChonkConfig) -> Result<(), String> {
+        if let (Some(out_w), Some(out_i8), Some(out_sc)) = (
+            self.output_weight.as_ref(),
+            self.output_weight_i8.as_ref(),
+            self.output_weight_i8_scale.as_ref(),
+        ) {
+            set_device(self.dev)?;
+            self.stream.activate()?;
+            check(
+                unsafe {
+                    nemochonk_quantize_bf16_to_i8_rowwise(
+                        out_w.ptr,
+                        out_i8.ptr as *mut i8,
+                        out_sc.ptr as *mut f32,
+                        cfg.vocab_size as i32,
+                        cfg.dim as i32,
+                    )
+                },
+                "nc_requant_lm_head_i8",
+            )?;
+            self.stream.sync()?;
+        }
+        Ok(())
+    }
+
+    /// Restore all previously LoRA-patched tensors on this stage back to exact untouched
+    /// base BF16 weights from `self.base_shards`. Returns count of restored tensors.
+    pub fn unload_lora(&mut self, cfg: &NemoChonkConfig) -> Result<usize, String> {
+        if self.active_lora_targets.is_empty() {
+            return Ok(0);
+        }
+        set_device(self.dev)?;
+        self.stream.sync()?;
+        let targets = std::mem::take(&mut self.active_lora_targets);
+        let mut touched_output = false;
+        let count = targets.len();
+        for target in targets {
+            let base_name = target.base_tensor_name();
+            let (base_bytes, meta) = self.base_shards.get_bytes(&base_name)?;
+            if meta.dtype != "BF16" {
+                return Err(format!(
+                    "base tensor '{}' dtype {} != BF16",
+                    base_name, meta.dtype
+                ));
+            }
+            let (buf, byte_offset) = self.resolve_lora_buf(target, cfg)?;
+            buf.copy_from_host_at(byte_offset, base_bytes)?;
+            if target == LoraTarget::OutputHead {
+                touched_output = true;
+            }
+        }
+        if touched_output {
+            self.requantize_output_head_i8(cfg)?;
+        }
+        self.stream.sync()?;
+        Ok(count)
+    }
+
+    /// Apply a validated `LoraAdapter` in-place onto this stage's BF16 weights
+    /// (`W_live = round_bf16(f32(W_base) + scale * (B @ A))`), restoring any previously
+    /// active adapter first. Returns number of tensors patched on this stage.
+    pub fn apply_lora(&mut self, adapter: &LoraAdapter, cfg: &NemoChonkConfig) -> Result<usize, String> {
+        set_device(self.dev)?;
+        self.stream.sync()?;
+        self.unload_lora(cfg)?;
+
+        let stage_deltas = adapter.deltas_for_stage(self.stage_idx);
+        if stage_deltas.is_empty() {
+            return Ok(0);
+        }
+
+        // Pre-validate every target buffer and compute merged BF16 payloads before touching GPU
+        let mut prepared: Vec<(LoraTarget, Vec<u8>)> = Vec::with_capacity(stage_deltas.len());
+        for delta in &stage_deltas {
+            // Skip MTP targets gracefully if MTP is disabled (--no-dflash2 / NEMOCHONK_NO_MTP=1)
+            if matches!(
+                delta.target,
+                LoraTarget::MtpLinear
+                    | LoraTarget::MtpDsaWq
+                    | LoraTarget::MtpDsaWk
+                    | LoraTarget::MtpDsaWv
+                    | LoraTarget::MtpDsaIdxWk
+                    | LoraTarget::MtpDsaIdxWeightsProj
+                    | LoraTarget::MtpDsaWo
+                    | LoraTarget::MtpDsaIdxWqB
+                    | LoraTarget::MtpSharedW1
+                    | LoraTarget::MtpSharedW2
+                    | LoraTarget::MtpDownProj
+                    | LoraTarget::MtpUpProj
+                    | LoraTarget::MtpGate
+            ) && self.mtp.is_none()
+            {
+                continue;
+            }
+            let _ = self.resolve_lora_buf(delta.target, cfg)?;
+            let base_name = delta.target.base_tensor_name();
+            let (base_bytes, meta) = self.base_shards.get_bytes(&base_name)?;
+            if meta.dtype != "BF16" {
+                return Err(format!(
+                    "base tensor '{}' dtype {} != BF16",
+                    base_name, meta.dtype
+                ));
+            }
+            let merged = merge_lora_bf16_slice(base_bytes, delta)?;
+            prepared.push((delta.target, merged));
+        }
+
+        let mut patched = Vec::with_capacity(prepared.len());
+        let mut touched_output = false;
+        for (target, merged) in prepared {
+            let (buf, byte_offset) = self.resolve_lora_buf(target, cfg)?;
+            if let Err(e) = buf.copy_from_host_at(byte_offset, &merged) {
+                self.active_lora_targets = patched;
+                let _ = self.unload_lora(cfg);
+                return Err(e);
+            }
+            patched.push(target);
+            if target == LoraTarget::OutputHead {
+                touched_output = true;
+            }
+        }
+        self.active_lora_targets = patched;
+        if touched_output {
+            self.requantize_output_head_i8(cfg)?;
+        }
+        self.stream.sync()?;
+        Ok(self.active_lora_targets.len())
     }
 
     pub fn read_expert_hist(&self, num_experts: usize) -> Result<Vec<(usize, Vec<u32>)>, String> {
