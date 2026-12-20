@@ -1,13 +1,13 @@
-//! DP2 decode-perf parity gate: `glm5_qwen4_moe_gemv` (GLM5_MOE_GEMV=1)
+//! DP2 decode-perf parity gate: `breadgin_qwen4_moe_gemv` (BREADGIN_MOE_GEMV=1)
 //! consumes the SAME Marlin-repacked weight layout — cross-checked against
-//! `glm5_moe_w4a16_marlin_gpu_deterministic` (tolerance — FP32 products vs
+//! `breadgin_moe_w4a16_marlin_gpu_deterministic` (tolerance — FP32 products vs
 //! FP16 mma) and against a CPU reference of the full GEMV math decoded
 //! independently from the repacked buffers; plus run-to-run determinism
 //! (bitwise).
 //!
-//! Run: cargo test --release -p glm5-engine --test qwen4_moe_gemv
+//! Run: cargo test --release -p breadgin-engine --test qwen4_moe_gemv
 
-use glm5_kernels::{device_count, set_device, sync_device, DeviceBuf};
+use breadgin_kernels::{device_count, set_device, sync_device, DeviceBuf};
 use std::os::raw::c_void;
 
 fn check_rc(rc: i32) {
@@ -137,7 +137,7 @@ struct ExpertWeights {
 }
 
 /// Random W4 packed [N, K/8] i32 (nibbles 0..15) + bf16 scales [N, K/128],
-/// repacked through the production `glm5_repack_w4a16_marlin`.
+/// repacked through the production `breadgin_repack_w4a16_marlin`.
 fn make_expert(dev: i32, rng: &mut Rng, n: usize, k: usize) -> ExpertWeights {
     let k_words = k / 8;
     let k_groups = k / 128;
@@ -158,7 +158,7 @@ fn make_expert(dev: i32, rng: &mut Rng, n: usize, k: usize) -> ExpertWeights {
     let w_out = DeviceBuf::alloc(dev, (n / 16) * k_groups * 64 * 16).unwrap();
     let s_out = DeviceBuf::alloc(dev, n * k_groups * 2).unwrap();
     let rc = unsafe {
-        glm5_kernels::glm5_repack_w4a16_marlin(
+        breadgin_kernels::breadgin_repack_w4a16_marlin(
             w_in_buf.as_i32_ptr(), s_in_buf.as_ptr(),
             w_out.as_mut_ptr(), s_out.as_mut_ptr(),
             n as i32, k as i32,
@@ -280,7 +280,7 @@ fn qwen4_moe_gemv_parity_and_determinism() {
     let mut y_gemv_b = DeviceBuf::alloc(dev, S * D * 4).unwrap();
 
     let run_marlin = |y: &mut DeviceBuf| unsafe {
-        check_rc(glm5_kernels::glm5_moe_w4a16_marlin_gpu_deterministic(
+        check_rc(breadgin_kernels::breadgin_moe_w4a16_marlin_gpu_deterministic(
             x_buf.as_ptr(), idx_buf.as_i32_ptr(), wts_buf.as_f32_ptr(),
             gp_buf.as_ptr_array(), gs_buf.as_ptr_array(),
             up_buf.as_ptr_array(), us_buf.as_ptr_array(),
@@ -291,7 +291,7 @@ fn qwen4_moe_gemv_parity_and_determinism() {
         ));
     };
     let run_gemv = |y: &mut DeviceBuf| unsafe {
-        check_rc(glm5_kernels::glm5_qwen4_moe_gemv(
+        check_rc(breadgin_kernels::breadgin_qwen4_moe_gemv(
             x_buf.as_ptr(), idx_buf.as_i32_ptr(), wts_buf.as_f32_ptr(),
             gp_buf.as_ptr_array(), gs_buf.as_ptr_array(),
             up_buf.as_ptr_array(), us_buf.as_ptr_array(),

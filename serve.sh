@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BIN="${BIN:-$DIR/target/release/glm53f-sm80}"
+BIN="${BIN:-$DIR/target/release/breadgin}"
 
 if [ ! -x "$BIN" ]; then
   echo "Binary not found at $BIN — run ./install.sh first." >&2
   exit 1
 fi
 
-MODEL_DIR="${MODEL_DIR:-${GLM5_MODEL_DIR:-./models/GLM-5.3-Flash-W4A16-MTP}}"
-DFLASH2_DIR="${DFLASH2_DIR:-${GLM5_DFLASH2_DIR:-./models/GLM-5.3-Flash-DFlash2}}"
+MODEL_DIR="${MODEL_DIR:-${BREADGIN_MODEL_DIR:-./models/GLM-5.3-Flash-W4A16-MTP}}"
+DFLASH2_DIR="${DFLASH2_DIR:-${BREADGIN_DFLASH2_DIR:-./models/GLM-5.3-Flash-DFlash2}}"
 
 exec "$BIN" serve \
   --model-dir "$MODEL_DIR" \

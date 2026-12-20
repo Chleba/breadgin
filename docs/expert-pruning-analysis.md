@@ -2,7 +2,7 @@
 
 Goal: identify the most- and least-used routed experts for a target workload domain
 (example: cooking-only traffic), enable domain-focused pruning of GLM-5.3-Flash W4A16
-on this engine (`glm53f-sm80`), and generalize the method to future MoE models.
+on this engine (`breadgin`), and generalize the method to future MoE models.
 The engine already ships per-expert activation counters and a live telemetry surface;
 what is missing is persistence, an exclusion mechanism, and a checkpoint-surgery tool.
 This document is an analysis only — nothing described below is implemented.
@@ -12,7 +12,7 @@ This document is an analysis only — nothing described below is implemented.
 | Component | Location | Notes |
 |---|---|---|
 | GPU counters | `MoeWeights.d_expert_hist: DeviceBuf` — `crates/engine/src/model.rs` ~108-109, allocated zeroed ~380 | one u32 per expert, per MoE layer (~1.15 KiB/layer) |
-| Counter increment | `moe_router_topk_kernel` — `cuda/glm5_kernels.cu` ~9993-10065 | `atomicAdd(&expert_hist[chosen], 1u)`; CUDA-Graph-safe (persistent buffer, no allocation in graph) |
+| Counter increment | `moe_router_topk_kernel` — `cuda/breadgin_kernels.cu` ~9993-10065 | `atomicAdd(&expert_hist[chosen], 1u)`; CUDA-Graph-safe (persistent buffer, no allocation in graph) |
 | Read path | `PipelineEngine::read_expert_hist()` — `crates/engine/src/pipeline.rs` ~1091-1098 | `StageMsg::ReadExpertHist`, ~11 KiB D2H per GPU, zero graph impact |
 | Reset | `reset_telemetry()` / `StageMsg::ResetExpertHist` | zeroes device counters |
 | Aggregation | `ExpertMatrixSnapshot` — `crates/server/src/dashboard.rs` ~470-540 | cumulative + delta per `[layer][expert]`; `top_live`/`top_total` lists of `TopExpertItem{layer, expert, delta, total}` (12 entries each) |
@@ -108,7 +108,7 @@ Engine side:
   are already config-driven (`for e in 0..tc.n_routed_experts`).
 - Headroom constants are **floors, not exact-size assumptions**:
   `tc.n_routed_experts.max(288)` in scratch sizing (`model.rs` ~522-524), `+288`
-  tile headroom in `glm5_moe_w4a16_marlin_gpu` (`glm5_kernels.cu` ~4114-4176),
+  tile headroom in `breadgin_moe_w4a16_marlin_gpu` (`breadgin_kernels.cu` ~4114-4176),
   shared-mem arrays sized 512 in router/dedup kernels. Smaller E is safe.
 - Router bias `e_score_correction_bias` (F32, `model.rs` ~316-317) must be sliced
   to the surviving expert IDs.
@@ -194,7 +194,7 @@ training tooling; noted for completeness only.
   Stage 1 validation.
 - **Renormalization edge cases** — re-verify `norm_topk_prob` semantics per model.
 - **Quantization interplay**: W4A16 Marlin repack happens at load
-  (`glm5_repack_w4a16_marlin`, `model.rs` ~181-215) — pruned checkpoints repack
+  (`breadgin_repack_w4a16_marlin`, `model.rs` ~181-215) — pruned checkpoints repack
   identically, but scale-group boundaries (group-128) must stay aligned.
 - **CUDA graph re-capture** if expert count changes at runtime — not planned;
   pruning is offline.
@@ -211,7 +211,7 @@ training tooling; noted for completeness only.
 | `crates/engine/src/config.rs` | `TextConfig` (routing/expert fields) |
 | `crates/engine/src/cpu_oracle.rs` | reference routing/MLP for validation |
 | `crates/engine/src/safetensors.rs` | mmap'd shard loading |
-| `cuda/glm5_kernels.cu` | `moe_router_topk_kernel`, `glm5_moe_w4a16_marlin_gpu`, repack kernels |
+| `cuda/breadgin_kernels.cu` | `moe_router_topk_kernel`, `breadgin_moe_w4a16_marlin_gpu`, repack kernels |
 | `crates/kernels/src/lib.rs` | CUDA FFI declarations |
 | `crates/server/src/dashboard.rs` | `ExpertMatrixSnapshot`, `DASHBOARD_HTML` |
 | `crates/profiler/src/lib.rs` | trace export (`record_moe_step`, JSONL) |

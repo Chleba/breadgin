@@ -2,19 +2,19 @@
 //! stream diverges between an s=1 chain pass and an s=2 block pass started
 //! from the SAME restored state (row-exactness of the spec verify body).
 //!
-//! Uses GLM5_Q4_TRACE_LAYERS=0..39 (qwen4-only aux-tap tooling in model.rs):
+//! Uses BREADGIN_Q4_TRACE_LAYERS=0..39 (qwen4-only aux-tap tooling in model.rs):
 //! each tapped layer L writes its post-layer HC-head mean [s, hidden] bf16
 //! into st.scratch.aux_slots[slot_of(L)]. We snapshot ALL slots after each
 //! pass and compare per (layer, sequence row).
 //!
-//! Run: cargo test --release -p glm5-engine --test qwen4_layer_trace -- --nocapture
+//! Run: cargo test --release -p breadgin-engine --test qwen4_layer_trace -- --nocapture
 
-use glm5_engine::model::Glm5Engine;
-use glm5_engine::qwen4_forward::{
+use breadgin_engine::model::BreadginEngine;
+use breadgin_engine::qwen4_forward::{
     qwen4_build_spec_snap, qwen4_capture_spec_snap, qwen4_restore_spec_snap,
 };
-use glm5_kernels::set_device;
-use glm5_profiler::Phase;
+use breadgin_kernels::set_device;
+use breadgin_profiler::Phase;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -28,7 +28,7 @@ fn repo_root() -> std::path::PathBuf {
 }
 
 /// Snapshot the first `n_slots` aux tap slots, each truncated to `rows` rows.
-fn snapshot_taps(engine: &Glm5Engine, n_slots: usize, rows: usize, d: usize) -> Vec<Vec<u8>> {
+fn snapshot_taps(engine: &BreadginEngine, n_slots: usize, rows: usize, d: usize) -> Vec<Vec<u8>> {
     engine.stages[0].scratch.aux_slots[..n_slots]
         .iter()
         .map(|b| {
@@ -64,15 +64,15 @@ fn qwen4_layer_trace_chain_vs_block() {
     }
     let n_layers = 40usize;
     std::env::set_var(
-        "GLM5_Q4_TRACE_LAYERS",
+        "BREADGIN_Q4_TRACE_LAYERS",
         (0..n_layers).map(|i| i.to_string()).collect::<Vec<_>>().join(","),
     );
-    // The intra-trace test in this same binary sets GLM5_Q4_TRACE_INTRA (env
+    // The intra-trace test in this same binary sets BREADGIN_Q4_TRACE_INTRA (env
     // persists in-process); it changes aux-slot sizing/tap semantics and would
     // corrupt this test's per-layer tap layout.
-    std::env::remove_var("GLM5_Q4_TRACE_INTRA");
+    std::env::remove_var("BREADGIN_Q4_TRACE_INTRA");
     set_device(0).unwrap();
-    let engine = Glm5Engine::load_1gpu_with_options(&dir, None, false, 2048, 4096)
+    let engine = BreadginEngine::load_1gpu_with_options(&dir, None, false, 2048, 4096)
         .expect("real model must load");
     let tc = &engine.config.text_config;
     let d = tc.hidden_size;
@@ -125,8 +125,8 @@ fn qwen4_layer_trace_chain_vs_block() {
 }
 
 // ---- Intra-layer bisect: localize a layer's row divergence to ONE
-// sub-step. GLM5_Q4_TRACE_LAYERS="L" + GLM5_Q4_TRACE_INTRA=1 gives 7 raw
-// taps per pass (GLM5_Q4_INTRA_LAYER selects L, default 1):
+// sub-step. BREADGIN_Q4_TRACE_LAYERS="L" + BREADGIN_Q4_TRACE_INTRA=1 gives 7 raw
+// taps per pass (BREADGIN_Q4_INTRA_LAYER selects L, default 1):
 //   0: post-PLE streams_a [s, 8192]
 //   1: post-attn-HC hc_mixed [s, 2048]
 //   2: post-attention sublayer_out [s, 2048]
@@ -143,11 +143,11 @@ fn qwen4_layer1_intra_trace() {
         eprintln!("skipping: real checkpoint not present");
         return;
     }
-    let intra_layer: usize = std::env::var("GLM5_Q4_INTRA_LAYER").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
-    std::env::set_var("GLM5_Q4_TRACE_LAYERS", intra_layer.to_string());
-    std::env::set_var("GLM5_Q4_TRACE_INTRA", "1");
+    let intra_layer: usize = std::env::var("BREADGIN_Q4_INTRA_LAYER").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    std::env::set_var("BREADGIN_Q4_TRACE_LAYERS", intra_layer.to_string());
+    std::env::set_var("BREADGIN_Q4_TRACE_INTRA", "1");
     set_device(0).unwrap();
-    let engine = Glm5Engine::load_1gpu_with_options(&dir, None, false, 2048, 4096)
+    let engine = BreadginEngine::load_1gpu_with_options(&dir, None, false, 2048, 4096)
         .expect("real model must load");
     let tc = &engine.config.text_config;
     let d = tc.hidden_size;

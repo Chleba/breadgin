@@ -1,16 +1,16 @@
-//! Persistent fused MoE decode kernel gate (GLM5_MOE_PERSIST=1, lever 1 of
-//! the qwen4 decode-perf campaign): `glm5_qwen4_moe_gemv_persist` (ONE launch
+//! Persistent fused MoE decode kernel gate (BREADGIN_MOE_PERSIST=1, lever 1 of
+//! the qwen4 decode-perf campaign): `breadgin_qwen4_moe_gemv_persist` (ONE launch
 //! per MoE layer) cross-checked against the existing 3-launch GEMV path
-//! `glm5_qwen4_moe_gemv` (tolerance — different accumulation grouping, same
+//! `breadgin_qwen4_moe_gemv` (tolerance — different accumulation grouping, same
 //! fixed-order FP32 discipline), plus run-to-run bitwise determinism and the
 //! S-invariance contract (a token's output row is bitwise identical whether
 //! it runs alone at S=1 or batched at S=8, given the same topk_idx/topk_w).
 //! The S-invariance runs share ONE counter buffer across calls, which also
 //! exercises the kernel's device-side end-of-launch counter self-reset.
 //!
-//! Run: cargo test --release -p glm5-engine --test qwen4_moe_persist
+//! Run: cargo test --release -p breadgin-engine --test qwen4_moe_persist
 
-use glm5_kernels::{device_count, set_device, sync_device, DeviceBuf};
+use breadgin_kernels::{device_count, set_device, sync_device, DeviceBuf};
 use std::os::raw::c_void;
 
 fn check_rc(rc: i32) {
@@ -93,7 +93,7 @@ const TOPK: usize = 8;
 const S: usize = 8;
 
 /// Random W4 packed [N, K/8] i32 (nibbles 0..15) + bf16 scales [N, K/128],
-/// repacked through the production `glm5_repack_w4a16_marlin` (same recipe as
+/// repacked through the production `breadgin_repack_w4a16_marlin` (same recipe as
 /// qwen4_moe_gemv.rs).
 fn make_expert(dev: i32, rng: &mut Rng, n: usize, k: usize) -> (DeviceBuf, DeviceBuf) {
     let k_words = k / 8;
@@ -114,7 +114,7 @@ fn make_expert(dev: i32, rng: &mut Rng, n: usize, k: usize) -> (DeviceBuf, Devic
     let w_out = DeviceBuf::alloc(dev, (n / 16) * k_groups * 64 * 16).unwrap();
     let s_out = DeviceBuf::alloc(dev, n * k_groups * 2).unwrap();
     let rc = unsafe {
-        glm5_kernels::glm5_repack_w4a16_marlin(
+        breadgin_kernels::breadgin_repack_w4a16_marlin(
             w_in_buf.as_i32_ptr(), s_in_buf.as_ptr(),
             w_out.as_mut_ptr(), s_out.as_mut_ptr(),
             n as i32, k as i32,
@@ -192,7 +192,7 @@ fn qwen4_moe_persist_parity_determinism_s_invariance() {
     let mut y_persist_b = DeviceBuf::alloc(dev, S * D * 4).unwrap();
 
     let run_gemv = |y: &mut DeviceBuf| unsafe {
-        check_rc(glm5_kernels::glm5_qwen4_moe_gemv(
+        check_rc(breadgin_kernels::breadgin_qwen4_moe_gemv(
             x_buf.as_ptr(), idx_buf.as_i32_ptr(), wts_buf.as_f32_ptr(),
             gp_buf.as_ptr_array(), gs_buf.as_ptr_array(),
             up_buf.as_ptr_array(), us_buf.as_ptr_array(),
@@ -202,7 +202,7 @@ fn qwen4_moe_persist_parity_determinism_s_invariance() {
         ));
     };
     let run_persist = |y: &mut DeviceBuf| unsafe {
-        check_rc(glm5_kernels::glm5_qwen4_moe_gemv_persist(
+        check_rc(breadgin_kernels::breadgin_qwen4_moe_gemv_persist(
             x_buf.as_ptr(), idx_buf.as_i32_ptr(), wts_buf.as_f32_ptr(),
             gp_buf.as_ptr_array(), gs_buf.as_ptr_array(),
             up_buf.as_ptr_array(), us_buf.as_ptr_array(),
@@ -259,7 +259,7 @@ fn qwen4_moe_persist_parity_determinism_s_invariance() {
     let y_s1 = DeviceBuf::alloc(dev, D * 4).unwrap();
     poison_partials(&partials);
     unsafe {
-        check_rc(glm5_kernels::glm5_qwen4_moe_gemv_persist(
+        check_rc(breadgin_kernels::breadgin_qwen4_moe_gemv_persist(
             x1_buf.as_ptr(), idx1_buf.as_i32_ptr(), wts1_buf.as_f32_ptr(),
             gp_buf.as_ptr_array(), gs_buf.as_ptr_array(),
             up_buf.as_ptr_array(), us_buf.as_ptr_array(),

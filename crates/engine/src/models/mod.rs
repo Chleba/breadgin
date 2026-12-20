@@ -19,7 +19,7 @@ pub mod qwen4;
 use crate::config::{RootConfig, TextConfig};
 use crate::model::LayerWeights;
 use crate::safetensors::ModelShards;
-use glm5_profiler::ProfilerDims;
+use breadgin_profiler::ProfilerDims;
 use std::path::Path;
 
 /// Attention kind of a layer (drives state allocation, loading and telemetry).
@@ -154,7 +154,7 @@ pub trait ModelFamily: Send + Sync {
         &self,
         shards: &ModelShards,
         dev: i32,
-    ) -> Result<Vec<(String, glm5_kernels::DeviceBuf)>, String> {
+    ) -> Result<Vec<(String, breadgin_kernels::DeviceBuf)>, String> {
         let _ = (shards, dev);
         Ok(Vec::new())
     }

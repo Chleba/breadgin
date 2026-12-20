@@ -9,8 +9,8 @@
 //! the transformers hash functions VERBATIM with system python3 (provenance in
 //! the JSON). The Rust splitmix64 derivation below must reproduce it bit-for-bit.
 
-use glm5_engine::safetensors::{bf16_bytes_to_f32_vec, f32_slice_to_bf16_bytes, round_bf16};
-use glm5_kernels::{device_count, set_device, sync_device, CublasHandle, DeviceBuf, HostPinnedBuf};
+use breadgin_engine::safetensors::{bf16_bytes_to_f32_vec, f32_slice_to_bf16_bytes, round_bf16};
+use breadgin_kernels::{device_count, set_device, sync_device, CublasHandle, DeviceBuf, HostPinnedBuf};
 
 const E: usize = 256; // routed experts
 const K: usize = 8; // top-k
@@ -331,7 +331,7 @@ fn qwen4_router_parity() {
         let d_idx = DeviceBuf::alloc(dev, s * K * 4).unwrap();
         let d_w = DeviceBuf::alloc(dev, s * K * 4).unwrap();
         check_rc(unsafe {
-            glm5_kernels::glm5_qwen4_router_topk(
+            breadgin_kernels::breadgin_qwen4_router_topk(
                 d_logits.as_f32_ptr(), d_idx.as_i32_mut_ptr(), d_w.as_f32_mut_ptr(),
                 s as i32, E as i32, K as i32,
             )
@@ -379,7 +379,7 @@ fn qwen4_router_parity() {
     let d_idx = DeviceBuf::alloc(dev, s * K * 4).unwrap();
     let d_w = DeviceBuf::alloc(dev, s * K * 4).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_qwen4_router_topk(
+        breadgin_kernels::breadgin_qwen4_router_topk(
             d_logits.as_f32_ptr(), d_idx.as_i32_mut_ptr(), d_w.as_f32_mut_ptr(),
             s as i32, E as i32, K as i32,
         )
@@ -409,7 +409,7 @@ fn qwen4_router_hist_parity() {
     let d_w = DeviceBuf::alloc(dev, s * K * 4).unwrap();
     let d_hist = DeviceBuf::alloc_zeroed(dev, E * 4).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_qwen4_router_topk_hist(
+        breadgin_kernels::breadgin_qwen4_router_topk_hist(
             d_logits.as_f32_ptr(), d_idx.as_i32_mut_ptr(), d_w.as_f32_mut_ptr(),
             d_hist.as_ptr() as *mut u32, s as i32, E as i32, K as i32,
         )
@@ -459,7 +459,7 @@ fn cpu_grouped_rmsnorm(x: &[f32], w: &[f32], c: usize, g: usize, eps: f32) -> Ve
 }
 
 /// y[m,n] = round_bf16(sum_k x[m,k] * w[n,k]) — torch-linear convention (w is
-/// [N, K] row-major), matching cuBLAS glm5_linear_bf16.
+/// [N, K] row-major), matching cuBLAS breadgin_linear_bf16.
 fn cpu_linear(x: &[f32], w: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
     let mut y = vec![0.0f32; m * n];
     for i in 0..m {
@@ -534,23 +534,23 @@ fn hc_chain_gpu(
     let d_lo = upload_bf16(dev, layer_out).unwrap();
 
     let d_normed = DeviceBuf::alloc(dev, s * HCD * 2).unwrap();
-    check_rc(unsafe { glm5_kernels::glm5_qhc_norm(d_hyper.as_ptr(), d_wn.as_ptr(), d_normed.as_mut_ptr(), s as i32, HCD as i32, H as i32, 1e-6) });
+    check_rc(unsafe { breadgin_kernels::breadgin_qhc_norm(d_hyper.as_ptr(), d_wn.as_ptr(), d_normed.as_mut_ptr(), s as i32, HCD as i32, H as i32, 1e-6) });
     let d_dlin = DeviceBuf::alloc(dev, s * LOW * 2).unwrap();
-    check_rc(unsafe { glm5_kernels::glm5_linear_bf16(cb.raw, d_normed.as_ptr(), d_wd.as_ptr(), d_dlin.as_mut_ptr(), s as i32, LOW as i32, HCD as i32) });
+    check_rc(unsafe { breadgin_kernels::breadgin_linear_bf16(cb.raw, d_normed.as_ptr(), d_wd.as_ptr(), d_dlin.as_mut_ptr(), s as i32, LOW as i32, HCD as i32) });
     let d_dact = DeviceBuf::alloc(dev, s * LOW * 2).unwrap();
-    check_rc(unsafe { glm5_kernels::glm5_qhc_silu_div(d_dlin.as_ptr(), d_dact.as_mut_ptr(), (s * LOW) as i64, HC as f32) });
+    check_rc(unsafe { breadgin_kernels::breadgin_qhc_silu_div(d_dlin.as_ptr(), d_dact.as_mut_ptr(), (s * LOW) as i64, HC as f32) });
     let d_up = DeviceBuf::alloc(dev, s * HCD * 2).unwrap();
-    check_rc(unsafe { glm5_kernels::glm5_linear_bf16(cb.raw, d_dact.as_ptr(), d_wu.as_ptr(), d_up.as_mut_ptr(), s as i32, HCD as i32, LOW as i32) });
+    check_rc(unsafe { breadgin_kernels::breadgin_linear_bf16(cb.raw, d_dact.as_ptr(), d_wu.as_ptr(), d_up.as_mut_ptr(), s as i32, HCD as i32, LOW as i32) });
     let d_mixw = DeviceBuf::alloc(dev, s * HCD * 2).unwrap();
-    check_rc(unsafe { glm5_kernels::glm5_qhc_sigmoid(d_up.as_ptr(), d_mixw.as_mut_ptr(), (s * HCD) as i64) });
+    check_rc(unsafe { breadgin_kernels::breadgin_qhc_sigmoid(d_up.as_ptr(), d_mixw.as_mut_ptr(), (s * HCD) as i64) });
     let d_mixed = DeviceBuf::alloc(dev, s * H * 2).unwrap();
-    check_rc(unsafe { glm5_kernels::glm5_qhc_mix_mean(d_mixw.as_ptr(), d_normed.as_ptr(), d_mixed.as_mut_ptr(), s as i32, HC as i32, H as i32) });
+    check_rc(unsafe { breadgin_kernels::breadgin_qhc_mix_mean(d_mixw.as_ptr(), d_normed.as_ptr(), d_mixed.as_mut_ptr(), s as i32, HC as i32, H as i32) });
     let d_injlin = DeviceBuf::alloc(dev, s * 16 * 2).unwrap();
-    check_rc(unsafe { glm5_kernels::glm5_linear_bf16(cb.raw, d_normed.as_ptr(), d_wi.as_ptr(), d_injlin.as_mut_ptr(), s as i32, 16, HCD as i32) });
+    check_rc(unsafe { breadgin_kernels::breadgin_linear_bf16(cb.raw, d_normed.as_ptr(), d_wi.as_ptr(), d_injlin.as_mut_ptr(), s as i32, 16, HCD as i32) });
     let d_injw = DeviceBuf::alloc(dev, s * 16 * 2).unwrap();
-    check_rc(unsafe { glm5_kernels::glm5_qhc_sigmoid2_div(d_injlin.as_ptr(), d_injw.as_mut_ptr(), (s * 16) as i64, HC as f32) });
+    check_rc(unsafe { breadgin_kernels::breadgin_qhc_sigmoid2_div(d_injlin.as_ptr(), d_injw.as_mut_ptr(), (s * 16) as i64, HC as f32) });
     let d_out = DeviceBuf::alloc(dev, s * HCD * 2).unwrap();
-    check_rc(unsafe { glm5_kernels::glm5_qhc_inject_apply(d_hyper.as_ptr(), d_lo.as_ptr(), d_injw.as_ptr(), d_out.as_mut_ptr(), s as i32, HC as i32, H as i32, 16) });
+    check_rc(unsafe { breadgin_kernels::breadgin_qhc_inject_apply(d_hyper.as_ptr(), d_lo.as_ptr(), d_injw.as_ptr(), d_out.as_mut_ptr(), s as i32, HC as i32, H as i32, 16) });
     sync_device().unwrap();
 
     // d_injw is the padded [S,16] sigmoid2 output; de-interleave the first HC
@@ -764,7 +764,7 @@ fn qple_hash_gather_parity() {
         let d_p2 = DeviceBuf::from_bytes(dev, &flat.iter().skip(2).step_by(3).flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
         let d_out = DeviceBuf::alloc(dev, s * PLE_DIM * 2).unwrap();
         check_rc(unsafe {
-            glm5_kernels::glm5_qple_hash_gather(
+            breadgin_kernels::breadgin_qple_hash_gather(
                 d_cur.as_ptr() as *const i32, d_p1.as_ptr() as *const i32, d_p2.as_ptr() as *const i32,
                 d_mult.as_ptr() as *const u64, d_sizes.as_ptr() as *const u64, d_offsets.as_ptr() as *const u64,
                 d_table.as_ptr(), d_scale.as_ptr(),
@@ -840,7 +840,7 @@ fn qple_hash_gather_pinned_host_parity() {
         for table_ptr in [d_table_vram.as_ptr(), h_table_pinned.as_ptr()] {
             let d_out = DeviceBuf::alloc(dev, s * PLE_DIM * 2).unwrap();
             check_rc(unsafe {
-                glm5_kernels::glm5_qple_hash_gather(
+                breadgin_kernels::breadgin_qple_hash_gather(
                     d_cur.as_ptr() as *const i32, d_p1.as_ptr() as *const i32, d_p2.as_ptr() as *const i32,
                     d_mult.as_ptr() as *const u64, d_sizes.as_ptr() as *const u64, d_offsets.as_ptr() as *const u64,
                     table_ptr, d_scale.as_ptr(),
@@ -876,7 +876,7 @@ fn qple_gate_value_parity() {
         let d_v = upload_bf16(dev, &value).unwrap();
         let d_g = DeviceBuf::alloc(dev, s * HCD * 2).unwrap();
         check_rc(unsafe {
-            glm5_kernels::glm5_qple_gate_value(
+            breadgin_kernels::breadgin_qple_gate_value(
                 d_k.as_ptr(), d_q.as_ptr(), d_v.as_ptr(), d_g.as_mut_ptr(),
                 s as i32, HC as i32, H as i32,
             )
@@ -919,7 +919,7 @@ fn qple_conv1d_parity() {
         let flat_st: Vec<f32> = st_cpu.iter().flat_map(|r| r.iter().copied()).collect();
         let d_st = upload_bf16(dev, &flat_st).unwrap();
         check_rc(unsafe {
-            glm5_kernels::glm5_qple_conv1d_silu(
+            breadgin_kernels::breadgin_qple_conv1d_silu(
                 d_x.as_ptr(), d_w.as_ptr(), d_st.as_mut_ptr(), d_res.as_ptr(), d_y.as_mut_ptr(),
                 s as i32, c as i32, CONV_K as i32, CONV_DIL as i32,
             )
@@ -954,7 +954,7 @@ fn qple_conv1d_parity() {
     let d_r4 = upload_bf16(dev, &res[..4 * c]).unwrap();
     let d_y4 = DeviceBuf::alloc(dev, 4 * c * 2).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_qple_conv1d_silu(
+        breadgin_kernels::breadgin_qple_conv1d_silu(
             d_x4.as_ptr(), d_w.as_ptr(), d_st.as_mut_ptr(), d_r4.as_ptr(), d_y4.as_mut_ptr(),
             4, c as i32, CONV_K as i32, CONV_DIL as i32,
         )
@@ -963,7 +963,7 @@ fn qple_conv1d_parity() {
     let d_r1 = upload_bf16(dev, &res[4 * c..5 * c]).unwrap();
     let d_y1 = DeviceBuf::alloc(dev, c * 2).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_qple_conv1d_silu(
+        breadgin_kernels::breadgin_qple_conv1d_silu(
             d_x1.as_ptr(), d_w.as_ptr(), d_st.as_mut_ptr(), d_r1.as_ptr(), d_y1.as_mut_ptr(),
             1, c as i32, CONV_K as i32, CONV_DIL as i32,
         )
@@ -1006,7 +1006,7 @@ fn qwen4_router_hc_ple_microbench() {
         let d_hist = DeviceBuf::alloc_zeroed(dev, E * 4).unwrap();
         let dt = bench(200, || {
             check_rc(unsafe {
-                glm5_kernels::glm5_qwen4_router_topk_hist(
+                breadgin_kernels::breadgin_qwen4_router_topk_hist(
                     d_logits.as_f32_ptr(), d_idx.as_i32_mut_ptr(), d_w.as_f32_mut_ptr(),
                     d_hist.as_ptr() as *mut u32, s as i32, E as i32, K as i32,
                 )
@@ -1042,15 +1042,15 @@ fn qwen4_router_hc_ple_microbench() {
         let d_injw = DeviceBuf::alloc(dev, s * 16 * 2).unwrap();
         let d_out = DeviceBuf::alloc(dev, s * HCD * 2).unwrap();
         let dt = bench(100, || {
-            check_rc(unsafe { glm5_kernels::glm5_qhc_norm(d_hyper.as_ptr(), d_wn.as_ptr(), d_normed.as_mut_ptr(), s as i32, HCD as i32, H as i32, 1e-6) });
-            check_rc(unsafe { glm5_kernels::glm5_linear_bf16(cb.raw, d_normed.as_ptr(), d_wd.as_ptr(), d_dlin.as_mut_ptr(), s as i32, LOW as i32, HCD as i32) });
-            check_rc(unsafe { glm5_kernels::glm5_qhc_silu_div(d_dlin.as_ptr(), d_dact.as_mut_ptr(), (s * LOW) as i64, HC as f32) });
-            check_rc(unsafe { glm5_kernels::glm5_linear_bf16(cb.raw, d_dact.as_ptr(), d_wu.as_ptr(), d_up.as_mut_ptr(), s as i32, HCD as i32, LOW as i32) });
-            check_rc(unsafe { glm5_kernels::glm5_qhc_sigmoid(d_up.as_ptr(), d_mixw.as_mut_ptr(), (s * HCD) as i64) });
-            check_rc(unsafe { glm5_kernels::glm5_qhc_mix_mean(d_mixw.as_ptr(), d_normed.as_ptr(), d_mixed.as_mut_ptr(), s as i32, HC as i32, H as i32) });
-            check_rc(unsafe { glm5_kernels::glm5_linear_bf16(cb.raw, d_normed.as_ptr(), d_wi.as_ptr(), d_injlin.as_mut_ptr(), s as i32, 16, HCD as i32) });
-            check_rc(unsafe { glm5_kernels::glm5_qhc_sigmoid2_div(d_injlin.as_ptr(), d_injw.as_mut_ptr(), (s * 16) as i64, HC as f32) });
-            check_rc(unsafe { glm5_kernels::glm5_qhc_inject_apply(d_hyper.as_ptr(), d_lo.as_ptr(), d_injw.as_ptr(), d_out.as_mut_ptr(), s as i32, HC as i32, H as i32, 16) });
+            check_rc(unsafe { breadgin_kernels::breadgin_qhc_norm(d_hyper.as_ptr(), d_wn.as_ptr(), d_normed.as_mut_ptr(), s as i32, HCD as i32, H as i32, 1e-6) });
+            check_rc(unsafe { breadgin_kernels::breadgin_linear_bf16(cb.raw, d_normed.as_ptr(), d_wd.as_ptr(), d_dlin.as_mut_ptr(), s as i32, LOW as i32, HCD as i32) });
+            check_rc(unsafe { breadgin_kernels::breadgin_qhc_silu_div(d_dlin.as_ptr(), d_dact.as_mut_ptr(), (s * LOW) as i64, HC as f32) });
+            check_rc(unsafe { breadgin_kernels::breadgin_linear_bf16(cb.raw, d_dact.as_ptr(), d_wu.as_ptr(), d_up.as_mut_ptr(), s as i32, HCD as i32, LOW as i32) });
+            check_rc(unsafe { breadgin_kernels::breadgin_qhc_sigmoid(d_up.as_ptr(), d_mixw.as_mut_ptr(), (s * HCD) as i64) });
+            check_rc(unsafe { breadgin_kernels::breadgin_qhc_mix_mean(d_mixw.as_ptr(), d_normed.as_ptr(), d_mixed.as_mut_ptr(), s as i32, HC as i32, H as i32) });
+            check_rc(unsafe { breadgin_kernels::breadgin_linear_bf16(cb.raw, d_normed.as_ptr(), d_wi.as_ptr(), d_injlin.as_mut_ptr(), s as i32, 16, HCD as i32) });
+            check_rc(unsafe { breadgin_kernels::breadgin_qhc_sigmoid2_div(d_injlin.as_ptr(), d_injw.as_mut_ptr(), (s * 16) as i64, HC as f32) });
+            check_rc(unsafe { breadgin_kernels::breadgin_qhc_inject_apply(d_hyper.as_ptr(), d_lo.as_ptr(), d_injw.as_ptr(), d_out.as_mut_ptr(), s as i32, HC as i32, H as i32, 16) });
         });
         println!("qwen4 hc chain S={s}: {:.2} us/layer-step", dt * 1e6);
     }
@@ -1082,7 +1082,7 @@ fn qwen4_router_hc_ple_microbench() {
 
         let dt_gather = bench(200, || {
             check_rc(unsafe {
-                glm5_kernels::glm5_qple_hash_gather(
+                breadgin_kernels::breadgin_qple_hash_gather(
                     d_cur.as_ptr() as *const i32, d_p1.as_ptr() as *const i32, d_p2.as_ptr() as *const i32,
                     d_mult.as_ptr() as *const u64, d_sizes.as_ptr() as *const u64, d_offsets.as_ptr() as *const u64,
                     d_table.as_ptr(), d_scale.as_ptr(), d_emb.as_mut_ptr(),
@@ -1104,7 +1104,7 @@ fn qwen4_router_hc_ple_microbench() {
         let iters = if s == 1 { 200 } else { 50 };
         let dt_conv = bench(iters, || {
             check_rc(unsafe {
-                glm5_kernels::glm5_qple_conv1d_silu(
+                breadgin_kernels::breadgin_qple_conv1d_silu(
                     d_x.as_ptr(), d_w.as_ptr(), d_st.as_mut_ptr(), d_res.as_ptr(), d_y.as_mut_ptr(),
                     s as i32, HCD as i32, CONV_K as i32, CONV_DIL as i32,
                 )

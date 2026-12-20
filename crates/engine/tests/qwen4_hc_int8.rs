@@ -1,13 +1,13 @@
-//! GLM5_HC_INT8=1 parity gates (decode-perf DP5 phase 2): int8 W8A16
+//! BREADGIN_HC_INT8=1 parity gates (decode-perf DP5 phase 2): int8 W8A16
 //! group-128 HC mix-chain decode GEMMs (down [256, hcd] + inj [16, hcd] via
 //! ONE split-K launch + fixed-order reduce; up [hcd, 256] via the GDN int8
-//! mma GEMM glm5_qgdn_out_i8).
+//! mma GEMM breadgin_qgdn_out_i8).
 //!
-//! - `glm5_qgdn_quant_i8` (generic N, K): load-time BF16 [N, K] -> int8 [N, K]
+//! - `breadgin_qgdn_quant_i8` (generic N, K): load-time BF16 [N, K] -> int8 [N, K]
 //!   + bf16 scales [N, K/128] (symmetric max-abs per 128-group, scale =
 //!   max/127). Gate: the quantization error bound (|deq - w| <= 1 scale unit)
 //!   and the observed OUTPUT-level relative error vs the BF16 weights.
-//! - `glm5_qhc_down_inj_i8_splitk`: combined down+inj split-K decode GEMM —
+//! - `breadgin_qhc_down_inj_i8_splitk`: combined down+inj split-K decode GEMM —
 //!   CPU reference decodes the quantized buffers independently and computes
 //!   per-K-chunk f32 partial sums in FIXED chunk order (mirroring the GPU's
 //!   two-launch pattern). Tolerance covers the quantization error
@@ -19,14 +19,14 @@
 //!   S-invariance (S=1 vs S=8 same-token rows bitwise — the mma path's
 //!   per-row accumulation is M-invariant; this is what keeps spec-decode
 //!   losslessness).
-//! - `glm5_qgdn_out_i8` at the HC up shape (N=8192, K=256 — warps 4..7 idle
+//! - `breadgin_qgdn_out_i8` at the HC up shape (N=8192, K=256 — warps 4..7 idle
 //!   in the WARPS=8 mma kernel, cross-warp reduce sums them as zeros): same
 //!   parity + determinism + S-invariance gates.
 //!
-//! Run: cargo test --release -p glm5-engine --test qwen4_hc_int8
+//! Run: cargo test --release -p breadgin-engine --test qwen4_hc_int8
 
-use glm5_engine::safetensors::round_bf16;
-use glm5_kernels::{device_count, set_device, sync_device, DeviceBuf};
+use breadgin_engine::safetensors::round_bf16;
+use breadgin_kernels::{device_count, set_device, sync_device, DeviceBuf};
 
 fn check_rc(rc: i32) {
     assert_eq!(rc, 0, "kernel launch failed: rc={rc}");
@@ -131,7 +131,7 @@ fn gpu_quantize(dev: i32, w: &[f32], n: usize, k: usize) -> (DeviceBuf, DeviceBu
     let q = DeviceBuf::alloc(dev, n * k).unwrap();
     let s = DeviceBuf::alloc(dev, n * groups * 2).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_qgdn_quant_i8(
+        breadgin_kernels::breadgin_qgdn_quant_i8(
             w_dev.as_ptr(), q.as_mut_ptr(), s.as_mut_ptr(),
             n as i32, k as i32,
         )
@@ -143,7 +143,7 @@ fn gpu_quantize(dev: i32, w: &[f32], n: usize, k: usize) -> (DeviceBuf, DeviceBu
 }
 
 // ===========================================================================
-// 1. Quantization error bound (glm5_qgdn_quant_i8, generic N/K)
+// 1. Quantization error bound (breadgin_qgdn_quant_i8, generic N/K)
 // ===========================================================================
 
 #[test]
@@ -263,7 +263,7 @@ fn down_inj_int8_splitk_parity() {
     let y_inj = DeviceBuf::alloc(dev, S * N_INJ * 2).unwrap();
     let run = |y_d: &DeviceBuf, y_i: &DeviceBuf| {
         check_rc(unsafe {
-            glm5_kernels::glm5_qhc_down_inj_i8_splitk(
+            breadgin_kernels::breadgin_qhc_down_inj_i8_splitk(
                 x_dev.as_ptr(), w_norm_dev.as_ptr(),
                 q_down.as_ptr(), s_down.as_ptr(),
                 q_inj.as_ptr(), s_inj.as_ptr(),
@@ -381,7 +381,7 @@ fn down_inj_int8_splitk_parity() {
     let y_down1 = DeviceBuf::alloc(dev, N_DOWN * 2).unwrap();
     let y_inj1 = DeviceBuf::alloc(dev, N_INJ * 2).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_qhc_down_inj_i8_splitk(
+        breadgin_kernels::breadgin_qhc_down_inj_i8_splitk(
             x1_dev.as_ptr(), w_norm_dev.as_ptr(),
             q_down.as_ptr(), s_down.as_ptr(),
             q_inj.as_ptr(), s_inj.as_ptr(),
@@ -403,7 +403,7 @@ fn down_inj_int8_splitk_parity() {
 
 // ===========================================================================
 // 3. up int8 parity vs CPU reference (production shape: [8192, 256] via
-//    glm5_qgdn_out_i8 — K=256 means warps 4..7 of the WARPS=8 mma kernel
+//    breadgin_qgdn_out_i8 — K=256 means warps 4..7 of the WARPS=8 mma kernel
 //    contribute zeros through the cross-warp reduce)
 // ===========================================================================
 
@@ -423,7 +423,7 @@ fn up_int8_parity() {
     let x_dev = upload_bf16(dev, &x);
     let y = DeviceBuf::alloc(dev, S * N * 2).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_qhc_up_i8(
+        breadgin_kernels::breadgin_qhc_up_i8(
             x_dev.as_ptr(), q.as_ptr(), s.as_ptr(), y.as_mut_ptr(),
             S as i32, N as i32, K as i32,
         )
@@ -521,7 +521,7 @@ fn bench_kernels() -> Result<(), String> {
 
     unsafe {
         bench!("down_inj_splitk(normfused)", {
-            glm5_kernels::glm5_qhc_down_inj_i8_splitk(
+            breadgin_kernels::breadgin_qhc_down_inj_i8_splitk(
                 x_dev.as_ptr(), hc_norm_w.as_ptr(),
                 q_down.as_ptr(), s_down.as_ptr(),
                 q_inj.as_ptr(), s_inj.as_ptr(),
@@ -530,30 +530,30 @@ fn bench_kernels() -> Result<(), String> {
             )
         });
         bench!("up_i8", {
-            glm5_kernels::glm5_qhc_up_i8(
+            breadgin_kernels::breadgin_qhc_up_i8(
                 low.as_ptr(), q_up.as_ptr(), s_up.as_ptr(), mixw.as_mut_ptr(),
                 S as i32, N_UP as i32, KUP as i32,
             )
         });
         bench!("mix_mean_norm", {
-            glm5_kernels::glm5_qhc_mix_mean_norm(
+            breadgin_kernels::breadgin_qhc_mix_mean_norm(
                 mixw.as_ptr(), x_dev.as_ptr(), hc_norm_w.as_ptr(), mixed.as_mut_ptr(),
                 S as i32, 4, 2048, 1e-6,
             )
         });
         bench!("FULL_CHAIN", {
-            check_rc(glm5_kernels::glm5_qhc_down_inj_i8_splitk(
+            check_rc(breadgin_kernels::breadgin_qhc_down_inj_i8_splitk(
                 x_dev.as_ptr(), hc_norm_w.as_ptr(),
                 q_down.as_ptr(), s_down.as_ptr(),
                 q_inj.as_ptr(), s_inj.as_ptr(),
                 part.as_mut_ptr(), low.as_mut_ptr(), inj.as_mut_ptr(),
                 S as i32, K as i32, 1, DIV, 4, 1e-6,
             ));
-            check_rc(glm5_kernels::glm5_qhc_up_i8(
+            check_rc(breadgin_kernels::breadgin_qhc_up_i8(
                 low.as_ptr(), q_up.as_ptr(), s_up.as_ptr(), mixw.as_mut_ptr(),
                 S as i32, N_UP as i32, KUP as i32,
             ));
-            check_rc(glm5_kernels::glm5_qhc_mix_mean_norm(
+            check_rc(breadgin_kernels::breadgin_qhc_mix_mean_norm(
                 mixw.as_ptr(), x_dev.as_ptr(), hc_norm_w.as_ptr(), mixed.as_mut_ptr(),
                 S as i32, 4, 2048, 1e-6,
             ));
@@ -582,7 +582,7 @@ fn up_determinism_and_s_invariance() {
 
     let run = |x_dev: &DeviceBuf, s_rows: usize, out: &mut DeviceBuf| {
         check_rc(unsafe {
-            glm5_kernels::glm5_qhc_up_i8(
+            breadgin_kernels::breadgin_qhc_up_i8(
                 x_dev.as_ptr(), q.as_ptr(), s.as_ptr(), out.as_mut_ptr(),
                 s_rows as i32, N as i32, K as i32,
             )

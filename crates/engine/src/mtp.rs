@@ -24,7 +24,7 @@ use crate::model::QsaLayerState;
 use crate::model::{DenseMlpWeights, QsaWeights, Qwen4HcWeights};
 use crate::qwen4_forward::{qsa_rope_tables, QSA_NI};
 use crate::safetensors::{bf16_bytes_to_f32_vec, f32_slice_to_bf16_bytes, ModelShards};
-use glm5_kernels::{
+use breadgin_kernels::{
     check, set_device, sync_device, CublasHandle, DeviceBuf,
 };
 use std::ffi::c_void;
@@ -52,14 +52,14 @@ const THETA: f64 = 1e7; // mtp.rope_theta
 /// Total mtp.* tensor count in the checkpoint (loader validates the full set).
 pub const MTP_TENSORS: usize = 31;
 
-// GLM5_MTP_PROFILE: per-phase wall-time instrumentation for the MTP drafter
+// BREADGIN_MTP_PROFILE: per-phase wall-time instrumentation for the MTP drafter
 // forward (input build / QSA / router / routed experts / shared expert / head
 // mixer + lm_head / argmax). Profile mode syncs the device at each phase
 // boundary so elapsed times are true serialized phase costs; behavior is
 // unchanged when the env is unset.
 fn mtp_prof_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("GLM5_MTP_PROFILE").is_ok())
+    *ON.get_or_init(|| std::env::var("BREADGIN_MTP_PROFILE").is_ok())
 }
 
 // ---------------------------------------------------------------------------
@@ -111,7 +111,7 @@ fn load_hc(
         }
         let pad = DeviceBuf::alloc_zeroed(dev, 16 * HC_D * 2)?;
         check(
-            unsafe { glm5_kernels::glm5_memcpy_d2d(pad.as_mut_ptr(), raw.as_ptr(), HC * HC_D * 2) },
+            unsafe { breadgin_kernels::breadgin_memcpy_d2d(pad.as_mut_ptr(), raw.as_ptr(), HC * HC_D * 2) },
             "mtp_inj_pad",
         )?;
         Some(pad)
@@ -183,12 +183,12 @@ impl MtpWeights {
                 // D2D copies into a fresh buffer (gate rows then up rows).
                 let fused = DeviceBuf::alloc(dev, g.bytes + u.bytes)?;
                 check(
-                    unsafe { glm5_kernels::glm5_memcpy_d2d(fused.as_mut_ptr(), g.as_ptr(), g.bytes) },
+                    unsafe { breadgin_kernels::breadgin_memcpy_d2d(fused.as_mut_ptr(), g.as_ptr(), g.bytes) },
                     "mtp_shared_g",
                 )?;
                 check(
                     unsafe {
-                        glm5_kernels::glm5_memcpy_d2d(
+                        breadgin_kernels::breadgin_memcpy_d2d(
                             (fused.as_mut_ptr() as *mut u8).add(g.bytes) as *mut c_void,
                             u.as_ptr(),
                             u.bytes,
@@ -493,7 +493,7 @@ impl MtpDrafter {
             assert!(count >= 1 && count <= 2, "count 1..=2");
             check(
                 unsafe {
-                    glm5_kernels::glm5_memcpy_d2d(
+                    breadgin_kernels::breadgin_memcpy_d2d(
                         slot.stream.as_mut_ptr(),
                         (src.as_ptr() as *const u8).add(idx * HC_D * 2) as *const c_void,
                         count * HC_D * 2,
@@ -601,7 +601,7 @@ impl MtpDrafter {
         // emb = embed_tokens[tokens]
         check(
             unsafe {
-                glm5_kernels::glm5_embedding_bf16(
+                breadgin_kernels::breadgin_embedding_bf16(
                     self.embed_ptr,
                     sc.d_toks.as_i32_ptr(),
                     sc.emb.as_mut_ptr(),
@@ -614,7 +614,7 @@ impl MtpDrafter {
         // normed_h = branch_rmsnorm(stream, pre_fc_norm_hidden)
         check(
             unsafe {
-                glm5_kernels::glm5_qhc_norm(
+                breadgin_kernels::breadgin_qhc_norm(
                     slot.stream.as_ptr(),
                     w.pre_fc_norm_hidden.as_ptr(),
                     sc.normed_h.as_mut_ptr(),
@@ -629,7 +629,7 @@ impl MtpDrafter {
         // h_proj = fc_hidden per branch: [S*4, 2048] @ fc_hidden^T
         check(
             unsafe {
-                glm5_kernels::glm5_linear_bf16_q4(
+                breadgin_kernels::breadgin_linear_bf16_q4(
                     self.cublas.raw,
                     sc.normed_h.as_ptr(),
                     w.fc_hidden.as_ptr(),
@@ -643,11 +643,11 @@ impl MtpDrafter {
         )?;
         // normed_e + e_proj. pre_fc_norm_embedding is a Qwen4MoeTextRMSNorm
         // ((1+w) semantics; the checkpoint weight is zero-centered, verified
-        // mean~0) so it goes through glm5_qhc_norm with a single group
+        // mean~0) so it goes through breadgin_qhc_norm with a single group
         // (C=D, G=D) — same convention as pre_fc_norm_hidden.
         check(
             unsafe {
-                glm5_kernels::glm5_qhc_norm(
+                breadgin_kernels::breadgin_qhc_norm(
                     sc.emb.as_ptr(),
                     w.pre_fc_norm_embedding.as_ptr(),
                     sc.e_proj.as_mut_ptr(), // reuse as normed_e staging
@@ -661,7 +661,7 @@ impl MtpDrafter {
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_linear_bf16_q4(
+                breadgin_kernels::breadgin_linear_bf16_q4(
                     self.cublas.raw,
                     sc.e_proj.as_ptr(),
                     w.fc_embedding.as_ptr(),
@@ -676,13 +676,13 @@ impl MtpDrafter {
         // e_exp = expand4(e_out); x_stream = h_proj + e_exp
         check(
             unsafe {
-                glm5_kernels::glm5_mhc_expand_bf16(sc.e_out.as_ptr(), sc.e_exp.as_mut_ptr(), s_i, HC as i32, d_i)
+                breadgin_kernels::breadgin_mhc_expand_bf16(sc.e_out.as_ptr(), sc.e_exp.as_mut_ptr(), s_i, HC as i32, d_i)
             },
             "mtp_expand_e",
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_add_bf16(
+                breadgin_kernels::breadgin_add_bf16(
                     sc.h_proj.as_ptr(),
                     sc.e_exp.as_ptr(),
                     sc.x_stream.as_mut_ptr(),
@@ -746,7 +746,7 @@ impl MtpDrafter {
             // Draft recursion: token id from the device argmax (D2D, no host
             // round-trip). Only valid for s == 1.
             check(
-                unsafe { glm5_kernels::glm5_memcpy_d2d(sc.d_toks.as_mut_ptr(), dev_tok, 4) },
+                unsafe { breadgin_kernels::breadgin_memcpy_d2d(sc.d_toks.as_mut_ptr(), dev_tok, 4) },
                 "mtp_tok_d2d",
             )?;
         }
@@ -764,7 +764,7 @@ impl MtpDrafter {
         self.qsa_forward(slot, s)?;
         check(
             unsafe {
-                glm5_kernels::glm5_linear_bf16_q4(
+                breadgin_kernels::breadgin_linear_bf16_q4(
                     self.cublas.raw,
                     sc.attn_out.as_ptr(),
                     w.attn.o_proj.as_ptr(),
@@ -802,7 +802,7 @@ impl MtpDrafter {
         // (K>=2) feeds the drafted token back with this hidden.
         check(
             unsafe {
-                glm5_kernels::glm5_memcpy_d2d(
+                breadgin_kernels::breadgin_memcpy_d2d(
                     slot.stream.as_mut_ptr(),
                     (sc.x_stream.as_ptr() as *const u8).add((s - 1) * HC_D * 2) as *const c_void,
                     HC_D * 2,
@@ -836,7 +836,7 @@ impl MtpDrafter {
         let t_lm = std::time::Instant::now();
         check(
             unsafe {
-                glm5_kernels::glm5_linear_bf16_to_f32(
+                breadgin_kernels::breadgin_linear_bf16_to_f32(
                     self.cublas.raw,
                     self.sc.hc_mixed.as_ptr(),
                     self.lm_head_ptr,
@@ -876,7 +876,7 @@ impl MtpDrafter {
             self.head_mixer(1)?;
             check(
                 unsafe {
-                    glm5_kernels::glm5_argmax_batch_f32_dev(
+                    breadgin_kernels::breadgin_argmax_batch_f32_dev(
                         self.sc.logits.as_f32_ptr(),
                         1,
                         self.vocab as i32,
@@ -888,7 +888,7 @@ impl MtpDrafter {
             // Stash the argmax id (D2D) for the final host download.
             check(
                 unsafe {
-                    glm5_kernels::glm5_memcpy_d2d(
+                    breadgin_kernels::breadgin_memcpy_d2d(
                         (self.sc.arg_hist.as_ptr() as *const u8).add(i * 4) as *mut c_void,
                         self.sc.arg_ids.as_ptr(),
                         4,
@@ -928,15 +928,15 @@ impl MtpDrafter {
         let tail_cs = DeviceBuf::alloc(self.dev, slot.qsa.tail_cs.bytes)?;
         let d_past = DeviceBuf::alloc(self.dev, slot.qsa.d_past.bytes)?;
         check(
-            unsafe { glm5_kernels::glm5_memcpy_d2d(tail_k.as_mut_ptr(), slot.qsa.tail_k.as_ptr(), tail_k.bytes) },
+            unsafe { breadgin_kernels::breadgin_memcpy_d2d(tail_k.as_mut_ptr(), slot.qsa.tail_k.as_ptr(), tail_k.bytes) },
             "mtp_snap_k",
         )?;
         check(
-            unsafe { glm5_kernels::glm5_memcpy_d2d(tail_cs.as_mut_ptr(), slot.qsa.tail_cs.as_ptr(), tail_cs.bytes) },
+            unsafe { breadgin_kernels::breadgin_memcpy_d2d(tail_cs.as_mut_ptr(), slot.qsa.tail_cs.as_ptr(), tail_cs.bytes) },
             "mtp_snap_cs",
         )?;
         check(
-            unsafe { glm5_kernels::glm5_memcpy_d2d(d_past.as_mut_ptr(), slot.qsa.d_past.as_ptr(), d_past.bytes) },
+            unsafe { breadgin_kernels::breadgin_memcpy_d2d(d_past.as_mut_ptr(), slot.qsa.d_past.as_ptr(), d_past.bytes) },
             "mtp_snap_past",
         )?;
         sync_device()?;
@@ -946,15 +946,15 @@ impl MtpDrafter {
     pub fn restore_state(&self, slot: &mut MtpSlotState, snap: &MtpStateSnap) -> Result<(), String> {
         set_device(self.dev)?;
         check(
-            unsafe { glm5_kernels::glm5_memcpy_d2d(slot.qsa.tail_k.as_mut_ptr(), snap.tail_k.as_ptr(), snap.tail_k.bytes) },
+            unsafe { breadgin_kernels::breadgin_memcpy_d2d(slot.qsa.tail_k.as_mut_ptr(), snap.tail_k.as_ptr(), snap.tail_k.bytes) },
             "mtp_rest_k",
         )?;
         check(
-            unsafe { glm5_kernels::glm5_memcpy_d2d(slot.qsa.tail_cs.as_mut_ptr(), snap.tail_cs.as_ptr(), snap.tail_cs.bytes) },
+            unsafe { breadgin_kernels::breadgin_memcpy_d2d(slot.qsa.tail_cs.as_mut_ptr(), snap.tail_cs.as_ptr(), snap.tail_cs.bytes) },
             "mtp_rest_cs",
         )?;
         check(
-            unsafe { glm5_kernels::glm5_memcpy_d2d(slot.qsa.d_past.as_mut_ptr(), snap.d_past.as_ptr(), snap.d_past.bytes) },
+            unsafe { breadgin_kernels::breadgin_memcpy_d2d(slot.qsa.d_past.as_mut_ptr(), snap.d_past.as_ptr(), snap.d_past.bytes) },
             "mtp_rest_past",
         )?;
         slot.past = snap.past;
@@ -969,7 +969,7 @@ impl MtpDrafter {
         let s_i = s as i32;
         check(
             unsafe {
-                glm5_kernels::glm5_qhc_norm(
+                breadgin_kernels::breadgin_qhc_norm(
                     x,
                     hc.hc_norm.as_ptr(),
                     sc.hc_normed.as_mut_ptr(),
@@ -983,7 +983,7 @@ impl MtpDrafter {
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_linear_bf16_q4(
+                breadgin_kernels::breadgin_linear_bf16_q4(
                     self.cublas.raw,
                     sc.hc_normed.as_ptr(),
                     hc.mix_down.as_ptr(),
@@ -997,7 +997,7 @@ impl MtpDrafter {
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_qhc_silu_div(
+                breadgin_kernels::breadgin_qhc_silu_div(
                     sc.hc_low.as_ptr(),
                     sc.hc_low.as_mut_ptr(),
                     (s * LOW) as i64,
@@ -1008,7 +1008,7 @@ impl MtpDrafter {
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_linear_bf16_q4(
+                breadgin_kernels::breadgin_linear_bf16_q4(
                     self.cublas.raw,
                     sc.hc_low.as_ptr(),
                     hc.mix_up.as_ptr(),
@@ -1022,13 +1022,13 @@ impl MtpDrafter {
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_qhc_sigmoid(sc.hc_mixw.as_ptr(), sc.hc_mixw.as_mut_ptr(), (s * HC_D) as i64)
+                breadgin_kernels::breadgin_qhc_sigmoid(sc.hc_mixw.as_ptr(), sc.hc_mixw.as_mut_ptr(), (s * HC_D) as i64)
             },
             "mtp_hc_sigmoid",
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_qhc_mix_mean(
+                breadgin_kernels::breadgin_qhc_mix_mean(
                     sc.hc_mixw.as_ptr(),
                     sc.hc_normed.as_ptr(),
                     sc.hc_mixed.as_mut_ptr(),
@@ -1042,7 +1042,7 @@ impl MtpDrafter {
         if let Some(inj_w) = &hc.block_inject {
             check(
                 unsafe {
-                    glm5_kernels::glm5_linear_bf16_q4(
+                    breadgin_kernels::breadgin_linear_bf16_q4(
                         self.cublas.raw,
                         sc.hc_normed.as_ptr(),
                         inj_w.as_ptr(),
@@ -1056,7 +1056,7 @@ impl MtpDrafter {
             )?;
             check(
                 unsafe {
-                    glm5_kernels::glm5_qhc_sigmoid2_div(
+                    breadgin_kernels::breadgin_qhc_sigmoid2_div(
                         sc.hc_inj.as_ptr(),
                         sc.hc_inj.as_mut_ptr(),
                         (s * 16) as i64,
@@ -1077,7 +1077,7 @@ impl MtpDrafter {
         let sc = &self.sc;
         check(
             unsafe {
-                glm5_kernels::glm5_qhc_inject_apply(
+                breadgin_kernels::breadgin_qhc_inject_apply(
                     sc.x_stream.as_ptr(),
                     out.as_ptr(),
                     sc.hc_inj.as_ptr(),
@@ -1108,7 +1108,7 @@ impl MtpDrafter {
         // q_proj -> de-interleave -> per-head RMSNorm.
         check(
             unsafe {
-                glm5_kernels::glm5_linear_bf16_q4(
+                breadgin_kernels::breadgin_linear_bf16_q4(
                     self.cublas.raw,
                     sc.hc_mixed.as_ptr(),
                     w.q_proj.as_ptr(),
@@ -1122,7 +1122,7 @@ impl MtpDrafter {
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_qsa_split_qgate(
+                breadgin_kernels::breadgin_qsa_split_qgate(
                     sc.qg.as_ptr(),
                     sc.q.as_mut_ptr(),
                     sc.gate.as_mut_ptr(),
@@ -1135,7 +1135,7 @@ impl MtpDrafter {
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_qsa_head_norm(
+                breadgin_kernels::breadgin_qsa_head_norm(
                     sc.q.as_ptr(),
                     w.q_norm.as_ptr(),
                     sc.q.as_mut_ptr(),
@@ -1149,7 +1149,7 @@ impl MtpDrafter {
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_linear_bf16_q4(
+                breadgin_kernels::breadgin_linear_bf16_q4(
                     self.cublas.raw,
                     sc.hc_mixed.as_ptr(),
                     w.k_proj.as_ptr(),
@@ -1163,7 +1163,7 @@ impl MtpDrafter {
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_linear_bf16_q4(
+                breadgin_kernels::breadgin_linear_bf16_q4(
                     self.cublas.raw,
                     sc.hc_mixed.as_ptr(),
                     w.v_proj.as_ptr(),
@@ -1177,7 +1177,7 @@ impl MtpDrafter {
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_qsa_head_norm(
+                breadgin_kernels::breadgin_qsa_head_norm(
                     sc.k.as_ptr(),
                     w.k_norm.as_ptr(),
                     sc.k.as_mut_ptr(),
@@ -1192,7 +1192,7 @@ impl MtpDrafter {
         // Indexer: q/k split, q norm (k stays RAW).
         check(
             unsafe {
-                glm5_kernels::glm5_linear_bf16_q4(
+                breadgin_kernels::breadgin_linear_bf16_q4(
                     self.cublas.raw,
                     sc.hc_mixed.as_ptr(),
                     w.idx_qk_proj.as_ptr(),
@@ -1206,7 +1206,7 @@ impl MtpDrafter {
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_split_2d_bf16(
+                breadgin_kernels::breadgin_split_2d_bf16(
                     sc.idxqk.as_ptr(),
                     sc.idx_q.as_mut_ptr(),
                     sc.idx_kraw.as_mut_ptr(),
@@ -1219,7 +1219,7 @@ impl MtpDrafter {
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_qsa_head_norm(
+                breadgin_kernels::breadgin_qsa_head_norm(
                     sc.idx_q.as_ptr(),
                     w.idx_q_norm.as_ptr(),
                     sc.idx_q.as_mut_ptr(),
@@ -1244,7 +1244,7 @@ impl MtpDrafter {
         })?;
         check(
             unsafe {
-                glm5_kernels::glm5_qsa_rope(
+                breadgin_kernels::breadgin_qsa_rope(
                     sc.q.as_mut_ptr(),
                     sc.k.as_mut_ptr(),
                     sc.cos.as_f32_ptr(),
@@ -1260,7 +1260,7 @@ impl MtpDrafter {
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_qsa_rope(
+                breadgin_kernels::breadgin_qsa_rope(
                     sc.idx_q.as_mut_ptr(),
                     std::ptr::null_mut(),
                     sc.cos.as_f32_ptr(),
@@ -1280,7 +1280,7 @@ impl MtpDrafter {
         let t_pool = std::time::Instant::now();
         check(
             unsafe {
-                glm5_kernels::glm5_qsa_pool_append(
+                breadgin_kernels::breadgin_qsa_pool_append(
                     sc.idx_kraw.as_ptr(),
                     sc.cos.as_f32_ptr(),
                     sc.sin.as_f32_ptr(),
@@ -1301,7 +1301,7 @@ impl MtpDrafter {
         // selection, sized for the drafter's tiny batch).
         check(
             unsafe {
-                glm5_kernels::glm5_qsa_indexer_topk_mtp(
+                breadgin_kernels::breadgin_qsa_indexer_topk_mtp(
                     sc.idx_q.as_ptr(),
                     qst.pool.as_ptr(),
                     d_past,
@@ -1316,7 +1316,7 @@ impl MtpDrafter {
         // Append roped K + V.
         check(
             unsafe {
-                glm5_kernels::glm5_qsa_cache_append(
+                breadgin_kernels::breadgin_qsa_cache_append(
                     sc.k.as_ptr(),
                     sc.v.as_ptr(),
                     qst.k_cache.as_mut_ptr(),
@@ -1338,7 +1338,7 @@ impl MtpDrafter {
         let t_attn = std::time::Instant::now();
         check(
             unsafe {
-                glm5_kernels::glm5_qsa_attn_mtp(
+                breadgin_kernels::breadgin_qsa_attn_mtp(
                     sc.q.as_ptr(),
                     qst.k_cache.as_ptr(),
                     qst.v_cache.as_ptr(),
@@ -1356,7 +1356,7 @@ impl MtpDrafter {
         // Output gating: out *= sigmoid(gate).
         check(
             unsafe {
-                glm5_kernels::glm5_qsa_mul_sigmoid(
+                breadgin_kernels::breadgin_qsa_mul_sigmoid(
                     sc.attn_out.as_mut_ptr(),
                     sc.gate.as_ptr(),
                     (s * HQ * HD) as i64,
@@ -1382,7 +1382,7 @@ impl MtpDrafter {
     /// per-assignment BF16 GEMV chain (fused gate_up -> swiglu -> down-to-f32)
     /// with per-assignment outputs stored ON DEVICE in down_all [s*TOPK, D]
     /// and the weighted f32 routed sum accumulated ON GPU by
-    /// glm5_qwen4_moe_scatter_add (k-ascending order per token — bitwise
+    /// breadgin_qwen4_moe_scatter_add (k-ascending order per token — bitwise
     /// identical to the old host accumulation). Only the top-k INDICES come
     /// back to host (s*8*4 B, needed for the per-expert weight pointer
     /// offsets); routing weights stay on device. Then sigmoid-gated shared
@@ -1398,7 +1398,7 @@ impl MtpDrafter {
         let t_router = std::time::Instant::now();
         check(
             unsafe {
-                glm5_kernels::glm5_linear_bf16_to_f32_sinv(
+                breadgin_kernels::breadgin_linear_bf16_to_f32_sinv(
                     self.cublas.raw,
                     sc.hc_mixed.as_ptr(),
                     w.router_weight.as_ptr(),
@@ -1412,7 +1412,7 @@ impl MtpDrafter {
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_qwen4_router_topk(
+                breadgin_kernels::breadgin_qwen4_router_topk(
                     sc.router_logits.as_f32_ptr(),
                     sc.topk_idx.as_i32_mut_ptr(),
                     sc.topk_w.as_f32_mut_ptr(),
@@ -1445,7 +1445,7 @@ impl MtpDrafter {
                 let dn_e = unsafe { (w.experts_down.as_ptr() as *const u8).add(e * D * INTER * 2) } as *const c_void;
                 check(
                     unsafe {
-                        glm5_kernels::glm5_linear_bf16(
+                        breadgin_kernels::breadgin_linear_bf16(
                             self.cublas.raw, x_t, gu_e,
                             sc.gu_out.as_mut_ptr(), 1, (2 * INTER) as i32, D as i32,
                         )
@@ -1454,7 +1454,7 @@ impl MtpDrafter {
                 )?;
                 check(
                     unsafe {
-                        glm5_kernels::glm5_clamped_swiglu_fused_bf16(
+                        breadgin_kernels::breadgin_clamped_swiglu_fused_bf16(
                             sc.gu_out.as_ptr(), sc.inter.as_mut_ptr(), 1, INTER as i32, 0.0,
                         )
                     },
@@ -1463,7 +1463,7 @@ impl MtpDrafter {
                 // Down GEMV -> per-assignment row of down_all [s*TOPK, D].
                 check(
                     unsafe {
-                        glm5_kernels::glm5_linear_bf16_to_f32(
+                        breadgin_kernels::breadgin_linear_bf16_to_f32(
                             self.cublas.raw, sc.inter.as_ptr(), dn_e,
                             sc.down_all.as_f32_mut_ptr().add((t * TOPK + k) * D), 1, D as i32, INTER as i32,
                         )
@@ -1476,7 +1476,7 @@ impl MtpDrafter {
         // (k-ascending f32 order — bitwise identical to the old host loop).
         check(
             unsafe {
-                glm5_kernels::glm5_qwen4_moe_scatter_add(
+                breadgin_kernels::breadgin_qwen4_moe_scatter_add(
                     sc.down_all.as_f32_ptr(),
                     sc.topk_w.as_f32_ptr(),
                     sc.routed_f32.as_f32_mut_ptr(),
@@ -1494,7 +1494,7 @@ impl MtpDrafter {
         let t_shared = std::time::Instant::now();
         check(
             unsafe {
-                glm5_kernels::glm5_linear_bf16_q4(
+                breadgin_kernels::breadgin_linear_bf16_q4(
                     self.cublas.raw,
                     sc.hc_mixed.as_ptr(),
                     w.shared.gate_up_proj.as_ptr(),
@@ -1508,7 +1508,7 @@ impl MtpDrafter {
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_clamped_swiglu_fused_bf16(
+                breadgin_kernels::breadgin_clamped_swiglu_fused_bf16(
                     sc.shared_gu.as_ptr(), sc.shared_inter.as_mut_ptr(), s_i, INTER as i32, 0.0,
                 )
             },
@@ -1516,7 +1516,7 @@ impl MtpDrafter {
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_linear_bf16_q4(
+                breadgin_kernels::breadgin_linear_bf16_q4(
                     self.cublas.raw,
                     sc.shared_inter.as_ptr(),
                     w.shared.down_proj.as_ptr(),
@@ -1533,7 +1533,7 @@ impl MtpDrafter {
         // linearly — same convention as the main model).
         check(
             unsafe {
-                glm5_kernels::glm5_linear_bf16_q4(
+                breadgin_kernels::breadgin_linear_bf16_q4(
                     self.cublas.raw,
                     sc.hc_mixed.as_ptr(),
                     w.shared_gate.as_ptr(),
@@ -1547,7 +1547,7 @@ impl MtpDrafter {
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_qwen4_shared_gate(
+                breadgin_kernels::breadgin_qwen4_shared_gate(
                     sc.sgate.as_ptr(),
                     sc.shared_out.as_ptr(),
                     sc.routed_f32.as_f32_ptr(),

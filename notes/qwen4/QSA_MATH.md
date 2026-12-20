@@ -154,22 +154,22 @@ per layer is **wrong** for Qwen4 QSA. Transformers geometry is
 values, plus a 3×256 tail. The D1 alloc code needs a follow-up fix; these kernels
 implement the transformers geometry.
 
-## 5. Kernel decomposition (glm5_qsa_*)
+## 5. Kernel decomposition (breadgin_qsa_*)
 
-1. `glm5_qsa_rope` — partial half-split RoPE on first 64 dims of q/k (generic over
+1. `breadgin_qsa_rope` — partial half-split RoPE on first 64 dims of q/k (generic over
    head count/dim; also used for indexer q with D=128).
-2. `glm5_qsa_indexer_norm` — RMSNorm(128) for indexer q (per head) — fused into the
+2. `breadgin_qsa_indexer_norm` — RMSNorm(128) for indexer q (per head) — fused into the
    indexer kernel instead; see below.
-3. `glm5_qsa_pool_append` — append chunk's raw indexer keys + cos/sin, emit pooled keys
+3. `breadgin_qsa_pool_append` — append chunk's raw indexer keys + cos/sin, emit pooled keys
    for newly complete blocks (mean → RMSNorm(128) → group-start RoPE), rotate the tail.
    Graph-safe (fixed shapes, device-side past count).
-4. `glm5_qsa_indexer_topk` — indexer q (already normed+roped) · pool keys →
+4. `breadgin_qsa_indexer_topk` — indexer q (already normed+roped) · pool keys →
    relu-sum-scale scores → per-query top-512 visible blocks (stable) → 2051 indices
    (−1 padded). Graph-safe.
-5. `glm5_qsa_attn` — sparse attention over the 2051 selected indices (gather K/V from the
+5. `breadgin_qsa_attn` — sparse attention over the 2051 selected indices (gather K/V from the
    full cache, fp32 softmax, ·V). Used for prefill (S>1) and decode (S=1); fixed shapes,
    no allocs ⇒ graph-safe decode.
 
-Indexer q norm+rope: `glm5_qsa_rope` handles rope; the RMSNorm(128) of indexer q is a
+Indexer q norm+rope: `breadgin_qsa_rope` handles rope; the RMSNorm(128) of indexer q is a
 plain per-head RMSNorm the caller applies with the existing norm kernel path (or the test
 applies it on CPU before upload — parity is against the CPU reference either way).

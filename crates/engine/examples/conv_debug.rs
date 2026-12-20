@@ -1,5 +1,5 @@
-use glm5_engine::safetensors::{f32_slice_to_bf16_bytes, bf16_bytes_to_f32_vec, round_bf16};
-use glm5_kernels::{device_count, set_device, sync_device, CublasHandle, DeviceBuf};
+use breadgin_engine::safetensors::{f32_slice_to_bf16_bytes, bf16_bytes_to_f32_vec, round_bf16};
+use breadgin_kernels::{device_count, set_device, sync_device, CublasHandle, DeviceBuf};
 
 const HC: usize = 4; const H: usize = 2048; const HCD: usize = HC * H; const LOW: usize = 256;
 
@@ -45,17 +45,17 @@ fn main() {
     let d_wd = DeviceBuf::from_bytes(dev, &f32_slice_to_bf16_bytes(&w_down)).unwrap();
     let d_wu = DeviceBuf::from_bytes(dev, &f32_slice_to_bf16_bytes(&w_up)).unwrap();
     let d_normed = DeviceBuf::alloc(dev, s * HCD * 2).unwrap();
-    check(unsafe { glm5_kernels::glm5_qhc_norm(d_hyper.as_ptr(), d_wn.as_ptr(), d_normed.as_mut_ptr(), s as i32, HCD as i32, H as i32, 1e-6) });
+    check(unsafe { breadgin_kernels::breadgin_qhc_norm(d_hyper.as_ptr(), d_wn.as_ptr(), d_normed.as_mut_ptr(), s as i32, HCD as i32, H as i32, 1e-6) });
     let d_dlin = DeviceBuf::alloc(dev, s * LOW * 2).unwrap();
-    check(unsafe { glm5_kernels::glm5_linear_bf16(cb.raw, d_normed.as_ptr(), d_wd.as_ptr(), d_dlin.as_mut_ptr(), s as i32, LOW as i32, HCD as i32) });
+    check(unsafe { breadgin_kernels::breadgin_linear_bf16(cb.raw, d_normed.as_ptr(), d_wd.as_ptr(), d_dlin.as_mut_ptr(), s as i32, LOW as i32, HCD as i32) });
     let d_dact = DeviceBuf::alloc(dev, s * LOW * 2).unwrap();
-    check(unsafe { glm5_kernels::glm5_qhc_silu_div(d_dlin.as_ptr(), d_dact.as_mut_ptr(), (s * LOW) as i64, HC as f32) });
+    check(unsafe { breadgin_kernels::breadgin_qhc_silu_div(d_dlin.as_ptr(), d_dact.as_mut_ptr(), (s * LOW) as i64, HC as f32) });
     let d_up = DeviceBuf::alloc(dev, s * HCD * 2).unwrap();
-    check(unsafe { glm5_kernels::glm5_linear_bf16(cb.raw, d_dact.as_ptr(), d_wu.as_ptr(), d_up.as_mut_ptr(), s as i32, HCD as i32, LOW as i32) });
+    check(unsafe { breadgin_kernels::breadgin_linear_bf16(cb.raw, d_dact.as_ptr(), d_wu.as_ptr(), d_up.as_mut_ptr(), s as i32, HCD as i32, LOW as i32) });
     let d_mixw = DeviceBuf::alloc(dev, s * HCD * 2).unwrap();
-    check(unsafe { glm5_kernels::glm5_qhc_sigmoid(d_up.as_ptr(), d_mixw.as_mut_ptr(), (s * HCD) as i64) });
+    check(unsafe { breadgin_kernels::breadgin_qhc_sigmoid(d_up.as_ptr(), d_mixw.as_mut_ptr(), (s * HCD) as i64) });
     let d_mixed = DeviceBuf::alloc(dev, s * H * 2).unwrap();
-    check(unsafe { glm5_kernels::glm5_qhc_mix_mean(d_mixw.as_ptr(), d_normed.as_ptr(), d_mixed.as_mut_ptr(), s as i32, HC as i32, H as i32) });
+    check(unsafe { breadgin_kernels::breadgin_qhc_mix_mean(d_mixw.as_ptr(), d_normed.as_ptr(), d_mixed.as_mut_ptr(), s as i32, HC as i32, H as i32) });
     sync_device().unwrap();
     let dl = |b: &DeviceBuf, n: usize| bf16_bytes_to_f32_vec(&{ let mut r = vec![0u8; n*2]; b.copy_to_host(&mut r).unwrap(); r });
     let normed = dl(&d_normed, s * HCD);

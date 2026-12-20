@@ -484,7 +484,7 @@ impl ModelFamily for Qwen4Family {
         &self,
         shards: &ModelShards,
         dev: i32,
-    ) -> Result<Vec<(String, glm5_kernels::DeviceBuf)>, String> {
+    ) -> Result<Vec<(String, breadgin_kernels::DeviceBuf)>, String> {
         crate::model::qwen4_load_top_level_extras(shards, dev)
     }
 }

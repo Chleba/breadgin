@@ -10,21 +10,21 @@
 //! committed transformers snapshot notes/qwen4/modeling_qwen4_moe.py.
 //!
 //! GLM paths are NOT modified: dispatch happens in
-//! `Glm5Engine::run_stage_body_raw` on `StageRunner::family_id`.
+//! `BreadginEngine::run_stage_body_raw` on `StageRunner::family_id`.
 
 use crate::config::TextConfig;
 use crate::model::{
     AttnWeights, GdnLayerState, GdnWeights, LayerState, MlpWeights, QsaLayerState, QsaWeights,
     Qwen4HcWeights, Qwen4PleWeights, HcInt8Weights, StageRunner,
 };
-use glm5_kernels::{check, CublasHandle, DeviceBuf};
-use glm5_profiler::{Phase, Profiler};
+use breadgin_kernels::{check, CublasHandle, DeviceBuf};
+use breadgin_profiler::{Phase, Profiler};
 use std::ffi::c_void;
 
 /// QSA indexer selection width: 2048 block slots + up to 3 tail ranks
 /// (QSA_MATH.md §3, `select_compression_indices`).
 pub const QSA_NI: usize = 2051;
-/// Rotary dim BAKED into the glm5_qsa_* kernels (head_dim 256 x partial 0.25;
+/// Rotary dim BAKED into the breadgin_qsa_* kernels (head_dim 256 x partial 0.25;
 /// validated against the config in the family adapter).
 pub const QSA_ROTARY_DIM: usize = 64;
 
@@ -46,7 +46,7 @@ pub struct Qwen4Scratch {
     pub hc_inj: DeviceBuf,    // [T, 16] bf16 (block_inject GEMM, N=4 padded to 16)
     pub hc_inv_rms: DeviceBuf, // [T, HC] f32 (fused hc chain scratch)
     /// int8 HC chain split-K partials [KSPLIT_MAX=8, M<=8, hc_lowrank=256 + 16]
-    /// f32 (GLM5_HC_INT8 decode path; down partials [8, 8, 256] then inj
+    /// f32 (BREADGIN_HC_INT8 decode path; down partials [8, 8, 256] then inj
     /// partials [8, 8, 16]; fixed address, reused every decode step ->
     /// graph-safe). ~69 KB.
     pub hc_part: DeviceBuf,
@@ -64,7 +64,7 @@ pub struct Qwen4Scratch {
     pub gdn_beta: DeviceBuf,  // [T, HV] f32
     pub gdn_rec: DeviceBuf,   // [T, value_dim] bf16 (recurrent out)
     pub gdn_ng: DeviceBuf,    // [T, value_dim] bf16 (norm_gate out)
-    /// int8 out_proj split-K partials [8, 8, D] f32 (GLM5_GDN_INT8 decode path;
+    /// int8 out_proj split-K partials [8, 8, D] f32 (BREADGIN_GDN_INT8 decode path;
     /// KSPLIT = clamp(K/128, 1, 8) = 8 at the production K=val_dim=4096; fixed
     /// address, reused every decode step -> graph-safe). 512 KB.
     pub gdn_out_part: DeviceBuf,
@@ -90,7 +90,7 @@ pub struct Qwen4Scratch {
     // MoE
     pub moe_shared: DeviceBuf, // [T, D] bf16 (shared expert down_proj out)
     pub moe_sgate: DeviceBuf,  // [T, 16] bf16 (shared_expert_gate GEMM, N=1 padded)
-    /// Persistent MoE decode counters (GLM5_MOE_PERSIST=1): 256 u32, ZEROED
+    /// Persistent MoE decode counters (BREADGIN_MOE_PERSIST=1): 256 u32, ZEROED
     /// once at alloc; the persistent kernel re-zeroes them at the end of every
     /// launch (graph-safe), so they stay valid across launches/replays.
     pub moe_persist_ctr: DeviceBuf, // [256] u32
@@ -98,7 +98,7 @@ pub struct Qwen4Scratch {
 
 impl Qwen4Scratch {
     pub fn new(dev: i32, t: usize, tc: &TextConfig, dims: &Qwen4Dims) -> Result<Self, String> {
-        glm5_kernels::set_device(dev)?;
+        breadgin_kernels::set_device(dev)?;
         let d = tc.hidden_size;
         let hcd = tc.hc_mult * d;
         let low = dims.hc_lowrank;
@@ -210,7 +210,7 @@ pub fn qsa_rope_tables(s: usize, past: usize, theta: f64) -> (Vec<f32>, Vec<f32>
 }
 
 /// Build the PLE hash inputs (PLANAR layout: [cur | prev1 | prev2], each [S],
-/// NEWEST FIRST per position — the glm5_qple_hash_gather kernel takes three
+/// NEWEST FIRST per position — the breadgin_qple_hash_gather kernel takes three
 /// separate arrays) for a chunk of `tokens` at absolute positions
 /// past..past+S, given the slot's host history mirror. Implements
 /// `_shift_right_ignore_eos` (modeling:826-846): a shifted position is valid
@@ -280,7 +280,7 @@ pub struct HcW<'a> {
     pub mix_down: &'a DeviceBuf,
     pub mix_up: &'a DeviceBuf,
     pub block_inject: Option<&'a DeviceBuf>,
-    /// int8 W8A16 group-128 chain GEMM weights (GLM5_HC_INT8=1, default OFF;
+    /// int8 W8A16 group-128 chain GEMM weights (BREADGIN_HC_INT8=1, default OFF;
     /// DP5 phase 2). None on the top-level mixer (stays BF16) and when the
     /// flag was unset at load.
     pub int8: Option<&'a HcInt8Weights>,
@@ -299,8 +299,8 @@ fn lin(
     check(
         // q4 row-invariant dispatch: row m of an M<=8 launch is bit-identical
         // to the M=1 launch (spec-decode losslessness; GLM keeps the original
-        // glm5_linear_bf16 dispatch).
-        unsafe { glm5_kernels::glm5_linear_bf16_q4(cublas.raw, x.as_ptr(), w.as_ptr(), out.as_mut_ptr(), s as i32, n as i32, k as i32) },
+        // breadgin_linear_bf16 dispatch).
+        unsafe { breadgin_kernels::breadgin_linear_bf16_q4(cublas.raw, x.as_ptr(), w.as_ptr(), out.as_mut_ptr(), s as i32, n as i32, k as i32) },
         op,
     )
 }
@@ -310,8 +310,8 @@ fn lin(
 /// block_inject) `inj` [S, 16] (2*sigmoid(inj/HC); columns [0,HC) are the
 /// branch weights).
 ///
-/// GLM5_HC_FUSED=1 (decode-perf DP2c) dispatches the fused two-kernel chain
-/// (glm5_qhc_fused_down + glm5_qhc_fused_up) instead of the 7-launch chain;
+/// BREADGIN_HC_FUSED=1 (decode-perf DP2c) dispatches the fused two-kernel chain
+/// (breadgin_qhc_fused_down + breadgin_qhc_fused_up) instead of the 7-launch chain;
 /// accumulation order differs -> outputs re-baselined by design. Default OFF:
 /// the DP2c perf gate FAILED (fused chain ~1.86 ms/step vs 0.89 unfused — the
 /// custom GEMV is ~2x slower than the cuBLAS dispatch at D=2048/HC=4), so the
@@ -327,7 +327,7 @@ fn hc_mix_chain(
     let d = tc.hidden_size;
     let hcd = tc.hc_mult * d;
     let eps = tc.rms_norm_eps;
-    // GLM5_HC_INT8=1 (decode-perf DP5 phase 2): int8 W8A16 group-128 chain
+    // BREADGIN_HC_INT8=1 (decode-perf DP5 phase 2): int8 W8A16 group-128 chain
     // GEMMs with FUSED elementwise ops — the branch RMS norm is fused into
     // the split-K x-load (normed never materialized), the reduce folds
     // silu_div (down) and sigmoid2_div (inj), and the up GEMM bakes the
@@ -337,14 +337,14 @@ fn hc_mix_chain(
     // quantized at MODEL LOAD only when the flag is set; the call site
     // re-checks it, so unsetting at runtime falls back to the BF16 path
     // byte-identically. Decode/verify only (s <= 8); prefill keeps the BF16
-    // cuBLAS dispatch. Takes PRECEDENCE over GLM5_HC_FUSED when both are set
+    // cuBLAS dispatch. Takes PRECEDENCE over BREADGIN_HC_FUSED when both are set
     // (HC_FUSED failed its DP2c perf gate and stays opt-in). The fused ops
     // apply on the f32 accumulator with ONE bf16 round (the BF16 path rounds
     // each GEMM output before the elementwise op) -> int8-path outputs
     // re-baselined by design.
     let hc_int8_on = s <= 8
         && hc.int8.is_some()
-        && std::env::var("GLM5_HC_INT8").map_or(false, |v| v == "1");
+        && std::env::var("BREADGIN_HC_INT8").map_or(false, |v| v == "1");
     if hc_int8_on {
         let q8 = hc.int8.as_ref().unwrap();
         let has_inj = hc.block_inject.is_some() && inj.is_some();
@@ -357,7 +357,7 @@ fn hc_mix_chain(
         // (low / inj_out).
         check(
             unsafe {
-                glm5_kernels::glm5_qhc_down_inj_i8_splitk(
+                breadgin_kernels::breadgin_qhc_down_inj_i8_splitk(
                     x.as_ptr(), hc.hc_norm.as_ptr(),
                     q8.down.as_ptr(), q8.down_s.as_ptr(),
                     q8.inj.as_ptr(), q8.inj_s.as_ptr(),
@@ -373,7 +373,7 @@ fn hc_mix_chain(
         // 512 row-tile blocks, K=256 needs no split).
         check(
             unsafe {
-                glm5_kernels::glm5_qhc_up_i8(
+                breadgin_kernels::breadgin_qhc_up_i8(
                     low.as_ptr(), q8.up.as_ptr(), q8.up_s.as_ptr(), mixw.as_mut_ptr(),
                     s as i32, hcd as i32, 256 as i32,
                 )
@@ -384,7 +384,7 @@ fn hc_mix_chain(
         // plain kernel's S blocks are latency-bound at decode shapes).
         check(
             unsafe {
-                glm5_kernels::glm5_qhc_mix_mean_norm(
+                breadgin_kernels::breadgin_qhc_mix_mean_norm(
                     mixw.as_ptr(), x.as_ptr(), hc.hc_norm.as_ptr(), mixed.as_mut_ptr(),
                     s as i32, tc.hc_mult as i32, d as i32, eps,
                 )
@@ -393,14 +393,14 @@ fn hc_mix_chain(
         )?;
         return Ok(());
     }
-    let hc_fused = std::env::var("GLM5_HC_FUSED").map_or(false, |v| v == "1")
+    let hc_fused = std::env::var("BREADGIN_HC_FUSED").map_or(false, |v| v == "1")
         && tc.hc_mult <= 8
         && hcd % 256 == 0
         && hcd / 256 <= 32;
     if hc_fused {
         check(
             unsafe {
-                glm5_kernels::glm5_qhc_fused_down(
+                breadgin_kernels::breadgin_qhc_fused_down(
                     x.as_ptr(), hc.hc_norm.as_ptr(), hc.mix_down.as_ptr(),
                     inv_rms.as_f32_mut_ptr(), normed.as_mut_ptr(), low.as_mut_ptr(),
                     s as i32, d as i32, tc.hc_mult as i32, 256, eps,
@@ -410,7 +410,7 @@ fn hc_mix_chain(
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_qhc_fused_up(
+                breadgin_kernels::breadgin_qhc_fused_up(
                     normed.as_ptr(), hc.mix_up.as_ptr(),
                     hc.block_inject.map_or(std::ptr::null(), |w| w.as_ptr()),
                     low.as_ptr(), mixw.as_mut_ptr(), mixed.as_mut_ptr(),
@@ -423,27 +423,27 @@ fn hc_mix_chain(
         return Ok(());
     }
     check(
-        unsafe { glm5_kernels::glm5_qhc_norm(x.as_ptr(), hc.hc_norm.as_ptr(), normed.as_mut_ptr(), s as i32, hcd as i32, d as i32, eps) },
+        unsafe { breadgin_kernels::breadgin_qhc_norm(x.as_ptr(), hc.hc_norm.as_ptr(), normed.as_mut_ptr(), s as i32, hcd as i32, d as i32, eps) },
         "q4_hc_norm",
     )?;
     lin(cublas, normed, hc.mix_down, low, s, 256, hcd, "q4_hc_down")?;
     check(
-        unsafe { glm5_kernels::glm5_qhc_silu_div(low.as_ptr(), low.as_mut_ptr(), (s * 256) as i64, tc.hc_mult as f32) },
+        unsafe { breadgin_kernels::breadgin_qhc_silu_div(low.as_ptr(), low.as_mut_ptr(), (s * 256) as i64, tc.hc_mult as f32) },
         "q4_hc_silu_div",
     )?;
     lin(cublas, low, hc.mix_up, mixw, s, hcd, 256, "q4_hc_up")?;
     check(
-        unsafe { glm5_kernels::glm5_qhc_sigmoid(mixw.as_ptr(), mixw.as_mut_ptr(), (s * hcd) as i64) },
+        unsafe { breadgin_kernels::breadgin_qhc_sigmoid(mixw.as_ptr(), mixw.as_mut_ptr(), (s * hcd) as i64) },
         "q4_hc_sigmoid",
     )?;
     check(
-        unsafe { glm5_kernels::glm5_qhc_mix_mean(mixw.as_ptr(), normed.as_ptr(), mixed.as_mut_ptr(), s as i32, tc.hc_mult as i32, d as i32) },
+        unsafe { breadgin_kernels::breadgin_qhc_mix_mean(mixw.as_ptr(), normed.as_ptr(), mixed.as_mut_ptr(), s as i32, tc.hc_mult as i32, d as i32) },
         "q4_hc_mix_mean",
     )?;
     if let (Some(w_inj), Some(inj_out)) = (hc.block_inject, inj) {
         lin(cublas, normed, w_inj, inj_out, s, 16, hcd, "q4_hc_inj_gemm")?;
         check(
-            unsafe { glm5_kernels::glm5_qhc_sigmoid2_div(inj_out.as_ptr(), inj_out.as_mut_ptr(), (s * 16) as i64, tc.hc_mult as f32) },
+            unsafe { breadgin_kernels::breadgin_qhc_sigmoid2_div(inj_out.as_ptr(), inj_out.as_mut_ptr(), (s * 16) as i64, tc.hc_mult as f32) },
             "q4_hc_sigmoid2_div",
         )?;
     }
@@ -471,7 +471,7 @@ fn run_gdn_forward(
     let key_dim = hk * hd;
     let val_dim = hv * hd;
     let prof3 = s == 1
-        && std::env::var("GLM5_DECODE_PROFILE").map_or(false, |v| v == "3");
+        && std::env::var("BREADGIN_DECODE_PROFILE").map_or(false, |v| v == "3");
     macro_rules! p3_begin {
         ($name:expr) => {
             if prof3 {
@@ -488,7 +488,7 @@ fn run_gdn_forward(
     }
 
     p3_begin!("gdn_proj");
-    // GLM5_GDN_INT8=1 (decode-perf lever 4 phase 1): int8 W8A16 group-128
+    // BREADGIN_GDN_INT8=1 (decode-perf lever 4 phase 1): int8 W8A16 group-128
     // decode projections (qkv/z via in-register dequant + the SAME mma.sync
     // bf16 accumulation as the BF16 kernel; a/b stay BF16). Weights are
     // quantized at MODEL LOAD only when the flag is set; the call site
@@ -496,18 +496,18 @@ fn run_gdn_forward(
     // byte-identically. Decode/verify only (s <= 8); prefill keeps cuBLAS BF16.
     let gdn_int8_on = s <= 8
         && g.int8.is_some()
-        && std::env::var("GLM5_GDN_INT8").map_or(false, |v| v == "1");
-    // GLM5_GDN_PROJ_GROUP (decode-perf DP2c): the four in-projection GEMMs
-    // in ONE launch (bit-identical per-row math; see glm5_qgdn_proj_grouped).
+        && std::env::var("BREADGIN_GDN_INT8").map_or(false, |v| v == "1");
+    // BREADGIN_GDN_PROJ_GROUP (decode-perf DP2c): the four in-projection GEMMs
+    // in ONE launch (bit-identical per-row math; see breadgin_qgdn_proj_grouped).
     // Default ON (CLI gate: byte-identical output vs the 4-launch path;
-    // profile 1.200 -> 1.056 ms/step). GLM5_GDN_PROJ_GROUP=0 opts out.
+    // profile 1.200 -> 1.056 ms/step). BREADGIN_GDN_PROJ_GROUP=0 opts out.
     let gdn_grouped = s <= 8
-        && std::env::var("GLM5_GDN_PROJ_GROUP").map_or(true, |v| v != "0");
+        && std::env::var("BREADGIN_GDN_PROJ_GROUP").map_or(true, |v| v != "0");
     if gdn_int8_on {
         let q8 = g.int8.as_ref().unwrap();
         check(
             unsafe {
-                glm5_kernels::glm5_qgdn_proj_grouped_int8(
+                breadgin_kernels::breadgin_qgdn_proj_grouped_int8(
                     x.as_ptr(),
                     q8.qkv.as_ptr(), q8.qkv_s.as_ptr(), q4.gdn_qkv.as_mut_ptr(), qkv as i32,
                     g.in_proj_a.as_ptr(), q4.gdn_a.as_mut_ptr(), hv as i32,
@@ -521,7 +521,7 @@ fn run_gdn_forward(
     } else if gdn_grouped {
         check(
             unsafe {
-                glm5_kernels::glm5_qgdn_proj_grouped(
+                breadgin_kernels::breadgin_qgdn_proj_grouped(
                     x.as_ptr(),
                     g.in_proj_qkv.as_ptr(), q4.gdn_qkv.as_mut_ptr(), qkv as i32,
                     g.in_proj_a.as_ptr(), q4.gdn_a.as_mut_ptr(), hv as i32,
@@ -548,7 +548,7 @@ fn run_gdn_forward(
     if speculative {
         check(
             unsafe {
-                glm5_kernels::glm5_qgdn_conv1d_silu_spec_d(
+                breadgin_kernels::breadgin_qgdn_conv1d_silu_spec_d(
                     q4.gdn_qkv.as_ptr(), g.conv1d.as_ptr(),
                     gst.conv.as_mut_ptr(), gst.conv_hist.as_mut_ptr(),
                     d_prev_accept,
@@ -560,7 +560,7 @@ fn run_gdn_forward(
     } else {
         check(
             unsafe {
-                glm5_kernels::glm5_qgdn_conv1d_silu(
+                breadgin_kernels::breadgin_qgdn_conv1d_silu(
                     q4.gdn_qkv.as_ptr(), g.conv1d.as_ptr(),
                     gst.conv.as_ptr(), gst.conv.as_mut_ptr(),
                     q4.gdn_y.as_mut_ptr(), s as i32, qkv as i32, tc.linear_conv_kernel_dim as i32, 1,
@@ -588,7 +588,7 @@ fn run_gdn_forward(
         // into the recurrent epilogue).
         check(
             unsafe {
-                glm5_kernels::glm5_qgdn_recurrent_fused_spec_d(
+                breadgin_kernels::breadgin_qgdn_recurrent_fused_spec_d(
                     gst.pend_q.as_ptr(), gst.pend_k.as_ptr(), gst.pend_v.as_ptr(),
                     gst.pend_g.as_f32_ptr(), gst.pend_beta.as_f32_ptr(),
                     d_prev_accept,
@@ -605,7 +605,7 @@ fn run_gdn_forward(
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_qgdn_save_pending_fused(
+                breadgin_kernels::breadgin_qgdn_save_pending_fused(
                     q4.gdn_y.as_ptr(),
                     q4.gdn_a.as_ptr(), q4.gdn_b.as_ptr(),
                     g.a_log.as_f32_ptr(), g.dt_bias.as_f32_ptr(),
@@ -619,7 +619,7 @@ fn run_gdn_forward(
     } else if s == 1 {
         check(
             unsafe {
-                glm5_kernels::glm5_qgdn_recurrent_fused(
+                breadgin_kernels::breadgin_qgdn_recurrent_fused(
                     q4.gdn_y.as_ptr(),
                     q4.gdn_a.as_ptr(), q4.gdn_b.as_ptr(),
                     g.a_log.as_f32_ptr(), g.dt_bias.as_f32_ptr(),
@@ -633,17 +633,17 @@ fn run_gdn_forward(
     } else {
         // Split conv output into contiguous q/k/v (token-major [S, H, hd]).
         check(
-            unsafe { glm5_kernels::glm5_split_2d_bf16(q4.gdn_y.as_ptr(), q4.gdn_qk.as_mut_ptr(), q4.gdn_v.as_mut_ptr(), s as i32, (2 * key_dim) as i32, val_dim as i32) },
+            unsafe { breadgin_kernels::breadgin_split_2d_bf16(q4.gdn_y.as_ptr(), q4.gdn_qk.as_mut_ptr(), q4.gdn_v.as_mut_ptr(), s as i32, (2 * key_dim) as i32, val_dim as i32) },
             "q4_gdn_split_qkv",
         )?;
         check(
-            unsafe { glm5_kernels::glm5_split_2d_bf16(q4.gdn_qk.as_ptr(), q4.gdn_q.as_mut_ptr(), q4.gdn_k.as_mut_ptr(), s as i32, key_dim as i32, key_dim as i32) },
+            unsafe { breadgin_kernels::breadgin_split_2d_bf16(q4.gdn_qk.as_ptr(), q4.gdn_q.as_mut_ptr(), q4.gdn_k.as_mut_ptr(), s as i32, key_dim as i32, key_dim as i32) },
             "q4_gdn_split_qk",
         )?;
 
         check(
             unsafe {
-                glm5_kernels::glm5_qgdn_gating(
+                breadgin_kernels::breadgin_qgdn_gating(
                     q4.gdn_a.as_ptr(), q4.gdn_b.as_ptr(),
                     g.a_log.as_f32_ptr(), g.dt_bias.as_f32_ptr(),
                     q4.gdn_g.as_f32_mut_ptr(), q4.gdn_beta.as_f32_mut_ptr(),
@@ -655,7 +655,7 @@ fn run_gdn_forward(
 
         check(
             unsafe {
-                glm5_kernels::glm5_qgdn_prefill(
+                breadgin_kernels::breadgin_qgdn_prefill(
                     q4.gdn_q.as_ptr(), q4.gdn_k.as_ptr(), q4.gdn_v.as_ptr(),
                     q4.gdn_g.as_f32_ptr(), q4.gdn_beta.as_f32_ptr(),
                     gst.recurrent.as_f32_mut_ptr(), q4.gdn_rec.as_mut_ptr(),
@@ -667,7 +667,7 @@ fn run_gdn_forward(
 
         check(
             unsafe {
-                glm5_kernels::glm5_qgdn_norm_gate(
+                breadgin_kernels::breadgin_qgdn_norm_gate(
                     q4.gdn_rec.as_ptr(), q4.gdn_z.as_ptr(), g.norm.as_ptr(),
                     q4.gdn_ng.as_mut_ptr(), s as i32, hv as i32, hd as i32,
                 )
@@ -685,7 +685,7 @@ fn run_gdn_forward(
         let q8 = g.int8.as_ref().unwrap();
         check(
             unsafe {
-                glm5_kernels::glm5_qgdn_out_i8_splitk(
+                breadgin_kernels::breadgin_qgdn_out_i8_splitk(
                     q4.gdn_ng.as_ptr(), q8.out.as_ptr(), q8.out_s.as_ptr(),
                     q4.gdn_out_part.as_mut_ptr(), out.as_mut_ptr(),
                     s as i32, d as i32, val_dim as i32,
@@ -724,7 +724,7 @@ fn run_qsa_forward(
     let max_blocks = qst.max_seq.div_ceil(tc.index_compress_ratio.max(1));
     let d_past = st.scratch.d_step_params.as_i32_ptr(); // [0] = past_len
     let prof3 = s == 1
-        && std::env::var("GLM5_DECODE_PROFILE").map_or(false, |v| v == "3");
+        && std::env::var("BREADGIN_DECODE_PROFILE").map_or(false, |v| v == "3");
     macro_rules! p3_begin {
         ($name:expr) => {
             if prof3 {
@@ -744,17 +744,17 @@ fn run_qsa_forward(
     p3_begin!("qsa_proj");
     lin(cublas, x, &q.q_proj, &q4.qsa_qg, s, 2 * hq * hd, d, "q4_qsa_qproj")?;
     check(
-        unsafe { glm5_kernels::glm5_qsa_split_qgate(q4.qsa_qg.as_ptr(), q4.qsa_q.as_mut_ptr(), q4.qsa_gate.as_mut_ptr(), s as i32, hq as i32, hd as i32) },
+        unsafe { breadgin_kernels::breadgin_qsa_split_qgate(q4.qsa_qg.as_ptr(), q4.qsa_q.as_mut_ptr(), q4.qsa_gate.as_mut_ptr(), s as i32, hq as i32, hd as i32) },
         "q4_qsa_split",
     )?;
     check(
-        unsafe { glm5_kernels::glm5_qsa_head_norm(q4.qsa_q.as_ptr(), q.q_norm.as_ptr(), q4.qsa_q.as_mut_ptr(), s as i32, hq as i32, hd as i32, eps) },
+        unsafe { breadgin_kernels::breadgin_qsa_head_norm(q4.qsa_q.as_ptr(), q.q_norm.as_ptr(), q4.qsa_q.as_mut_ptr(), s as i32, hq as i32, hd as i32, eps) },
         "q4_qsa_qnorm",
     )?;
     lin(cublas, x, &q.k_proj, &q4.qsa_k, s, hkv * hd, d, "q4_qsa_kproj")?;
     lin(cublas, x, &q.v_proj, &q4.qsa_v, s, hkv * hd, d, "q4_qsa_vproj")?;
     check(
-        unsafe { glm5_kernels::glm5_qsa_head_norm(q4.qsa_k.as_ptr(), q.k_norm.as_ptr(), q4.qsa_k.as_mut_ptr(), s as i32, hkv as i32, hd as i32, eps) },
+        unsafe { breadgin_kernels::breadgin_qsa_head_norm(q4.qsa_k.as_ptr(), q.k_norm.as_ptr(), q4.qsa_k.as_mut_ptr(), s as i32, hkv as i32, hd as i32, eps) },
         "q4_qsa_knorm",
     )?;
     p3_end!();
@@ -763,11 +763,11 @@ fn run_qsa_forward(
     p3_begin!("qsa_idxproj");
     lin(cublas, x, &q.idx_qk_proj, &q4.qsa_idxqk, s, (ih + 1) * id, d, "q4_qsa_idxproj")?;
     check(
-        unsafe { glm5_kernels::glm5_split_2d_bf16(q4.qsa_idxqk.as_ptr(), q4.qsa_idx_q.as_mut_ptr(), q4.qsa_idx_kraw.as_mut_ptr(), s as i32, (ih * id) as i32, id as i32) },
+        unsafe { breadgin_kernels::breadgin_split_2d_bf16(q4.qsa_idxqk.as_ptr(), q4.qsa_idx_q.as_mut_ptr(), q4.qsa_idx_kraw.as_mut_ptr(), s as i32, (ih * id) as i32, id as i32) },
         "q4_qsa_idxsplit",
     )?;
     check(
-        unsafe { glm5_kernels::glm5_qsa_head_norm(q4.qsa_idx_q.as_ptr(), q.idx_q_norm.as_ptr(), q4.qsa_idx_q.as_mut_ptr(), s as i32, ih as i32, id as i32, eps) },
+        unsafe { breadgin_kernels::breadgin_qsa_head_norm(q4.qsa_idx_q.as_ptr(), q.idx_q_norm.as_ptr(), q4.qsa_idx_q.as_mut_ptr(), s as i32, ih as i32, id as i32, eps) },
         "q4_qsa_idxqnorm",
     )?;
     p3_end!();
@@ -776,7 +776,7 @@ fn run_qsa_forward(
     p3_begin!("qsa_pool");
     check(
         unsafe {
-            glm5_kernels::glm5_qsa_rope(
+            breadgin_kernels::breadgin_qsa_rope(
                 q4.qsa_q.as_mut_ptr(), q4.qsa_k.as_mut_ptr(),
                 q4.qsa_cos.as_f32_ptr(), q4.qsa_sin.as_f32_ptr(),
                 s as i32, 1, hq as i32, hkv as i32, hd as i32,
@@ -786,7 +786,7 @@ fn run_qsa_forward(
     )?;
     check(
         unsafe {
-            glm5_kernels::glm5_qsa_rope(
+            breadgin_kernels::breadgin_qsa_rope(
                 q4.qsa_idx_q.as_mut_ptr(), std::ptr::null_mut(),
                 q4.qsa_cos.as_f32_ptr(), q4.qsa_sin.as_f32_ptr(),
                 s as i32, 1, ih as i32, 0, id as i32,
@@ -803,7 +803,7 @@ fn run_qsa_forward(
     if speculative {
         check(
             unsafe {
-                glm5_kernels::glm5_qsa_tail_roll_d(
+                breadgin_kernels::breadgin_qsa_tail_roll_d(
                     qst.tail_hist_k.as_ptr(), qst.tail_hist_cs.as_f32_ptr(),
                     d_prev_accept,
                     qst.tail_k.as_mut_ptr(), qst.tail_cs.as_f32_mut_ptr(),
@@ -816,7 +816,7 @@ fn run_qsa_forward(
         }
         check(
             unsafe {
-                glm5_kernels::glm5_qsa_tail_update_spec_d(
+                breadgin_kernels::breadgin_qsa_tail_update_spec_d(
                     q4.qsa_idx_kraw.as_ptr(), q4.qsa_cos.as_f32_ptr(), q4.qsa_sin.as_f32_ptr(),
                     d_past,
                     qst.tail_k.as_ptr(), qst.tail_cs.as_f32_ptr(),
@@ -829,7 +829,7 @@ fn run_qsa_forward(
     }
     check(
         unsafe {
-            glm5_kernels::glm5_qsa_pool_append(
+            breadgin_kernels::breadgin_qsa_pool_append(
                 q4.qsa_idx_kraw.as_ptr(), q4.qsa_cos.as_f32_ptr(), q4.qsa_sin.as_f32_ptr(),
                 qst.tail_k.as_mut_ptr(), qst.tail_cs.as_f32_mut_ptr(),
                 d_past, qst.pool.as_mut_ptr(), q.idx_k_norm.as_ptr(),
@@ -843,16 +843,16 @@ fn run_qsa_forward(
     // Block top-k (relu-sum scores, stable, 2051 indices with -1 padding).
     // Parallel rank-count variant (BITWISE-identical selection — same blocks,
     // same order, ties -> lowest index; see the kernel comment), default ON
-    // for decode (S==1): qsa_topk 2.36 -> 0.21 ms/step. GLM5_QSA_TOPK_PAR=0
+    // for decode (S==1): qsa_topk 2.36 -> 0.21 ms/step. BREADGIN_QSA_TOPK_PAR=0
     // opts out (shared serial-argmax kernel). Prefill and the drafter path
     // are untouched.
     p3_begin!("qsa_topk");
     let topk_par = s == 1
-        && std::env::var("GLM5_QSA_TOPK_PAR").map_or(true, |v| v != "0");
+        && std::env::var("BREADGIN_QSA_TOPK_PAR").map_or(true, |v| v != "0");
     if topk_par {
         check(
             unsafe {
-                glm5_kernels::glm5_qsa_indexer_topk_par(
+                breadgin_kernels::breadgin_qsa_indexer_topk_par(
                     q4.qsa_idx_q.as_ptr(), qst.pool.as_ptr(),
                     d_past, q4.qsa_indices.as_i32_mut_ptr(),
                     s as i32, 1, max_blocks as i32,
@@ -863,7 +863,7 @@ fn run_qsa_forward(
     } else {
         check(
             unsafe {
-                glm5_kernels::glm5_qsa_indexer_topk(
+                breadgin_kernels::breadgin_qsa_indexer_topk(
                     q4.qsa_idx_q.as_ptr(), qst.pool.as_ptr(),
                     d_past, q4.qsa_indices.as_i32_mut_ptr(),
                     s as i32, 1, max_blocks as i32,
@@ -878,7 +878,7 @@ fn run_qsa_forward(
     p3_begin!("qsa_append");
     check(
         unsafe {
-            glm5_kernels::glm5_qsa_cache_append(
+            breadgin_kernels::breadgin_qsa_cache_append(
                 q4.qsa_k.as_ptr(), q4.qsa_v.as_ptr(),
                 qst.k_cache.as_mut_ptr(), qst.v_cache.as_mut_ptr(),
                 d_past, s as i32, hkv as i32, hd as i32, qst.max_seq as i32,
@@ -895,13 +895,13 @@ fn run_qsa_forward(
     // reduction; pass-2 accumulates 8-dim lane slices with a cross-warp
     // partial sum, so outputs are NOT bitwise vs the old serial kernel —
     // parity <=1e-2 (bf16 output rounding dominates), re-baselined.
-    // GLM5_QSA_ATTN_FAST=0 opts out (legacy serial kernel).
+    // BREADGIN_QSA_ATTN_FAST=0 opts out (legacy serial kernel).
     p3_begin!("qsa_attn");
-    let qsa_fast = std::env::var("GLM5_QSA_ATTN_FAST").map_or(true, |v| v != "0");
+    let qsa_fast = std::env::var("BREADGIN_QSA_ATTN_FAST").map_or(true, |v| v != "0");
     if qsa_fast {
         check(
             unsafe {
-                glm5_kernels::glm5_qsa_attn_mtp(
+                breadgin_kernels::breadgin_qsa_attn_mtp(
                     q4.qsa_q.as_ptr(), qst.k_cache.as_ptr(), qst.v_cache.as_ptr(),
                     q4.qsa_indices.as_i32_ptr(), q4.qsa_attn.as_mut_ptr(),
                     s as i32, 1, qst.max_seq as i32, hq as i32, hkv as i32,
@@ -912,7 +912,7 @@ fn run_qsa_forward(
     } else {
         check(
             unsafe {
-                glm5_kernels::glm5_qsa_attn(
+                breadgin_kernels::breadgin_qsa_attn(
                     q4.qsa_q.as_ptr(), qst.k_cache.as_ptr(), qst.v_cache.as_ptr(),
                     q4.qsa_indices.as_i32_ptr(), q4.qsa_attn.as_mut_ptr(),
                     s as i32, 1, qst.max_seq as i32, hq as i32, hkv as i32,
@@ -924,7 +924,7 @@ fn run_qsa_forward(
 
     // Output gating: out *= sigmoid(gate) (modeling:1485-1487).
     check(
-        unsafe { glm5_kernels::glm5_qsa_mul_sigmoid(q4.qsa_attn.as_mut_ptr(), q4.qsa_gate.as_ptr(), (s * hq * hd) as i64) },
+        unsafe { breadgin_kernels::breadgin_qsa_mul_sigmoid(q4.qsa_attn.as_mut_ptr(), q4.qsa_gate.as_ptr(), (s * hq * hd) as i64) },
         "q4_qsa_gate",
     )?;
     lin(cublas, &q4.qsa_attn, &q.o_proj, out, s, d, hq * hd, "q4_qsa_o")?;
@@ -937,7 +937,7 @@ fn run_qsa_forward(
 /// (modeling:732-741). RouterKind dispatch: the GLM sigmoid router kernel is
 /// NOT called on this path.
 #[allow(clippy::too_many_arguments)]
-// GLM5_DECODE_PROFILE=3 fine-grained phase accumulator (qwen4 decode, eager
+// BREADGIN_DECODE_PROFILE=3 fine-grained phase accumulator (qwen4 decode, eager
 // mode — level >= 2 disables graph capture in forward_chunk_pipeline). Named
 // segments record CUDA-event pairs from a reusable pool; elapsed times are
 // accumulated per name and printed as one [decodeprof3] line per step after
@@ -945,7 +945,7 @@ fn run_qsa_forward(
 // or a different level.
 #[derive(Default)]
 struct Prof3State {
-    evs: Vec<glm5_kernels::CudaEvent>,
+    evs: Vec<breadgin_kernels::CudaEvent>,
     /// LIFO stack of open segments (name, begin event index) — nesting-safe.
     stack: Vec<(&'static str, usize)>,
     /// Closed segments (name, begin, end) — elapsed read at flush, after the
@@ -956,20 +956,20 @@ struct Prof3State {
 }
 
 impl Prof3State {
-    fn record_ev(&mut self, dev: i32, stream: &glm5_kernels::CudaStream) -> Result<usize, String> {
+    fn record_ev(&mut self, dev: i32, stream: &breadgin_kernels::CudaStream) -> Result<usize, String> {
         if self.pos >= self.evs.len() {
-            self.evs.push(glm5_kernels::CudaEvent::new_timing(dev)?);
+            self.evs.push(breadgin_kernels::CudaEvent::new_timing(dev)?);
         }
         self.evs[self.pos].record(stream)?;
         self.pos += 1;
         Ok(self.pos - 1)
     }
-    fn begin(&mut self, dev: i32, stream: &glm5_kernels::CudaStream, name: &'static str) -> Result<(), String> {
+    fn begin(&mut self, dev: i32, stream: &breadgin_kernels::CudaStream, name: &'static str) -> Result<(), String> {
         let b = self.record_ev(dev, stream)?;
         self.stack.push((name, b));
         Ok(())
     }
-    fn end(&mut self, dev: i32, stream: &glm5_kernels::CudaStream) -> Result<(), String> {
+    fn end(&mut self, dev: i32, stream: &breadgin_kernels::CudaStream) -> Result<(), String> {
         let e = self.record_ev(dev, stream)?;
         let (name, b) = self.stack.pop().ok_or("prof3: end without begin")?;
         self.done.push((name, b, e));
@@ -1016,7 +1016,7 @@ fn run_qwen4_moe_forward(
     let prof_on = profiler.as_ref().map(|p| p.is_enabled()).unwrap_or(false);
     let t0 = if prof_on { Some(std::time::Instant::now()) } else { None };
     let prof3 = s == 1
-        && std::env::var("GLM5_DECODE_PROFILE").map_or(false, |v| v == "3");
+        && std::env::var("BREADGIN_DECODE_PROFILE").map_or(false, |v| v == "3");
     macro_rules! p3_begin {
         ($name:expr) => {
             if prof3 {
@@ -1035,12 +1035,12 @@ fn run_qwen4_moe_forward(
     // Router logits (FP32) + qwen4 softmax-top8-renorm (with expert telemetry).
     p3_begin!("moe_router");
     check(
-        unsafe { glm5_kernels::glm5_linear_bf16_to_f32_sinv(cublas.raw, x.as_ptr(), moe.router_weight.as_ptr(), sc.router_logits.as_f32_mut_ptr(), s as i32, e as i32, d as i32) },
+        unsafe { breadgin_kernels::breadgin_linear_bf16_to_f32_sinv(cublas.raw, x.as_ptr(), moe.router_weight.as_ptr(), sc.router_logits.as_f32_mut_ptr(), s as i32, e as i32, d as i32) },
         "q4_router_logits",
     )?;
     check(
         unsafe {
-            glm5_kernels::glm5_qwen4_router_topk_hist(
+            breadgin_kernels::breadgin_qwen4_router_topk_hist(
                 sc.router_logits.as_f32_ptr(),
                 sc.moe_topk_idx.as_i32_mut_ptr(), sc.moe_topk_w.as_f32_mut_ptr(),
                 moe.d_expert_hist.as_mut_ptr() as *mut u32,
@@ -1053,7 +1053,7 @@ fn run_qwen4_moe_forward(
 
     // Routed experts. Default: the qwen4 GEMV W4A16 path for every decode/
     // verify batch size (S <= 8 = max verify depth K=7 + 1); Marlin stays for
-    // prefill (S > 8). GLM5_MOE_GEMV=0 opts out (Marlin everywhere).
+    // prefill (S > 8). BREADGIN_MOE_GEMV=0 opts out (Marlin everywhere).
     // Rationale: the GEMV computes each (token, topk-slot) assignment
     // independently with fixed-order FP32 accumulation, so a row's output is
     // BITWISE independent of S — decode (S=1) and verify (S=K+1) rows agree
@@ -1067,10 +1067,10 @@ fn run_qwen4_moe_forward(
     // (max abs 0.0191 @ N=5 / 0.0162 @ N=8 <= 2e-2, argmax 4715 both sides).
     p3_begin!("moe_routed");
     let moe_gemv = s <= 8
-        && std::env::var("GLM5_MOE_GEMV").map_or(true, |v| v != "0");
+        && std::env::var("BREADGIN_MOE_GEMV").map_or(true, |v| v != "0");
     // Lever 1 (decode-perf campaign): persistent fused MoE decode kernel —
     // ONE launch per MoE layer replacing the GEMV path's three. Opt-in via
-    // GLM5_MOE_PERSIST=1 (default OFF: the GEMV path stays the default and
+    // BREADGIN_MOE_PERSIST=1 (default OFF: the GEMV path stays the default and
     // its behavior is untouched). Same scratch contract as the GEMV path
     // plus the persistent counter buffer (zeroed at alloc, self-resetting
     // device-side). Numerics differ from GEMV (folded reduce + same per-row
@@ -1081,11 +1081,11 @@ fn run_qwen4_moe_forward(
     // regressed the drafter modes in the earlier in-server sweep (measured
     // 2026-12-13: mtp2 137.7 vs 141.4 banked, dfk3 131.1 vs 141.6 with persist
     // on for all S<=8). Plain decode (S=1) wins: 122.4 vs 118.5 tok/s.
-    // GLM5_MOE_PERSIST modes: unset/other = OFF (GEMV path); "1" = persist at
+    // BREADGIN_MOE_PERSIST modes: unset/other = OFF (GEMV path); "1" = persist at
     // S==1 only (banked opt-in); "2" = DIAGNOSTIC all-S mode (persist at every
     // S<=8, i.e. verify batches too) — for in-server A/B vs the standalone
     // production-shape bench, which shows persist COLD winning at every S.
-    let moe_persist_max_s = match std::env::var("GLM5_MOE_PERSIST").as_deref() {
+    let moe_persist_max_s = match std::env::var("BREADGIN_MOE_PERSIST").as_deref() {
         Ok("1") => 1usize,
         Ok("2") => 8usize,
         _ => 0usize,
@@ -1094,7 +1094,7 @@ fn run_qwen4_moe_forward(
     if moe_persist {
         check(
             unsafe {
-                glm5_kernels::glm5_qwen4_moe_gemv_persist(
+                breadgin_kernels::breadgin_qwen4_moe_gemv_persist(
                     x.as_ptr(),
                     sc.moe_topk_idx.as_i32_ptr(),
                     sc.moe_topk_w.as_f32_ptr(),
@@ -1117,7 +1117,7 @@ fn run_qwen4_moe_forward(
     } else if moe_gemv {
         check(
             unsafe {
-                glm5_kernels::glm5_qwen4_moe_gemv(
+                breadgin_kernels::breadgin_qwen4_moe_gemv(
                     x.as_ptr(),
                     sc.moe_topk_idx.as_i32_ptr(),
                     sc.moe_topk_w.as_f32_ptr(),
@@ -1139,7 +1139,7 @@ fn run_qwen4_moe_forward(
     } else {
     check(
         unsafe {
-            glm5_kernels::glm5_moe_w4a16_marlin_gpu_deterministic(
+            breadgin_kernels::breadgin_moe_w4a16_marlin_gpu_deterministic(
                 x.as_ptr(),
                 sc.moe_topk_idx.as_i32_ptr(),
                 sc.moe_topk_w.as_f32_ptr(),
@@ -1168,7 +1168,7 @@ fn run_qwen4_moe_forward(
     p3_begin!("moe_shared");
     lin(cublas, x, &moe.shared.gate_up_proj, &sc.mlp_gate_up, s, 2 * tc.intermediate_size, d, "q4_shared_gu")?;
     check(
-        unsafe { glm5_kernels::glm5_clamped_swiglu_fused_bf16(sc.mlp_gate_up.as_ptr(), sc.mlp_inter.as_mut_ptr(), s as i32, tc.intermediate_size as i32, tc.swiglu_limit) },
+        unsafe { breadgin_kernels::breadgin_clamped_swiglu_fused_bf16(sc.mlp_gate_up.as_ptr(), sc.mlp_inter.as_mut_ptr(), s as i32, tc.intermediate_size as i32, tc.swiglu_limit) },
         "q4_shared_swiglu",
     )?;
     lin(cublas, &sc.mlp_inter, &moe.shared.down_proj, &q4.moe_shared, s, d, tc.intermediate_size, "q4_shared_down")?;
@@ -1180,7 +1180,7 @@ fn run_qwen4_moe_forward(
     lin(cublas, x, sg_w, &q4.moe_sgate, s, 1, d, "q4_shared_gate")?;
     check(
         unsafe {
-            glm5_kernels::glm5_qwen4_shared_gate(
+            breadgin_kernels::breadgin_qwen4_shared_gate(
                 q4.moe_sgate.as_ptr(), q4.moe_shared.as_ptr(), sc.moe_acc_f32.as_f32_ptr(),
                 out.as_mut_ptr(), s as i32, d as i32,
             )
@@ -1226,7 +1226,7 @@ fn run_ple_forward(
 
     check(
         unsafe {
-            glm5_kernels::glm5_qple_hash_gather(
+            breadgin_kernels::breadgin_qple_hash_gather(
                 q4.ple_toks.as_i32_ptr(),
                 q4.ple_toks.as_i32_ptr().add(s),
                 q4.ple_toks.as_i32_ptr().add(2 * s),
@@ -1241,17 +1241,17 @@ fn run_ple_forward(
     )?;
     lin(cublas, &q4.ple_emb, &ple.key_proj, &q4.ple_key, s, hcd, d, "q4_ple_key")?;
     check(
-        unsafe { glm5_kernels::glm5_qhc_norm(q4.ple_key.as_ptr(), ple.norm_key.as_ptr(), q4.hc_normed.as_mut_ptr(), s as i32, hcd as i32, d as i32, eps) },
+        unsafe { breadgin_kernels::breadgin_qhc_norm(q4.ple_key.as_ptr(), ple.norm_key.as_ptr(), q4.hc_normed.as_mut_ptr(), s as i32, hcd as i32, d as i32, eps) },
         "q4_ple_keynorm",
     )?;
     lin(cublas, &q4.ple_emb, &ple.value_proj, &q4.ple_val, s, d, d, "q4_ple_value")?;
     check(
-        unsafe { glm5_kernels::glm5_qhc_norm(x.as_ptr(), ple.norm_query.as_ptr(), q4.hc_mixw.as_mut_ptr(), s as i32, hcd as i32, d as i32, eps) },
+        unsafe { breadgin_kernels::breadgin_qhc_norm(x.as_ptr(), ple.norm_query.as_ptr(), q4.hc_mixw.as_mut_ptr(), s as i32, hcd as i32, d as i32, eps) },
         "q4_ple_querynorm",
     )?;
     check(
         unsafe {
-            glm5_kernels::glm5_qple_gate_value(
+            breadgin_kernels::breadgin_qple_gate_value(
                 q4.hc_normed.as_ptr(), q4.hc_mixw.as_ptr(), q4.ple_val.as_ptr(),
                 q4.ple_gated.as_mut_ptr(), s as i32, tc.hc_mult as i32, d as i32,
             )
@@ -1259,13 +1259,13 @@ fn run_ple_forward(
         "q4_ple_gate",
     )?;
     check(
-        unsafe { glm5_kernels::glm5_qhc_norm(q4.ple_gated.as_ptr(), ple.norm_conv.as_ptr(), q4.hc_normed.as_mut_ptr(), s as i32, hcd as i32, d as i32, eps) },
+        unsafe { breadgin_kernels::breadgin_qhc_norm(q4.ple_gated.as_ptr(), ple.norm_conv.as_ptr(), q4.hc_normed.as_mut_ptr(), s as i32, hcd as i32, d as i32, eps) },
         "q4_ple_convnorm",
     )?;
     if speculative {
         check(
             unsafe {
-                glm5_kernels::glm5_qple_conv1d_silu_spec_d(
+                breadgin_kernels::breadgin_qple_conv1d_silu_spec_d(
                     q4.hc_normed.as_ptr(), ple.conv1d.as_ptr(), ple_state.conv.as_mut_ptr(),
                     ple_state.conv_hist.as_mut_ptr(), d_prev_accept,
                     q4.ple_gated.as_ptr(), q4.ple_key.as_mut_ptr(),
@@ -1277,7 +1277,7 @@ fn run_ple_forward(
     } else {
         check(
             unsafe {
-                glm5_kernels::glm5_qple_conv1d_silu(
+                breadgin_kernels::breadgin_qple_conv1d_silu(
                     q4.hc_normed.as_ptr(), ple.conv1d.as_ptr(), ple_state.conv.as_mut_ptr(),
                     q4.ple_gated.as_ptr(), q4.ple_key.as_mut_ptr(),
                     s as i32, hcd as i32, 4, 3,
@@ -1288,7 +1288,7 @@ fn run_ple_forward(
     }
     // hidden_states += ple_out (elementwise, in-place on the hyper stream).
     check(
-        unsafe { glm5_kernels::glm5_add_bf16(x.as_ptr(), q4.ple_key.as_ptr(), x.as_mut_ptr(), (s * hcd) as i32) },
+        unsafe { breadgin_kernels::breadgin_add_bf16(x.as_ptr(), q4.ple_key.as_ptr(), x.as_mut_ptr(), (s * hcd) as i32) },
         "q4_ple_add",
     )?;
     Ok(())
@@ -1320,18 +1320,18 @@ pub fn run_qwen4_stage_body_raw(
     let n_layers = st.layers.len();
     let d_prev_accept = unsafe { sc.d_step_params.as_i32_ptr().add(1) };
     let mut local_tap_slot = 0usize;
-    // GLM5_DECODE_PROFILE=2: per-phase GPU-time decomposition (attention vs
+    // BREADGIN_DECODE_PROFILE=2: per-phase GPU-time decomposition (attention vs
     // MoE vs other) via CUDA event pairs at phase boundaries. Eager mode only
     // (forward_chunk_pipeline disables graph capture at level 2 — event record
     // nodes must NOT be captured into the replayed graph); env-gated, no
     // behavior change. Events are read after a final sync at the end of the body.
     let prof2 = s == 1
         && !speculative_mode
-        && std::env::var("GLM5_DECODE_PROFILE").map_or(false, |v| v == "2");
-    let mut prof_evs: Vec<glm5_kernels::CudaEvent> = Vec::new();
+        && std::env::var("BREADGIN_DECODE_PROFILE").map_or(false, |v| v == "2");
+    let mut prof_evs: Vec<breadgin_kernels::CudaEvent> = Vec::new();
     let prof3 = s == 1
         && !speculative_mode
-        && std::env::var("GLM5_DECODE_PROFILE").map_or(false, |v| v == "3");
+        && std::env::var("BREADGIN_DECODE_PROFILE").map_or(false, |v| v == "3");
     macro_rules! p3_begin {
         ($name:expr) => {
             if prof3 {
@@ -1349,20 +1349,20 @@ pub fn run_qwen4_stage_body_raw(
     macro_rules! prof_mark {
         () => {
             if prof2 {
-                let ev = glm5_kernels::CudaEvent::new_timing(st.dev)?;
+                let ev = breadgin_kernels::CudaEvent::new_timing(st.dev)?;
                 ev.record(&st.stream)?;
                 prof_evs.push(ev);
             }
         };
     }
-    // Intra-layer raw bisect taps (qwen4-only tooling): GLM5_Q4_TRACE_INTRA
+    // Intra-layer raw bisect taps (qwen4-only tooling): BREADGIN_Q4_TRACE_INTRA
     // swaps each tapped layer's single post-layer tap for 7 raw d2d copies
     // (post-PLE, post-attn-HC, post-attn, post-attn-inject, post-ffn-HC,
     // post-ffn-inject) so a chain-vs-block divergence can be localized to
     // ONE sub-step. Requires aux_slots sized 7/layer (model.rs).
-    let intra_trace = capture_aux && std::env::var("GLM5_Q4_TRACE_INTRA").is_ok();
+    let intra_trace = capture_aux && std::env::var("BREADGIN_Q4_TRACE_INTRA").is_ok();
     let tap_raw = |slot_idx: usize, buf: &DeviceBuf, bytes: usize| -> Result<(), String> {
-        check(unsafe { glm5_kernels::glm5_memcpy_d2d_async(st.scratch.aux_slots[slot_idx].as_mut_ptr(), buf.as_ptr(), bytes) }, "q4_intra_tap")
+        check(unsafe { breadgin_kernels::breadgin_memcpy_d2d_async(st.scratch.aux_slots[slot_idx].as_mut_ptr(), buf.as_ptr(), bytes) }, "q4_intra_tap")
     };
 
     // Embedding + branch-major expansion (hidden.repeat(1,1,hc_count),
@@ -1370,11 +1370,11 @@ pub fn run_qwen4_stage_body_raw(
     p3_begin!("embed");
     let d_toks = st.d_tokens.as_ref().unwrap();
     check(
-        unsafe { glm5_kernels::glm5_embedding_bf16(st.embed_tokens.as_ref().unwrap().as_ptr(), d_toks.as_i32_ptr(), sc.collapsed.as_mut_ptr(), s_i, d_i) },
+        unsafe { breadgin_kernels::breadgin_embedding_bf16(st.embed_tokens.as_ref().unwrap().as_ptr(), d_toks.as_i32_ptr(), sc.collapsed.as_mut_ptr(), s_i, d_i) },
         "q4_embed",
     )?;
     check(
-        unsafe { glm5_kernels::glm5_mhc_expand_bf16(sc.collapsed.as_ptr(), sc.streams_a.as_mut_ptr(), s_i, hc_i, d_i) },
+        unsafe { breadgin_kernels::breadgin_mhc_expand_bf16(sc.collapsed.as_ptr(), sc.streams_a.as_mut_ptr(), s_i, hc_i, d_i) },
         "q4_expand",
     )?;
     p3_end!();
@@ -1431,7 +1431,7 @@ pub fn run_qwen4_stage_body_raw(
         }
         check(
             unsafe {
-                glm5_kernels::glm5_qhc_inject_apply(
+                breadgin_kernels::breadgin_qhc_inject_apply(
                     sc.streams_a.as_ptr(), sc.sublayer_out.as_ptr(), q4.hc_inj.as_ptr(),
                     sc.streams_a.as_mut_ptr(), s_i, hc_i, d_i, 16,
                 )
@@ -1473,7 +1473,7 @@ pub fn run_qwen4_stage_body_raw(
         }
         check(
             unsafe {
-                glm5_kernels::glm5_qhc_inject_apply(
+                breadgin_kernels::breadgin_qhc_inject_apply(
                     sc.streams_a.as_ptr(), sc.sublayer_out.as_ptr(), q4.hc_inj.as_ptr(),
                     sc.streams_a.as_mut_ptr(), s_i, hc_i, d_i, 16,
                 )
@@ -1484,7 +1484,7 @@ pub fn run_qwen4_stage_body_raw(
 
         // DFlash2 aux tap: post-layer HC-head mean into the shared aux slot
         // (same semantics as the GLM body; transfer_stage_aux_taps reads it).
-        // With GLM5_Q4_TRACE_INTRA the final tap is the RAW post-layer stream
+        // With BREADGIN_Q4_TRACE_INTRA the final tap is the RAW post-layer stream
         // (slot 7 of this layer's intra taps).
         if capture_aux {
             if let Some(taps) = tap_layers_0based {
@@ -1495,7 +1495,7 @@ pub fn run_qwen4_stage_body_raw(
                     } else {
                         check(
                             unsafe {
-                                glm5_kernels::glm5_mhc_head_mean_bf16(
+                                breadgin_kernels::breadgin_mhc_head_mean_bf16(
                                     sc.streams_a.as_ptr(),
                                     st.scratch.aux_slots[local_tap_slot].as_mut_ptr(),
                                     s_i, hc_i, d_i,
@@ -1530,17 +1530,17 @@ pub fn run_qwen4_stage_body_raw(
         };
         let d_logits = st.d_logits.as_ref().ok_or("qwen4: d_logits missing")?;
         let d_argmax = st.d_argmax_ids.as_ref().ok_or("qwen4: d_argmax_ids missing")?;
-        // GLM5_HEAD_FAST=1 (decode-perf DP2c, OPT-IN — perf gate FAILED: no
+        // BREADGIN_HEAD_FAST=1 (decode-perf DP2c, OPT-IN — perf gate FAILED: no
         // win vs the sinv mma dispatch, 0.905 -> 0.911 ms/step): warp-per-row
         // GEMV for the large lm_head. Row-invariant in M; accumulation order
         // differs -> logits re-baselined by design. Default OFF.
         let head_fast = n <= 8
             && d_i % 8 == 0
-            && std::env::var("GLM5_HEAD_FAST").map_or(false, |v| v == "1");
+            && std::env::var("BREADGIN_HEAD_FAST").map_or(false, |v| v == "1");
         if head_fast {
             check(
                 unsafe {
-                    glm5_kernels::glm5_lm_head_fast(
+                    breadgin_kernels::breadgin_lm_head_fast(
                         src, st.lm_head.as_ref().unwrap().as_ptr(),
                         d_logits.as_f32_mut_ptr(), n as i32, tc.vocab_size as i32, d_i as i32,
                     )
@@ -1550,7 +1550,7 @@ pub fn run_qwen4_stage_body_raw(
         } else {
             check(
                 unsafe {
-                    glm5_kernels::glm5_linear_bf16_to_f32_sinv(
+                    breadgin_kernels::breadgin_linear_bf16_to_f32_sinv(
                         st.cublas.raw, src, st.lm_head.as_ref().unwrap().as_ptr(),
                         d_logits.as_f32_mut_ptr(), n as i32, tc.vocab_size as i32, d_i,
                     )
@@ -1560,7 +1560,7 @@ pub fn run_qwen4_stage_body_raw(
         }
         check(
             unsafe {
-                glm5_kernels::glm5_argmax_batch_f32_dev(
+                breadgin_kernels::breadgin_argmax_batch_f32_dev(
                     d_logits.as_f32_ptr(), n as i32, tc.vocab_size as i32,
                     d_argmax.as_i32_mut_ptr(),
                 )
@@ -1654,7 +1654,7 @@ pub struct Qwen4SpecSnap {
 }
 
 fn snap_d2d(dst: &DeviceBuf, src: &DeviceBuf) -> Result<(), String> {
-    glm5_kernels::copy_between_devices(dst, src, src.bytes)
+    breadgin_kernels::copy_between_devices(dst, src, src.bytes)
 }
 
 /// Allocate a snapshot template sized from the config + stage layer plan.

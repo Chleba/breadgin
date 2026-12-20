@@ -4,8 +4,8 @@
 //! Zero hot-path decode overhead: GPU expert histograms are only read (~8 us/GPU) when a dashboard
 //! client has actively polled within the last 5 seconds, and `nvidia-smi` runs on a 1.5s background timer.
 
-use glm5_engine::nemochonk::pool::NemoChonkReplicaPool;
-use glm5_engine::pipeline::{now_epoch_ms, LayerMeta, LiveTelemetry, PipelineEngine, StageStaticMeta};
+use breadgin_engine::nemochonk::pool::NemoChonkReplicaPool;
+use breadgin_engine::pipeline::{now_epoch_ms, LayerMeta, LiveTelemetry, PipelineEngine, StageStaticMeta};
 use infer_kit::orchestrator::{OrchestrationSnapshot, OrchestrationTracker};
 use infer_kit::sandbox::{detect_sandbox_status, SandboxMode, SandboxStatus};
 use serde::Serialize;
@@ -327,7 +327,7 @@ impl DashboardHub {
             let hw_ref = gpu_hw.clone();
             let stop = stop_flag.clone();
             let _ = thread::Builder::new()
-                .name("glm5-smi-poll".into())
+                .name("breadgin-smi-poll".into())
                 .spawn(move || {
                     while !stop.load(Ordering::Relaxed) {
                         thread::sleep(Duration::from_millis(1500));
@@ -346,7 +346,7 @@ impl DashboardHub {
             let viewer = last_viewer_ms.clone();
             let stop = stop_flag.clone();
             let _ = thread::Builder::new()
-                .name("glm5-tel-sampler".into())
+                .name("breadgin-tel-sampler".into())
                 .spawn(move || {
                     let mut prev_gen = src.telemetry().total_generated_tokens.load(Ordering::Relaxed);
                     let mut prev_pre = src.telemetry().total_prefilled_tokens.load(Ordering::Relaxed);
@@ -724,7 +724,7 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>glm53f-sm80 · Live Neural Engine Dashboard</title>
+<title>BreadGin · Live Neural Engine Dashboard</title>
 <style>
   :root {
     --bg: #07090f;
@@ -1151,7 +1151,7 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
     <div class="brand">
       <div id="liveDot" class="logo-dot"></div>
       <div>
-        <h1>glm53f-sm80 <span>· Live Engine Dashboard</span></h1>
+        <h1>BreadGin <span>· Live Engine Dashboard</span></h1>
         <div class="sub" id="subTitle">Connecting to native Rust + CUDA SM80 pipeline...</div>
       </div>
     </div>

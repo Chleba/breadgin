@@ -1,6 +1,6 @@
 # `infer-kit` — Reusable Test-Time Compute, Hardened Sandbox & Live Orchestration Kit
 
-`infer-kit` is a **100% model-agnostic, hardware-agnostic, zero-CUDA** Rust library crate extracted from `glm53f-sm80` so any future custom inference engine (NVIDIA SM80/SM89/SM90/SM100, AMD ROCm, Apple Metal, CPU, or hybrid clusters; any model family) can drop in test-time scaling, hardened code verification, and real-time orchestration telemetry in minutes.
+`infer-kit` is a **100% model-agnostic, hardware-agnostic, zero-CUDA** Rust library crate extracted from `breadgin` so any future custom inference engine (NVIDIA SM80/SM89/SM90/SM100, AMD ROCm, Apple Metal, CPU, or hybrid clusters; any model family) can drop in test-time scaling, hardened code verification, and real-time orchestration telemetry in minutes.
 
 ## Modules
 
@@ -17,6 +17,6 @@
 ## Plugging in a New Engine / Model / Hardware
 
 1. Add `infer-kit = { path = "../infer-kit" }` to your server crate's `Cargo.toml`.
-2. Implement `infer_kit::backend::InferenceBackend` for your engine + tokenizer adapter (~100–150 lines — see `crates/server/src/backend_adapter.rs` for the `glm53f-sm80` reference).
+2. Implement `infer_kit::backend::InferenceBackend` for your engine + tokenizer adapter (~100–150 lines — see `crates/server/src/backend_adapter.rs` for the `breadgin` reference).
 3. If your backend does not yet support GPU KV cloning, simply return `Err("clone unsupported".into())` from `clone_slot_prefix` (or `None` from `try_acquire_extra_slot`) — `infer-kit` degrades gracefully to single-path execution while keeping `-think`, `-verify`, consensus, and live telemetry working out of the box!
 4. Expose `OrchestrationTracker::snapshot(now_ms)` and `detect_sandbox_status(mode)` on your telemetry endpoint for real-time observability.

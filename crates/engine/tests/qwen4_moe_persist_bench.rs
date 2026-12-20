@@ -1,6 +1,6 @@
 //! Production-shape A/B benchmark: persistent fused MoE decode kernel
-//! (`glm5_qwen4_moe_gemv_persist`, ONE launch/layer) vs the 3-launch GEMV
-//! path (`glm5_qwen4_moe_gemv`) at verify batch sizes S=3..8 — go/no-go
+//! (`breadgin_qwen4_moe_gemv_persist`, ONE launch/layer) vs the 3-launch GEMV
+//! path (`breadgin_qwen4_moe_gemv`) at verify batch sizes S=3..8 — go/no-go
 //! data for "persist everywhere".
 //!
 //! Differences from qwen4_moe_persist.rs (the correctness gate):
@@ -22,9 +22,9 @@
 //!   correctness gate only covers tiny shapes), plus a bitwise determinism
 //!   spot-check at S=8.
 //!
-//! Run: cargo test --release -p glm5-engine --test qwen4_moe_persist_bench -- --nocapture --test-threads=1
+//! Run: cargo test --release -p breadgin-engine --test qwen4_moe_persist_bench -- --nocapture --test-threads=1
 
-use glm5_kernels::{device_count, set_device, sync_device, CudaEvent, CudaStream, DeviceBuf};
+use breadgin_kernels::{device_count, set_device, sync_device, CudaEvent, CudaStream, DeviceBuf};
 use std::os::raw::c_void;
 
 fn check_rc(rc: i32) {
@@ -109,7 +109,7 @@ const WARMUP: usize = 20;
 const LAYERS: usize = 40; // qwen4 MoE layers, for the implied ms/step column
 
 /// Random W4 packed [N, K/8] i32 (nibbles 0..15) + bf16 scales [N, K/128],
-/// repacked through the production `glm5_repack_w4a16_marlin` (same recipe as
+/// repacked through the production `breadgin_repack_w4a16_marlin` (same recipe as
 /// qwen4_moe_persist.rs / qwen4_moe_gemv.rs).
 fn make_expert(dev: i32, rng: &mut Rng, n: usize, k: usize) -> (DeviceBuf, DeviceBuf) {
     let k_words = k / 8;
@@ -130,7 +130,7 @@ fn make_expert(dev: i32, rng: &mut Rng, n: usize, k: usize) -> (DeviceBuf, Devic
     let w_out = DeviceBuf::alloc(dev, (n / 16) * k_groups * 64 * 16).unwrap();
     let s_out = DeviceBuf::alloc(dev, n * k_groups * 2).unwrap();
     let rc = unsafe {
-        glm5_kernels::glm5_repack_w4a16_marlin(
+        breadgin_kernels::breadgin_repack_w4a16_marlin(
             w_in_buf.as_i32_ptr(), s_in_buf.as_ptr(),
             w_out.as_mut_ptr(), s_out.as_mut_ptr(),
             n as i32, k as i32,
@@ -168,7 +168,7 @@ fn qwen4_moe_persist_bench_production_shapes() {
     // 256 production experts, repacked through the production repacker;
     // per-expert device pointer tables built the same way as the gates.
     // ---------------------------------------------------------------------
-    println!("building {EXPERTS} production experts (D={D}, NINTER={NINTER}) via glm5_repack_w4a16_marlin ...");
+    println!("building {EXPERTS} production experts (D={D}, NINTER={NINTER}) via breadgin_repack_w4a16_marlin ...");
     let t0 = std::time::Instant::now();
     let mut gate_w = Vec::with_capacity(EXPERTS);
     let mut gate_s = Vec::with_capacity(EXPERTS);
@@ -237,7 +237,7 @@ fn qwen4_moe_persist_bench_production_shapes() {
         let mut y = DeviceBuf::alloc(dev, s * D * 4).unwrap();
 
         let run_gemv = |idx: &DeviceBuf, y: &mut DeviceBuf| unsafe {
-            check_rc(glm5_kernels::glm5_qwen4_moe_gemv(
+            check_rc(breadgin_kernels::breadgin_qwen4_moe_gemv(
                 x_buf.as_ptr(), idx.as_i32_ptr(), wts_buf.as_f32_ptr(),
                 gp_buf.as_ptr_array(), gs_buf.as_ptr_array(),
                 up_buf.as_ptr_array(), us_buf.as_ptr_array(),
@@ -247,7 +247,7 @@ fn qwen4_moe_persist_bench_production_shapes() {
             ));
         };
         let run_persist = |idx: &DeviceBuf, y: &mut DeviceBuf| unsafe {
-            check_rc(glm5_kernels::glm5_qwen4_moe_gemv_persist(
+            check_rc(breadgin_kernels::breadgin_qwen4_moe_gemv_persist(
                 x_buf.as_ptr(), idx.as_i32_ptr(), wts_buf.as_f32_ptr(),
                 gp_buf.as_ptr_array(), gs_buf.as_ptr_array(),
                 up_buf.as_ptr_array(), us_buf.as_ptr_array(),

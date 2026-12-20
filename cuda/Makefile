@@ -10,8 +10,8 @@ CUOBJDUMP ?= $(CUDA_HOME)/bin/cuobjdump
 AR ?= ar
 CUDA_ARCH ?= sm_80
 ARCH_TAG = $(subst _,,$(CUDA_ARCH))
-LIB_NAME = libglm5_$(ARCH_TAG).a
-OBJ = glm5_kernels_$(ARCH_TAG).o
+LIB_NAME = libbreadgin_$(ARCH_TAG).a
+OBJ = breadgin_kernels_$(ARCH_TAG).o
 
 # Explicit native SASS cubin compilation (no PTX-only fallback)
 NVCC_FLAGS = -arch=$(CUDA_ARCH) -O3 -Xcompiler -fPIC -std=c++17
@@ -21,10 +21,10 @@ OBJS = $(OBJ) $(NEMOCHONK_OBJ)
 
 all: $(LIB_NAME) verify_elf
 
-$(OBJ): glm5_kernels.cu glm5_kernels.h
-	$(NVCC) $(NVCC_FLAGS) -c glm5_kernels.cu -o $(OBJ)
+$(OBJ): breadgin_kernels.cu breadgin_kernels.h
+	$(NVCC) $(NVCC_FLAGS) -c breadgin_kernels.cu -o $(OBJ)
 
-$(NEMOCHONK_OBJ): nemochonk_kernels.cu glm5_kernels.h
+$(NEMOCHONK_OBJ): nemochonk_kernels.cu breadgin_kernels.h
 	$(NVCC) $(NVCC_FLAGS) -c nemochonk_kernels.cu -o $@
 
 $(LIB_NAME): $(OBJS)
@@ -38,4 +38,4 @@ verify_elf: $(OBJS)
 	done
 
 clean:
-	rm -f glm5_kernels_*.o nemochonk_kernels_*.o $(LIB_NAME)
+	rm -f breadgin_kernels_*.o nemochonk_kernels_*.o $(LIB_NAME)

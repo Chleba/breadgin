@@ -6,7 +6,7 @@ Created: 2026-12-20 · Branch: `feat/nemochonk-lora` · Model: `breadchonk-nano-
 
 ## 1. Verified Baseline (`BEFORE`, Commit `2ffd7d0`)
 
-Captured via [tools/bench_nemochonk_perf.py](../tools/bench_nemochonk_perf.py) against live `glm53f-sm80 serve --max-num-seqs 4 --gpu-memory-utilization 0.95` (warm CUDA Graphs, 256 tokens/case):
+Captured via [tools/bench_nemochonk_perf.py](../tools/bench_nemochonk_perf.py) against live `breadgin serve --max-num-seqs 4 --gpu-memory-utilization 0.95` (warm CUDA Graphs, 256 tokens/case):
 
 | Case | Decode tok/s | E2E tok/s | TTFT (ms) | Mean tok/step | Cumulative stage ms (`S0..S3`) | Implied step time | Greedy MD5 |
 |---|---:|---:|---:|---:|---|---:|---|
@@ -47,9 +47,9 @@ Active bytes per verify step across all 4 GPUs (at `1,524 GB/s` per GPU):
    - `shortcut_in` is ready **before** the GDP/DSA mixer runs, yet routed MoE currently waits until **after** the mixer finishes.
    - `MoE gate` (`[512, 3072]`) and `MoE down_proj` (`[768, 3072]`) both read `shortcut_in` (`down_proj` launches only 48 CTAs on 74 SMs!) and can be fused into a single `[1280, 3072]` GEMM (or overlapped with low-occupancy mixer ops like `gdp_recurrent` [96 CTAs] and 3× `conv1d`).
 3. **3× separate `causal_conv1d_silu_spec_d_bf16` calls per GDP block + `split_gdp_in`:**
-   - Each GDP block writes/reads `[S, 18528]` in `nc_split_gdp_in_kernel` and launches 3 separate conv1d kernels (each with `STACK: 64` in `glm5_kernels.cu`). Fusing QKV conv1d directly off `gdp_fused_in` removes 96 kernel launches/step and intermediate HBM traffic.
+   - Each GDP block writes/reads `[S, 18528]` in `nc_split_gdp_in_kernel` and launches 3 separate conv1d kernels (each with `STACK: 64` in `breadgin_kernels.cu`). Fusing QKV conv1d directly off `gdp_fused_in` removes 96 kernel launches/step and intermediate HBM traffic.
 4. **BF16 GEMM kernel efficiency at `M=4..8`:**
-   - Check actual per-op breakdown of `glm5_linear_bf16` (`GDP w_in_fused`, `wo`, `Dense w1/w2`, `Shared w1/w2`, `MoE down/up`, `LM head`) via a targeted GPU micro-profiler before modifying.
+   - Check actual per-op breakdown of `breadgin_linear_bf16` (`GDP w_in_fused`, `wo`, `Dense w1/w2`, `Shared w1/w2`, `MoE down/up`, `LM head`) via a targeted GPU micro-profiler before modifying.
 5. **MTP draft LM head (`805 MB` × 3 = `2.42 GB`, 81% of MTP draft traffic) & serial MTP in `run_mtp_forward`:**
    - Draft-only LM head can be quantized to **W4 (INT4 group-32/64)** on GPU at load time → halves HBM reads (`805 → 403 MB`, `~0.55 → ~0.28 ms/draft`), **100% lossless** because target verification remains exact BF16.
    - `run_mtp_forward` lacks side-stream overlap for its shared expert (`shared_w1/w2`).
@@ -91,7 +91,7 @@ Active bytes per verify step across all 4 GPUs (at `1,524 GB/s` per GPU):
   - Eliminate `STACK: 64` and 3× conv launches in GDP via a single fused QKV speculative conv1d kernel reading directly from `gdp_fused_in` (also eliminating `nc_split_gdp_in_kernel` for Q/K/V!).
   - Fuse `MoE gate [512, 3072]` + `MoE down_proj [768, 3072]` or overlap routed MoE with mixer where profiling shows net gain.
   - Early-exit `j < 0` in `nc_sparse_mqa_d256_splitk_kernel` + parallel multi-block `nc_dsa_radix_topk_dev_kernel` for long contexts.
-  - Audit `glm5_linear_bf16` at `M=4` on NemoChonk shapes (`18528×3072`, `3072×1536`, `3072×768`, `4096×3072`, `262144×3072`) and tune split-K / warps if any shape is sub-optimal.
+  - Audit `breadgin_linear_bf16` at `M=4` on NemoChonk shapes (`18528×3072`, `3072×1536`, `3072×768`, `4096×3072`, `262144×3072`) and tune split-K / warps if any shape is sub-optimal.
 - **Step 1.4 — GPU-side sampler + fused sampled verify/draft + batched sampling:**
   - New `nemochonk_sample_batch_f32_dev` CUDA kernel (`cuda/nemochonk_kernels.cu`): applies `repetition_penalty` (via small GPU recent-token table, `O(64)` once instead of `O(V×64)`), `temperature`, `min_p`, `top_k`, `top_p`, and deterministic Philox/splitmix RNG directly on Stage 3 `d_logits [S, 262144]`.
   - Returns `S` sampled token IDs (`16 bytes` D2H instead of `4.2 MiB`!) AND enables:
@@ -118,7 +118,7 @@ Active bytes per verify step across all 4 GPUs (at `1,524 GB/s` per GPU):
 
 1. **Zero compiler regressions:** `cuobjdump --dump-resource-usage cuda/nemochonk_kernels_sm80.o` confirms `STACK: 0` on all hot MXFP4/GDP/DSA/sampler kernels, and `make -C cuda verify_elf` confirms real `sm_80` SASS.
 2. **Numerical parity vs CPU oracle:** `gpu_block0_and_slot5_parity_vs_cpu_oracle` passes with `cos >= 0.9999` across `S=1, 2, 4, 8, 20`.
-3. **Workspace unit tests:** `cargo test --release -p glm5-engine -p glm5-kernels` passes 100%.
+3. **Workspace unit tests:** `cargo test --release -p breadgin-engine -p breadgin-kernels` passes 100%.
 4. **End-to-end greedy losslessness + stochastic sanity:** re-run `tools/bench_nemochonk_perf.py` against the restarted server on `breadchonk-nano-95b`, verifying coherent outputs, greedy parity, and before/after tok/s across all 7 cases.
 
 ---
@@ -186,16 +186,16 @@ Active bytes per verify step across all 4 GPUs (at `1,524 GB/s` per GPU):
 
 ### 6.5 New CUDA FFI Entry Points, Env Switches & Verification Commands
 
-- **New CUDA C FFI (`cuda/glm5_kernels.h`, `crates/kernels/src/lib.rs`, `cuda/nemochonk_kernels.cu`):**
+- **New CUDA C FFI (`cuda/breadgin_kernels.h`, `crates/kernels/src/lib.rs`, `cuda/nemochonk_kernels.cu`):**
   - `nemochonk_quantize_bf16_to_w4_g32`, `nemochonk_lm_head_w4_argmax_bf16`, `nemochonk_lm_head_w4_logits_bf16`
   - `nemochonk_apply_rep_penalty_f32_dev`, `nemochonk_sample_batch_f32_dev`, `nemochonk_spec_reject_sample_f32_dev`
 - **Runtime Escape Hatches (all optimizations default ON):**
   - `NEMOCHONK_SHORTCUT_OVERLAP=0` — disable Shortcut-MoE ‖ Mixer `side_stream` overlap
   - `NEMOCHONK_DRAFT_LM_I8=1` — fall back from W4 group-32 to INT8 rowwise draft LM head
 - **Verification & Benchmark Commands:**
-  - Build: `make -C cuda all && touch crates/kernels/src/lib.rs && cargo build --release --bin glm53f-sm80`
-  - GPU parity & micro-profiler: `cargo test --release --lib -p glm5-engine nemochonk::model::tests::gpu_ -- --ignored --nocapture --test-threads=1`
-  - Unit suite: `cargo test --release -p glm5-engine -p glm5-kernels`
+  - Build: `make -C cuda all && touch crates/kernels/src/lib.rs && cargo build --release --bin breadgin`
+  - GPU parity & micro-profiler: `cargo test --release --lib -p breadgin-engine nemochonk::model::tests::gpu_ -- --ignored --nocapture --test-threads=1`
+  - Unit suite: `cargo test --release -p breadgin-engine -p breadgin-kernels`
   - Live benchmark suite: `python3 tools/bench_nemochonk_perf.py --max-tokens 256`
 
 ---

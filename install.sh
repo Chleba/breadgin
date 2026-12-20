@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Community installer & builder for glm53f-sm80 (Native Rust + CUDA SM80 Inference Engine for GLM-5.3-Flash)
+# Community installer & builder for breadgin (Native Rust + CUDA SM80 Inference Engine for GLM-5.3-Flash)
 # Usage:
 #   ./install.sh                                      # Build + install to ~/.local/bin + optional model download prompt
 #   ./install.sh --download-models --models-dir=./models  # Build + install + auto-download W4A16 target & DFlash2 drafter
-#   ./install.sh --no-install --skip-models           # Build only (leaves binary at ./target/release/glm53f-sm80)
+#   ./install.sh --no-install --skip-models           # Build only (leaves binary at ./target/release/breadgin)
 #   CUDA_ARCH=sm_80 ./install.sh                      # Override target GPU SM architecture (default: auto-detected)
 set -euo pipefail
 
@@ -27,7 +27,7 @@ for arg in "$@"; do
     -h|--help)
       echo "Usage: ./install.sh [OPTIONS]"
       echo "Options:"
-      echo "  --no-install           Build binary in ./target/release/glm53f-sm80 without copying to INSTALL_DIR"
+      echo "  --no-install           Build binary in ./target/release/breadgin without copying to INSTALL_DIR"
       echo "  --test                 Run Rust unit tests after building"
       echo "  --download-models      Download GLM-5.3-Flash-W4A16-MTP (~178 GiB) + DFlash2 (~2.2 GiB) from HuggingFace"
       echo "  --skip-models          Skip the interactive model download prompt"
@@ -43,7 +43,7 @@ for arg in "$@"; do
   esac
 done
 
-log()  { printf "\033[1;34m[glm53f-sm80]\033[0m %s\n" "$*"; }
+log()  { printf "\033[1;34m[breadgin]\033[0m %s\n" "$*"; }
 ok()   { printf "\033[1;32m[   OK      ]\033[0m %s\n" "$*"; }
 warn() { printf "\033[1;33m[   WARN    ]\033[0m %s\n" "$*"; }
 err()  { printf "\033[1;31m[   ERROR   ]\033[0m %s\n" "$*" >&2; exit 1; }
@@ -125,12 +125,12 @@ fi
 ok "Rust toolchain ready ($(rustc --version))"
 
 # 5. Build native CUDA kernels + Rust release binary (with embedded CUDA rpath!)
-log "Building glm53f-sm80 (CUDA_HOME=${CUDA_HOME}, CUDA_ARCH=${CUDA_ARCH})..."
+log "Building breadgin (CUDA_HOME=${CUDA_HOME}, CUDA_ARCH=${CUDA_ARCH})..."
 cd "$ROOT_DIR"
 make -C cuda CUDA_HOME="$CUDA_HOME" CUDA_ARCH="$CUDA_ARCH" all
-cargo build --release --bin glm53f-sm80
+cargo build --release --bin breadgin
 
-BIN_PATH="$ROOT_DIR/target/release/glm53f-sm80"
+BIN_PATH="$ROOT_DIR/target/release/breadgin"
 ok "Built release binary: ${BIN_PATH}"
 
 # Verify embedded native SASS ELF cubin
@@ -149,9 +149,9 @@ fi
 # 6. Install binary to INSTALL_DIR
 if [ "$DO_INSTALL" -eq 1 ]; then
   mkdir -p "$INSTALL_DIR"
-  cp -f "$BIN_PATH" "$INSTALL_DIR/glm53f-sm80"
-  chmod +x "$INSTALL_DIR/glm53f-sm80"
-  ok "Installed binary to ${INSTALL_DIR}/glm53f-sm80"
+  cp -f "$BIN_PATH" "$INSTALL_DIR/breadgin"
+  chmod +x "$INSTALL_DIR/breadgin"
+  ok "Installed binary to ${INSTALL_DIR}/breadgin"
   if ! echo ":$PATH:" | grep -q ":${INSTALL_DIR}:"; then
     warn "${INSTALL_DIR} is not in your PATH. Add: export PATH=\"${INSTALL_DIR}:\$PATH\""
   fi
@@ -190,7 +190,7 @@ download_hf_repo() {
 
 if [ "$DOWNLOAD_MODELS" = "ask" ] && [ -t 0 ]; then
   echo ""
-  echo "Models required for glm53f-sm80:"
+  echo "Models required for breadgin:"
   echo "  1) Target (W4A16 INT4 + BF16 Vision, ~178 GiB): https://huggingface.co/${TARGET_REPO}"
   echo "  2) DFlash2 Drafter (lossless K=7, ~2.2 GiB):    https://huggingface.co/${DFLASH2_REPO}"
   echo ""
@@ -223,7 +223,7 @@ fi
 
 echo ""
 echo "============================================================================"
-echo "  glm53f-sm80 installation complete!"
+echo "  breadgin installation complete!"
 echo "============================================================================"
 echo ""
 echo "Model checkpoints (HuggingFace):"
@@ -239,17 +239,17 @@ fi
 echo "Quick start (pass your local GLM-5.3-Flash checkpoint directory):"
 echo ""
 echo "  # 1) Full 1M (1,048,576) context x 3 concurrent slots (auto-discovers DFlash2 if sibling dir):"
-echo "  glm53f-sm80 serve \\"
+echo "  breadgin serve \\"
 echo "    --model-dir ${MODELS_DIR}/GLM-5.3-Flash-W4A16-MTP \\"
 echo "    --dflash2-dir ${MODELS_DIR}/GLM-5.3-Flash-DFlash2 \\"
 echo "    --gpu-memory-utilization 0.95 \\"
 echo "    --max-seq-len 1048576 --max-num-seqs 3 --port 8000"
 echo ""
 echo "  # 2) Auto-sized max VRAM pool (e.g., 836K ctx x 4 slots = 3.34M KV tokens on 4x 64 GiB):"
-echo "  glm53f-sm80 serve \\"
+echo "  breadgin serve \\"
 echo "    --model-dir ${MODELS_DIR}/GLM-5.3-Flash-W4A16-MTP \\"
 echo "    --gpu-memory-utilization 0.95 --max-seq-len 0 --max-num-seqs 4 --port 8000"
 echo ""
 echo "  # 3) Run without DFlash2 drafter or without vision encoder:"
-echo "  glm53f-sm80 serve --model-dir ${MODELS_DIR}/GLM-5.3-Flash-W4A16-MTP --no-dflash2 --no-vision"
+echo "  breadgin serve --model-dir ${MODELS_DIR}/GLM-5.3-Flash-W4A16-MTP --no-dflash2 --no-vision"
 echo ""

@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
-# Gate (d): in-server GLM5_DECODE_PROFILE=3 A/B for GLM5_GDN_INT8.
+# Gate (d): in-server BREADGIN_DECODE_PROFILE=3 A/B for BREADGIN_GDN_INT8.
 # Usage: tools/gdn_int8_ab.sh on|off
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$DIR"
 MODE="${1:?on|off}"
 PORT="${PORT:-8933}"
-BIN=./target/release/glm53f-sm80
+BIN=./target/release/breadgin
 MODEL_DIR=./models/Qwen4-35B-A3B-GPTQ-Int4
 PROMPT="Write a comprehensive, detailed essay on the history of computing, from the abacus and mechanical calculators through vacuum tubes, transistors, integrated circuits, microprocessors, and modern GPUs."
 LOG="/tmp/gdn_int8_ab_${MODE}.log"
 rm -f "$LOG"
 
 if [ "$MODE" = "on" ]; then
-  export GLM5_GDN_INT8=1
+  export BREADGIN_GDN_INT8=1
 else
-  unset GLM5_GDN_INT8 || true
+  unset BREADGIN_GDN_INT8 || true
 fi
-export GLM5_DECODE_PROFILE=3
+export BREADGIN_DECODE_PROFILE=3
 
 "$BIN" serve --model-dir "$MODEL_DIR" --no-vision --host 127.0.0.1 --port "$PORT" \
   --served-model-name qwen4 >"$LOG" 2>&1 &

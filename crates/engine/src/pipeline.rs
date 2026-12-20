@@ -14,16 +14,16 @@ use crate::config::{TextConfig, VisionConfig};
 use crate::dflash2::{DFlash2Cache, DFlash2Model, DFlash2Snapshot};
 use crate::mtp::{MtpDrafter, MtpSlotState};
 use crate::model::{
-    sample_token_with_params, AttnWeights, BatchSlice, DsaLayerState, GdnLayerState, Glm5Engine,
+    sample_token_with_params, AttnWeights, BatchSlice, DsaLayerState, GdnLayerState, BreadginEngine,
     KdaLayerState, KdaStateSnapshot, LayerState, MlpWeights, QsaLayerState, SamplingParams,
     StageRunner,
 };
 use crate::vision::{PreparedImage, VisionEncoder};
-use glm5_kernels::{
+use breadgin_kernels::{
     capture_graph, check, set_device, set_stream, sync_device, CudaEvent, CudaGraphExec, CudaStream,
     DeviceBuf, DoorbellBuf,
 };
-use glm5_profiler::Phase;
+use breadgin_profiler::Phase;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
@@ -769,9 +769,9 @@ pub struct PipelineEngine {
 }
 
 impl PipelineEngine {
-    /// Convert a loaded `Glm5Engine` into a pipelined worker engine with `num_slots` concurrent KV slots.
+    /// Convert a loaded `BreadginEngine` into a pipelined worker engine with `num_slots` concurrent KV slots.
     pub fn from_engine(
-        engine: Glm5Engine,
+        engine: BreadginEngine,
         num_slots: usize,
         max_seq_per_slot: usize,
     ) -> Result<Self, String> {
@@ -952,7 +952,7 @@ impl PipelineEngine {
                     }
                 }
                 // Qwen4: trailing per-slot PLE n-gram state (see
-                // Glm5Engine::alloc_seq_cache) — index `st.layers.len()`.
+                // BreadginEngine::alloc_seq_cache) — index `st.layers.len()`.
                 if st.family_id == "qwen4" {
                     local.push(LayerState::Qwen4Ple(
                         crate::qwen4_forward::Qwen4PleState::new(st.dev, &tc)?,
@@ -1091,12 +1091,12 @@ impl PipelineEngine {
                 let recv_done_ev_x = xfer_recv_done_evs[stage_idx].take().unwrap();
 
                 let xh = thread::Builder::new()
-                    .name(format!("glm5-xfer{}to{}", src_dev, dst_dev))
+                    .name(format!("breadgin-xfer{}to{}", src_dev, dst_dev))
                     .spawn(move || {
                         let xfer_stream = match CudaStream::new(src_dev) {
                             Ok(s) => s,
                             Err(e) => {
-                                eprintln!("[glm5-xfer{}to{}] stream init failed: {}", src_dev, dst_dev, e);
+                                eprintln!("[breadgin-xfer{}to{}] stream init failed: {}", src_dev, dst_dev, e);
                                 return;
                             }
                         };
@@ -1135,7 +1135,7 @@ impl PipelineEngine {
                                         let sid = job.slot_id;
                                         for (k, tgt) in aux_targets_xfer[sid].iter().enumerate() {
                                             let rc = unsafe {
-                                                glm5_kernels::glm5_memcpy_peer_async(
+                                                breadgin_kernels::breadgin_memcpy_peer_async(
                                                     tgt.dst_ptr as *mut c_void,
                                                     tgt.dst_dev,
                                                     aux_send_ptrs[p][k] as *const c_void,
@@ -1161,7 +1161,7 @@ impl PipelineEngine {
                                     err_msg = Some(format!("wait recv_done_ev failed: {}", e));
                                 } else {
                                     let rc = unsafe {
-                                        glm5_kernels::glm5_memcpy_peer_async(
+                                        breadgin_kernels::breadgin_memcpy_peer_async(
                                             next_recv_ptrs[p] as *mut c_void,
                                             dst_dev,
                                             send_ptrs[p] as *const c_void,
@@ -1208,7 +1208,7 @@ impl PipelineEngine {
                                         for (k, tgt) in aux_targets_xfer[sid].iter().enumerate() {
                                             let src_ptr = (aux_send_ptrs[p][k] + tok_off * hidden_bytes) as *const c_void;
                                             let _ = unsafe {
-                                                glm5_kernels::glm5_memcpy_peer_async(
+                                                breadgin_kernels::breadgin_memcpy_peer_async(
                                                     tgt.dst_ptr as *mut c_void,
                                                     tgt.dst_dev,
                                                     src_ptr,
@@ -1267,7 +1267,7 @@ impl PipelineEngine {
             let tel_w = telemetry.clone();
 
             let handle = thread::Builder::new()
-                .name(format!("glm5-gpu{}", st.dev))
+                .name(format!("breadgin-gpu{}", st.dev))
                 .spawn(move || {
                     stage_worker_loop(
                         stage_idx,
@@ -1304,7 +1304,7 @@ impl PipelineEngine {
 
         let total_kv_tokens = max_seq_per_slot * num_slots;
         eprintln!(
-            "[glm5-pipeline] {}-stage worker pipeline ONLINE: {} concurrent slots x {} max_seq = {} total KV tokens (max_chunk={}, async PCIe xfer, multi-user batching)",
+            "[breadgin-pipeline] {}-stage worker pipeline ONLINE: {} concurrent slots x {} max_seq = {} total KV tokens (max_chunk={}, async PCIe xfer, multi-user batching)",
             num_stages, num_slots, max_seq_per_slot, total_kv_tokens, max_chunk_tokens
         );
 
@@ -2135,12 +2135,12 @@ impl PipelineEngine {
         };
         let mut in_think = in_think_init;
         let mut forced_close_think = false;
-        // GLM5_SPEC_PROFILE: per-phase wall-time lines for the spec-decode step
+        // BREADGIN_SPEC_PROFILE: per-phase wall-time lines for the spec-decode step
         // (drafter forward / verify pass / repair / total) and the plain greedy
-        // decode step. GLM5_DFLASH2_K: fixed verify depth K (1..=7), bypassing
+        // decode step. BREADGIN_DFLASH2_K: fixed verify depth K (1..=7), bypassing
         // choose_adaptive_k (qwen4 drafter K override is applied at load).
-        let spec_prof = std::env::var("GLM5_SPEC_PROFILE").is_ok();
-        let forced_k: Option<usize> = std::env::var("GLM5_DFLASH2_K")
+        let spec_prof = std::env::var("BREADGIN_SPEC_PROFILE").is_ok();
+        let forced_k: Option<usize> = std::env::var("BREADGIN_DFLASH2_K")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|k| (1..=7).contains(k));
@@ -2183,7 +2183,7 @@ impl PipelineEngine {
                         let draft_ms = last_draft_ms;
                         // Debug hook: force every draft to be rejected so every
                         // step takes the rollback/replay realignment path.
-                        if std::env::var("GLM5_SPEC_REJECT_ALL").is_ok() {
+                        if std::env::var("BREADGIN_SPEC_REJECT_ALL").is_ok() {
                             for d in drafts.iter_mut() {
                                 *d = -1;
                             }
@@ -2253,7 +2253,7 @@ impl PipelineEngine {
                             emitted.push(target_preds[k_ver]);
                         }
                         total_accepted_drafts += accepted_drafts;
-                        if std::env::var("GLM5_SPEC_DEBUG").is_ok() {
+                        if std::env::var("BREADGIN_SPEC_DEBUG").is_ok() {
                             eprintln!(
                                 "[mtpdbg] step={} k_ver={} acc={} accept_len={} drafts={:?} preds={:?} emitted={:?}",
                                 spec_steps, k_ver, accepted_drafts, accepted_drafts + 1,
@@ -2369,7 +2369,7 @@ impl PipelineEngine {
                         // Debug hook (all draft sources): force every draft to be
                         // rejected so every step takes the repair path. Used to
                         // bisect losslessness (repair path vs acceptance path).
-                        if std::env::var("GLM5_SPEC_REJECT_ALL").is_ok() {
+                        if std::env::var("BREADGIN_SPEC_REJECT_ALL").is_ok() {
                             for d in drafts.iter_mut() {
                                 *d = -1;
                             }
@@ -2438,7 +2438,7 @@ impl PipelineEngine {
                             emitted.push(target_preds[k_ver]);
                         }
                         total_accepted_drafts += accepted_drafts;
-                        if std::env::var("GLM5_SPEC_DEBUG").is_ok() {
+                        if std::env::var("BREADGIN_SPEC_DEBUG").is_ok() {
                             eprintln!(
                                 "[specdbg] step={} k_ver={} acc={} accept_len={} repair={} drafts={:?} preds={:?} emitted={:?}",
                                 spec_steps, k_ver, accepted_drafts, accepted_drafts + 1, accepted_drafts < k_ver,
@@ -2794,7 +2794,7 @@ fn stage_worker_loop(
     telemetry: Arc<LiveTelemetry>,
 ) {
     if let Err(e) = st.stream.activate() {
-        eprintln!("[glm5-gpu{}] failed to activate stream: {}", st.dev, e);
+        eprintln!("[breadgin-gpu{}] failed to activate stream: {}", st.dev, e);
         return;
     }
 
@@ -3101,13 +3101,13 @@ fn stage_worker_loop(
                                     // GDN state copy: conv + recurrent D2D.
                                     unsafe {
                                         check(
-                                            glm5_kernels::glm5_memcpy_d2d_async(
+                                            breadgin_kernels::breadgin_memcpy_d2d_async(
                                                 dg.conv.as_mut_ptr(), sg.conv.as_ptr(), sg.conv.bytes,
                                             ),
                                             "gdn_copy_conv",
                                         )?;
                                         check(
-                                            glm5_kernels::glm5_memcpy_d2d_async(
+                                            breadgin_kernels::breadgin_memcpy_d2d_async(
                                                 dg.recurrent.as_mut_ptr(), sg.recurrent.as_ptr(), sg.recurrent.bytes,
                                             ),
                                             "gdn_copy_rec",
@@ -3129,7 +3129,7 @@ fn stage_worker_loop(
                                             for h in 0..hkv {
                                                 let off = h * sq.max_seq * row_b;
                                                 check(
-                                                    glm5_kernels::glm5_memcpy_d2d_async(
+                                                    breadgin_kernels::breadgin_memcpy_d2d_async(
                                                         (dq.k_cache.as_mut_ptr() as *mut u8).add(off) as *mut c_void,
                                                         (sq.k_cache.as_ptr() as *const u8).add(off) as *const c_void,
                                                         n * row_b,
@@ -3137,7 +3137,7 @@ fn stage_worker_loop(
                                                     "qsa_copy_k",
                                                 )?;
                                                 check(
-                                                    glm5_kernels::glm5_memcpy_d2d_async(
+                                                    breadgin_kernels::breadgin_memcpy_d2d_async(
                                                         (dq.v_cache.as_mut_ptr() as *mut u8).add(off) as *mut c_void,
                                                         (sq.v_cache.as_ptr() as *const u8).add(off) as *const c_void,
                                                         n * row_b,
@@ -3148,26 +3148,26 @@ fn stage_worker_loop(
                                             let pool_b = (n / tc.index_compress_ratio.max(1)) * id * 2;
                                             if pool_b > 0 {
                                                 check(
-                                                    glm5_kernels::glm5_memcpy_d2d_async(
+                                                    breadgin_kernels::breadgin_memcpy_d2d_async(
                                                         dq.pool.as_mut_ptr(), sq.pool.as_ptr(), pool_b,
                                                     ),
                                                     "qsa_copy_pool",
                                                 )?;
                                             }
                                             check(
-                                                glm5_kernels::glm5_memcpy_d2d_async(
+                                                breadgin_kernels::breadgin_memcpy_d2d_async(
                                                     dq.tail_k.as_mut_ptr(), sq.tail_k.as_ptr(), sq.tail_k.bytes,
                                                 ),
                                                 "qsa_copy_tail_k",
                                             )?;
                                             check(
-                                                glm5_kernels::glm5_memcpy_d2d_async(
+                                                breadgin_kernels::breadgin_memcpy_d2d_async(
                                                     dq.tail_cs.as_mut_ptr(), sq.tail_cs.as_ptr(), sq.tail_cs.bytes,
                                                 ),
                                                 "qsa_copy_tail_cs",
                                             )?;
                                             check(
-                                                glm5_kernels::glm5_memcpy_d2d_async(
+                                                breadgin_kernels::breadgin_memcpy_d2d_async(
                                                     dq.d_past.as_mut_ptr(), sq.d_past.as_ptr(), 4,
                                                 ),
                                                 "qsa_copy_d_past",
@@ -3179,7 +3179,7 @@ fn stage_worker_loop(
                                     // PLE conv state D2D + host history mirror.
                                     unsafe {
                                         check(
-                                            glm5_kernels::glm5_memcpy_d2d_async(
+                                            breadgin_kernels::breadgin_memcpy_d2d_async(
                                                 dp.conv.as_mut_ptr(), sp.conv.as_ptr(), sp.conv.bytes,
                                             ),
                                             "ple_copy_conv",
@@ -3238,7 +3238,7 @@ fn stage_worker_loop(
                         // Qwen4 deferred-commit flush: run the spec kernels with
                         // S=0 so they commit exactly the pending_accept rows
                         // (GDN conv + recurrent, QSA tails, PLE conv). Mirrors
-                        // Glm5Engine::flush_pending_qwen4 (engine path). The PLE
+                        // BreadginEngine::flush_pending_qwen4 (engine path). The PLE
                         // host mirror is NOT touched here: it is folded at
                         // acceptance time in the verify reply path, so it is
                         // already at the committed prefix.
@@ -3256,14 +3256,14 @@ fn stage_worker_loop(
                             match (&lw.attn, &mut slot_states[slot_id][li]) {
                                 (AttnWeights::Gdn(g), LayerState::Gdn(gst)) => {
                                     check(unsafe {
-                                        glm5_kernels::glm5_qgdn_conv1d_silu_spec_d(
+                                        breadgin_kernels::breadgin_qgdn_conv1d_silu_spec_d(
                                             q4.gdn_qkv.as_ptr(), g.conv1d.as_ptr(),
                                             gst.conv.as_mut_ptr(), gst.conv_hist.as_mut_ptr(),
                                             d_prev, q4.gdn_y.as_mut_ptr(), 0, qkv_q, ksz,
                                         )
                                     }, "flush_q4_gdn_conv")?;
                                     check(unsafe {
-                                        glm5_kernels::glm5_qgdn_recurrent_fused_spec_d(
+                                        breadgin_kernels::breadgin_qgdn_recurrent_fused_spec_d(
                                             gst.pend_q.as_ptr(), gst.pend_k.as_ptr(), gst.pend_v.as_ptr(),
                                             gst.pend_g.as_f32_ptr(), gst.pend_beta.as_f32_ptr(),
                                             d_prev,
@@ -3279,7 +3279,7 @@ fn stage_worker_loop(
                                 }
                                 (AttnWeights::Qsa(_), LayerState::Qsa(qst)) => {
                                     check(unsafe {
-                                        glm5_kernels::glm5_qsa_tail_roll_d(
+                                        breadgin_kernels::breadgin_qsa_tail_roll_d(
                                             qst.tail_hist_k.as_ptr(), qst.tail_hist_cs.as_f32_ptr(),
                                             d_prev,
                                             qst.tail_k.as_mut_ptr(), qst.tail_cs.as_f32_mut_ptr(),
@@ -3296,7 +3296,7 @@ fn stage_worker_loop(
                         {
                             if let Some(ple) = &lw.qwen4_ple {
                                 check(unsafe {
-                                    glm5_kernels::glm5_qple_conv1d_silu_spec_d(
+                                    breadgin_kernels::breadgin_qple_conv1d_silu_spec_d(
                                         q4.hc_normed.as_ptr(), ple.conv1d.as_ptr(), p.conv.as_mut_ptr(),
                                         p.conv_hist.as_mut_ptr(), d_prev,
                                         q4.ple_gated.as_ptr(), q4.ple_key.as_mut_ptr(),
@@ -3321,7 +3321,7 @@ fn stage_worker_loop(
                         {
                             check(
                                 unsafe {
-                                    glm5_kernels::glm5_causal_conv1d_silu_qkv_spec_d_bf16(
+                                    breadgin_kernels::breadgin_causal_conv1d_silu_qkv_spec_d_bf16(
                                         st.scratch.qkv_fused.as_ptr(),
                                         kda.q_conv1d.as_ptr(),
                                         kda.k_conv1d.as_ptr(),
@@ -3345,7 +3345,7 @@ fn stage_worker_loop(
                             )?;
                             check(
                                 unsafe {
-                                    glm5_kernels::glm5_kda_recurrent_spec_d(
+                                    breadgin_kernels::breadgin_kda_recurrent_spec_d(
                                         kst.pend_q.as_ptr(),
                                         kst.pend_k.as_ptr(),
                                         kst.pend_v.as_ptr(),
@@ -3474,7 +3474,7 @@ fn stage_worker_loop(
                         let rb = &recv_bufs.as_ref().unwrap()[in_ping];
                         check(
                             unsafe {
-                                glm5_kernels::glm5_memcpy_d2d_async(
+                                breadgin_kernels::breadgin_memcpy_d2d_async(
                                     st.scratch.streams_a.as_mut_ptr(),
                                     rb.as_ptr(),
                                     stream_bytes,
@@ -3503,7 +3503,7 @@ fn stage_worker_loop(
                             }
                             check(
                                 unsafe {
-                                    glm5_kernels::glm5_write_i32_8(
+                                    breadgin_kernels::breadgin_write_i32_8(
                                         st.d_tokens.as_ref().unwrap().as_i32_mut_ptr(),
                                         job.s as i32,
                                         v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
@@ -3527,7 +3527,7 @@ fn stage_worker_loop(
                     };
                     check(
                         unsafe {
-                            glm5_kernels::glm5_write_i32_2(
+                            breadgin_kernels::breadgin_write_i32_2(
                                 st.scratch.d_step_params.as_i32_mut_ptr(),
                                 job.past_len as i32,
                                 prev_acc,
@@ -3587,16 +3587,16 @@ fn stage_worker_loop(
                         _ => None,
                     };
 
-                    // GLM5_DECODE_PROFILE=2/3 records CUDA events inside the stage
+                    // BREADGIN_DECODE_PROFILE=2/3 records CUDA events inside the stage
                     // body — event-record nodes must never be captured into the
                     // replayed graph ("operation not permitted when stream is
                     // capturing"), so profiling forces eager, mirroring the
-                    // forward_chunk guards in model.rs. GLM5_NO_GRAPH likewise.
-                    let dprof_level = std::env::var("GLM5_DECODE_PROFILE")
+                    // forward_chunk guards in model.rs. BREADGIN_NO_GRAPH likewise.
+                    let dprof_level = std::env::var("BREADGIN_DECODE_PROFILE")
                         .ok()
                         .and_then(|v| v.parse::<u32>().ok())
                         .unwrap_or(0);
-                    let no_graph = std::env::var("GLM5_NO_GRAPH").is_ok();
+                    let no_graph = std::env::var("BREADGIN_NO_GRAPH").is_ok();
                     let use_graph_s1 = !job.speculative_mode
                         && !job.capture_aux
                         && job.visual_buf.is_none()
@@ -3633,7 +3633,7 @@ fn stage_worker_loop(
                     if use_graph_s1 && slot_warmed_s1[sid] && slot_graphs_s1[sid].is_none() {
                         st.stream.sync()?;
                         let g = capture_graph(&st.stream, || {
-                            Glm5Engine::run_stage_body_raw(
+                            BreadginEngine::run_stage_body_raw(
                                 &st,
                                 is_first,
                                 is_last,
@@ -3658,7 +3658,7 @@ fn stage_worker_loop(
                     {
                         st.stream.sync()?;
                         let g = capture_graph(&st.stream, || {
-                            Glm5Engine::run_stage_body_raw(
+                            BreadginEngine::run_stage_body_raw(
                                 &st,
                                 is_first,
                                 is_last,
@@ -3681,7 +3681,7 @@ fn stage_worker_loop(
                         if slot_warmed_spec[sid][si] && slot_graphs_spec[sid][si].is_none() {
                             st.stream.sync()?;
                             let g = capture_graph(&st.stream, || {
-                                Glm5Engine::run_stage_body_raw(
+                                BreadginEngine::run_stage_body_raw(
                                     &st,
                                     is_first,
                                     is_last,
@@ -3719,7 +3719,7 @@ fn stage_worker_loop(
                             .unwrap()
                             .launch(&st.stream)?;
                     } else {
-                        Glm5Engine::run_stage_body_raw(
+                        BreadginEngine::run_stage_body_raw(
                             &st,
                             is_first,
                             is_last,
@@ -3755,7 +3755,7 @@ fn stage_worker_loop(
                             for (local_slot, tgt) in aux_targets[sid].iter().enumerate() {
                                 check(
                                     unsafe {
-                                        glm5_kernels::glm5_memcpy_d2d_async(
+                                        breadgin_kernels::breadgin_memcpy_d2d_async(
                                             tgt.dst_ptr as *mut c_void,
                                             st.scratch.aux_slots[local_slot].as_ptr(),
                                             tap_bytes,
@@ -3791,7 +3791,7 @@ fn stage_worker_loop(
                                         let d_toks = st.d_tokens.as_ref().unwrap();
                                         check(
                                             unsafe {
-                                                glm5_kernels::glm5_doorbell_write(
+                                                breadgin_kernels::breadgin_doorbell_write(
                                                     d_argmax.as_ptr(),
                                                     d_toks.as_i32_mut_ptr() as *mut c_void,
                                                     tc.eos_token_id.first().copied().unwrap_or(0),
@@ -3811,7 +3811,7 @@ fn stage_worker_loop(
                                     } else {
                                         check(
                                             unsafe {
-                                                glm5_kernels::glm5_doorbell_write_b(
+                                                breadgin_kernels::breadgin_doorbell_write_b(
                                                     d_argmax.as_ptr(),
                                                     rows as i32,
                                                     db.d_ctr.as_mut_ptr(),
@@ -3975,7 +3975,7 @@ fn stage_worker_loop(
                                 let d_logits = st.d_logits.as_ref().unwrap();
                                 check(
                                     unsafe {
-                                        glm5_kernels::glm5_linear_bf16_to_f32(
+                                        breadgin_kernels::breadgin_linear_bf16_to_f32(
                                             st.cublas.raw,
                                             last_tok_ptr,
                                             st.lm_head.as_ref().unwrap().as_ptr(),
@@ -4010,7 +4010,7 @@ fn stage_worker_loop(
                             xl.xfer_done_ev[out_ping].wait_on(&st.stream)?;
                             check(
                                 unsafe {
-                                    glm5_kernels::glm5_memcpy_d2d_async(
+                                    breadgin_kernels::breadgin_memcpy_d2d_async(
                                         xl.send_bufs[out_ping].as_mut_ptr(),
                                         st.scratch.streams_a.as_ptr(),
                                         stream_bytes,
@@ -4022,7 +4022,7 @@ fn stage_worker_loop(
                                 for (k, buf) in xl.aux_send_bufs[out_ping].iter().enumerate() {
                                     check(
                                         unsafe {
-                                            glm5_kernels::glm5_memcpy_d2d_async(
+                                            breadgin_kernels::breadgin_memcpy_d2d_async(
                                                 buf.as_mut_ptr(),
                                                 st.scratch.aux_slots[k].as_ptr(),
                                                 tap_bytes,
@@ -4089,7 +4089,7 @@ fn stage_worker_loop(
                         let rb = &recv_bufs.as_ref().unwrap()[in_ping];
                         check(
                             unsafe {
-                                glm5_kernels::glm5_memcpy_d2d_async(
+                                breadgin_kernels::breadgin_memcpy_d2d_async(
                                     st.scratch.streams_a.as_mut_ptr(),
                                     rb.as_ptr(),
                                     stream_bytes,
@@ -4116,7 +4116,7 @@ fn stage_worker_loop(
                         }
                         check(
                             unsafe {
-                                glm5_kernels::glm5_write_i32_8(
+                                breadgin_kernels::breadgin_write_i32_8(
                                     st.d_tokens.as_ref().unwrap().as_i32_mut_ptr(),
                                     total_s as i32,
                                     v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
@@ -4134,7 +4134,7 @@ fn stage_worker_loop(
                     }
                     check(
                         unsafe {
-                            glm5_kernels::glm5_write_i32_4(
+                            breadgin_kernels::breadgin_write_i32_4(
                                 st.scratch.d_step_params.as_i32_mut_ptr(),
                                 p[0], p[1], p[2], p[3],
                             )
@@ -4152,7 +4152,7 @@ fn stage_worker_loop(
                         if batch_warmed.contains(&bk) && !batch_graphs.contains_key(&bk) {
                             st.stream.sync()?;
                             let g = capture_graph(&st.stream, || {
-                                Glm5Engine::run_stage_batch_body(
+                                BreadginEngine::run_stage_batch_body(
                                     &st,
                                     is_first,
                                     is_last,
@@ -4170,7 +4170,7 @@ fn stage_worker_loop(
                     if let Some(g) = batch_key.and_then(|bk| batch_graphs.get(&bk)) {
                         g.launch(&st.stream)?;
                     } else {
-                        Glm5Engine::run_stage_batch_body(
+                        BreadginEngine::run_stage_batch_body(
                             &st,
                             is_first,
                             is_last,
@@ -4199,7 +4199,7 @@ fn stage_worker_loop(
                                 };
                                 check(
                                     unsafe {
-                                        glm5_kernels::glm5_memcpy_d2d_async(
+                                        breadgin_kernels::breadgin_memcpy_d2d_async(
                                             tgt.dst_ptr as *mut c_void,
                                             src,
                                             u_bytes,
@@ -4226,7 +4226,7 @@ fn stage_worker_loop(
                             xl.xfer_done_ev[out_ping].wait_on(&st.stream)?;
                             check(
                                 unsafe {
-                                    glm5_kernels::glm5_memcpy_d2d_async(
+                                    breadgin_kernels::breadgin_memcpy_d2d_async(
                                         xl.send_bufs[out_ping].as_mut_ptr(),
                                         st.scratch.streams_a.as_ptr(),
                                         stream_bytes,
@@ -4237,7 +4237,7 @@ fn stage_worker_loop(
                             for (k, buf) in xl.aux_send_bufs[out_ping].iter().enumerate() {
                                 check(
                                     unsafe {
-                                        glm5_kernels::glm5_memcpy_d2d_async(
+                                        breadgin_kernels::breadgin_memcpy_d2d_async(
                                             buf.as_mut_ptr(),
                                             st.scratch.aux_slots[k].as_ptr(),
                                             tap_bytes,

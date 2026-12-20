@@ -13,10 +13,10 @@
 //! - tokenizer.json: minimal WordLevel tokenizer with vocab_size entries.
 //! - model.safetensors.index.json + one shard with every tensor LayerWeights::load reads,
 //!   with exact names/dtypes/shapes (routed experts as packed int4 + group-128 BF16 scales
-//!   matching glm5_repack_w4a16_marlin's expected N*K/8 int32 packed layout).
+//!   matching breadgin_repack_w4a16_marlin's expected N*K/8 int32 packed layout).
 //!
 //! Usage: gen_synth_model --out <dir> [--seed 42]
-use glm5_engine::safetensors::f32_to_bf16_u16;
+use breadgin_engine::safetensors::f32_to_bf16_u16;
 use serde_json::json;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -31,7 +31,7 @@ const H_DSA: usize = 64; // num_attention_heads (MLA kernel supports H==64)
 const QK_NOPE: usize = 128;
 const V_DIM: usize = 128;
 const Q_LORA: usize = 512;
-const KV_LORA: usize = 512; // hardcoded 512 in glm5_mla_sparse_attn
+const KV_LORA: usize = 512; // hardcoded 512 in breadgin_mla_sparse_attn
 const H_LIN: usize = 32; // linear_num_heads
 const HD_LIN: usize = 128; // linear_head_dim (K==128 fast path)
 const KSZ: usize = 4; // linear_conv_kernel_dim

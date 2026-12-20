@@ -7,79 +7,79 @@ pub type CudaEventRaw = *mut c_void;
 pub type CudaGraphExecRaw = *mut c_void;
 
 extern "C" {
-    pub fn glm5_get_device_count(count: *mut i32) -> i32;
-    pub fn glm5_set_device(device: i32) -> i32;
-    pub fn glm5_sync_device() -> i32;
-    pub fn glm5_mem_get_info(free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
-    pub fn glm5_malloc(ptr: *mut *mut c_void, bytes: usize) -> i32;
-    pub fn glm5_free(ptr: *mut c_void) -> i32;
-    pub fn glm5_malloc_host(ptr: *mut *mut c_void, bytes: usize) -> i32;
-    pub fn glm5_free_host(ptr: *mut c_void) -> i32;
-    pub fn glm5_memset_zero(ptr: *mut c_void, bytes: usize) -> i32;
-    pub fn glm5_memcpy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
-    pub fn glm5_memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
-    pub fn glm5_memcpy_d2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
-    pub fn glm5_memcpy_h2d_async(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
-    pub fn glm5_memcpy_d2h_async(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
-    pub fn glm5_memcpy_d2d_async(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
-    pub fn glm5_memcpy_peer(dst: *mut c_void, dst_dev: i32, src: *const c_void, src_dev: i32, bytes: usize) -> i32;
-    pub fn glm5_memcpy_peer_async(dst: *mut c_void, dst_dev: i32, src: *const c_void, src_dev: i32, bytes: usize, stream: CudaStreamRaw) -> i32;
+    pub fn breadgin_get_device_count(count: *mut i32) -> i32;
+    pub fn breadgin_set_device(device: i32) -> i32;
+    pub fn breadgin_sync_device() -> i32;
+    pub fn breadgin_mem_get_info(free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
+    pub fn breadgin_malloc(ptr: *mut *mut c_void, bytes: usize) -> i32;
+    pub fn breadgin_free(ptr: *mut c_void) -> i32;
+    pub fn breadgin_malloc_host(ptr: *mut *mut c_void, bytes: usize) -> i32;
+    pub fn breadgin_free_host(ptr: *mut c_void) -> i32;
+    pub fn breadgin_memset_zero(ptr: *mut c_void, bytes: usize) -> i32;
+    pub fn breadgin_memcpy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+    pub fn breadgin_memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+    pub fn breadgin_memcpy_d2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+    pub fn breadgin_memcpy_h2d_async(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+    pub fn breadgin_memcpy_d2h_async(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+    pub fn breadgin_memcpy_d2d_async(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+    pub fn breadgin_memcpy_peer(dst: *mut c_void, dst_dev: i32, src: *const c_void, src_dev: i32, bytes: usize) -> i32;
+    pub fn breadgin_memcpy_peer_async(dst: *mut c_void, dst_dev: i32, src: *const c_void, src_dev: i32, bytes: usize, stream: CudaStreamRaw) -> i32;
 
-    pub fn glm5_stream_create(stream: *mut CudaStreamRaw) -> i32;
-    pub fn glm5_stream_destroy(stream: CudaStreamRaw) -> i32;
-    pub fn glm5_stream_sync(stream: CudaStreamRaw) -> i32;
-    pub fn glm5_set_stream(stream: CudaStreamRaw) -> i32;
+    pub fn breadgin_stream_create(stream: *mut CudaStreamRaw) -> i32;
+    pub fn breadgin_stream_destroy(stream: CudaStreamRaw) -> i32;
+    pub fn breadgin_stream_sync(stream: CudaStreamRaw) -> i32;
+    pub fn breadgin_set_stream(stream: CudaStreamRaw) -> i32;
 
-    pub fn glm5_event_create(ev: *mut CudaEventRaw) -> i32;
-    pub fn glm5_event_create_timing(ev: *mut CudaEventRaw) -> i32;
-    pub fn glm5_event_destroy(ev: CudaEventRaw) -> i32;
-    pub fn glm5_event_record(ev: CudaEventRaw, stream: CudaStreamRaw) -> i32;
-    pub fn glm5_event_elapsed_ms(a: CudaEventRaw, b: CudaEventRaw, ms_out: *mut f32) -> i32;
-    pub fn glm5_stream_wait_event(stream: CudaStreamRaw, ev: CudaEventRaw) -> i32;
-    pub fn glm5_doorbell_write(d_argmax: *const c_void, d_tokens: *mut c_void, eos: i32,
+    pub fn breadgin_event_create(ev: *mut CudaEventRaw) -> i32;
+    pub fn breadgin_event_create_timing(ev: *mut CudaEventRaw) -> i32;
+    pub fn breadgin_event_destroy(ev: CudaEventRaw) -> i32;
+    pub fn breadgin_event_record(ev: CudaEventRaw, stream: CudaStreamRaw) -> i32;
+    pub fn breadgin_event_elapsed_ms(a: CudaEventRaw, b: CudaEventRaw, ms_out: *mut f32) -> i32;
+    pub fn breadgin_stream_wait_event(stream: CudaStreamRaw, ev: CudaEventRaw) -> i32;
+    pub fn breadgin_doorbell_write(d_argmax: *const c_void, d_tokens: *mut c_void, eos: i32,
                                d_ctr: *mut c_void, host_doorbell: *mut c_void) -> i32;
-    pub fn glm5_doorbell_write_b(d_argmax: *const c_void, b: i32,
+    pub fn breadgin_doorbell_write_b(d_argmax: *const c_void, b: i32,
                                  d_ctr: *mut c_void, host_doorbell: *mut c_void) -> i32;
 
-    pub fn glm5_graph_begin_capture(stream: CudaStreamRaw) -> i32;
-    pub fn glm5_graph_end_capture_instantiate(stream: CudaStreamRaw, exec_out: *mut CudaGraphExecRaw) -> i32;
-    pub fn glm5_graph_launch(exec: CudaGraphExecRaw, stream: CudaStreamRaw) -> i32;
-    pub fn glm5_graph_exec_destroy(exec: CudaGraphExecRaw) -> i32;
+    pub fn breadgin_graph_begin_capture(stream: CudaStreamRaw) -> i32;
+    pub fn breadgin_graph_end_capture_instantiate(stream: CudaStreamRaw, exec_out: *mut CudaGraphExecRaw) -> i32;
+    pub fn breadgin_graph_launch(exec: CudaGraphExecRaw, stream: CudaStreamRaw) -> i32;
+    pub fn breadgin_graph_exec_destroy(exec: CudaGraphExecRaw) -> i32;
 
-    pub fn glm5_cublas_create(handle: *mut CublasHandleRaw) -> i32;
-    pub fn glm5_cublas_destroy(handle: CublasHandleRaw) -> i32;
-    pub fn glm5_cublas_set_stream(handle: CublasHandleRaw, stream: CudaStreamRaw) -> i32;
+    pub fn breadgin_cublas_create(handle: *mut CublasHandleRaw) -> i32;
+    pub fn breadgin_cublas_destroy(handle: CublasHandleRaw) -> i32;
+    pub fn breadgin_cublas_set_stream(handle: CublasHandleRaw, stream: CudaStreamRaw) -> i32;
 
-    pub fn glm5_write_i32_2(dst: *mut i32, v0: i32, v1: i32) -> i32;
-    pub fn glm5_write_i32_4(dst: *mut i32, v0: i32, v1: i32, v2: i32, v3: i32) -> i32;
-    pub fn glm5_write_i32_8(
+    pub fn breadgin_write_i32_2(dst: *mut i32, v0: i32, v1: i32) -> i32;
+    pub fn breadgin_write_i32_4(dst: *mut i32, v0: i32, v1: i32, v2: i32, v3: i32) -> i32;
+    pub fn breadgin_write_i32_8(
         dst: *mut i32, n: i32,
         v0: i32, v1: i32, v2: i32, v3: i32,
         v4: i32, v5: i32, v6: i32, v7: i32,
     ) -> i32;
 
-    pub fn glm5_embedding_bf16(embed_table: *const c_void, d_tokens: *const i32, out: *mut c_void, s: i32, d: i32) -> i32;
-    pub fn glm5_linear_bf16(handle: CublasHandleRaw, x: *const c_void, w: *const c_void, y: *mut c_void, m: i32, n: i32, k: i32) -> i32;
-    pub fn glm5_linear_bf16_to_f32(handle: CublasHandleRaw, x: *const c_void, w: *const c_void, y: *mut f32, m: i32, n: i32, k: i32) -> i32;
-    pub fn glm5_linear_bf16_to_f32_sinv(handle: CublasHandleRaw, x: *const c_void, w: *const c_void, y: *mut f32, m: i32, n: i32, k: i32) -> i32;
+    pub fn breadgin_embedding_bf16(embed_table: *const c_void, d_tokens: *const i32, out: *mut c_void, s: i32, d: i32) -> i32;
+    pub fn breadgin_linear_bf16(handle: CublasHandleRaw, x: *const c_void, w: *const c_void, y: *mut c_void, m: i32, n: i32, k: i32) -> i32;
+    pub fn breadgin_linear_bf16_to_f32(handle: CublasHandleRaw, x: *const c_void, w: *const c_void, y: *mut f32, m: i32, n: i32, k: i32) -> i32;
+    pub fn breadgin_linear_bf16_to_f32_sinv(handle: CublasHandleRaw, x: *const c_void, w: *const c_void, y: *mut f32, m: i32, n: i32, k: i32) -> i32;
     // Qwen4-only row-invariant variants (spec-decode losslessness).
-    pub fn glm5_linear_bf16_q4(handle: CublasHandleRaw, x: *const c_void, w: *const c_void, y: *mut c_void, m: i32, n: i32, k: i32) -> i32;
-    pub fn glm5_linear_bf16_to_f32_q4(handle: CublasHandleRaw, x: *const c_void, w: *const c_void, y: *mut f32, m: i32, n: i32, k: i32) -> i32;
-    pub fn glm5_linear_f32_wbf16_to_f32(x: *const f32, w_bf16: *const c_void, y: *mut f32, m: i32, n: i32, k: i32) -> i32;
+    pub fn breadgin_linear_bf16_q4(handle: CublasHandleRaw, x: *const c_void, w: *const c_void, y: *mut c_void, m: i32, n: i32, k: i32) -> i32;
+    pub fn breadgin_linear_bf16_to_f32_q4(handle: CublasHandleRaw, x: *const c_void, w: *const c_void, y: *mut f32, m: i32, n: i32, k: i32) -> i32;
+    pub fn breadgin_linear_f32_wbf16_to_f32(x: *const f32, w_bf16: *const c_void, y: *mut f32, m: i32, n: i32, k: i32) -> i32;
 
-    pub fn glm5_w4a16_gate_up_swiglu(
+    pub fn breadgin_w4a16_gate_up_swiglu(
         x_bf16: *const c_void,
         w_gate_packed: *const i32, w_gate_scale_bf16: *const c_void,
         w_up_packed: *const i32, w_up_scale_bf16: *const c_void,
         out_bf16: *mut c_void, m: i32, n_inter: i32, k: i32, swiglu_limit: f32,
     ) -> i32;
 
-    pub fn glm5_w4a16_gemv_accum(
+    pub fn breadgin_w4a16_gemv_accum(
         x_bf16: *const c_void, w_packed: *const i32, w_scale_bf16: *const c_void,
         weights_f32: *const f32, y_f32: *mut f32, m: i32, n: i32, k: i32,
     ) -> i32;
 
-    pub fn glm5_w4a16_expert_tokens_accum(
+    pub fn breadgin_w4a16_expert_tokens_accum(
         x_bf16: *const c_void, d_tok_indices: *const i32, d_tok_weights: *const f32, n_tok: i32,
         w_gate_packed: *const i32, w_gate_scale_bf16: *const c_void,
         w_up_packed: *const i32, w_up_scale_bf16: *const c_void,
@@ -88,13 +88,13 @@ extern "C" {
         hidden_size: i32, moe_inter_size: i32, swiglu_limit: f32,
     ) -> i32;
 
-    pub fn glm5_repack_w4a16_marlin(
+    pub fn breadgin_repack_w4a16_marlin(
         w_in: *const i32, s_in_bf16: *const c_void,
         w_out: *mut c_void, s_out_f16: *mut c_void,
         n: i32, k: i32,
     ) -> i32;
 
-    pub fn glm5_moe_w4a16_marlin_gpu(
+    pub fn breadgin_moe_w4a16_marlin_gpu(
         x_bf16: *const c_void,
         d_topk_idx: *const i32,
         d_topk_w: *const f32,
@@ -120,7 +120,7 @@ extern "C" {
     /// Deterministic variant (qwen4): S <= 8 goes through the prefill16
     /// partials+reduce path (the decode path's FP32 atomicAdd reduction is
     /// warp-scheduling order dependent -> run-to-run token jitter).
-    pub fn glm5_moe_w4a16_marlin_gpu_deterministic(
+    pub fn breadgin_moe_w4a16_marlin_gpu_deterministic(
         x_bf16: *const c_void,
         d_topk_idx: *const i32,
         d_topk_w: *const f32,
@@ -144,14 +144,14 @@ extern "C" {
     ) -> i32;
 
     /// Qwen4-only GEMV MoE for decode/verify batch sizes (engine default for
-    /// S <= 8; GLM5_MOE_GEMV=0 opts out). Same Marlin-repacked weight layout;
+    /// S <= 8; BREADGIN_MOE_GEMV=0 opts out). Same Marlin-repacked weight layout;
     /// scratch_inter_f16 is used as
     /// [S*topk, moe_inter_size] fp16 (NOT the Marlin [64,8,N] layout);
     /// scratch_x_f16 / dedup scratch unused. Deterministic fixed-order FP32
     /// accumulation; per-row output is bitwise independent of S; Y_f32 =
     /// sum_j w_j * down_out via the partials reduce.
     #[allow(clippy::too_many_arguments)]
-    pub fn glm5_qwen4_moe_gemv(
+    pub fn breadgin_qwen4_moe_gemv(
         x_bf16: *const c_void,
         d_topk_idx: *const i32,
         d_topk_w: *const f32,
@@ -171,7 +171,7 @@ extern "C" {
         swiglu_limit: f32,
     ) -> i32;
 
-    /// Qwen4-only PERSISTENT fused MoE decode (GLM5_MOE_PERSIST=1, default
+    /// Qwen4-only PERSISTENT fused MoE decode (BREADGIN_MOE_PERSIST=1, default
     /// OFF). ONE launch per MoE layer replacing the GEMV path's three:
     /// persistent co-resident grid, warp-granular work handout via global
     /// atomic counters (distribution only — values are never atomically
@@ -179,7 +179,7 @@ extern "C" {
     /// that completes a token's last down tile (output float4 range split
     /// across the block's warps; fixed k-order sum per element). Same
     /// Marlin-repacked weight layout and scratch contract as
-    /// [`glm5_qwen4_moe_gemv`] (scratch_inter_f16 = [S*topk, moe_inter_size]
+    /// [`breadgin_qwen4_moe_gemv`] (scratch_inter_f16 = [S*topk, moe_inter_size]
     /// fp16, scratch_partials_f32 = [S*topk, hidden] f32). `ctr` = ZEROED u32
     /// buffer of >= 256 entries (persistent counters: handout/done/arrive);
     /// the kernel re-zeroes it at the end so it stays valid across launches
@@ -187,7 +187,7 @@ extern "C" {
     /// contract identical to the GEMV path: per-row fixed-order FP32
     /// accumulation, output bitwise independent of S and run-to-run.
     #[allow(clippy::too_many_arguments)]
-    pub fn glm5_qwen4_moe_gemv_persist(
+    pub fn breadgin_qwen4_moe_gemv_persist(
         x_bf16: *const c_void,
         d_topk_idx: *const i32,
         d_topk_w: *const f32,
@@ -208,7 +208,7 @@ extern "C" {
         swiglu_limit: f32,
     ) -> i32;
 
-    pub fn glm5_moe_w4a16_gpu_all(
+    pub fn breadgin_moe_w4a16_gpu_all(
         x_bf16: *const c_void,
         d_topk_idx: *const i32,
         d_topk_w: *const f32,
@@ -227,27 +227,27 @@ extern "C" {
         swiglu_limit: f32,
     ) -> i32;
 
-    pub fn glm5_rmsnorm_bf16(x: *const c_void, weight: *const c_void, out: *mut c_void, m: i32, d: i32, eps: f32) -> i32;
-    pub fn glm5_rmsnorm_gated_bf16(x: *const c_void, gate: *const c_void, weight: *const c_void, out: *mut c_void, m: i32, num_heads: i32, head_dim: i32, eps: f32) -> i32;
-    pub fn glm5_layernorm_bf16(x: *const c_void, weight: *const c_void, bias: *const c_void, out: *mut c_void, m: i32, d: i32, eps: f32) -> i32;
-    pub fn glm5_clamped_swiglu_bf16(gate: *const c_void, up: *const c_void, out: *mut c_void, n_elems: i32, limit: f32) -> i32;
-    pub fn glm5_clamped_swiglu_fused_bf16(gate_up: *const c_void, out: *mut c_void, s: i32, inter: i32, limit: f32) -> i32;
-    pub fn glm5_swiglu_bf16(gate: *const c_void, up: *const c_void, out: *mut c_void, n_elems: i32) -> i32;
-    pub fn glm5_split_2d_bf16(src: *const c_void, out_a: *mut c_void, out_b: *mut c_void, s: i32, dim_a: i32, dim_b: i32) -> i32;
-    pub fn glm5_split_fgb_bf16(fgb_in: *const c_void, f_out: *mut c_void, g_out: *mut c_void, b_out: *mut c_void, s: i32, hd: i32, h: i32) -> i32;
-    pub fn glm5_dsa_split_norm_bf16(
+    pub fn breadgin_rmsnorm_bf16(x: *const c_void, weight: *const c_void, out: *mut c_void, m: i32, d: i32, eps: f32) -> i32;
+    pub fn breadgin_rmsnorm_gated_bf16(x: *const c_void, gate: *const c_void, weight: *const c_void, out: *mut c_void, m: i32, num_heads: i32, head_dim: i32, eps: f32) -> i32;
+    pub fn breadgin_layernorm_bf16(x: *const c_void, weight: *const c_void, bias: *const c_void, out: *mut c_void, m: i32, d: i32, eps: f32) -> i32;
+    pub fn breadgin_clamped_swiglu_bf16(gate: *const c_void, up: *const c_void, out: *mut c_void, n_elems: i32, limit: f32) -> i32;
+    pub fn breadgin_clamped_swiglu_fused_bf16(gate_up: *const c_void, out: *mut c_void, s: i32, inter: i32, limit: f32) -> i32;
+    pub fn breadgin_swiglu_bf16(gate: *const c_void, up: *const c_void, out: *mut c_void, n_elems: i32) -> i32;
+    pub fn breadgin_split_2d_bf16(src: *const c_void, out_a: *mut c_void, out_b: *mut c_void, s: i32, dim_a: i32, dim_b: i32) -> i32;
+    pub fn breadgin_split_fgb_bf16(fgb_in: *const c_void, f_out: *mut c_void, g_out: *mut c_void, b_out: *mut c_void, s: i32, hd: i32, h: i32) -> i32;
+    pub fn breadgin_dsa_split_norm_bf16(
         in_proj: *const c_void,
         q_a_ln_w: *const c_void, kv_a_ln_w: *const c_void,
         idx_k_ln_w: *const c_void, idx_k_ln_b: *const c_void,
         q_resid_out: *mut c_void, kv_a_norm_out: *mut c_void, idx_k_out: *mut c_void, idx_gate_out: *mut c_void, idx_w_out: *mut c_void,
         s: i32, q_rank: i32, kv_rank: i32, id: i32, ih: i32, rms_eps: f32, ln_eps: f32,
     ) -> i32;
-    pub fn glm5_add_bf16(a: *const c_void, b: *const c_void, out: *mut c_void, n_elems: i32) -> i32;
-    pub fn glm5_add_f32_bf16_to_bf16(a_f32: *const f32, b_bf16: *const c_void, out_bf16: *mut c_void, n_elems: i32) -> i32;
+    pub fn breadgin_add_bf16(a: *const c_void, b: *const c_void, out: *mut c_void, n_elems: i32) -> i32;
+    pub fn breadgin_add_f32_bf16_to_bf16(a_f32: *const f32, b_bf16: *const c_void, out_bf16: *mut c_void, n_elems: i32) -> i32;
 
-    pub fn glm5_mhc_expand_bf16(x_bf16: *const c_void, streams_bf16: *mut c_void, s: i32, h: i32, d: i32) -> i32;
-    pub fn glm5_mhc_head_mean_bf16(streams_bf16: *const c_void, out_bf16: *mut c_void, s: i32, h: i32, d: i32) -> i32;
-    pub fn glm5_mhc_pre_norm(
+    pub fn breadgin_mhc_expand_bf16(x_bf16: *const c_void, streams_bf16: *mut c_void, s: i32, h: i32, d: i32) -> i32;
+    pub fn breadgin_mhc_head_mean_bf16(streams_bf16: *const c_void, out_bf16: *mut c_void, s: i32, h: i32, d: i32) -> i32;
+    pub fn breadgin_mhc_pre_norm(
         handle: CublasHandleRaw,
         streams_bf16: *const c_void, fn_bf16: *const c_void, base_f32: *const f32, scale_f32: *const f32,
         norm_weight_bf16: *const c_void,
@@ -255,32 +255,32 @@ extern "C" {
         collapsed_bf16: *mut c_void, normed_bf16: *mut c_void,
         s: i32, h: i32, d: i32, rms_eps: f32, hc_eps: f32, sinkhorn_iters: i32,
     ) -> i32;
-    pub fn glm5_mhc_pre(
+    pub fn breadgin_mhc_pre(
         streams_bf16: *const c_void, fn_bf16: *const c_void, base_f32: *const f32, scale_f32: *const f32,
         scratch_flat_f32: *mut f32, scratch_mix_f32: *mut f32, post_f32: *mut f32, comb_f32: *mut f32,
         collapsed_bf16: *mut c_void, s: i32, h: i32, d: i32, rms_eps: f32, hc_eps: f32, sinkhorn_iters: i32,
     ) -> i32;
-    pub fn glm5_mhc_combine(
+    pub fn breadgin_mhc_combine(
         residual_bf16: *const c_void, sublayer_bf16: *const c_void, post_f32: *const f32, comb_f32: *const f32,
         out_streams_bf16: *mut c_void, s: i32, h: i32, d: i32,
     ) -> i32;
 
-    pub fn glm5_causal_conv1d_silu_bf16(
+    pub fn breadgin_causal_conv1d_silu_bf16(
         x_in_bf16: *const c_void, weight_bf16: *const c_void, conv_state_bf16: *mut c_void, x_out_bf16: *mut c_void,
         s: i32, c: i32, k: i32,
     ) -> i32;
 
-    pub fn glm5_causal_conv1d_silu_spec_bf16(
+    pub fn breadgin_causal_conv1d_silu_spec_bf16(
         x_in_bf16: *const c_void, weight_bf16: *const c_void, conv_state_in_bf16: *const c_void,
         conv_hist_out_bf16: *mut c_void, x_out_bf16: *mut c_void, s: i32, c: i32, k: i32,
     ) -> i32;
 
-    pub fn glm5_causal_conv1d_silu_spec_d_bf16(
+    pub fn breadgin_causal_conv1d_silu_spec_d_bf16(
         x_in_bf16: *const c_void, weight_bf16: *const c_void, conv_state_bf16: *mut c_void,
         conv_hist_bf16: *mut c_void, d_prev_accept: *const i32, x_out_bf16: *mut c_void, s: i32, c: i32, k: i32,
     ) -> i32;
 
-    pub fn glm5_causal_conv1d_silu_qkv_bf16(
+    pub fn breadgin_causal_conv1d_silu_qkv_bf16(
         qkv_in_bf16: *const c_void,
         w_q: *const c_void, w_k: *const c_void, w_v: *const c_void,
         st_q: *mut c_void, st_k: *mut c_void, st_v: *mut c_void,
@@ -288,7 +288,7 @@ extern "C" {
         s: i32, c: i32, k: i32,
     ) -> i32;
 
-    pub fn glm5_causal_conv1d_silu_qkv_spec_d_bf16(
+    pub fn breadgin_causal_conv1d_silu_qkv_spec_d_bf16(
         qkv_in_bf16: *const c_void,
         w_q: *const c_void, w_k: *const c_void, w_v: *const c_void,
         st_q: *mut c_void, st_k: *mut c_void, st_v: *mut c_void,
@@ -298,7 +298,7 @@ extern "C" {
         s: i32, c: i32, k: i32,
     ) -> i32;
 
-    pub fn glm5_kda_save_pending(
+    pub fn breadgin_kda_save_pending(
         q_in: *const c_void, k_in: *const c_void, v_in: *const c_void,
         g_in: *const f32, beta_in: *const f32,
         pq_out: *mut c_void, pk_out: *mut c_void, pv_out: *mut c_void,
@@ -306,18 +306,18 @@ extern "C" {
         s: i32, qkv_dim: i32, num_heads: i32,
     ) -> i32;
 
-    pub fn glm5_kda_forget_beta(
+    pub fn breadgin_kda_forget_beta(
         fg_raw_bf16: *const c_void, dt_bias_f32: *const f32, a_log_f32: *const f32, b_raw_bf16: *const c_void,
         g_out_f32: *mut f32, beta_out_f32: *mut f32, s: i32, h: i32, d: i32, lower_bound: f32,
     ) -> i32;
 
-    pub fn glm5_kda_recurrent(
+    pub fn breadgin_kda_recurrent(
         q_bf16: *const c_void, k_bf16: *const c_void, v_bf16: *const c_void,
         g_f32: *const f32, beta_f32: *const f32, state_f32: *mut f32, out_bf16: *mut c_void,
         s: i32, h: i32, d: i32,
     ) -> i32;
 
-    pub fn glm5_kda_recurrent_spec(
+    pub fn breadgin_kda_recurrent_spec(
         prev_q_bf16: *const c_void, prev_k_bf16: *const c_void, prev_v_bf16: *const c_void,
         prev_g_f32: *const f32, prev_beta_f32: *const f32, prev_accept: i32,
         q_bf16: *const c_void, k_bf16: *const c_void, v_bf16: *const c_void,
@@ -325,7 +325,7 @@ extern "C" {
         state_committed_f32: *mut f32, out_bf16: *mut c_void, h: i32, d: i32,
     ) -> i32;
 
-    pub fn glm5_kda_recurrent_spec_d(
+    pub fn breadgin_kda_recurrent_spec_d(
         prev_q_bf16: *const c_void, prev_k_bf16: *const c_void, prev_v_bf16: *const c_void,
         prev_g_f32: *const f32, prev_beta_f32: *const f32, d_prev_accept: *const i32,
         q_bf16: *const c_void, k_bf16: *const c_void, v_bf16: *const c_void,
@@ -339,26 +339,26 @@ extern "C" {
     // v/out [B,S,HV,128] bf16, g/beta [B,S,HV] f32, state [B,HV,128,128] f32.
     // -----------------------------------------------------------------------
 
-    pub fn glm5_qgdn_conv1d_silu(
+    pub fn breadgin_qgdn_conv1d_silu(
         x_in_bf16: *const c_void, w_bf16: *const c_void,
         st_in_bf16: *const c_void, st_out_bf16: *mut c_void,
         y_out_bf16: *mut c_void, s: i32, c: i32, k: i32, b: i32,
     ) -> i32;
 
-    pub fn glm5_qgdn_gating(
+    pub fn breadgin_qgdn_gating(
         a_bf16: *const c_void, b_bf16: *const c_void,
         a_log_f32: *const f32, dt_bias_f32: *const f32,
         g_out_f32: *mut f32, beta_out_f32: *mut f32, n: i32, hv: i32,
     ) -> i32;
 
-    pub fn glm5_qgdn_recurrent(
+    pub fn breadgin_qgdn_recurrent(
         q_bf16: *const c_void, k_bf16: *const c_void, v_bf16: *const c_void,
         g_f32: *const f32, beta_f32: *const f32,
         state_f32: *mut f32, out_bf16: *mut c_void,
         s: i32, b: i32, hk: i32, hv: i32,
     ) -> i32;
 
-    pub fn glm5_qgdn_recurrent_spec(
+    pub fn breadgin_qgdn_recurrent_spec(
         prev_q_bf16: *const c_void, prev_k_bf16: *const c_void, prev_v_bf16: *const c_void,
         prev_g_f32: *const f32, prev_beta_f32: *const f32, prev_accept: i32,
         q_bf16: *const c_void, k_bf16: *const c_void, v_bf16: *const c_void,
@@ -367,7 +367,7 @@ extern "C" {
         b: i32, hk: i32, hv: i32,
     ) -> i32;
 
-    pub fn glm5_qgdn_prefill(
+    pub fn breadgin_qgdn_prefill(
         q_bf16: *const c_void, k_bf16: *const c_void, v_bf16: *const c_void,
         g_f32: *const f32, beta_f32: *const f32,
         state_f32: *mut f32, out_bf16: *mut c_void,
@@ -375,13 +375,13 @@ extern "C" {
     ) -> i32;
 
     // Qwen4 DFlash2 spec-decode deferred state commit (qwen4-only).
-    pub fn glm5_qgdn_conv1d_silu_spec_d(
+    pub fn breadgin_qgdn_conv1d_silu_spec_d(
         x_in_bf16: *const c_void, w_bf16: *const c_void,
         st_bf16: *mut c_void, hist_bf16: *mut c_void,
         d_prev_accept: *const i32,
         y_out_bf16: *mut c_void, s: i32, c: i32, k: i32,
     ) -> i32;
-    pub fn glm5_qgdn_recurrent_spec_d(
+    pub fn breadgin_qgdn_recurrent_spec_d(
         prev_q_bf16: *const c_void, prev_k_bf16: *const c_void, prev_v_bf16: *const c_void,
         prev_g_f32: *const f32, prev_beta_f32: *const f32,
         d_prev_accept: *const i32,
@@ -390,7 +390,7 @@ extern "C" {
         state_committed_f32: *mut f32, out_bf16: *mut c_void,
         b: i32, hk: i32, hv: i32,
     ) -> i32;
-    pub fn glm5_qgdn_save_pending(
+    pub fn breadgin_qgdn_save_pending(
         q_bf16: *const c_void, k_bf16: *const c_void, v_bf16: *const c_void,
         g_f32: *const f32, beta_f32: *const f32,
         pq_bf16: *mut c_void, pk_bf16: *mut c_void, pv_bf16: *mut c_void,
@@ -398,7 +398,7 @@ extern "C" {
         s: i32, qk_dim: i32, v_dim: i32, hv: i32,
     ) -> i32;
 
-    pub fn glm5_qgdn_norm_gate(
+    pub fn breadgin_qgdn_norm_gate(
         x_bf16: *const c_void, z_bf16: *const c_void, w_bf16: *const c_void,
         out_bf16: *mut c_void, n: i32, hv: i32, d: i32,
     ) -> i32;
@@ -407,7 +407,7 @@ extern "C" {
     // output (per-token [q | k | v]), computes gates in-kernel, applies
     // RMSNormGated + sigmoid z gate in the epilogue. Bitwise-identical to the
     // unfused {split, gating, recurrent, norm_gate} sequence.
-    pub fn glm5_qgdn_recurrent_fused(
+    pub fn breadgin_qgdn_recurrent_fused(
         y_fused_bf16: *const c_void,
         a_bf16: *const c_void, b_bf16: *const c_void,
         a_log_f32: *const f32, dt_bias_f32: *const f32,
@@ -415,7 +415,7 @@ extern "C" {
         state_f32: *mut f32, out_bf16: *mut c_void,
         s: i32, b: i32, hk: i32, hv: i32,
     ) -> i32;
-    pub fn glm5_qgdn_recurrent_fused_spec_d(
+    pub fn breadgin_qgdn_recurrent_fused_spec_d(
         prev_q_bf16: *const c_void, prev_k_bf16: *const c_void, prev_v_bf16: *const c_void,
         prev_g_f32: *const f32, prev_beta_f32: *const f32,
         d_prev_accept: *const i32,
@@ -427,7 +427,7 @@ extern "C" {
         state_committed_f32: *mut f32, out_bf16: *mut c_void,
         b: i32, hk: i32, hv: i32,
     ) -> i32;
-    pub fn glm5_qgdn_save_pending_fused(
+    pub fn breadgin_qgdn_save_pending_fused(
         y_fused_bf16: *const c_void,
         a_bf16: *const c_void, b_bf16: *const c_void,
         a_log_f32: *const f32, dt_bias_f32: *const f32,
@@ -440,13 +440,13 @@ extern "C" {
     // Qwen4 QSA (Qwen-Sparse-Attention) — math: notes/qwen4/QSA_MATH.md.
     // -----------------------------------------------------------------------
 
-    pub fn glm5_qsa_rope(
+    pub fn breadgin_qsa_rope(
         q_bf16: *mut c_void, k_bf16: *mut c_void,
         cos_f32: *const f32, sin_f32: *const f32,
         s: i32, b: i32, hq: i32, hkv: i32, d: i32,
     ) -> i32;
 
-    pub fn glm5_qsa_pool_append(
+    pub fn breadgin_qsa_pool_append(
         k_raw_bf16: *const c_void, cos_f32: *const f32, sin_f32: *const f32,
         tail_k_bf16: *mut c_void, tail_cs_f32: *mut f32,
         d_past: *const i32, pool_bf16: *mut c_void, w_bf16: *const c_void,
@@ -454,12 +454,12 @@ extern "C" {
     ) -> i32;
 
     // Qwen4 DFlash2 spec-decode deferred QSA tail commit (qwen4-only).
-    pub fn glm5_qsa_tail_roll_d(
+    pub fn breadgin_qsa_tail_roll_d(
         hist_k_bf16: *const c_void, hist_cs_f32: *const f32,
         d_prev_accept: *const i32,
         tail_k_bf16: *mut c_void, tail_cs_f32: *mut f32,
     ) -> i32;
-    pub fn glm5_qsa_tail_update_spec_d(
+    pub fn breadgin_qsa_tail_update_spec_d(
         k_raw_bf16: *const c_void, cos_f32: *const f32, sin_f32: *const f32,
         d_past: *const i32,
         tail_k_bf16: *const c_void, tail_cs_f32: *const f32,
@@ -467,13 +467,13 @@ extern "C" {
         s: i32, b: i32,
     ) -> i32;
 
-    pub fn glm5_qsa_indexer_topk(
+    pub fn breadgin_qsa_indexer_topk(
         q_idx_bf16: *const c_void, pool_bf16: *const c_void,
         d_past: *const i32, indices_out: *mut i32,
         s: i32, b: i32, max_blocks: i32,
     ) -> i32;
 
-    pub fn glm5_qsa_attn(
+    pub fn breadgin_qsa_attn(
         q_bf16: *const c_void, k_cache_bf16: *const c_void, v_cache_bf16: *const c_void,
         indices_i32: *const i32, out_bf16: *mut c_void,
         s: i32, b: i32, max_seq: i32, hq: i32, hkv: i32,
@@ -481,22 +481,22 @@ extern "C" {
 
     // MTP-only QSA variants (drafter path ONLY; shared kernels untouched).
     // Bitwise-identical outputs, restructured for tiny batch (S=1..2, B=1).
-    pub fn glm5_qsa_indexer_topk_mtp(
+    pub fn breadgin_qsa_indexer_topk_mtp(
         q_idx_bf16: *const c_void, pool_bf16: *const c_void,
         d_past: *const i32, indices_out: *mut i32,
         s: i32, b: i32, max_blocks: i32,
     ) -> i32;
 
-    /// MAIN-MODEL-PATH parallel variant of `glm5_qsa_indexer_topk` (engine
-    /// default for decode S==1; GLM5_QSA_TOPK_PAR=0 opts out): MTP-variant
+    /// MAIN-MODEL-PATH parallel variant of `breadgin_qsa_indexer_topk` (engine
+    /// default for decode S==1; BREADGIN_QSA_TOPK_PAR=0 opts out): MTP-variant
     /// rank-count selection, BITWISE-identical
     /// output (same blocks, same order, ties -> lowest index).
-    pub fn glm5_qsa_indexer_topk_par(
+    pub fn breadgin_qsa_indexer_topk_par(
         q_idx_bf16: *const c_void, pool_bf16: *const c_void,
         d_past: *const i32, indices_out: *mut i32,
         s: i32, b: i32, max_blocks: i32,
     ) -> i32;
-    pub fn glm5_qsa_attn_mtp(
+    pub fn breadgin_qsa_attn_mtp(
         q_bf16: *const c_void, k_cache_bf16: *const c_void, v_cache_bf16: *const c_void,
         indices_i32: *const i32, out_bf16: *mut c_void,
         s: i32, b: i32, max_seq: i32, hq: i32, hkv: i32,
@@ -508,40 +508,40 @@ extern "C" {
     // the GLM sigmoid router / mHC (RouterKind dispatch); GLM kernels untouched.
     // -----------------------------------------------------------------------
 
-    pub fn glm5_qwen4_router_topk(
+    pub fn breadgin_qwen4_router_topk(
         logits_f32: *const f32, topk_idx_out: *mut i32, topk_weights_out: *mut f32,
         s: i32, e: i32, k: i32,
     ) -> i32;
-    pub fn glm5_qwen4_router_topk_hist(
+    pub fn breadgin_qwen4_router_topk_hist(
         logits_f32: *const f32, topk_idx_out: *mut i32, topk_weights_out: *mut f32,
         expert_hist_u32: *mut u32, s: i32, e: i32, k: i32,
     ) -> i32;
-    pub fn glm5_qhc_norm(
+    pub fn breadgin_qhc_norm(
         x_bf16: *const c_void, w_bf16: *const c_void, out_bf16: *mut c_void,
         s: i32, c: i32, g: i32, eps: f32,
     ) -> i32;
-    pub fn glm5_qhc_silu_div(x_bf16: *const c_void, y_bf16: *mut c_void, n: i64, div: f32) -> i32;
-    pub fn glm5_qhc_sigmoid2_div(x_bf16: *const c_void, y_bf16: *mut c_void, n: i64, div: f32) -> i32;
-    pub fn glm5_qhc_sigmoid(x_bf16: *const c_void, y_bf16: *mut c_void, n: i64) -> i32;
-    pub fn glm5_qhc_mix_mean(
+    pub fn breadgin_qhc_silu_div(x_bf16: *const c_void, y_bf16: *mut c_void, n: i64, div: f32) -> i32;
+    pub fn breadgin_qhc_sigmoid2_div(x_bf16: *const c_void, y_bf16: *mut c_void, n: i64, div: f32) -> i32;
+    pub fn breadgin_qhc_sigmoid(x_bf16: *const c_void, y_bf16: *mut c_void, n: i64) -> i32;
+    pub fn breadgin_qhc_mix_mean(
         mix_w_bf16: *const c_void, normed_bf16: *const c_void, out_bf16: *mut c_void,
         s: i32, hc: i32, h: i32,
     ) -> i32;
-    pub fn glm5_qhc_inject_apply(
+    pub fn breadgin_qhc_inject_apply(
         hyper_bf16: *const c_void, layer_out_bf16: *const c_void, inj_w_bf16: *const c_void,
         out_bf16: *mut c_void, s: i32, hc: i32, h: i32, inj_stride: i32,
     ) -> i32;
-    pub fn glm5_qhc_fused_down(
+    pub fn breadgin_qhc_fused_down(
         x_bf16: *const c_void, w_norm_bf16: *const c_void, w_down_bf16: *const c_void,
         inv_rms_f32: *mut f32, normed_bf16: *mut c_void, low_bf16: *mut c_void,
         s: i32, d: i32, hc: i32, lr: i32, eps: f32,
     ) -> i32;
-    pub fn glm5_qhc_fused_up(
+    pub fn breadgin_qhc_fused_up(
         normed_bf16: *const c_void, w_up_bf16: *const c_void, w_inj_bf16: *const c_void,
         low_bf16: *const c_void, mixw_bf16: *mut c_void, mixed_bf16: *mut c_void,
         inj_bf16: *mut c_void, s: i32, d: i32, hc: i32, lr: i32,
     ) -> i32;
-    pub fn glm5_qgdn_proj_grouped(
+    pub fn breadgin_qgdn_proj_grouped(
         x_bf16: *const c_void,
         w_qkv: *const c_void, y_qkv: *mut c_void, n_qkv: i32,
         w_a: *const c_void, y_a: *mut c_void, n_a: i32,
@@ -549,7 +549,7 @@ extern "C" {
         w_z: *const c_void, y_z: *mut c_void, n_z: i32,
         m: i32, k: i32,
     ) -> i32;
-    pub fn glm5_qgdn_proj_grouped_int8(
+    pub fn breadgin_qgdn_proj_grouped_int8(
         x_bf16: *const c_void,
         w_qkv_i8: *const c_void, s_qkv: *const c_void, y_qkv: *mut c_void, n_qkv: i32,
         w_a: *const c_void, y_a: *mut c_void, n_a: i32,
@@ -557,54 +557,54 @@ extern "C" {
         w_z_i8: *const c_void, s_z: *const c_void, y_z: *mut c_void, n_z: i32,
         m: i32, k: i32,
     ) -> i32;
-    pub fn glm5_qgdn_out_i8(
+    pub fn breadgin_qgdn_out_i8(
         x_bf16: *const c_void, w_i8: *const c_void, s_bf16: *const c_void,
         y_bf16: *mut c_void, m: i32, n: i32, k: i32,
     ) -> i32;
-    pub fn glm5_qgdn_out_i8_splitk(
+    pub fn breadgin_qgdn_out_i8_splitk(
         x_bf16: *const c_void, w_i8: *const c_void, s_bf16: *const c_void,
         part_f32: *mut c_void, y_bf16: *mut c_void, m: i32, n: i32, k: i32,
     ) -> i32;
-    pub fn glm5_qgdn_quant_i8(
+    pub fn breadgin_qgdn_quant_i8(
         w_bf16: *const c_void, w_i8: *mut c_void, s_bf16: *mut c_void,
         n: i32, k: i32,
     ) -> i32;
-    pub fn glm5_qhc_down_inj_i8_splitk(
+    pub fn breadgin_qhc_down_inj_i8_splitk(
         x_bf16: *const c_void, w_norm_bf16: *const c_void,
         w_down_i8: *const c_void, s_down: *const c_void,
         w_inj_i8: *const c_void, s_inj: *const c_void,
         part_f32: *mut c_void, y_down_bf16: *mut c_void, y_inj_bf16: *mut c_void,
         m: i32, k: i32, has_inj: i32, div: f32, hc: i32, eps: f32,
     ) -> i32;
-    pub fn glm5_qhc_up_i8(
+    pub fn breadgin_qhc_up_i8(
         x_bf16: *const c_void, w_i8: *const c_void, s_bf16: *const c_void,
         y_bf16: *mut c_void, m: i32, n: i32, k: i32,
     ) -> i32;
-    pub fn glm5_qhc_mix_mean_norm(
+    pub fn breadgin_qhc_mix_mean_norm(
         mix_w_bf16: *const c_void, x_bf16: *const c_void, w_norm_bf16: *const c_void,
         out_bf16: *mut c_void, s: i32, hc: i32, h: i32, eps: f32,
     ) -> i32;
-    pub fn glm5_lm_head_fast(
+    pub fn breadgin_lm_head_fast(
         x_bf16: *const c_void, w_bf16: *const c_void, y_f32: *mut f32,
         m: i32, n: i32, k: i32,
     ) -> i32;
-    pub fn glm5_qple_hash_gather(
+    pub fn breadgin_qple_hash_gather(
         tok_cur: *const i32, tok_prev1: *const i32, tok_prev2: *const i32,
         multipliers: *const u64, head_sizes: *const u64, head_offsets: *const u64,
         table_fp8: *const c_void, weight_scale_bf16: *const c_void,
         out_bf16: *mut c_void, s: i32, heads: i32, heads_per_block: i32, row_dim: i32,
     ) -> i32;
-    pub fn glm5_qple_gate_value(
+    pub fn breadgin_qple_gate_value(
         key_normed_bf16: *const c_void, query_normed_bf16: *const c_void,
         value_bf16: *const c_void, gated_bf16: *mut c_void,
         s: i32, hc: i32, h: i32,
     ) -> i32;
-    pub fn glm5_qple_conv1d_silu(
+    pub fn breadgin_qple_conv1d_silu(
         x_bf16: *const c_void, w_bf16: *const c_void, state_bf16: *mut c_void,
         residual_bf16: *const c_void, y_bf16: *mut c_void,
         s: i32, c: i32, k: i32, dil: i32,
     ) -> i32;
-    pub fn glm5_qple_conv1d_silu_spec_d(
+    pub fn breadgin_qple_conv1d_silu_spec_d(
         x_bf16: *const c_void, w_bf16: *const c_void, state_bf16: *mut c_void,
         hist_bf16: *mut c_void, d_prev_accept: *const i32,
         residual_bf16: *const c_void, y_bf16: *mut c_void,
@@ -613,21 +613,21 @@ extern "C" {
 
     // Qwen4 forward glue kernels (wiring helpers; graph-safe). Math:
     // notes/qwen4/QSA_MATH.md + HC_PLE_ROUTER_MATH.md.
-    pub fn glm5_qsa_split_qgate(
+    pub fn breadgin_qsa_split_qgate(
         src_bf16: *const c_void, q_out_bf16: *mut c_void, gate_out_bf16: *mut c_void,
         s: i32, h: i32, d: i32,
     ) -> i32;
-    pub fn glm5_qsa_head_norm(
+    pub fn breadgin_qsa_head_norm(
         x_bf16: *const c_void, w_bf16: *const c_void, out_bf16: *mut c_void,
         s: i32, h: i32, d: i32, eps: f32,
     ) -> i32;
-    pub fn glm5_qsa_cache_append(
+    pub fn breadgin_qsa_cache_append(
         k_bf16: *const c_void, v_bf16: *const c_void,
         k_cache_bf16: *mut c_void, v_cache_bf16: *mut c_void,
         d_past: *const i32, s: i32, hkv: i32, d: i32, max_seq: i32,
     ) -> i32;
-    pub fn glm5_qsa_mul_sigmoid(out_bf16: *mut c_void, gate_bf16: *const c_void, n: i64) -> i32;
-    pub fn glm5_qwen4_shared_gate(
+    pub fn breadgin_qsa_mul_sigmoid(out_bf16: *mut c_void, gate_bf16: *const c_void, n: i64) -> i32;
+    pub fn breadgin_qwen4_shared_gate(
         gate_bf16: *const c_void, shared_bf16: *const c_void, routed_f32: *const f32,
         out_bf16: *mut c_void, s: i32, d: i32,
     ) -> i32;
@@ -635,143 +635,143 @@ extern "C" {
     // Qwen4 MTP routed-MoE GPU accumulation (qwen4-only): out[s,d] =
     // sum_k w[s,k]*y[(s*K+k)*D+d], f32, k-ascending order (bitwise identical
     // to the old host accumulation). y [S*K, D] f32, w [S,K] f32, out [S,D] f32.
-    pub fn glm5_qwen4_moe_scatter_add(
+    pub fn breadgin_qwen4_moe_scatter_add(
         y_f32: *const f32, w_f32: *const f32, out_f32: *mut f32,
         s: i32, k: i32, d: i32,
     ) -> i32;
 
-    pub fn glm5_dsa_append_caches_d(
+    pub fn breadgin_dsa_append_caches_d(
         kv_cache_bf16: *mut c_void, idx_k_cache_bf16: *mut c_void, idx_gate_cache_bf16: *mut c_void,
         kv_a_norm_bf16: *const c_void, idx_k_bf16: *const c_void, idx_gate_bf16: *const c_void,
         d_past_len: *const i32, s: i32, kv_lora_rank: i32, index_head_dim: i32,
     ) -> i32;
 
-    pub fn glm5_dsa_compress_pools_d(
+    pub fn breadgin_dsa_compress_pools_d(
         idx_k_cache_bf16: *const c_void, idx_gate_cache_bf16: *const c_void, ape_bf16: *const c_void,
         pool_keys_cache_bf16: *mut c_void, d_past_len: *const i32, s: i32, kpool: i32, head_dim: i32,
     ) -> i32;
 
-    pub fn glm5_dsa_indexer_topk_d(
+    pub fn breadgin_dsa_indexer_topk_d(
         idx_q_bf16: *const c_void, weights_raw_bf16: *const c_void, pool_keys_cache_bf16: *const c_void,
         topk_indices_out: *mut i32, s: i32, d_past_len: *const i32, n_heads: i32, head_dim: i32, kpool: i32, index_topk: i32,
     ) -> i32;
 
-    pub fn glm5_dsa_compress_pools(
+    pub fn breadgin_dsa_compress_pools(
         idx_k_cache_bf16: *const c_void, idx_gate_cache_bf16: *const c_void, ape_bf16: *const c_void,
         pool_keys_cache_bf16: *mut c_void, start_pool: i32, end_pool: i32, kpool: i32, head_dim: i32,
     ) -> i32;
 
-    pub fn glm5_dsa_indexer_topk(
+    pub fn breadgin_dsa_indexer_topk(
         idx_q_bf16: *const c_void, weights_raw_bf16: *const c_void, pool_keys_cache_bf16: *const c_void,
         topk_indices_out: *mut i32, s: i32, past_len: i32, n_heads: i32, head_dim: i32, kpool: i32, index_topk: i32,
     ) -> i32;
 
-    pub fn glm5_mla_absorb_q(
+    pub fn breadgin_mla_absorb_q(
         handle: CublasHandleRaw, q_bf16: *const c_void, kv_b_weight_bf16: *const c_void, q_abs_bf16: *mut c_void,
         s: i32, h: i32, qk_dim: i32, v_dim: i32, kv_lora_rank: i32,
     ) -> i32;
 
-    pub fn glm5_mla_sparse_attn(
+    pub fn breadgin_mla_sparse_attn(
         q_abs_bf16: *const c_void, kv_cache_bf16: *const c_void, topk_indices: *const i32,
         latent_out_bf16: *mut c_void, s: i32, h: i32, kv_lora_rank: i32, topk_width: i32, scale: f32,
     ) -> i32;
 
-    pub fn glm5_mla_unabsorb_v(
+    pub fn breadgin_mla_unabsorb_v(
         handle: CublasHandleRaw, latent_out_bf16: *const c_void, kv_b_weight_bf16: *const c_void, attn_out_bf16: *mut c_void,
         s: i32, h: i32, qk_dim: i32, v_dim: i32, kv_lora_rank: i32,
     ) -> i32;
 
-    pub fn glm5_moe_router_topk(
+    pub fn breadgin_moe_router_topk(
         router_logits_f32: *const f32, bias_f32: *const f32, topk_idx_out: *mut i32, topk_weights_out: *mut f32,
         s: i32, e: i32, k: i32, norm_topk_prob: i32, scaling_factor: f32,
     ) -> i32;
 
-    pub fn glm5_moe_router_topk_hist(
+    pub fn breadgin_moe_router_topk_hist(
         router_logits_f32: *const f32, bias_f32: *const f32, topk_idx_out: *mut i32, topk_weights_out: *mut f32,
         expert_hist_u32: *mut u32, s: i32, e: i32, k: i32, norm_topk_prob: i32, scaling_factor: f32,
     ) -> i32;
 
-    pub fn glm5_argmax_batch_f32_dev(logits_f32: *const f32, s: i32, v: i32, d_out_ids: *mut i32) -> i32;
-    pub fn glm5_argmax_batch_f32(
+    pub fn breadgin_argmax_batch_f32_dev(logits_f32: *const f32, s: i32, v: i32, d_out_ids: *mut i32) -> i32;
+    pub fn breadgin_argmax_batch_f32(
         logits_f32: *const f32, s: i32, v: i32, d_scratch_ids: *mut i32, out_ids_host: *mut i32,
     ) -> i32;
-    pub fn glm5_argmax_f32(logits_f32: *const f32, v: i32, out_id_host: *mut i32) -> i32;
+    pub fn breadgin_argmax_f32(logits_f32: *const f32, v: i32, out_id_host: *mut i32) -> i32;
 
     // DFlash2 kernels
-    pub fn glm5_dflash2_grouped_conv(
+    pub fn breadgin_dflash2_grouped_conv(
         x_bf16: *const c_void, coeffs_bf16: *const c_void, base_bf16: *const c_void, out_bf16: *mut c_void,
         b: i32, d: i32, group_size: i32, taps: i32, side: i32,
     ) -> i32;
 
-    pub fn glm5_rmsnorm_rope_neox_bf16(
+    pub fn breadgin_rmsnorm_rope_neox_bf16(
         x_bf16: *mut c_void, norm_weight_bf16: *const c_void, start_pos: i32,
         s: i32, h: i32, head_dim: i32, eps: f32, rope_theta: f32,
     ) -> i32;
 
-    pub fn glm5_dflash2_gqa_attn_bf16(
+    pub fn breadgin_dflash2_gqa_attn_bf16(
         q_bf16: *const c_void, k_ctx_bf16: *const c_void, v_ctx_bf16: *const c_void,
         k_blk_bf16: *const c_void, v_blk_bf16: *const c_void, out_bf16: *mut c_void,
         b: i32, ctx_start: i32, ctx_len: i32, num_q_heads: i32, num_kv_heads: i32, head_dim: i32,
     ) -> i32;
 
-    pub fn glm5_dflash2_conv_add_rmsnorm(
+    pub fn breadgin_dflash2_conv_add_rmsnorm(
         x_bf16: *const c_void, coeffs_bf16: *const c_void, base_bf16: *const c_void,
         h_a_inout_bf16: *mut c_void, norm_w_bf16: *const c_void, normed_out_bf16: *mut c_void,
         b: i32, d: i32, group_size: i32, taps: i32, eps: f32,
     ) -> i32;
-    pub fn glm5_dflash2_pack_aux5(
+    pub fn breadgin_dflash2_pack_aux5(
         t0: *const c_void, t1: *const c_void, t2: *const c_void, t3: *const c_void, t4: *const c_void,
         aux_concat_bf16: *mut c_void, n_accept: i32, d: i32,
     ) -> i32;
-    pub fn glm5_dflash2_ctx_kv_rope_ring_store(
+    pub fn breadgin_dflash2_ctx_kv_rope_ring_store(
         kv_in_bf16: *const c_void, k_norm_w_bf16: *const c_void,
         k_ring_bf16: *mut c_void, v_ring_bf16: *mut c_void,
         n: i32, start_pos: i32, ring_cap: i32, h_kv: i32, head_dim: i32, eps: f32, rope_theta: f32,
     ) -> i32;
 
-    pub fn glm5_rmsnorm_rope_neox_d_bf16(
+    pub fn breadgin_rmsnorm_rope_neox_d_bf16(
         x_bf16: *mut c_void, norm_weight_bf16: *const c_void, d_start_pos: *const i32,
         s: i32, h: i32, head_dim: i32, eps: f32, rope_theta: f32,
     ) -> i32;
 
-    pub fn glm5_dflash2_split_qkv_rope_d_bf16(
+    pub fn breadgin_dflash2_split_qkv_rope_d_bf16(
         qkv_in_bf16: *const c_void, q_norm_bf16: *const c_void, k_norm_bf16: *const c_void,
         d_start_pos: *const i32, q_out_bf16: *mut c_void, k_out_bf16: *mut c_void, v_out_bf16: *mut c_void,
         b: i32, num_q_heads: i32, num_kv_heads: i32, head_dim: i32, eps: f32, rope_theta: f32,
     ) -> i32;
 
-    pub fn glm5_dflash2_gqa_attn_d_bf16(
+    pub fn breadgin_dflash2_gqa_attn_d_bf16(
         q_bf16: *const c_void, k_ctx_bf16: *const c_void, v_ctx_bf16: *const c_void,
         k_blk_bf16: *const c_void, v_blk_bf16: *const c_void, out_bf16: *mut c_void,
         b: i32, d_ctx_params: *const i32, num_q_heads: i32, num_kv_heads: i32, head_dim: i32,
     ) -> i32;
 
-    pub fn glm5_dflash2_select_tokens_d(
+    pub fn breadgin_dflash2_select_tokens_d(
         logits_f32: *const f32, h_sel_bf16: *const c_void, pred_cb_bf16: *const c_void, succ_cb_bf16: *const c_void,
         d_anchor_id: *const i32, num_steps: i32, v: i32, rank: i32, top_k: i32,
         d_cand_ids: *mut i32, d_cand_logits: *mut f32, d_out_ids: *mut i32,
     ) -> i32;
 
-    pub fn glm5_dflash2_select_tokens(
+    pub fn breadgin_dflash2_select_tokens(
         logits_f32: *const f32, h_sel_bf16: *const c_void, pred_cb_bf16: *const c_void, succ_cb_bf16: *const c_void,
         anchor_token_id: i32, num_steps: i32, v: i32, rank: i32, top_k: i32,
         d_cand_ids: *mut i32, d_cand_logits: *mut f32, d_out_ids: *mut i32, out_draft_ids_host: *mut i32,
     ) -> i32;
 
-    pub fn glm5_add_bias_bf16(x_inout_bf16: *mut c_void, bias_bf16: *const c_void, m: i32, n: i32) -> i32;
-    pub fn glm5_gelu_exact_bf16(x_inout_bf16: *mut c_void, n_elems: i32) -> i32;
-    pub fn glm5_vision_qkv_norm_rope_bf16(
+    pub fn breadgin_add_bias_bf16(x_inout_bf16: *mut c_void, bias_bf16: *const c_void, m: i32, n: i32) -> i32;
+    pub fn breadgin_gelu_exact_bf16(x_inout_bf16: *mut c_void, n_elems: i32) -> i32;
+    pub fn breadgin_vision_qkv_norm_rope_bf16(
         qkv_in_bf16: *const c_void, q_norm_w_bf16: *const c_void, k_norm_w_bf16: *const c_void,
         d_pos_hw: *const i32, q_out_bf16: *mut c_void, k_out_bf16: *mut c_void, v_out_bf16: *mut c_void,
         n: i32, h: i32, head_dim: i32, eps: f32, rope_theta: f32,
     ) -> i32;
-    pub fn glm5_vision_flash_attn_d64_bf16(
+    pub fn breadgin_vision_flash_attn_d64_bf16(
         q_bf16: *const c_void, k_bf16: *const c_void, v_bf16: *const c_void, out_bf16: *mut c_void,
         n: i32, h: i32, head_dim: i32, scale: f32,
     ) -> i32;
 
     // NemoChonk-Nano-95B (Mistral Large 5) native sm_80 kernels
-    pub fn glm5_get_stream() -> CudaStreamRaw;
+    pub fn breadgin_get_stream() -> CudaStreamRaw;
 
     pub fn nemochonk_wide_residual_read_rmsnorm_bf16(
         streams_bf16: *const c_void, read_logit_bf16: *const c_void, norm_w_bf16: *const c_void,
@@ -986,27 +986,27 @@ pub fn check(rc: i32, op: &str) -> Result<(), String> {
 
 pub fn device_count() -> Result<i32, String> {
     let mut c = 0i32;
-    check(unsafe { glm5_get_device_count(&mut c) }, "get_device_count")?;
+    check(unsafe { breadgin_get_device_count(&mut c) }, "get_device_count")?;
     Ok(c)
 }
 
 pub fn set_device(dev: i32) -> Result<(), String> {
-    check(unsafe { glm5_set_device(dev) }, "set_device")
+    check(unsafe { breadgin_set_device(dev) }, "set_device")
 }
 
 pub fn sync_device() -> Result<(), String> {
-    check(unsafe { glm5_sync_device() }, "sync_device")
+    check(unsafe { breadgin_sync_device() }, "sync_device")
 }
 
 pub fn mem_get_info(dev: i32) -> Result<(usize, usize), String> {
     set_device(dev)?;
     let (mut free, mut total) = (0usize, 0usize);
-    check(unsafe { glm5_mem_get_info(&mut free, &mut total) }, "mem_get_info")?;
+    check(unsafe { breadgin_mem_get_info(&mut free, &mut total) }, "mem_get_info")?;
     Ok((free, total))
 }
 
 pub fn set_stream(stream: CudaStreamRaw) -> Result<(), String> {
-    check(unsafe { glm5_set_stream(stream) }, "set_stream")
+    check(unsafe { breadgin_set_stream(stream) }, "set_stream")
 }
 
 pub struct CudaStream {
@@ -1021,7 +1021,7 @@ impl CudaStream {
     pub fn new(dev: i32) -> Result<Self, String> {
         set_device(dev)?;
         let mut raw: CudaStreamRaw = ptr::null_mut();
-        check(unsafe { glm5_stream_create(&mut raw) }, "stream_create")?;
+        check(unsafe { breadgin_stream_create(&mut raw) }, "stream_create")?;
         Ok(Self { dev, raw })
     }
 
@@ -1032,7 +1032,7 @@ impl CudaStream {
 
     pub fn sync(&self) -> Result<(), String> {
         set_device(self.dev)?;
-        check(unsafe { glm5_stream_sync(self.raw) }, "stream_sync")
+        check(unsafe { breadgin_stream_sync(self.raw) }, "stream_sync")
     }
 }
 
@@ -1040,7 +1040,7 @@ impl Drop for CudaStream {
     fn drop(&mut self) {
         if !self.raw.is_null() {
             let _ = set_device(self.dev);
-            unsafe { let _ = glm5_stream_destroy(self.raw); }
+            unsafe { let _ = breadgin_stream_destroy(self.raw); }
             self.raw = ptr::null_mut();
         }
     }
@@ -1057,7 +1057,7 @@ unsafe impl Sync for CudaGraphExec {}
 impl CudaGraphExec {
     pub fn launch(&self, stream: &CudaStream) -> Result<(), String> {
         set_device(self.dev)?;
-        check(unsafe { glm5_graph_launch(self.raw, stream.raw) }, "graph_launch")
+        check(unsafe { breadgin_graph_launch(self.raw, stream.raw) }, "graph_launch")
     }
 }
 
@@ -1065,7 +1065,7 @@ impl Drop for CudaGraphExec {
     fn drop(&mut self) {
         if !self.raw.is_null() {
             let _ = set_device(self.dev);
-            unsafe { let _ = glm5_graph_exec_destroy(self.raw); }
+            unsafe { let _ = breadgin_graph_exec_destroy(self.raw); }
             self.raw = ptr::null_mut();
         }
     }
@@ -1073,10 +1073,10 @@ impl Drop for CudaGraphExec {
 
 pub fn capture_graph<F: FnOnce() -> Result<(), String>>(stream: &CudaStream, body: F) -> Result<CudaGraphExec, String> {
     stream.activate()?;
-    check(unsafe { glm5_graph_begin_capture(stream.raw) }, "graph_begin_capture")?;
+    check(unsafe { breadgin_graph_begin_capture(stream.raw) }, "graph_begin_capture")?;
     let res = body();
     let mut exec_raw: CudaGraphExecRaw = ptr::null_mut();
-    let end_rc = unsafe { glm5_graph_end_capture_instantiate(stream.raw, &mut exec_raw) };
+    let end_rc = unsafe { breadgin_graph_end_capture_instantiate(stream.raw, &mut exec_raw) };
     res?;
     check(end_rc, "graph_end_capture_instantiate")?;
     Ok(CudaGraphExec { dev: stream.dev, raw: exec_raw })
@@ -1094,13 +1094,13 @@ impl CublasHandle {
     pub fn new(dev: i32) -> Result<Self, String> {
         set_device(dev)?;
         let mut raw: CublasHandleRaw = ptr::null_mut();
-        check(unsafe { glm5_cublas_create(&mut raw) }, "cublas_create")?;
+        check(unsafe { breadgin_cublas_create(&mut raw) }, "cublas_create")?;
         Ok(Self { dev, raw })
     }
 
     pub fn set_stream(&self, stream: &CudaStream) -> Result<(), String> {
         set_device(self.dev)?;
-        check(unsafe { glm5_cublas_set_stream(self.raw, stream.raw) }, "cublas_set_stream")
+        check(unsafe { breadgin_cublas_set_stream(self.raw, stream.raw) }, "cublas_set_stream")
     }
 }
 
@@ -1108,7 +1108,7 @@ impl Drop for CublasHandle {
     fn drop(&mut self) {
         if !self.raw.is_null() {
             let _ = set_device(self.dev);
-            unsafe { let _ = glm5_cublas_destroy(self.raw); }
+            unsafe { let _ = breadgin_cublas_destroy(self.raw); }
             self.raw = ptr::null_mut();
         }
     }
@@ -1128,7 +1128,7 @@ impl DeviceBuf {
         set_device(dev)?;
         let alloc_bytes = bytes.max(16);
         let mut ptr: *mut c_void = ptr::null_mut();
-        check(unsafe { glm5_malloc(&mut ptr, alloc_bytes) }, "malloc")?;
+        check(unsafe { breadgin_malloc(&mut ptr, alloc_bytes) }, "malloc")?;
         Ok(Self { dev, ptr, bytes })
     }
 
@@ -1154,7 +1154,7 @@ impl DeviceBuf {
     pub fn zero(&self) -> Result<(), String> {
         if self.bytes == 0 { return Ok(()); }
         set_device(self.dev)?;
-        check(unsafe { glm5_memset_zero(self.ptr, self.bytes) }, "memset_zero")
+        check(unsafe { breadgin_memset_zero(self.ptr, self.bytes) }, "memset_zero")
     }
 
     pub fn copy_from_host(&self, data: &[u8]) -> Result<(), String> {
@@ -1163,7 +1163,7 @@ impl DeviceBuf {
             return Err(format!("copy_from_host overflow: {} > {}", data.len(), self.bytes));
         }
         set_device(self.dev)?;
-        check(unsafe { glm5_memcpy_h2d(self.ptr, data.as_ptr() as *const c_void, data.len()) }, "memcpy_h2d")
+        check(unsafe { breadgin_memcpy_h2d(self.ptr, data.as_ptr() as *const c_void, data.len()) }, "memcpy_h2d")
     }
 
     pub fn copy_from_host_at(&self, byte_offset: usize, data: &[u8]) -> Result<(), String> {
@@ -1182,7 +1182,7 @@ impl DeviceBuf {
         set_device(self.dev)?;
         let dst = unsafe { (self.ptr as *mut u8).add(byte_offset) as *mut c_void };
         check(
-            unsafe { glm5_memcpy_h2d(dst, data.as_ptr() as *const c_void, data.len()) },
+            unsafe { breadgin_memcpy_h2d(dst, data.as_ptr() as *const c_void, data.len()) },
             "memcpy_h2d_at",
         )
     }
@@ -1193,7 +1193,7 @@ impl DeviceBuf {
             return Err(format!("copy_from_host_async overflow: {} > {}", data.len(), self.bytes));
         }
         set_device(self.dev)?;
-        check(unsafe { glm5_memcpy_h2d_async(self.ptr, data.as_ptr() as *const c_void, data.len()) }, "memcpy_h2d_async")
+        check(unsafe { breadgin_memcpy_h2d_async(self.ptr, data.as_ptr() as *const c_void, data.len()) }, "memcpy_h2d_async")
     }
 
     pub fn copy_to_host_async(&self, dst: &mut [u8]) -> Result<(), String> {
@@ -1202,7 +1202,7 @@ impl DeviceBuf {
             return Err(format!("copy_to_host_async overflow: {} > {}", dst.len(), self.bytes));
         }
         set_device(self.dev)?;
-        check(unsafe { glm5_memcpy_d2h_async(dst.as_mut_ptr() as *mut c_void, self.ptr, dst.len()) }, "memcpy_d2h_async")
+        check(unsafe { breadgin_memcpy_d2h_async(dst.as_mut_ptr() as *mut c_void, self.ptr, dst.len()) }, "memcpy_d2h_async")
     }
 
     pub fn copy_to_host(&self, dst: &mut [u8]) -> Result<(), String> {
@@ -1211,7 +1211,7 @@ impl DeviceBuf {
             return Err(format!("copy_to_host overflow: {} > {}", dst.len(), self.bytes));
         }
         set_device(self.dev)?;
-        check(unsafe { glm5_memcpy_d2h(dst.as_mut_ptr() as *mut c_void, self.ptr, dst.len()) }, "memcpy_d2h")
+        check(unsafe { breadgin_memcpy_d2h(dst.as_mut_ptr() as *mut c_void, self.ptr, dst.len()) }, "memcpy_d2h")
     }
 
     #[inline] pub fn as_ptr(&self) -> *const c_void { self.ptr }
@@ -1227,7 +1227,7 @@ impl Drop for DeviceBuf {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             let _ = set_device(self.dev);
-            unsafe { let _ = glm5_free(self.ptr); }
+            unsafe { let _ = breadgin_free(self.ptr); }
             self.ptr = ptr::null_mut();
         }
     }
@@ -1249,7 +1249,7 @@ impl HostPinnedBuf {
     pub fn alloc(bytes: usize) -> Result<Self, String> {
         let alloc_bytes = bytes.max(16);
         let mut ptr: *mut c_void = ptr::null_mut();
-        check(unsafe { glm5_malloc_host(&mut ptr, alloc_bytes) }, "malloc_host")?;
+        check(unsafe { breadgin_malloc_host(&mut ptr, alloc_bytes) }, "malloc_host")?;
         Ok(Self { ptr, bytes })
     }
 
@@ -1277,15 +1277,15 @@ impl HostPinnedBuf {
 impl Drop for HostPinnedBuf {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
-            unsafe { let _ = glm5_free_host(self.ptr); }
+            unsafe { let _ = breadgin_free_host(self.ptr); }
             self.ptr = ptr::null_mut();
         }
     }
 }
 
 /// Sync-free decode doorbell (qwen4 DP1): mapped pinned host buffer written by
-/// `glm5_doorbell_write[_b]` from inside the decode graph. Layout is
-/// binary-fixed and must match `glm5_doorbell_t` in glm5_kernels.cu:
+/// `breadgin_doorbell_write[_b]` from inside the decode graph. Layout is
+/// binary-fixed and must match `breadgin_doorbell_t` in breadgin_kernels.cu:
 /// `{u64 seq, i32 token, i32 eos}` header + optional trailing i32 tokens
 /// (multi-row spec-verify variant). The host spins on `seq` (written LAST by
 /// the kernel, after __threadfence_system) — no cudaStreamSynchronize.
@@ -1358,7 +1358,7 @@ impl CudaEvent {
     pub fn new(dev: i32) -> Result<Self, String> {
         set_device(dev)?;
         let mut raw: CudaEventRaw = ptr::null_mut();
-        check(unsafe { glm5_event_create(&mut raw) }, "event_create")?;
+        check(unsafe { breadgin_event_create(&mut raw) }, "event_create")?;
         Ok(Self { dev, raw })
     }
 
@@ -1367,26 +1367,26 @@ impl CudaEvent {
     pub fn new_timing(dev: i32) -> Result<Self, String> {
         set_device(dev)?;
         let mut raw: CudaEventRaw = ptr::null_mut();
-        check(unsafe { glm5_event_create_timing(&mut raw) }, "event_create_timing")?;
+        check(unsafe { breadgin_event_create_timing(&mut raw) }, "event_create_timing")?;
         Ok(Self { dev, raw })
     }
 
     pub fn record(&self, stream: &CudaStream) -> Result<(), String> {
         set_device(self.dev)?;
-        check(unsafe { glm5_event_record(self.raw, stream.raw) }, "event_record")
+        check(unsafe { breadgin_event_record(self.raw, stream.raw) }, "event_record")
     }
 
     pub fn wait_on(&self, stream: &CudaStream) -> Result<(), String> {
         set_device(stream.dev)?;
-        check(unsafe { glm5_stream_wait_event(stream.raw, self.raw) }, "stream_wait_event")
+        check(unsafe { breadgin_stream_wait_event(stream.raw, self.raw) }, "stream_wait_event")
     }
 
     /// GPU-side elapsed milliseconds between two recorded events (both must have
-    /// completed). Used by the GLM5_DECODE_PROFILE instrumentation.
+    /// completed). Used by the BREADGIN_DECODE_PROFILE instrumentation.
     pub fn elapsed_ms(&self, later: &CudaEvent) -> Result<f32, String> {
         let mut ms = 0.0f32;
         set_device(self.dev)?;
-        check(unsafe { glm5_event_elapsed_ms(self.raw, later.raw, &mut ms) }, "event_elapsed_ms")?;
+        check(unsafe { breadgin_event_elapsed_ms(self.raw, later.raw, &mut ms) }, "event_elapsed_ms")?;
         Ok(ms)
     }
 }
@@ -1395,7 +1395,7 @@ impl Drop for CudaEvent {
     fn drop(&mut self) {
         if !self.raw.is_null() {
             let _ = set_device(self.dev);
-            unsafe { let _ = glm5_event_destroy(self.raw); }
+            unsafe { let _ = breadgin_event_destroy(self.raw); }
             self.raw = ptr::null_mut();
         }
     }
@@ -1405,9 +1405,9 @@ pub fn copy_between_devices(dst: &DeviceBuf, src: &DeviceBuf, bytes: usize) -> R
     if bytes == 0 { return Ok(()); }
     if dst.dev == src.dev {
         set_device(dst.dev)?;
-        check(unsafe { glm5_memcpy_d2d(dst.ptr, src.ptr, bytes) }, "memcpy_d2d")
+        check(unsafe { breadgin_memcpy_d2d(dst.ptr, src.ptr, bytes) }, "memcpy_d2d")
     } else {
-        check(unsafe { glm5_memcpy_peer(dst.ptr, dst.dev, src.ptr, src.dev, bytes) }, "memcpy_peer")
+        check(unsafe { breadgin_memcpy_peer(dst.ptr, dst.dev, src.ptr, src.dev, bytes) }, "memcpy_peer")
     }
 }
 
@@ -1420,9 +1420,9 @@ pub fn copy_between_devices_async(
     if bytes == 0 { return Ok(()); }
     if dst.dev == src.dev {
         stream.activate()?;
-        check(unsafe { glm5_memcpy_d2d_async(dst.ptr, src.ptr, bytes) }, "memcpy_d2d_async")
+        check(unsafe { breadgin_memcpy_d2d_async(dst.ptr, src.ptr, bytes) }, "memcpy_d2d_async")
     } else {
         set_device(stream.dev)?;
-        check(unsafe { glm5_memcpy_peer_async(dst.ptr, dst.dev, src.ptr, src.dev, bytes, stream.raw) }, "memcpy_peer_async")
+        check(unsafe { breadgin_memcpy_peer_async(dst.ptr, dst.dev, src.ptr, src.dev, bytes, stream.raw) }, "memcpy_peer_async")
     }
 }

@@ -5,7 +5,7 @@
 set -uo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$DIR"
-BIN="$DIR/target/release/glm53f-sm80"
+BIN="$DIR/target/release/breadgin"
 MODEL_DIR="./models/Qwen4-35B-A3B-GPTQ-Int4"
 DFLASH2_DIR="./models/Qwen4-35B-A3B-Dflash2"
 PORT=8932
@@ -66,16 +66,16 @@ EOF
   done
   cleanup
   sleep 2
-  if pgrep -f "glm53f-sm80 serve" >/dev/null; then
-    echo "[$name] WARNING: server process still alive"; pgrep -af "glm53f-sm80 serve"
+  if pgrep -f "breadgin serve" >/dev/null; then
+    echo "[$name] WARNING: server process still alive"; pgrep -af "breadgin serve"
   else
     echo "[$name] server confirmed stopped"
   fi
 }
 
-GLM5_SPEC_PROFILE=1 run_mode plain --drafter none
-GLM5_SPEC_PROFILE=1 GLM5_DFLASH2_K=3 run_mode dfk3 --dflash2-dir "$DFLASH2_DIR"
-GLM5_SPEC_PROFILE=1 run_mode mtp1 --drafter mtp --mtp-k 1
-GLM5_SPEC_PROFILE=1 run_mode mtp2 --drafter mtp --mtp-k 2
-GLM5_SPEC_PROFILE=1 run_mode mtp3 --drafter mtp --mtp-k 3
+BREADGIN_SPEC_PROFILE=1 run_mode plain --drafter none
+BREADGIN_SPEC_PROFILE=1 BREADGIN_DFLASH2_K=3 run_mode dfk3 --dflash2-dir "$DFLASH2_DIR"
+BREADGIN_SPEC_PROFILE=1 run_mode mtp1 --drafter mtp --mtp-k 1
+BREADGIN_SPEC_PROFILE=1 run_mode mtp2 --drafter mtp --mtp-k 2
+BREADGIN_SPEC_PROFILE=1 run_mode mtp3 --drafter mtp --mtp-k 3
 echo "SWEEP DONE"

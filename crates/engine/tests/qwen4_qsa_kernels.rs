@@ -15,8 +15,8 @@
 //! them on CPU for both paths (they are standard norm kernels, not part of
 //! the required QSA kernel set).
 
-use glm5_engine::safetensors::{bf16_bytes_to_f32_vec, f32_slice_to_bf16_bytes, round_bf16};
-use glm5_kernels::{device_count, set_device, sync_device, DeviceBuf};
+use breadgin_engine::safetensors::{bf16_bytes_to_f32_vec, f32_slice_to_bf16_bytes, round_bf16};
+use breadgin_kernels::{device_count, set_device, sync_device, DeviceBuf};
 
 const HQ: usize = 16; // attention query heads
 const HKV: usize = 2; // attention kv heads
@@ -526,7 +526,7 @@ fn gpu_pipeline(
 
     // rope attention q/k (in place)
     check_rc(unsafe {
-        glm5_kernels::glm5_qsa_rope(
+        breadgin_kernels::breadgin_qsa_rope(
             d_q.as_mut_ptr(), d_k.as_mut_ptr(),
             d_cos.as_f32_ptr(), d_sin.as_f32_ptr(),
             s as i32, 1, HQ as i32, HKV as i32, D as i32,
@@ -534,7 +534,7 @@ fn gpu_pipeline(
     });
     // rope indexer q (no k)
     check_rc(unsafe {
-        glm5_kernels::glm5_qsa_rope(
+        breadgin_kernels::breadgin_qsa_rope(
             d_qi.as_mut_ptr(), std::ptr::null_mut(),
             d_cos.as_f32_ptr(), d_sin.as_f32_ptr(),
             s as i32, 1, HIQ as i32, 0, DI as i32,
@@ -542,7 +542,7 @@ fn gpu_pipeline(
     });
     // pool append + tail update
     check_rc(unsafe {
-        glm5_kernels::glm5_qsa_pool_append(
+        breadgin_kernels::breadgin_qsa_pool_append(
             d_kraw.as_ptr(), d_cos.as_f32_ptr(), d_sin.as_f32_ptr(),
             gs.tail_k.as_mut_ptr(), gs.tail_cs.as_f32_mut_ptr(),
             gs.d_past.as_ptr() as *const i32, gs.pool.as_mut_ptr(),
@@ -552,7 +552,7 @@ fn gpu_pipeline(
     // indexer topk
     let d_idx = DeviceBuf::alloc(dev, s * NI * 4)?;
     check_rc(unsafe {
-        glm5_kernels::glm5_qsa_indexer_topk(
+        breadgin_kernels::breadgin_qsa_indexer_topk(
             d_qi.as_ptr(), gs.pool.as_ptr(),
             gs.d_past.as_ptr() as *const i32, d_idx.as_mut_ptr() as *mut i32,
             s as i32, 1, MAX_BLOCKS as i32,
@@ -580,7 +580,7 @@ fn gpu_pipeline(
     // attention
     let d_out = DeviceBuf::alloc(dev, s * HQ * D * 2)?;
     check_rc(unsafe {
-        glm5_kernels::glm5_qsa_attn(
+        breadgin_kernels::breadgin_qsa_attn(
             d_q.as_ptr(), gs.k_cache.as_ptr(), gs.v_cache.as_ptr(),
             d_idx.as_ptr() as *const i32, d_out.as_mut_ptr(),
             s as i32, 1, MAX_SEQ as i32, HQ as i32, HKV as i32,
@@ -748,21 +748,21 @@ fn qsa_decode_parity() {
             let d_wkln = upload_bf16(dev, &chunks[0].w_kln).unwrap();
 
             check_rc(unsafe {
-                glm5_kernels::glm5_qsa_rope(
+                breadgin_kernels::breadgin_qsa_rope(
                     d_q.as_mut_ptr(), d_k.as_mut_ptr(),
                     d_cos.as_f32_ptr(), d_sin.as_f32_ptr(),
                     1, b as i32, HQ as i32, HKV as i32, D as i32,
                 )
             });
             check_rc(unsafe {
-                glm5_kernels::glm5_qsa_rope(
+                breadgin_kernels::breadgin_qsa_rope(
                     d_qi.as_mut_ptr(), std::ptr::null_mut(),
                     d_cos.as_f32_ptr(), d_sin.as_f32_ptr(),
                     1, b as i32, HIQ as i32, 0, DI as i32,
                 )
             });
             check_rc(unsafe {
-                glm5_kernels::glm5_qsa_pool_append(
+                breadgin_kernels::breadgin_qsa_pool_append(
                     d_kraw.as_ptr(), d_cos.as_f32_ptr(), d_sin.as_f32_ptr(),
                     d_tailk.as_mut_ptr(), d_tailcs.as_f32_mut_ptr(),
                     d_past.as_ptr() as *const i32, d_pool.as_mut_ptr(),
@@ -771,7 +771,7 @@ fn qsa_decode_parity() {
             });
             let d_idx = DeviceBuf::alloc(dev, b * NI * 4).unwrap();
             check_rc(unsafe {
-                glm5_kernels::glm5_qsa_indexer_topk(
+                breadgin_kernels::breadgin_qsa_indexer_topk(
                     d_qi.as_ptr(), d_pool.as_ptr(),
                     d_past.as_ptr() as *const i32, d_idx.as_mut_ptr() as *mut i32,
                     1, b as i32, MAX_BLOCKS as i32,
@@ -779,7 +779,7 @@ fn qsa_decode_parity() {
             });
             let d_out = DeviceBuf::alloc(dev, b * HQ * D * 2).unwrap();
             check_rc(unsafe {
-                glm5_kernels::glm5_qsa_attn(
+                breadgin_kernels::breadgin_qsa_attn(
                     d_q.as_ptr(), d_kc.as_ptr(), d_vc.as_ptr(),
                     d_idx.as_ptr() as *const i32, d_out.as_mut_ptr(),
                     1, b as i32, MAX_SEQ as i32, HQ as i32, HKV as i32,
@@ -903,7 +903,7 @@ fn qsa_indexer_selection_equivalence() {
         let d_wkln = upload_bf16(dev, &ch.w_kln).unwrap();
         let gs = new_gpu_state(dev).unwrap();
         check_rc(unsafe {
-            glm5_kernels::glm5_qsa_pool_append(
+            breadgin_kernels::breadgin_qsa_pool_append(
                 d_kraw.as_ptr(), d_cos.as_f32_ptr(), d_sin.as_f32_ptr(),
                 gs.tail_k.as_mut_ptr(), gs.tail_cs.as_f32_mut_ptr(),
                 gs.d_past.as_ptr() as *const i32, gs.pool.as_mut_ptr(),
@@ -912,7 +912,7 @@ fn qsa_indexer_selection_equivalence() {
         });
         let d_idx = DeviceBuf::alloc(dev, s * NI * 4).unwrap();
         check_rc(unsafe {
-            glm5_kernels::glm5_qsa_indexer_topk(
+            breadgin_kernels::breadgin_qsa_indexer_topk(
                 d_qi.as_ptr(), gs.pool.as_ptr(),
                 gs.d_past.as_ptr() as *const i32, d_idx.as_mut_ptr() as *mut i32,
                 s as i32, 1, MAX_BLOCKS as i32,
@@ -961,7 +961,7 @@ fn qsa_pool_append_multi() {
             let d_sin = upload_f32(dev, &sin).unwrap();
             let d_wkln = upload_bf16(dev, &ch.w_kln).unwrap();
             check_rc(unsafe {
-                glm5_kernels::glm5_qsa_pool_append(
+                breadgin_kernels::breadgin_qsa_pool_append(
                     d_kraw.as_ptr(), d_cos.as_f32_ptr(), d_sin.as_f32_ptr(),
                     gs.tail_k.as_mut_ptr(), gs.tail_cs.as_f32_mut_ptr(),
                     gs.d_past.as_ptr() as *const i32, gs.pool.as_mut_ptr(),
@@ -1058,29 +1058,29 @@ fn qsa_microbench() {
 
             let step = || -> Result<(), String> {
                 unsafe {
-                    glm5_kernels::glm5_qsa_rope(
+                    breadgin_kernels::breadgin_qsa_rope(
                         d_q.as_mut_ptr(), d_k.as_mut_ptr(),
                         d_cos.as_f32_ptr(), d_sin.as_f32_ptr(),
                         1, b as i32, HQ as i32, HKV as i32, D as i32,
                     );
-                    glm5_kernels::glm5_qsa_rope(
+                    breadgin_kernels::breadgin_qsa_rope(
                         d_qi.as_mut_ptr(), std::ptr::null_mut(),
                         d_cos.as_f32_ptr(), d_sin.as_f32_ptr(),
                         1, b as i32, HIQ as i32, 0, DI as i32,
                     );
-                    glm5_kernels::glm5_qsa_pool_append(
+                    breadgin_kernels::breadgin_qsa_pool_append(
                         d_kraw.as_ptr(), d_cos.as_f32_ptr(), d_sin.as_f32_ptr(),
                         d_tailk.as_mut_ptr(), d_tailcs.as_f32_mut_ptr(),
                         d_past.as_ptr() as *const i32, d_pool.as_mut_ptr(),
                         d_wkln.as_ptr(), 1, b as i32, MAX_BLOCKS as i32,
                     );
-                    glm5_kernels::glm5_qsa_indexer_topk(
+                    breadgin_kernels::breadgin_qsa_indexer_topk(
                         d_qi.as_ptr(), d_pool.as_ptr(),
                         d_past.as_ptr() as *const i32,
                         d_idx.as_mut_ptr() as *mut i32,
                         1, b as i32, MAX_BLOCKS as i32,
                     );
-                    glm5_kernels::glm5_qsa_attn(
+                    breadgin_kernels::breadgin_qsa_attn(
                         d_q.as_ptr(), d_kc.as_ptr(), d_vc.as_ptr(),
                         d_idx.as_ptr() as *const i32, d_out.as_mut_ptr(),
                         1, b as i32, MAX_SEQ as i32, HQ as i32, HKV as i32,
@@ -1127,29 +1127,29 @@ fn qsa_microbench() {
         let d_out = DeviceBuf::alloc(dev, s * HQ * D * 2).unwrap();
         let pre = || -> Result<(), String> {
             unsafe {
-                glm5_kernels::glm5_qsa_rope(
+                breadgin_kernels::breadgin_qsa_rope(
                     d_q.as_mut_ptr(), d_k.as_mut_ptr(),
                     d_cos.as_f32_ptr(), d_sin.as_f32_ptr(),
                     s as i32, 1, HQ as i32, HKV as i32, D as i32,
                 );
-                glm5_kernels::glm5_qsa_rope(
+                breadgin_kernels::breadgin_qsa_rope(
                     d_qi.as_mut_ptr(), std::ptr::null_mut(),
                     d_cos.as_f32_ptr(), d_sin.as_f32_ptr(),
                     s as i32, 1, HIQ as i32, 0, DI as i32,
                 );
-                glm5_kernels::glm5_qsa_pool_append(
+                breadgin_kernels::breadgin_qsa_pool_append(
                     d_kraw.as_ptr(), d_cos.as_f32_ptr(), d_sin.as_f32_ptr(),
                     d_tailk.as_mut_ptr(), d_tailcs.as_f32_mut_ptr(),
                     d_past.as_ptr() as *const i32, d_pool.as_mut_ptr(),
                     d_wkln.as_ptr(), s as i32, 1, MAX_BLOCKS as i32,
                 );
-                glm5_kernels::glm5_qsa_indexer_topk(
+                breadgin_kernels::breadgin_qsa_indexer_topk(
                     d_qi.as_ptr(), d_pool.as_ptr(),
                     d_past.as_ptr() as *const i32,
                     d_idx.as_mut_ptr() as *mut i32,
                     s as i32, 1, MAX_BLOCKS as i32,
                 );
-                glm5_kernels::glm5_qsa_attn(
+                breadgin_kernels::breadgin_qsa_attn(
                     d_q.as_ptr(), d_kc.as_ptr(), d_vc.as_ptr(),
                     d_idx.as_ptr() as *const i32, d_out.as_mut_ptr(),
                     s as i32, 1, MAX_SEQ as i32, HQ as i32, HKV as i32,
@@ -1178,7 +1178,7 @@ fn qsa_microbench() {
 
 /// Stage isolation (b): attention over a FIXED selected set. CPU and GPU are
 /// fed IDENTICAL indices (deterministic prefix sets), identical roped q and
-/// identical caches; GPU runs ONLY glm5_qsa_attn. With identical inputs the
+/// identical caches; GPU runs ONLY breadgin_qsa_attn. With identical inputs the
 /// outputs must match to bf16-rounding level (kernel uses __expf and a
 /// tree-ordered softmax sum, so exact equality is not guaranteed — but the
 /// error must stay at the last-bf16-digit level, far below tolerance).
@@ -1223,7 +1223,7 @@ fn qsa_attn_fixed_set_parity() {
         let d_idx = upload_i32(dev, &indices).unwrap();
         let d_out = DeviceBuf::alloc(dev, s * HQ * D * 2).unwrap();
         check_rc(unsafe {
-            glm5_kernels::glm5_qsa_attn(
+            breadgin_kernels::breadgin_qsa_attn(
                 d_q.as_ptr(), d_kc.as_ptr(), d_vc.as_ptr(),
                 d_idx.as_ptr() as *const i32, d_out.as_mut_ptr(),
                 s as i32, 1, MAX_SEQ as i32, HQ as i32, HKV as i32,

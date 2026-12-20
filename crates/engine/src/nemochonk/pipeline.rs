@@ -19,7 +19,7 @@ use crate::pipeline::{
     now_epoch_ms, GenerateOutput, LayerMeta, LiveTelemetry, PrefillReady, PrefixMatch, SlotLease,
     SlotMeta, SlotPool, StageStaticMeta,
 };
-use glm5_kernels::*;
+use breadgin_kernels::*;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -100,7 +100,7 @@ unsafe impl Sync for HostPinnedBuf {}
 impl HostPinnedBuf {
     fn alloc(bytes: usize) -> Result<Self, String> {
         let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-        check(unsafe { glm5_malloc_host(&mut ptr, bytes.max(16)) }, "malloc_host")?;
+        check(unsafe { breadgin_malloc_host(&mut ptr, bytes.max(16)) }, "malloc_host")?;
         Ok(Self { ptr })
     }
 }
@@ -109,7 +109,7 @@ impl Drop for HostPinnedBuf {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             unsafe {
-                let _ = glm5_free_host(self.ptr);
+                let _ = breadgin_free_host(self.ptr);
             }
             self.ptr = std::ptr::null_mut();
         }
@@ -2724,7 +2724,7 @@ fn stage_worker_loop(
                                 };
                                 check(
                                     unsafe {
-                                        glm5_memcpy_d2d_async(
+                                        breadgin_memcpy_d2d_async(
                                             h_last_ptr,
                                             src_last,
                                             d * 2,
@@ -2791,12 +2791,12 @@ fn stage_worker_loop(
                         *sc_ptr.add(2) = prev_accept;
                     }
                     check(
-                        unsafe { glm5_memcpy_h2d_async(stage.d_past_len.ptr, sc_ptr as *const _, 4) },
+                        unsafe { breadgin_memcpy_h2d_async(stage.d_past_len.ptr, sc_ptr as *const _, 4) },
                         "nc_v_past_h2d",
                     )?;
                     check(
                         unsafe {
-                            glm5_memcpy_h2d_async(
+                            breadgin_memcpy_h2d_async(
                                 stage.d_prev_accept.ptr,
                                 sc_ptr.add(2) as *const _,
                                 4,
@@ -2813,7 +2813,7 @@ fn stage_worker_loop(
                         let d_tok = stage.d_tokens.as_ref().unwrap();
                         check(
                             unsafe {
-                                glm5_memcpy_h2d_async(d_tok.ptr, sc_ptr.add(4) as *const _, s * 4)
+                                breadgin_memcpy_h2d_async(d_tok.ptr, sc_ptr.add(4) as *const _, s * 4)
                             },
                             "nc_v_toks_h2d",
                         )?;
@@ -2827,7 +2827,7 @@ fn stage_worker_loop(
                         let plink = prev_link.as_ref().unwrap();
                         check(
                             unsafe {
-                                glm5_memcpy_h2d_async(
+                                breadgin_memcpy_h2d_async(
                                     stage.d_streams.ptr,
                                     plink.bufs[buf_idx].ptr,
                                     stream_bytes,
@@ -2857,7 +2857,7 @@ fn stage_worker_loop(
                                 let emb_tmp = stage.d_embed_tmp.as_ref().unwrap();
                                 check(
                                     unsafe {
-                                        glm5_embedding_bf16(
+                                        breadgin_embedding_bf16(
                                             emb.ptr,
                                             d_tok.ptr as *const i32,
                                             emb_tmp.ptr,
@@ -2869,7 +2869,7 @@ fn stage_worker_loop(
                                 )?;
                                 check(
                                     unsafe {
-                                        glm5_mhc_expand_bf16(
+                                        breadgin_mhc_expand_bf16(
                                             emb_tmp.ptr,
                                             stage.d_streams.ptr,
                                             s as i32,
@@ -2923,7 +2923,7 @@ fn stage_worker_loop(
                                 // SM80 BF16 Tensor Core lm_head (~1.15 ms for S=1..8!) + 20 us dev argmax
                                 check(
                                     unsafe {
-                                        glm5_linear_bf16_to_f32(
+                                        breadgin_linear_bf16_to_f32(
                                             stage.cublas.raw,
                                             fh_ptr,
                                             out_w.ptr,
@@ -2939,7 +2939,7 @@ fn stage_worker_loop(
                                     let d_am = stage.d_argmax.as_ref().unwrap();
                                     check(
                                         unsafe {
-                                            glm5_argmax_batch_f32_dev(
+                                            breadgin_argmax_batch_f32_dev(
                                                 d_logits.ptr as *const f32,
                                                 s as i32,
                                                 cfg.vocab_size as i32,
@@ -2982,7 +2982,7 @@ fn stage_worker_loop(
                         acquired_next = true;
                         check(
                             unsafe {
-                                glm5_memcpy_d2h_async(
+                                breadgin_memcpy_d2h_async(
                                     nlink.bufs[buf_idx].ptr,
                                     stage.d_streams.ptr,
                                     stream_bytes,
@@ -2999,7 +2999,7 @@ fn stage_worker_loop(
                         let d_am = stage.d_argmax.as_ref().unwrap();
                         check(
                             unsafe {
-                                glm5_memcpy_d2h_async(sc_ptr.add(20) as *mut _, d_am.ptr, s * 4)
+                                breadgin_memcpy_d2h_async(sc_ptr.add(20) as *mut _, d_am.ptr, s * 4)
                             },
                             "nc_v_argmax_d2h",
                         )?;
@@ -3139,12 +3139,12 @@ fn stage_worker_loop(
                         *sc_ptr.add(3) = prev_accepts[1];
                     }
                     check(
-                        unsafe { glm5_memcpy_h2d_async(stage.d_past_len.ptr, sc_ptr as *const _, 8) },
+                        unsafe { breadgin_memcpy_h2d_async(stage.d_past_len.ptr, sc_ptr as *const _, 8) },
                         "nc_b2_past_h2d",
                     )?;
                     check(
                         unsafe {
-                            glm5_memcpy_h2d_async(
+                            breadgin_memcpy_h2d_async(
                                 stage.d_prev_accept.ptr,
                                 sc_ptr.add(2) as *const _,
                                 8,
@@ -3164,7 +3164,7 @@ fn stage_worker_loop(
                         let d_tok = stage.d_tokens.as_ref().unwrap();
                         check(
                             unsafe {
-                                glm5_memcpy_h2d_async(d_tok.ptr, sc_ptr.add(4) as *const _, s_total * 4)
+                                breadgin_memcpy_h2d_async(d_tok.ptr, sc_ptr.add(4) as *const _, s_total * 4)
                             },
                             "nc_b2_toks_h2d",
                         )?;
@@ -3178,7 +3178,7 @@ fn stage_worker_loop(
                         let plink = prev_link.as_ref().unwrap();
                         check(
                             unsafe {
-                                glm5_memcpy_h2d_async(
+                                breadgin_memcpy_h2d_async(
                                     stage.d_streams.ptr,
                                     plink.bufs[buf_idx].ptr,
                                     stream_bytes,
@@ -3209,7 +3209,7 @@ fn stage_worker_loop(
                                 let emb_tmp = stage.d_embed_tmp.as_ref().unwrap();
                                 check(
                                     unsafe {
-                                        glm5_embedding_bf16(
+                                        breadgin_embedding_bf16(
                                             emb.ptr,
                                             d_tok.ptr as *const i32,
                                             emb_tmp.ptr,
@@ -3221,7 +3221,7 @@ fn stage_worker_loop(
                                 )?;
                                 check(
                                     unsafe {
-                                        glm5_mhc_expand_bf16(
+                                        breadgin_mhc_expand_bf16(
                                             emb_tmp.ptr,
                                             stage.d_streams.ptr,
                                             s_total as i32,
@@ -3275,20 +3275,20 @@ fn stage_worker_loop(
                                 let slice_bytes = s_each * d * 2;
                                 if let Some(ms0) = stage.mtp_slots.get(s0) {
                                     check(
-                                        unsafe { glm5_memcpy_d2d_async(ms0.h_verify.ptr, fh.ptr, slice_bytes) },
+                                        unsafe { breadgin_memcpy_d2d_async(ms0.h_verify.ptr, fh.ptr, slice_bytes) },
                                         "nc_b2_hv0",
                                     )?;
                                 }
                                 if let Some(ms1) = stage.mtp_slots.get(s1) {
                                     let src1 = unsafe { (fh.ptr as *const u8).add(slice_bytes) as *const _ };
                                     check(
-                                        unsafe { glm5_memcpy_d2d_async(ms1.h_verify.ptr, src1, slice_bytes) },
+                                        unsafe { breadgin_memcpy_d2d_async(ms1.h_verify.ptr, src1, slice_bytes) },
                                         "nc_b2_hv1",
                                     )?;
                                 }
                                 check(
                                     unsafe {
-                                        glm5_linear_bf16_to_f32(
+                                        breadgin_linear_bf16_to_f32(
                                             stage.cublas.raw,
                                             fh.ptr,
                                             out_w.ptr,
@@ -3303,7 +3303,7 @@ fn stage_worker_loop(
                                 if b2_argmax {
                                     check(
                                         unsafe {
-                                            glm5_argmax_batch_f32_dev(
+                                            breadgin_argmax_batch_f32_dev(
                                                 d_logits.ptr as *const f32,
                                                 s_total as i32,
                                                 cfg.vocab_size as i32,
@@ -3334,7 +3334,7 @@ fn stage_worker_loop(
                         acquired_next = true;
                         check(
                             unsafe {
-                                glm5_memcpy_d2h_async(
+                                breadgin_memcpy_d2h_async(
                                     nlink.bufs[buf_idx].ptr,
                                     stage.d_streams.ptr,
                                     stream_bytes,
@@ -3351,7 +3351,7 @@ fn stage_worker_loop(
                         let d_am = stage.d_argmax.as_ref().unwrap();
                         check(
                             unsafe {
-                                glm5_memcpy_d2h_async(sc_ptr.add(20) as *mut _, d_am.ptr, s_total * 4)
+                                breadgin_memcpy_d2h_async(sc_ptr.add(20) as *mut _, d_am.ptr, s_total * 4)
                             },
                             "nc_b2_argmax_d2h",
                         )?;
@@ -3406,7 +3406,7 @@ fn stage_worker_loop(
                                 };
                                 check(
                                     unsafe {
-                                        glm5_argmax_batch_f32_dev(
+                                        breadgin_argmax_batch_f32_dev(
                                             row_ptr,
                                             s_each as i32,
                                             cfg.vocab_size as i32,
@@ -3417,7 +3417,7 @@ fn stage_worker_loop(
                                 )?;
                                 check(
                                     unsafe {
-                                        glm5_memcpy_d2h_async(
+                                        breadgin_memcpy_d2h_async(
                                             sc_ptr.add(20) as *mut _,
                                             d_am.ptr,
                                             s_each * 4,
@@ -3561,7 +3561,7 @@ fn stage_worker_loop(
                         let sc_ptr = h_scalars.ptr as *mut i32;
                         unsafe { *sc_ptr.add(0) = past_len as i32; }
                         check(
-                            unsafe { glm5_memcpy_h2d_async(stage.d_past_len.ptr, sc_ptr as *const _, 4) },
+                            unsafe { breadgin_memcpy_h2d_async(stage.d_past_len.ptr, sc_ptr as *const _, 4) },
                             "nc_past_len_h2d",
                         )?;
                         if stage.stage_idx == 0 {
@@ -3569,7 +3569,7 @@ fn stage_worker_loop(
                             unsafe { *sc_ptr.add(1) = toks[0]; }
                             let d_tok = stage.d_tokens.as_ref().unwrap();
                             check(
-                                unsafe { glm5_memcpy_h2d_async(d_tok.ptr, sc_ptr.add(1) as *const _, 4) },
+                                unsafe { breadgin_memcpy_h2d_async(d_tok.ptr, sc_ptr.add(1) as *const _, 4) },
                                 "nc_tok_h2d",
                             )?;
                         } else {
@@ -3582,7 +3582,7 @@ fn stage_worker_loop(
                             let plink = prev_link.as_ref().unwrap();
                             check(
                                 unsafe {
-                                    glm5_memcpy_h2d_async(
+                                    breadgin_memcpy_h2d_async(
                                         stage.d_streams.ptr,
                                         plink.bufs[buf_idx].ptr,
                                         stream_bytes,
@@ -3612,7 +3612,7 @@ fn stage_worker_loop(
                                     let emb_tmp = stage.d_embed_tmp.as_ref().unwrap();
                                     check(
                                         unsafe {
-                                            glm5_embedding_bf16(
+                                            breadgin_embedding_bf16(
                                                 emb.ptr,
                                                 d_tok.ptr as *const i32,
                                                 emb_tmp.ptr,
@@ -3624,7 +3624,7 @@ fn stage_worker_loop(
                                     )?;
                                     check(
                                         unsafe {
-                                            glm5_mhc_expand_bf16(
+                                            breadgin_mhc_expand_bf16(
                                                 emb_tmp.ptr,
                                                 stage.d_streams.ptr,
                                                 1,
@@ -3672,7 +3672,7 @@ fn stage_worker_loop(
                                     )?;
                                     check(
                                         unsafe {
-                                            glm5_linear_bf16_to_f32(
+                                            breadgin_linear_bf16_to_f32(
                                                 stage.cublas.raw,
                                                 fh.ptr,
                                                 out_w.ptr,
@@ -3688,7 +3688,7 @@ fn stage_worker_loop(
                                         let d_am = stage.d_argmax.as_ref().unwrap();
                                         check(
                                             unsafe {
-                                                glm5_argmax_batch_f32_dev(
+                                                breadgin_argmax_batch_f32_dev(
                                                     d_logits.ptr as *const f32,
                                                     1,
                                                     cfg.vocab_size as i32,
@@ -3735,7 +3735,7 @@ fn stage_worker_loop(
                             acquired_next = true;
                             check(
                                 unsafe {
-                                    glm5_memcpy_d2h_async(
+                                    breadgin_memcpy_d2h_async(
                                         nlink.bufs[buf_idx].ptr,
                                         stage.d_streams.ptr,
                                         stream_bytes,
@@ -3754,7 +3754,7 @@ fn stage_worker_loop(
                             let d_am = stage.d_argmax.as_ref().unwrap();
                             check(
                                 unsafe {
-                                    glm5_memcpy_d2h_async(sc_ptr.add(2) as *mut _, d_am.ptr, 4)
+                                    breadgin_memcpy_d2h_async(sc_ptr.add(2) as *mut _, d_am.ptr, 4)
                                 },
                                 "nc_argmax_d2h",
                             )?;
@@ -3811,7 +3811,7 @@ fn stage_worker_loop(
                         let emb_tmp = stage.d_embed_tmp.as_ref().unwrap();
                         check(
                             unsafe {
-                                glm5_embedding_bf16(
+                                breadgin_embedding_bf16(
                                     emb.ptr,
                                     d_tok.ptr as *const i32,
                                     emb_tmp.ptr,
@@ -3848,7 +3848,7 @@ fn stage_worker_loop(
                         }
                         check(
                             unsafe {
-                                glm5_mhc_expand_bf16(
+                                breadgin_mhc_expand_bf16(
                                     emb_tmp.ptr,
                                     stage.d_streams.ptr,
                                     s as i32,
@@ -3868,7 +3868,7 @@ fn stage_worker_loop(
                         let plink = prev_link.as_ref().unwrap();
                         check(
                             unsafe {
-                                glm5_memcpy_h2d_async(
+                                breadgin_memcpy_h2d_async(
                                     stage.d_streams.ptr,
                                     plink.bufs[buf_idx].ptr,
                                     stream_bytes,
@@ -3914,7 +3914,7 @@ fn stage_worker_loop(
                         acquired_next = true;
                         check(
                             unsafe {
-                                glm5_memcpy_d2h_async(
+                                breadgin_memcpy_d2h_async(
                                     nlink.bufs[buf_idx].ptr,
                                     stage.d_streams.ptr,
                                     stream_bytes,
@@ -3992,7 +3992,7 @@ fn stage_worker_loop(
 
                                 check(
                                     unsafe {
-                                        glm5_linear_bf16_to_f32(
+                                        breadgin_linear_bf16_to_f32(
                                             stage.cublas.raw,
                                             last_fh_ptr,
                                             out_w.ptr,
@@ -4010,7 +4010,7 @@ fn stage_worker_loop(
                                     let d_am = stage.d_argmax.as_ref().unwrap();
                                     check(
                                         unsafe {
-                                            glm5_argmax_batch_f32(
+                                            breadgin_argmax_batch_f32(
                                                 d_logits.ptr as *const f32,
                                                 1,
                                                 cfg.vocab_size as i32,
@@ -4150,7 +4150,7 @@ fn sync_mtp_after_target_chunk(
     // Save last token's target hidden state d_final_h[s - 1] -> mtp_slot.h_last_target
     let last_h = unsafe { (fh.ptr as *const u8).add((s - 1) * d * 2) as *const _ };
     check(
-        unsafe { glm5_memcpy_d2d_async(h_last_ptr, last_h, d * 2) },
+        unsafe { breadgin_memcpy_d2d_async(h_last_ptr, last_h, d * 2) },
         "nc_mtp_save_chunk_h",
     )
 }
@@ -4231,7 +4231,7 @@ fn run_gpu_sample_verify_on_stage3(
             *seeds_h.add(i) = scfg.seeds[i];
         }
         check(
-            glm5_memcpy_h2d_async(d_seeds.ptr, seeds_h as *const _, s * 8),
+            breadgin_memcpy_h2d_async(d_seeds.ptr, seeds_h as *const _, s * 8),
             "nc_samp_seeds_h2d",
         )?;
         let use_rep = (scfg.repetition_penalty - 1.0).abs() > 1e-4;
@@ -4240,7 +4240,7 @@ fn run_gpu_sample_verify_on_stage3(
                 let rec_h = h_base.add(384) as *mut i32;
                 std::ptr::copy_nonoverlapping(scfg.recent.as_ptr(), rec_h, scfg.recent_len);
                 check(
-                    glm5_memcpy_h2d_async(d_recent.ptr, rec_h as *const _, scfg.recent_len * 4),
+                    breadgin_memcpy_h2d_async(d_recent.ptr, rec_h as *const _, scfg.recent_len * 4),
                     "nc_samp_rec_h2d",
                 )?;
             }
@@ -4252,7 +4252,7 @@ fn run_gpu_sample_verify_on_stage3(
                         *ext_h.add(i) = vt[1 + i];
                     }
                     check(
-                        glm5_memcpy_h2d_async(d_extra.ptr, ext_h as *const _, (vt.len() - 1) * 4),
+                        breadgin_memcpy_h2d_async(d_extra.ptr, ext_h as *const _, (vt.len() - 1) * 4),
                         "nc_samp_ext_h2d",
                     )?;
                     d_extra.ptr as *const i32
@@ -4306,11 +4306,11 @@ fn run_gpu_sample_verify_on_stage3(
             let out_h = h_base.add(704) as *mut i32;
             let acc_h = h_base.add(768) as *mut i32;
             check(
-                glm5_memcpy_d2h_async(out_h as *mut _, d_out_toks.ptr, s * 4),
+                breadgin_memcpy_d2h_async(out_h as *mut _, d_out_toks.ptr, s * 4),
                 "nc_samp_out_d2h",
             )?;
             check(
-                glm5_memcpy_d2h_async(acc_h as *mut _, d_accepted.ptr, (s - 1) * 4),
+                breadgin_memcpy_d2h_async(acc_h as *mut _, d_accepted.ptr, (s - 1) * 4),
                 "nc_samp_acc_d2h",
             )?;
             stage.stream.sync()?;
@@ -4343,7 +4343,7 @@ fn run_gpu_sample_verify_on_stage3(
             )?;
             let out_h = h_base.add(704) as *mut i32;
             check(
-                glm5_memcpy_d2h_async(out_h as *mut _, d_out_toks.ptr, s * 4),
+                breadgin_memcpy_d2h_async(out_h as *mut _, d_out_toks.ptr, s * 4),
                 "nc_samp_out_d2h",
             )?;
             stage.stream.sync()?;
@@ -4408,11 +4408,11 @@ fn run_mtp_draft_on_stage3(
         unsafe { *sc_ptr.add(36 + step) = (committed_mtp_past + step - 1) as i32; }
     }
     check(
-        unsafe { glm5_memcpy_h2d_async(mtp_sc.d_tok_ids.ptr, sc_ptr.add(4) as *const _, n_feed * 4) },
+        unsafe { breadgin_memcpy_h2d_async(mtp_sc.d_tok_ids.ptr, sc_ptr.add(4) as *const _, n_feed * 4) },
         "nc_mtp_toks_h2d",
     )?;
     check(
-        unsafe { glm5_memcpy_h2d_async(mtp_sc.d_mtp_past.ptr, sc_ptr.add(36) as *const _, k * 4) },
+        unsafe { breadgin_memcpy_h2d_async(mtp_sc.d_mtp_past.ptr, sc_ptr.add(36) as *const _, k * 4) },
         "nc_mtp_past_h2d",
     )?;
 
@@ -4432,7 +4432,7 @@ fn run_mtp_draft_on_stage3(
                 *seeds_h.add(step) = next_rng_u64(&mut rng_s);
             }
             check(
-                glm5_memcpy_h2d_async(d_seeds.ptr, seeds_h as *const _, k * 8),
+                breadgin_memcpy_h2d_async(d_seeds.ptr, seeds_h as *const _, k * 8),
                 "nc_mtp_stoch_seeds",
             )?;
         }
@@ -4461,7 +4461,7 @@ fn run_mtp_draft_on_stage3(
         )?;
         let last_out_h = unsafe { (mtp_sc.out_h.ptr as *const u8).add((n_feed - 1) * d * 2) as *const _ };
         check(
-            unsafe { glm5_memcpy_d2d_async(mtp_sc.h_carry.ptr, last_out_h, d * 2) },
+            unsafe { breadgin_memcpy_d2d_async(mtp_sc.h_carry.ptr, last_out_h, d * 2) },
             "nc_mtp_stoch_h_carry",
         )?;
         unsafe {
@@ -4553,7 +4553,7 @@ fn run_mtp_draft_on_stage3(
         }
         stage.mtp_slots[slot_id].past_len = committed_mtp_past;
         check(
-            unsafe { glm5_memcpy_d2h_async(sc_ptr.add(20) as *mut _, stage.mtp_slots[slot_id].d_draft_ids.ptr, k * 4) },
+            unsafe { breadgin_memcpy_d2h_async(sc_ptr.add(20) as *mut _, stage.mtp_slots[slot_id].d_draft_ids.ptr, k * 4) },
             "nc_mtp_stoch_d2h",
         )?;
         stage.stream.sync()?;
@@ -4594,7 +4594,7 @@ fn run_mtp_draft_on_stage3(
                     cfg,
                 )?;
                 check(
-                    unsafe { glm5_memcpy_d2d_async(mtp_sc.h_carry.ptr, last_out_h, d * 2) },
+                    unsafe { breadgin_memcpy_d2d_async(mtp_sc.h_carry.ptr, last_out_h, d * 2) },
                     "nc_mtp_h_carry_g0",
                 )?;
                 unsafe {
@@ -4636,7 +4636,7 @@ fn run_mtp_draft_on_stage3(
             (mtp_sc.out_h.ptr as *const u8).add((n_feed - 1) * d * 2) as *const _
         };
         check(
-            unsafe { glm5_memcpy_d2d_async(mtp_sc.h_carry.ptr, last_out_h, d * 2) },
+            unsafe { breadgin_memcpy_d2d_async(mtp_sc.h_carry.ptr, last_out_h, d * 2) },
             "nc_mtp_h_carry",
         )?;
         unsafe {
@@ -4708,7 +4708,7 @@ fn run_mtp_draft_on_stage3(
         .unwrap()
         .launch(&stage.stream)?;
     check(
-        unsafe { glm5_memcpy_d2h_async(sc_ptr.add(20) as *mut _, d_am.ptr, k * 4) },
+        unsafe { breadgin_memcpy_d2h_async(sc_ptr.add(20) as *mut _, d_am.ptr, k * 4) },
         "nc_mtp_drafts_d2h",
     )?;
     stage.stream.sync()?;
@@ -4857,7 +4857,7 @@ fn maybe_run_fused_draft_batch2_greedy(
                 unsafe { *sc_ptr.add(4 + i) = emitted[bi][i]; }
             }
             check(
-                unsafe { glm5_memcpy_h2d_async(mtp_sc.d_tok_ids.ptr, sc_ptr.add(4) as *const _, nf * 4) },
+                unsafe { breadgin_memcpy_h2d_async(mtp_sc.d_tok_ids.ptr, sc_ptr.add(4) as *const _, nf * 4) },
                 "nc_b2_mtp_t0",
             )?;
             let ms = &stage.mtp_slots[sid];
@@ -4879,7 +4879,7 @@ fn maybe_run_fused_draft_batch2_greedy(
             let src_h = unsafe { (mtp_sc.out_h.ptr as *const u8).add((nf - 1) * d * 2) as *const _ };
             let dst_h = unsafe { (mtp_sc.h_carry2.ptr as *mut u8).add(bi * d * 2) as *mut _ };
             check(
-                unsafe { glm5_memcpy_d2d_async(dst_h, src_h, d * 2) },
+                unsafe { breadgin_memcpy_d2d_async(dst_h, src_h, d * 2) },
                 "nc_b2_mtp_hc0",
             )?;
         }
@@ -4934,7 +4934,7 @@ fn maybe_run_fused_draft_batch2_greedy(
             stage.mtp_slots[slot_ids[bi]].past_len = comm_past[bi];
         }
         check(
-            unsafe { glm5_memcpy_d2h_async(sc_ptr.add(20) as *mut _, d_am.ptr, 2 * k * 4) },
+            unsafe { breadgin_memcpy_d2h_async(sc_ptr.add(20) as *mut _, d_am.ptr, 2 * k * 4) },
             "nc_b2_mtp_d2h",
         )?;
         stage.stream.sync()?;

@@ -399,7 +399,7 @@ mod tests {
 
     /// Real-snapshot check: dequantize one routed expert from the downloaded
     /// shards and verify MXFP4 statistics. Run with:
-    /// `cargo test -p glm5-engine nemochonk -- --ignored --nocapture`
+    /// `cargo test -p breadgin-engine nemochonk -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn mxfp4_real_expert_block_max_matches_scale() {

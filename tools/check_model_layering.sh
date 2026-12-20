@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Layering guard: the HTTP server crate (crates/server) must stay
 # model-family-agnostic. It may talk to the engine only through its public
-# API (Glm5Engine accessors, PipelineEngine, telemetry, profiler) — never
+# API (BreadginEngine accessors, PipelineEngine, telemetry, profiler) — never
 # reach into model-family internals:
 #   - family config type names (RootConfig / TextConfig / VisionConfig fields)
 #   - family config field names (text_config, layer_types, hc_mult, ...)

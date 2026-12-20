@@ -14,7 +14,7 @@
 use crate::nemochonk::config::NemoChonkConfig;
 use crate::nemochonk::model::ConsolidatedShards;
 use base64::Engine as _;
-use glm5_kernels::*;
+use breadgin_kernels::*;
 use image::imageops::FilterType;
 use std::fs;
 use std::path::Path;
@@ -341,7 +341,7 @@ impl NemoChonkVision {
             // 1. patch_conv linear + ln_pre RMSNorm
             check(
                 unsafe {
-                    glm5_linear_bf16(
+                    breadgin_linear_bf16(
                         cublas.raw,
                         d_patches.ptr,
                         self.patch_conv.ptr,
@@ -355,7 +355,7 @@ impl NemoChonkVision {
             )?;
             check(
                 unsafe {
-                    glm5_rmsnorm_bf16(d_proj.ptr, self.ln_pre.ptr, d_x.ptr, n_p as i32, d as i32, 1e-5)
+                    breadgin_rmsnorm_bf16(d_proj.ptr, self.ln_pre.ptr, d_x.ptr, n_p as i32, d as i32, 1e-5)
                 },
                 "nc_vit_ln_pre",
             )?;
@@ -364,20 +364,20 @@ impl NemoChonkVision {
             for layer in &self.layers {
                 check(
                     unsafe {
-                        glm5_rmsnorm_bf16(d_x.ptr, layer.attn_norm.ptr, d_norm.ptr, n_p as i32, d as i32, 1e-5)
+                        breadgin_rmsnorm_bf16(d_x.ptr, layer.attn_norm.ptr, d_norm.ptr, n_p as i32, d as i32, 1e-5)
                     },
                     "nc_vit_attn_norm",
                 )?;
                 check(
-                    unsafe { glm5_linear_bf16(cublas.raw, d_norm.ptr, layer.wq.ptr, d_q.ptr, n_p as i32, d as i32, d as i32) },
+                    unsafe { breadgin_linear_bf16(cublas.raw, d_norm.ptr, layer.wq.ptr, d_q.ptr, n_p as i32, d as i32, d as i32) },
                     "nc_vit_wq",
                 )?;
                 check(
-                    unsafe { glm5_linear_bf16(cublas.raw, d_norm.ptr, layer.wk.ptr, d_k.ptr, n_p as i32, d as i32, d as i32) },
+                    unsafe { breadgin_linear_bf16(cublas.raw, d_norm.ptr, layer.wk.ptr, d_k.ptr, n_p as i32, d as i32, d as i32) },
                     "nc_vit_wk",
                 )?;
                 check(
-                    unsafe { glm5_linear_bf16(cublas.raw, d_norm.ptr, layer.wv.ptr, d_v.ptr, n_p as i32, d as i32, d as i32) },
+                    unsafe { breadgin_linear_bf16(cublas.raw, d_norm.ptr, layer.wv.ptr, d_v.ptr, n_p as i32, d as i32, d as i32) },
                     "nc_vit_wv",
                 )?;
                 check(
@@ -409,38 +409,38 @@ impl NemoChonkVision {
                     "nc_vit_mha",
                 )?;
                 check(
-                    unsafe { glm5_linear_bf16(cublas.raw, d_attn.ptr, layer.wo.ptr, d_proj.ptr, n_p as i32, d as i32, d as i32) },
+                    unsafe { breadgin_linear_bf16(cublas.raw, d_attn.ptr, layer.wo.ptr, d_proj.ptr, n_p as i32, d as i32, d as i32) },
                     "nc_vit_wo",
                 )?;
                 check(
-                    unsafe { glm5_add_bf16(d_x.ptr, d_proj.ptr, d_x.ptr, (n_p * d) as i32) },
+                    unsafe { breadgin_add_bf16(d_x.ptr, d_proj.ptr, d_x.ptr, (n_p * d) as i32) },
                     "nc_vit_res1",
                 )?;
 
                 check(
                     unsafe {
-                        glm5_rmsnorm_bf16(d_x.ptr, layer.ffn_norm.ptr, d_norm.ptr, n_p as i32, d as i32, 1e-5)
+                        breadgin_rmsnorm_bf16(d_x.ptr, layer.ffn_norm.ptr, d_norm.ptr, n_p as i32, d as i32, 1e-5)
                     },
                     "nc_vit_ffn_norm",
                 )?;
                 check(
-                    unsafe { glm5_linear_bf16(cublas.raw, d_norm.ptr, layer.w1.ptr, d_g.ptr, n_p as i32, inter as i32, d as i32) },
+                    unsafe { breadgin_linear_bf16(cublas.raw, d_norm.ptr, layer.w1.ptr, d_g.ptr, n_p as i32, inter as i32, d as i32) },
                     "nc_vit_w1",
                 )?;
                 check(
-                    unsafe { glm5_linear_bf16(cublas.raw, d_norm.ptr, layer.w3.ptr, d_u.ptr, n_p as i32, inter as i32, d as i32) },
+                    unsafe { breadgin_linear_bf16(cublas.raw, d_norm.ptr, layer.w3.ptr, d_u.ptr, n_p as i32, inter as i32, d as i32) },
                     "nc_vit_w3",
                 )?;
                 check(
-                    unsafe { glm5_swiglu_bf16(d_g.ptr, d_u.ptr, d_g.ptr, (n_p * inter) as i32) },
+                    unsafe { breadgin_swiglu_bf16(d_g.ptr, d_u.ptr, d_g.ptr, (n_p * inter) as i32) },
                     "nc_vit_swiglu",
                 )?;
                 check(
-                    unsafe { glm5_linear_bf16(cublas.raw, d_g.ptr, layer.w2.ptr, d_proj.ptr, n_p as i32, d as i32, inter as i32) },
+                    unsafe { breadgin_linear_bf16(cublas.raw, d_g.ptr, layer.w2.ptr, d_proj.ptr, n_p as i32, d as i32, inter as i32) },
                     "nc_vit_w2",
                 )?;
                 check(
-                    unsafe { glm5_add_bf16(d_x.ptr, d_proj.ptr, d_x.ptr, (n_p * d) as i32) },
+                    unsafe { breadgin_add_bf16(d_x.ptr, d_proj.ptr, d_x.ptr, (n_p * d) as i32) },
                     "nc_vit_res2",
                 )?;
             }
@@ -448,7 +448,7 @@ impl NemoChonkVision {
             // 3. pre_mm_projector_norm -> patch_merger ([D, 2, 2] unfold + linear) -> vision_language_adapter (tanh-GELU)
             check(
                 unsafe {
-                    glm5_rmsnorm_bf16(
+                    breadgin_rmsnorm_bf16(
                         d_x.ptr,
                         self.pre_mm_projector_norm.ptr,
                         d_norm.ptr,
@@ -475,7 +475,7 @@ impl NemoChonkVision {
             let d_merged = DeviceBuf::alloc(self.dev, n_m * d * 2)?;
             check(
                 unsafe {
-                    glm5_linear_bf16(
+                    breadgin_linear_bf16(
                         cublas.raw,
                         d_unfold.ptr,
                         self.patch_merger_w.ptr,
@@ -490,7 +490,7 @@ impl NemoChonkVision {
             let d_ad_mid = DeviceBuf::alloc(self.dev, n_m * td * 2)?;
             check(
                 unsafe {
-                    glm5_linear_bf16(
+                    breadgin_linear_bf16(
                         cublas.raw,
                         d_merged.ptr,
                         self.adapter_w_in.ptr,
@@ -509,7 +509,7 @@ impl NemoChonkVision {
             let dst_ptr = unsafe { (out_all.ptr as *mut u8).add(tok_cursor * td * 2) as *mut _ };
             check(
                 unsafe {
-                    glm5_linear_bf16(
+                    breadgin_linear_bf16(
                         cublas.raw,
                         d_ad_mid.ptr,
                         self.adapter_w_out.ptr,

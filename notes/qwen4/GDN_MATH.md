@@ -114,7 +114,7 @@ cublas on the Rust side when wired).
 
 ## 8. Deltas vs the engine's GLM KDA kernels
 
-| Aspect | GLM KDA (glm5_kda_*) | Qwen4 GDN (glm5_qgdn_*) |
+| Aspect | GLM KDA (breadgin_kda_*) | Qwen4 GDN (breadgin_qgdn_*) |
 |---|---|---|
 | Decay g | per (head, dim) vector `[S,H,128]`, `lower_bound*sigmoid(exp(A_log)·x)` | per (token, v-head) **scalar** `[S,HV]`, `−exp(A_log)·softplus(a+dt_bias)` |
 | q/k norm | l2norm + q/√128 folded in (identical math) | l2norm (eps 1e-6) + q/√128 (:414–419) — same result |
@@ -124,27 +124,27 @@ cublas on the Rust side when wired).
 | Output norm | gated RMSNorm (silu gate) after o_proj-fold | RMSNormGated(sigmoid) on core_attn_out before out_proj |
 | Chunk alg | UT transform, C=32, mma.sync m16n8k16 bf16 | same UT transform, C=32, same mma shapes; scalar decay simplifies stage-1 pairwise decays and stage-2 Glast to one float per (chunk, head) |
 
-## 9. Kernel set (FFI in crates/kernels/src/lib.rs, header cuda/glm5_kernels.h)
+## 9. Kernel set (FFI in crates/kernels/src/lib.rs, header cuda/breadgin_kernels.h)
 
-All kernels launch on `g_glm5_stream`, are CUDA-graph-safe (no allocs in the decode/gating/conv
+All kernels launch on `g_breadgin_stream`, are CUDA-graph-safe (no allocs in the decode/gating/conv
 paths; the chunkwise prefill path uses a cached workspace like KDA's `ensure_kda_chunk_ws`,
 which is graph-capture-unsafe by design and only used on the non-graphed prefill path, same as
 KDA). Layouts: q/k `[B,S,HK,128]` bf16 (pre-conv split), v `[B,S,HV,128]` bf16,
 g/beta `[B,S,HV]` f32, state `[B,HV,128,128]` f32, out `[B,S,HV,128]` bf16.
 
-1. `glm5_qgdn_conv1d_silu` — fused 8192-ch depthwise conv k=4 + silu; in-place state update;
+1. `breadgin_qgdn_conv1d_silu` — fused 8192-ch depthwise conv k=4 + silu; in-place state update;
    optional initial state (NULL ⇒ zeros). Handles any S (prefill and decode).
-2. `glm5_qgdn_gating` — `g = −exp(A_log)·softplus(a+dt_bias)`, `beta = sigmoid(b)` (f32 out).
-3. `glm5_qgdn_recurrent` — recurrent multi-token step (decode), state updated in place,
+2. `breadgin_qgdn_gating` — `g = −exp(A_log)·softplus(a+dt_bias)`, `beta = sigmoid(b)` (f32 out).
+3. `breadgin_qgdn_recurrent` — recurrent multi-token step (decode), state updated in place,
    l2norm(q/k) inside, GQA head mapping inside. Template variant with `prev_*` replay =
-   `glm5_qgdn_recurrent_spec` (commit prev_accept tokens, then run S candidates WITHOUT
-   committing state → exact rollback on spec rejection, mirroring glm5_kda_recurrent_spec).
-4. `glm5_qgdn_prefill` — chunkwise C=32 TC prefill (2 kernels: stage1 per-chunk matrices,
+   `breadgin_qgdn_recurrent_spec` (commit prev_accept tokens, then run S candidates WITHOUT
+   committing state → exact rollback on spec rejection, mirroring breadgin_kda_recurrent_spec).
+4. `breadgin_qgdn_prefill` — chunkwise C=32 TC prefill (2 kernels: stage1 per-chunk matrices,
    stage2 sequential chunk scan with mma.sync), state committed at the end.
-5. `glm5_qgdn_norm_gate` — RMSNormGated(sigmoid) on `[S,HV,128]` with z gate `[S,HV,128]`.
+5. `breadgin_qgdn_norm_gate` — RMSNormGated(sigmoid) on `[S,HV,128]` with z gate `[S,HV,128]`.
 
 State commit/rollback for prefix caching: plain D2D memcpy of the state buffer
-(`glm5_memcpy_d2d_async`), same mechanism model.rs uses for KDA layer states; the spec kernel
+(`breadgin_memcpy_d2d_async`), same mechanism model.rs uses for KDA layer states; the spec kernel
 provides the in-kernel rollback used by speculative decode.
 
 ## 10. Parity results (RTX 5090, sm_120, crates/engine/tests/qwen4_gdn_kernels.rs)

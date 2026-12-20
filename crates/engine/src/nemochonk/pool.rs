@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use glm5_kernels::{device_count, mem_get_info};
+use breadgin_kernels::{device_count, mem_get_info};
 
 use crate::nemochonk::config::{BlockFfnKind, BlockMixerKind, NemoChonkConfig};
 use crate::nemochonk::lora::LoraStatus;

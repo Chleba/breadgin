@@ -12,19 +12,19 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use backend_adapter::{chat_to_backend_messages, Glm5Backend};
+use backend_adapter::{chat_to_backend_messages, BreadginBackend};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use dashboard::{DashboardHub, DASHBOARD_HTML};
-use glm5_engine::chat::{
+use breadgin_engine::chat::{
     extract_tool_arg_types, format_chat_prompt, format_chat_prompt_full,
     format_chat_prompt_multimodal, normalize_reasoning_effort, parse_tool_calls, split_reasoning,
     ChatMessage, ModelTokenizer, StreamEvent, StreamToolParser, ToolArgTypes,
 };
-use glm5_engine::dflash2::DFlash2Cache;
-use glm5_engine::gates::run_all_kernel_gates;
-use glm5_engine::model::{sample_token, Glm5Engine, SamplingParams, SeqCache};
-use glm5_engine::pipeline::PipelineEngine;
-use glm5_profiler::{Phase, Profiler, ProfilerLevel};
+use breadgin_engine::dflash2::DFlash2Cache;
+use breadgin_engine::gates::run_all_kernel_gates;
+use breadgin_engine::model::{sample_token, BreadginEngine, SamplingParams, SeqCache};
+use breadgin_engine::pipeline::PipelineEngine;
+use breadgin_profiler::{Phase, Profiler, ProfilerLevel};
 use infer_kit::budget::{compute_think_budget, IntelligenceMode};
 use infer_kit::deep_think::{run_parallel_synthesis, run_self_verify};
 use infer_kit::orchestrator::{extract_prompt_preview, RunGuard};
@@ -42,7 +42,7 @@ use tokio::sync::{mpsc, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 
 #[derive(Parser)]
-#[command(name = "glm53f-sm80", about = "Native SM80 Ampere Inference Engine for GLM-5.3-Flash")]
+#[command(name = "breadgin", about = "Native SM80 Ampere Inference Engine for GLM-5.3-Flash")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -52,7 +52,7 @@ struct Cli {
 enum Cmd {
     /// Run Stage 2 CPU reference oracle vs Stage 3 native SM80 CUDA gates + Stage 5 synthetic fixture
     VerifyGates {
-        #[arg(long, env = "GLM5_MODEL_DIR", default_value = "./models/GLM-5.3-Flash-W4A16-MTP")]
+        #[arg(long, env = "BREADGIN_MODEL_DIR", default_value = "./models/GLM-5.3-Flash-W4A16-MTP")]
         model_dir: PathBuf,
         #[arg(long, default_value_t = 0)]
         device: i32,
@@ -61,12 +61,12 @@ enum Cmd {
     },
     /// Generate text on 4x CMP 170HX from CLI with optional DFlash2 speculation and profiler export
     Generate {
-        #[arg(long, env = "GLM5_MODEL_DIR", default_value = "./models/GLM-5.3-Flash-W4A16-MTP")]
+        #[arg(long, env = "BREADGIN_MODEL_DIR", default_value = "./models/GLM-5.3-Flash-W4A16-MTP")]
         model_dir: PathBuf,
         /// Optional HuggingFace PEFT LoRA adapter directory (NemoChonk BF16 weight-space merge)
         #[arg(long, env = "NEMOCHONK_LORA_DIR")]
         lora_dir: Option<PathBuf>,
-        #[arg(long, env = "GLM5_DFLASH2_DIR", default_value = "./models/GLM-5.3-Flash-DFlash2")]
+        #[arg(long, env = "BREADGIN_DFLASH2_DIR", default_value = "./models/GLM-5.3-Flash-DFlash2")]
         dflash2_dir: PathBuf,
         #[arg(long, default_value_t = false)]
         no_dflash2: bool,
@@ -105,9 +105,9 @@ enum Cmd {
     },
     /// Run matched benchmark: Spec-Off (Off vs Counters) + DFlash2 K=7 lossless parity & tok/s (prose + code)
     Bench {
-        #[arg(long, env = "GLM5_MODEL_DIR", default_value = "./models/GLM-5.3-Flash-W4A16-MTP")]
+        #[arg(long, env = "BREADGIN_MODEL_DIR", default_value = "./models/GLM-5.3-Flash-W4A16-MTP")]
         model_dir: PathBuf,
-        #[arg(long, env = "GLM5_DFLASH2_DIR", default_value = "./models/GLM-5.3-Flash-DFlash2")]
+        #[arg(long, env = "BREADGIN_DFLASH2_DIR", default_value = "./models/GLM-5.3-Flash-DFlash2")]
         dflash2_dir: PathBuf,
         #[arg(long, default_value_t = false)]
         no_dflash2: bool,
@@ -124,12 +124,12 @@ enum Cmd {
     },
     /// Start OpenAI-compatible HTTP server on 4x CMP 170HX (with optional DFlash2 acceleration)
     Serve {
-        #[arg(long, env = "GLM5_MODEL_DIR", default_value = "./models/GLM-5.3-Flash-W4A16-MTP")]
+        #[arg(long, env = "BREADGIN_MODEL_DIR", default_value = "./models/GLM-5.3-Flash-W4A16-MTP")]
         model_dir: PathBuf,
         /// Optional HuggingFace PEFT LoRA adapter directory (NemoChonk BF16 weight-space merge)
         #[arg(long, env = "NEMOCHONK_LORA_DIR")]
         lora_dir: Option<PathBuf>,
-        #[arg(long, env = "GLM5_DFLASH2_DIR", default_value = "./models/GLM-5.3-Flash-DFlash2")]
+        #[arg(long, env = "BREADGIN_DFLASH2_DIR", default_value = "./models/GLM-5.3-Flash-DFlash2")]
         dflash2_dir: PathBuf,
         #[arg(long, default_value_t = false)]
         no_dflash2: bool,
@@ -164,7 +164,7 @@ enum Cmd {
         #[arg(long, default_value = "off")]
         profiler: String,
         /// Sandbox isolation policy for `-verify` / `/v1/code/verify`: auto (Landlock+Seccomp+rlimit), strict, or off
-        #[arg(long, env = "GLM5_SANDBOX", default_value = "auto")]
+        #[arg(long, env = "BREADGIN_SANDBOX", default_value = "auto")]
         sandbox: String,
         /// NemoChonk multi-GPU parallelism topology: auto (2x PP2 on 4x64G), pp4, dp2-pp2, or dp4
         #[arg(long, env = "NEMOCHONK_PARALLEL", default_value = "auto")]
@@ -196,11 +196,11 @@ fn load_engine_auto(
     enable_vision: bool,
     max_chunk_tokens: usize,
     max_seq_len: usize,
-) -> Result<glm5_engine::model::Glm5Engine, String> {
-    let n_dev = glm5_kernels::device_count()?;
+) -> Result<breadgin_engine::model::BreadginEngine, String> {
+    let n_dev = breadgin_kernels::device_count()?;
     match n_dev {
-        1 => Glm5Engine::load_1gpu_with_options(model_dir, df_opt, enable_vision, max_chunk_tokens, max_seq_len),
-        4 => Glm5Engine::load_4gpu_with_options(model_dir, df_opt, enable_vision, max_chunk_tokens, max_seq_len),
+        1 => BreadginEngine::load_1gpu_with_options(model_dir, df_opt, enable_vision, max_chunk_tokens, max_seq_len),
+        4 => BreadginEngine::load_4gpu_with_options(model_dir, df_opt, enable_vision, max_chunk_tokens, max_seq_len),
         n => Err(format!(
             "expected 1 or 4 CUDA devices, found {} (supported topologies: single-GPU, 4-GPU pipeline)",
             n
@@ -340,7 +340,7 @@ fn err_response(code: StatusCode, msg: impl Into<String>) -> Response {
 async fn health_handler(State(st): State<ServerState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "status": "ok",
-        "engine": "glm53f-sm80-native-rust-cuda",
+        "engine": "breadgin-native-rust-cuda",
         "sandbox": detect_sandbox_status(st.sandbox_mode)
     }))
 }
@@ -361,7 +361,7 @@ async fn models_handler(State(st): State<ServerState>) -> Json<serde_json::Value
             "id": id,
             "object": "model",
             "created": ts,
-            "owned_by": "glm53f-sm80",
+            "owned_by": "breadgin",
             "intelligence_mode": mode,
             "description": desc,
             "max_model_len": st.max_seq_len,
@@ -449,7 +449,7 @@ async fn profiler_summary_handler(State(st): State<ServerState>) -> Json<serde_j
 }
 
 async fn profiler_dashboard_handler(State(st): State<ServerState>) -> Result<Html<String>, Response> {
-    let tmp = PathBuf::from("/tmp/glm53f_sm80_live_dashboard.html");
+    let tmp = PathBuf::from("/tmp/breadgin_live_dashboard.html");
     {
         let prof = st.profiler.lock().unwrap();
         prof.export_html_dashboard(&tmp).map_err(|e| err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -461,7 +461,7 @@ async fn profiler_dashboard_handler(State(st): State<ServerState>) -> Result<Htm
 /// Unified generation helper: uses DFlash2 K=7 lossless speculation when greedy & DFlash2 is loaded,
 /// GPU-argmax fast path when greedy without DFlash2, or full sampling when temperature > 0.
 fn generate_tokens_sync<F>(
-    engine: &Glm5Engine,
+    engine: &BreadginEngine,
     tok: &ModelTokenizer,
     cache: &mut SeqCache,
     mut df_cache: Option<&mut DFlash2Cache>,
@@ -511,7 +511,7 @@ where
         }
 
         let mut anchor = first_tok;
-        let spec_dbg = std::env::var("GLM5_SPEC_DEBUG").is_ok();
+        let spec_dbg = std::env::var("BREADGIN_SPEC_DEBUG").is_ok();
         while gen_ids.len() < max_new {
             spec_steps += 1;
             let (emitted, acc) = engine.step_mtp_greedy(anchor, cache, &mut mtp_slot, k_draft, spec_steps as u64, Some(prof))?;
@@ -556,7 +556,7 @@ where
         }
 
         let mut anchor = first_tok;
-        let spec_dbg = std::env::var("GLM5_SPEC_DEBUG").is_ok();
+        let spec_dbg = std::env::var("BREADGIN_SPEC_DEBUG").is_ok();
         while gen_ids.len() < max_new {
             spec_steps += 1;
             let (emitted, acc) = engine.step_dflash2_greedy(anchor, cache, dfc, spec_steps as u64, Some(prof))?;
@@ -597,7 +597,7 @@ where
                 break;
             }
             gen_ids.push(next_tok);
-            if std::env::var("GLM5_SPEC_DEBUG").is_ok() { eprintln!("[specdbg] gen_idx={} tok={}", gen_ids.len() - 1, next_tok); }
+            if std::env::var("BREADGIN_SPEC_DEBUG").is_ok() { eprintln!("[specdbg] gen_idx={} tok={}", gen_ids.len() - 1, next_tok); }
             if !on_new_tokens(&[next_tok]) {
                 break;
             }
@@ -608,7 +608,7 @@ where
                 // from mapped pinned host memory. GLM keeps the legacy path.
                 let (t, _eos) = engine.decode_step_doorbell(next_tok, cache, (step + 1) as u64, Some(prof))?;
                 next_tok = t;
-                if std::env::var("GLM5_SPEC_PROFILE").is_ok() {
+                if std::env::var("BREADGIN_SPEC_PROFILE").is_ok() {
                     eprintln!(
                         "[specprof] plain step={} fwd_ms={:.2}",
                         step,
@@ -812,7 +812,7 @@ async fn chat_completions_handler(State(st): State<ServerState>, Json(req): Json
                              started_think_flag: bool,
                              reason_prefix: &str,
                              has_tools_flag: bool,
-                             arg_types_ref: &glm5_engine::chat::ToolArgTypes,
+                             arg_types_ref: &breadgin_engine::chat::ToolArgTypes,
                              stops_ref: &[String]|
      -> serde_json::Value {
         let (trimmed_raw, hit_stop) = if !stops_ref.is_empty() {
@@ -895,7 +895,7 @@ async fn chat_completions_handler(State(st): State<ServerState>, Json(req): Json
                 let _permit = permit;
                 let orch = Some(st_bg.dashboard.orchestrator());
                 let backend_msgs = chat_to_backend_messages(&messages_bg);
-                let backend = Glm5Backend {
+                let backend = BreadginBackend {
                     pipeline: &st_bg.pipeline,
                     tokenizer: &st_bg.tokenizer,
                     tools: tools_bg.as_deref(),
@@ -1245,7 +1245,7 @@ async fn chat_completions_handler(State(st): State<ServerState>, Json(req): Json
             let prompt_len = prompt_ids.len();
             let (finish, comp_toks, cached_tokens) = if mode != IntelligenceMode::Standard {
                 let backend_msgs = chat_to_backend_messages(&messages_bg);
-                let backend = Glm5Backend {
+                let backend = BreadginBackend {
                     pipeline: &st_bg.pipeline,
                     tokenizer: &st_bg.tokenizer,
                     tools: tools_bg.as_deref(),
@@ -1556,7 +1556,7 @@ async fn code_verify_handler(State(st): State<ServerState>, Json(req): Json<Code
         let _permit = permit;
         let orch = Some(st_bg.dashboard.orchestrator());
         let empty_arg_types = ToolArgTypes::new();
-        let backend = Glm5Backend {
+        let backend = BreadginBackend {
             pipeline: &st_bg.pipeline,
             tokenizer: &st_bg.tokenizer,
             tools: None,
@@ -2175,7 +2175,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 ));
             }
             eprintln!(
-                "[glm53f-sm80] Code verifier sandbox: mode={} | isolation={}",
+                "[breadgin] Code verifier sandbox: mode={} | isolation={}",
                 sandbox_mode.label(),
                 sb_status.label
             );
@@ -2186,19 +2186,19 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             let df_opt = df_path.as_deref();
             let mut engine = load_engine_auto(&model_dir, df_opt, !no_vision, max_chunk_tokens, max_seq_len)?;
             if drafter == Drafter::Mtp {
-                eprintln!("[glm53f-sm80] qwen4 MTP drafter (K={}) — loading after KV sizing", mtp_k);
+                eprintln!("[breadgin] qwen4 MTP drafter (K={}) — loading after KV sizing", mtp_k);
             }
             let tokenizer = Arc::new(ModelTokenizer::load(&model_dir, engine.eos_token_ids())?);
             let num_slots = max_num_seqs.max(1);
             let (eff_max_seq, total_kv_tokens) =
                 engine.compute_auto_kv_capacity(gpu_memory_utilization, num_slots, max_seq_len)?;
             eprintln!(
-                "[glm53f-sm80] Auto VRAM KV sizing (util={:.2}): max_seq_len={} per slot x {} concurrent slots = {} total KV tokens!",
+                "[breadgin] Auto VRAM KV sizing (util={:.2}): max_seq_len={} per slot x {} concurrent slots = {} total KV tokens!",
                 gpu_memory_utilization, eff_max_seq, num_slots, total_kv_tokens
             );
             if drafter == Drafter::Mtp {
                 engine.load_mtp_drafter(&model_dir, eff_max_seq)?;
-                eprintln!("[glm53f-sm80] qwen4 MTP drafter loaded from main checkpoint (K={}, max_seq={})", mtp_k, eff_max_seq);
+                eprintln!("[breadgin] qwen4 MTP drafter loaded from main checkpoint (K={}, max_seq={})", mtp_k, eff_max_seq);
             }
             let prof_dims = engine.profiler_dims()?;
             let prof = Profiler::new(level, model_dir.display().to_string(), 65536, prof_dims);
@@ -2218,7 +2218,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 served_model_name
             };
             eprintln!(
-                "[glm53f-sm80] Serving model id '{}' (family {})",
+                "[breadgin] Serving model id '{}' (family {})",
                 served_model_name, pipeline.family_id
             );
             let dashboard = DashboardHub::start(pipeline.clone(), served_model_name.clone(), eff_max_seq, sandbox_mode);
@@ -2252,13 +2252,13 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             let addr = format!("{}:{}", host, port);
             let listener = tokio::net::TcpListener::bind(&addr).await.map_err(|e| format!("bind {}: {}", addr, e))?;
             eprintln!(
-                "[glm53f-sm80] OpenAI-compatible native SM80 pipelined server listening on http://{} (dashboard: http://{}/dashboard | max_seq_len={}, slots={}, total_kv={}, vision={})",
+                "[breadgin] OpenAI-compatible native SM80 pipelined server listening on http://{} (dashboard: http://{}/dashboard | max_seq_len={}, slots={}, total_kv={}, vision={})",
                 addr, addr, eff_max_seq, num_slots, total_kv_tokens, !no_vision
             );
             axum::serve(listener, app)
                 .with_graceful_shutdown(async {
                     let _ = tokio::signal::ctrl_c().await;
-                    eprintln!("[glm53f-sm80] Shutdown signal received...");
+                    eprintln!("[breadgin] Shutdown signal received...");
                 })
                 .await
                 .map_err(|e| format!("server error: {}", e))?;

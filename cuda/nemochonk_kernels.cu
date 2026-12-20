@@ -2,7 +2,7 @@
 // Exact numerical match to `crates/engine/src/nemochonk/cpu_oracle.rs` and
 // `docs/NEMOCHONK_ARCH_SPEC.md`.
 
-#include "glm5_kernels.h"
+#include "breadgin_kernels.h"
 
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
@@ -22,7 +22,7 @@
 } while (0)
 
 static inline cudaStream_t nc_stream() {
-    return reinterpret_cast<cudaStream_t>(glm5_get_stream());
+    return reinterpret_cast<cudaStream_t>(breadgin_get_stream());
 }
 
 static __device__ __forceinline__ float nc_warp_reduce_sum(float v) {
@@ -555,7 +555,7 @@ __global__ void nc_gdp_recurrent_dk128_dv64_kernel(
 }
 
 // 2D-parallel K=4 causal conv1d + SiLU for prefill (parallelizes across BOTH channels C and tokens S!)
-// Eliminates serial S-loop + STACK:64 in glm5_causal_conv1d_silu_bf16 (~450 us -> ~30 us at S=512!).
+// Eliminates serial S-loop + STACK:64 in breadgin_causal_conv1d_silu_bf16 (~450 us -> ~30 us at S=512!).
 __global__ void nc_causal_conv1d_silu_k4_prefill_kernel(
     const __nv_bfloat16* __restrict__ x_in,       // [S, C]
     const __nv_bfloat16* __restrict__ weight,     // [C, 4]

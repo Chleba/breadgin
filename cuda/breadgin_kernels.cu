@@ -1,4 +1,4 @@
-#include "glm5_kernels.h"
+#include "breadgin_kernels.h"
 
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
@@ -55,7 +55,7 @@ static __device__ __forceinline__ void unpack4_to_f2(uint32_t w, float2& out01, 
 // Device, Stream, CUDA Graph & Memory Management
 // ============================================================================
 
-static thread_local cudaStream_t g_glm5_stream = nullptr;
+static thread_local cudaStream_t g_breadgin_stream = nullptr;
 
 // Forward declaration for KDA smem attribute pre-configuration
 __global__ void kda_recurrent_smem_kernel(
@@ -147,30 +147,30 @@ static __device__ __forceinline__ void ldmatrix_m8n8_x4_trans(uint32_t& r0, uint
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
 }
 
-extern "C" int glm5_get_device_count(int* count) { CHECK_RET(cudaGetDeviceCount(count)); return 0; }
-extern "C" int glm5_set_device(int device) { CHECK_RET(cudaSetDevice(device)); return 0; }
-extern "C" int glm5_sync_device(void) { CHECK_RET(cudaDeviceSynchronize()); return 0; }
-extern "C" int glm5_mem_get_info(size_t* free_bytes, size_t* total_bytes) { CHECK_RET(cudaMemGetInfo(free_bytes, total_bytes)); return 0; }
-extern "C" int glm5_malloc(void** ptr, size_t bytes) { CHECK_RET(cudaMalloc(ptr, bytes)); return 0; }
-extern "C" int glm5_free(void* ptr) { if (!ptr) return 0; CHECK_RET(cudaFree(ptr)); return 0; }
-extern "C" int glm5_malloc_host(void** ptr, size_t bytes) { CHECK_RET(cudaMallocHost(ptr, bytes)); return 0; }
-extern "C" int glm5_free_host(void* ptr) { if (!ptr) return 0; CHECK_RET(cudaFreeHost(ptr)); return 0; }
-extern "C" int glm5_memset_zero(void* ptr, size_t bytes) { CHECK_RET(cudaMemsetAsync(ptr, 0, bytes, g_glm5_stream)); return 0; }
-extern "C" int glm5_memcpy_h2d(void* dst, const void* src, size_t bytes) {
-    CHECK_RET(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, g_glm5_stream));
-    CHECK_RET(cudaStreamSynchronize(g_glm5_stream));
+extern "C" int breadgin_get_device_count(int* count) { CHECK_RET(cudaGetDeviceCount(count)); return 0; }
+extern "C" int breadgin_set_device(int device) { CHECK_RET(cudaSetDevice(device)); return 0; }
+extern "C" int breadgin_sync_device(void) { CHECK_RET(cudaDeviceSynchronize()); return 0; }
+extern "C" int breadgin_mem_get_info(size_t* free_bytes, size_t* total_bytes) { CHECK_RET(cudaMemGetInfo(free_bytes, total_bytes)); return 0; }
+extern "C" int breadgin_malloc(void** ptr, size_t bytes) { CHECK_RET(cudaMalloc(ptr, bytes)); return 0; }
+extern "C" int breadgin_free(void* ptr) { if (!ptr) return 0; CHECK_RET(cudaFree(ptr)); return 0; }
+extern "C" int breadgin_malloc_host(void** ptr, size_t bytes) { CHECK_RET(cudaMallocHost(ptr, bytes)); return 0; }
+extern "C" int breadgin_free_host(void* ptr) { if (!ptr) return 0; CHECK_RET(cudaFreeHost(ptr)); return 0; }
+extern "C" int breadgin_memset_zero(void* ptr, size_t bytes) { CHECK_RET(cudaMemsetAsync(ptr, 0, bytes, g_breadgin_stream)); return 0; }
+extern "C" int breadgin_memcpy_h2d(void* dst, const void* src, size_t bytes) {
+    CHECK_RET(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, g_breadgin_stream));
+    CHECK_RET(cudaStreamSynchronize(g_breadgin_stream));
     return 0;
 }
-extern "C" int glm5_memcpy_d2h(void* dst, const void* src, size_t bytes) {
-    CHECK_RET(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, g_glm5_stream));
-    CHECK_RET(cudaStreamSynchronize(g_glm5_stream));
+extern "C" int breadgin_memcpy_d2h(void* dst, const void* src, size_t bytes) {
+    CHECK_RET(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, g_breadgin_stream));
+    CHECK_RET(cudaStreamSynchronize(g_breadgin_stream));
     return 0;
 }
-extern "C" int glm5_memcpy_d2d(void* dst, const void* src, size_t bytes) { CHECK_RET(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, g_glm5_stream)); return 0; }
-extern "C" int glm5_memcpy_h2d_async(void* dst, const void* src, size_t bytes) { CHECK_RET(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, g_glm5_stream)); return 0; }
-extern "C" int glm5_memcpy_d2h_async(void* dst, const void* src, size_t bytes) { CHECK_RET(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, g_glm5_stream)); return 0; }
-extern "C" int glm5_memcpy_d2d_async(void* dst, const void* src, size_t bytes) { CHECK_RET(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, g_glm5_stream)); return 0; }
-extern "C" int glm5_memcpy_peer(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes) {
+extern "C" int breadgin_memcpy_d2d(void* dst, const void* src, size_t bytes) { CHECK_RET(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, g_breadgin_stream)); return 0; }
+extern "C" int breadgin_memcpy_h2d_async(void* dst, const void* src, size_t bytes) { CHECK_RET(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, g_breadgin_stream)); return 0; }
+extern "C" int breadgin_memcpy_d2h_async(void* dst, const void* src, size_t bytes) { CHECK_RET(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, g_breadgin_stream)); return 0; }
+extern "C" int breadgin_memcpy_d2d_async(void* dst, const void* src, size_t bytes) { CHECK_RET(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, g_breadgin_stream)); return 0; }
+extern "C" int breadgin_memcpy_peer(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes) {
     CHECK_RET(cudaMemcpyPeer(dst, dst_dev, src, src_dev, bytes));
     // cudaMemcpyPeer executes on dst_dev's legacy stream 0 and can return before DMA finishes on dst_dev;
     // non-blocking streams on dst_dev do NOT wait on stream 0, so synchronize dst_dev's stream 0 here!
@@ -182,72 +182,72 @@ extern "C" int glm5_memcpy_peer(void* dst, int dst_dev, const void* src, int src
     return 0;
 }
 
-extern "C" int glm5_memcpy_peer_async(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes, glm5_stream_t stream) {
+extern "C" int breadgin_memcpy_peer_async(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes, breadgin_stream_t stream) {
     CHECK_RET(cudaMemcpyPeerAsync(dst, dst_dev, src, src_dev, bytes, reinterpret_cast<cudaStream_t>(stream)));
     return 0;
 }
 
-extern "C" int glm5_event_create(glm5_event_t* ev) {
+extern "C" int breadgin_event_create(breadgin_event_t* ev) {
     cudaEvent_t e = nullptr;
     CHECK_RET(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
-    *ev = reinterpret_cast<glm5_event_t>(e);
+    *ev = reinterpret_cast<breadgin_event_t>(e);
     return 0;
 }
-extern "C" int glm5_event_create_timing(glm5_event_t* ev) {
+extern "C" int breadgin_event_create_timing(breadgin_event_t* ev) {
     cudaEvent_t e = nullptr;
     CHECK_RET(cudaEventCreateWithFlags(&e, cudaEventDefault));
-    *ev = reinterpret_cast<glm5_event_t>(e);
+    *ev = reinterpret_cast<breadgin_event_t>(e);
     return 0;
 }
-extern "C" int glm5_event_destroy(glm5_event_t ev) {
+extern "C" int breadgin_event_destroy(breadgin_event_t ev) {
     if (!ev) return 0;
     CHECK_RET(cudaEventDestroy(reinterpret_cast<cudaEvent_t>(ev)));
     return 0;
 }
-extern "C" int glm5_event_record(glm5_event_t ev, glm5_stream_t stream) {
+extern "C" int breadgin_event_record(breadgin_event_t ev, breadgin_stream_t stream) {
     CHECK_RET(cudaEventRecord(reinterpret_cast<cudaEvent_t>(ev), reinterpret_cast<cudaStream_t>(stream)));
     return 0;
 }
-extern "C" int glm5_stream_wait_event(glm5_stream_t stream, glm5_event_t ev) {
+extern "C" int breadgin_stream_wait_event(breadgin_stream_t stream, breadgin_event_t ev) {
     CHECK_RET(cudaStreamWaitEvent(reinterpret_cast<cudaStream_t>(stream), reinterpret_cast<cudaEvent_t>(ev), 0));
     return 0;
 }
-extern "C" int glm5_event_elapsed_ms(glm5_event_t a, glm5_event_t b, float* ms_out) {
+extern "C" int breadgin_event_elapsed_ms(breadgin_event_t a, breadgin_event_t b, float* ms_out) {
     CHECK_RET(cudaEventElapsedTime(ms_out, reinterpret_cast<cudaEvent_t>(a), reinterpret_cast<cudaEvent_t>(b)));
     return 0;
 }
 
-extern "C" int glm5_stream_create(glm5_stream_t* stream) {
+extern "C" int breadgin_stream_create(breadgin_stream_t* stream) {
     cudaStream_t s = nullptr;
     CHECK_RET(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
     // Pre-configure dynamic smem attr on this device before any CUDA Graph capture begins!
     int rc = ensure_kda_smem_attr(128);
     if (rc != 0) return rc;
-    *stream = reinterpret_cast<glm5_stream_t>(s);
+    *stream = reinterpret_cast<breadgin_stream_t>(s);
     return 0;
 }
-extern "C" int glm5_stream_destroy(glm5_stream_t stream) {
+extern "C" int breadgin_stream_destroy(breadgin_stream_t stream) {
     if (!stream) return 0;
     CHECK_RET(cudaStreamDestroy(reinterpret_cast<cudaStream_t>(stream)));
     return 0;
 }
-extern "C" int glm5_stream_sync(glm5_stream_t stream) {
+extern "C" int breadgin_stream_sync(breadgin_stream_t stream) {
     CHECK_RET(cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(stream)));
     return 0;
 }
-extern "C" int glm5_set_stream(glm5_stream_t stream) {
-    g_glm5_stream = reinterpret_cast<cudaStream_t>(stream);
+extern "C" int breadgin_set_stream(breadgin_stream_t stream) {
+    g_breadgin_stream = reinterpret_cast<cudaStream_t>(stream);
     return 0;
 }
-extern "C" glm5_stream_t glm5_get_stream(void) {
-    return reinterpret_cast<glm5_stream_t>(g_glm5_stream);
+extern "C" breadgin_stream_t breadgin_get_stream(void) {
+    return reinterpret_cast<breadgin_stream_t>(g_breadgin_stream);
 }
 
-extern "C" int glm5_graph_begin_capture(glm5_stream_t stream) {
+extern "C" int breadgin_graph_begin_capture(breadgin_stream_t stream) {
     CHECK_RET(cudaStreamBeginCapture(reinterpret_cast<cudaStream_t>(stream), cudaStreamCaptureModeThreadLocal));
     return 0;
 }
-extern "C" int glm5_graph_end_capture_instantiate(glm5_stream_t stream, glm5_graph_exec_t* exec_out) {
+extern "C" int breadgin_graph_end_capture_instantiate(breadgin_stream_t stream, breadgin_graph_exec_t* exec_out) {
     cudaGraph_t graph = nullptr;
     CHECK_RET(cudaStreamEndCapture(reinterpret_cast<cudaStream_t>(stream), &graph));
     cudaGraphExec_t exec = nullptr;
@@ -257,34 +257,34 @@ extern "C" int glm5_graph_end_capture_instantiate(glm5_stream_t stream, glm5_gra
         fprintf(stderr, "CUDA graph instantiate error: %s\n", cudaGetErrorString(err));
         return (int)err;
     }
-    *exec_out = reinterpret_cast<glm5_graph_exec_t>(exec);
+    *exec_out = reinterpret_cast<breadgin_graph_exec_t>(exec);
     return 0;
 }
-extern "C" int glm5_graph_launch(glm5_graph_exec_t exec, glm5_stream_t stream) {
+extern "C" int breadgin_graph_launch(breadgin_graph_exec_t exec, breadgin_stream_t stream) {
     CHECK_RET(cudaGraphLaunch(reinterpret_cast<cudaGraphExec_t>(exec), reinterpret_cast<cudaStream_t>(stream)));
     return 0;
 }
-extern "C" int glm5_graph_exec_destroy(glm5_graph_exec_t exec) {
+extern "C" int breadgin_graph_exec_destroy(breadgin_graph_exec_t exec) {
     if (!exec) return 0;
     CHECK_RET(cudaGraphExecDestroy(reinterpret_cast<cudaGraphExec_t>(exec)));
     return 0;
 }
 
-extern "C" int glm5_cublas_create(glm5_cublas_handle_t* handle) {
+extern "C" int breadgin_cublas_create(breadgin_cublas_handle_t* handle) {
     cublasHandle_t h = nullptr;
     CHECK_CUBLAS(cublasCreate(&h));
     CHECK_CUBLAS(cublasSetMathMode(h, CUBLAS_DEFAULT_MATH));
-    *handle = reinterpret_cast<glm5_cublas_handle_t>(h);
+    *handle = reinterpret_cast<breadgin_cublas_handle_t>(h);
     return 0;
 }
 
-extern "C" int glm5_cublas_destroy(glm5_cublas_handle_t handle) {
+extern "C" int breadgin_cublas_destroy(breadgin_cublas_handle_t handle) {
     if (!handle) return 0;
     CHECK_CUBLAS(cublasDestroy(reinterpret_cast<cublasHandle_t>(handle)));
     return 0;
 }
 
-extern "C" int glm5_cublas_set_stream(glm5_cublas_handle_t handle, glm5_stream_t stream) {
+extern "C" int breadgin_cublas_set_stream(breadgin_cublas_handle_t handle, breadgin_stream_t stream) {
     CHECK_CUBLAS(cublasSetStream(reinterpret_cast<cublasHandle_t>(handle), reinterpret_cast<cudaStream_t>(stream)));
     return 0;
 }
@@ -311,24 +311,24 @@ __global__ void write_i32_8_kernel(
     if (tid < n) dst[tid] = vals[tid];
 }
 
-extern "C" int glm5_write_i32_2(int32_t* dst, int32_t v0, int32_t v1) {
-    write_i32_2_kernel<<<1, 1, 0, g_glm5_stream>>>(dst, v0, v1);
+extern "C" int breadgin_write_i32_2(int32_t* dst, int32_t v0, int32_t v1) {
+    write_i32_2_kernel<<<1, 1, 0, g_breadgin_stream>>>(dst, v0, v1);
     CHECK_RET(cudaGetLastError());
     return 0;
 }
 
-extern "C" int glm5_write_i32_4(int32_t* dst, int32_t v0, int32_t v1, int32_t v2, int32_t v3) {
-    write_i32_4_kernel<<<1, 1, 0, g_glm5_stream>>>(dst, v0, v1, v2, v3);
+extern "C" int breadgin_write_i32_4(int32_t* dst, int32_t v0, int32_t v1, int32_t v2, int32_t v3) {
+    write_i32_4_kernel<<<1, 1, 0, g_breadgin_stream>>>(dst, v0, v1, v2, v3);
     CHECK_RET(cudaGetLastError());
     return 0;
 }
 
-extern "C" int glm5_write_i32_8(
+extern "C" int breadgin_write_i32_8(
     int32_t* dst, int n,
     int32_t v0, int32_t v1, int32_t v2, int32_t v3,
     int32_t v4, int32_t v5, int32_t v6, int32_t v7)
 {
-    write_i32_8_kernel<<<1, 8, 0, g_glm5_stream>>>(dst, n, v0, v1, v2, v3, v4, v5, v6, v7);
+    write_i32_8_kernel<<<1, 8, 0, g_breadgin_stream>>>(dst, n, v0, v1, v2, v3, v4, v5, v6, v7);
     CHECK_RET(cudaGetLastError());
     return 0;
 }
@@ -353,9 +353,9 @@ __global__ void embedding_bf16_kernel(
     }
 }
 
-extern "C" int glm5_embedding_bf16(const void* embed_table, const int32_t* d_tokens, void* out, int S, int D) {
+extern "C" int breadgin_embedding_bf16(const void* embed_table, const int32_t* d_tokens, void* out, int S, int D) {
     if (S <= 0) return 0;
-    embedding_bf16_kernel<<<S, 256, 0, g_glm5_stream>>>(
+    embedding_bf16_kernel<<<S, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(embed_table),
         d_tokens,
         reinterpret_cast<__nv_bfloat16*>(out),
@@ -867,30 +867,30 @@ __global__ void gemm_bf16_mma_grid_splitk_kernel(
     }
 }
 
-extern "C" int glm5_linear_bf16(glm5_cublas_handle_t handle, const void* X, const void* W, void* Y, int M, int N, int K) {
+extern "C" int breadgin_linear_bf16(breadgin_cublas_handle_t handle, const void* X, const void* W, void* Y, int M, int N, int K) {
     if (M <= 0 || N <= 0 || K <= 0) return 0;
     if (M <= 8 && (K & 7) == 0) {
         if (N <= 576 && K >= 512) {
             if (M == 1) {
-                gemm_bf16_small_n_kernel<false, 1><<<N, 256, 0, g_glm5_stream>>>(
+                gemm_bf16_small_n_kernel<false, 1><<<N, 256, 0, g_breadgin_stream>>>(
                     reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, 1, N, K);
             } else if ((K & 63) == 0) {
                 int n_tiles = (N + 15) / 16;
                 int sk = (n_tiles <= 12) ? 8 : 4;
-                gemm_bf16_mma_grid_splitk_kernel<false, 4><<<dim3(n_tiles, sk), 128, 0, g_glm5_stream>>>(
+                gemm_bf16_mma_grid_splitk_kernel<false, 4><<<dim3(n_tiles, sk), 128, 0, g_breadgin_stream>>>(
                     reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K, sk);
             } else {
-                gemm_bf16_small_n_kernel<false, 8><<<N, 256, 0, g_glm5_stream>>>(
+                gemm_bf16_small_n_kernel<false, 8><<<N, 256, 0, g_breadgin_stream>>>(
                     reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
             }
         } else if (K >= 512 && N <= 12288) {
-            gemm_bf16_mma_splitk_kernel<false, 8><<<(N + 15) / 16, 256, 0, g_glm5_stream>>>(
+            gemm_bf16_mma_splitk_kernel<false, 8><<<(N + 15) / 16, 256, 0, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
         } else if (K >= 512 && N <= 24576) {
-            gemm_bf16_mma_splitk_kernel<false, 4><<<(N + 15) / 16, 128, 0, g_glm5_stream>>>(
+            gemm_bf16_mma_splitk_kernel<false, 4><<<(N + 15) / 16, 128, 0, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
         } else {
-            gemm_bf16_mma_splitk_kernel<false, 2><<<(N + 15) / 16, 64, 0, g_glm5_stream>>>(
+            gemm_bf16_mma_splitk_kernel<false, 2><<<(N + 15) / 16, 64, 0, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
         }
         CHECK_RET(cudaGetLastError());
@@ -900,7 +900,7 @@ extern "C" int glm5_linear_bf16(glm5_cublas_handle_t handle, const void* X, cons
         for (int m = 0; m < M; ++m) {
             const __nv_bfloat16* xm = reinterpret_cast<const __nv_bfloat16*>(X) + (size_t)m * K;
             __nv_bfloat16* ym = reinterpret_cast<__nv_bfloat16*>(Y) + (size_t)m * N;
-            gemv_bf16_fallback_kernel<false><<<(N + 7) / 8, 256, 0, g_glm5_stream>>>(xm, reinterpret_cast<const __nv_bfloat16*>(W), ym, N, K);
+            gemv_bf16_fallback_kernel<false><<<(N + 7) / 8, 256, 0, g_breadgin_stream>>>(xm, reinterpret_cast<const __nv_bfloat16*>(W), ym, N, K);
         }
         CHECK_RET(cudaGetLastError());
         return 0;
@@ -919,30 +919,30 @@ extern "C" int glm5_linear_bf16(glm5_cublas_handle_t handle, const void* X, cons
     return 0;
 }
 
-extern "C" int glm5_linear_bf16_to_f32(glm5_cublas_handle_t handle, const void* X, const void* W, float* Y, int M, int N, int K) {
+extern "C" int breadgin_linear_bf16_to_f32(breadgin_cublas_handle_t handle, const void* X, const void* W, float* Y, int M, int N, int K) {
     if (M <= 0 || N <= 0 || K <= 0) return 0;
     if (M <= 8 && (K & 7) == 0) {
         if (N <= 576 && K >= 512) {
             if (M == 1) {
-                gemm_bf16_small_n_kernel<true, 1><<<N, 256, 0, g_glm5_stream>>>(
+                gemm_bf16_small_n_kernel<true, 1><<<N, 256, 0, g_breadgin_stream>>>(
                     reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, 1, N, K);
             } else if ((K & 63) == 0) {
                 int n_tiles = (N + 15) / 16;
                 int sk = (n_tiles <= 12) ? 8 : 4;
-                gemm_bf16_mma_grid_splitk_kernel<true, 4><<<dim3(n_tiles, sk), 128, 0, g_glm5_stream>>>(
+                gemm_bf16_mma_grid_splitk_kernel<true, 4><<<dim3(n_tiles, sk), 128, 0, g_breadgin_stream>>>(
                     reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K, sk);
             } else {
-                gemm_bf16_small_n_kernel<true, 8><<<N, 256, 0, g_glm5_stream>>>(
+                gemm_bf16_small_n_kernel<true, 8><<<N, 256, 0, g_breadgin_stream>>>(
                     reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
             }
         } else if (K >= 512 && N <= 12288) {
-            gemm_bf16_mma_splitk_kernel<true, 8><<<(N + 15) / 16, 256, 0, g_glm5_stream>>>(
+            gemm_bf16_mma_splitk_kernel<true, 8><<<(N + 15) / 16, 256, 0, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
         } else if (K >= 512 && N <= 24576) {
-            gemm_bf16_mma_splitk_kernel<true, 4><<<(N + 15) / 16, 128, 0, g_glm5_stream>>>(
+            gemm_bf16_mma_splitk_kernel<true, 4><<<(N + 15) / 16, 128, 0, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
         } else {
-            gemm_bf16_mma_splitk_kernel<true, 2><<<(N + 15) / 16, 64, 0, g_glm5_stream>>>(
+            gemm_bf16_mma_splitk_kernel<true, 2><<<(N + 15) / 16, 64, 0, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
         }
         CHECK_RET(cudaGetLastError());
@@ -952,7 +952,7 @@ extern "C" int glm5_linear_bf16_to_f32(glm5_cublas_handle_t handle, const void* 
         for (int m = 0; m < M; ++m) {
             const __nv_bfloat16* xm = reinterpret_cast<const __nv_bfloat16*>(X) + (size_t)m * K;
             float* ym = Y + (size_t)m * N;
-            gemv_bf16_fallback_kernel<true><<<(N + 7) / 8, 256, 0, g_glm5_stream>>>(xm, reinterpret_cast<const __nv_bfloat16*>(W), ym, N, K);
+            gemv_bf16_fallback_kernel<true><<<(N + 7) / 8, 256, 0, g_breadgin_stream>>>(xm, reinterpret_cast<const __nv_bfloat16*>(W), ym, N, K);
         }
         CHECK_RET(cudaGetLastError());
         return 0;
@@ -989,25 +989,25 @@ extern "C" int glm5_linear_bf16_to_f32(glm5_cublas_handle_t handle, const void* 
 // bit-identical to the M=1 launch. GLM keeps the original dispatch
 // (no GLM behavior change).
 // ---------------------------------------------------------------------------
-extern "C" int glm5_linear_bf16_q4(glm5_cublas_handle_t handle, const void* X, const void* W, void* Y, int M, int N, int K) {
+extern "C" int breadgin_linear_bf16_q4(breadgin_cublas_handle_t handle, const void* X, const void* W, void* Y, int M, int N, int K) {
     if (M <= 0 || N <= 0 || K <= 0) return 0;
     if (M <= 8 && (K & 7) == 0) {
         if (N <= 576 && K >= 512) {
             if (M == 1) {
-                gemm_bf16_small_n_kernel<false, 1><<<N, 256, 0, g_glm5_stream>>>(
+                gemm_bf16_small_n_kernel<false, 1><<<N, 256, 0, g_breadgin_stream>>>(
                     reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, 1, N, K);
             } else {
-                gemm_bf16_small_n_kernel<false, 8><<<N, 256, 0, g_glm5_stream>>>(
+                gemm_bf16_small_n_kernel<false, 8><<<N, 256, 0, g_breadgin_stream>>>(
                     reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
             }
         } else if (K >= 512 && N <= 12288) {
-            gemm_bf16_mma_splitk_kernel<false, 8><<<(N + 15) / 16, 256, 0, g_glm5_stream>>>(
+            gemm_bf16_mma_splitk_kernel<false, 8><<<(N + 15) / 16, 256, 0, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
         } else if (K >= 512 && N <= 24576) {
-            gemm_bf16_mma_splitk_kernel<false, 4><<<(N + 15) / 16, 128, 0, g_glm5_stream>>>(
+            gemm_bf16_mma_splitk_kernel<false, 4><<<(N + 15) / 16, 128, 0, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
         } else {
-            gemm_bf16_mma_splitk_kernel<false, 2><<<(N + 15) / 16, 64, 0, g_glm5_stream>>>(
+            gemm_bf16_mma_splitk_kernel<false, 2><<<(N + 15) / 16, 64, 0, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
         }
         CHECK_RET(cudaGetLastError());
@@ -1017,7 +1017,7 @@ extern "C" int glm5_linear_bf16_q4(glm5_cublas_handle_t handle, const void* X, c
         for (int m = 0; m < M; ++m) {
             const __nv_bfloat16* xm = reinterpret_cast<const __nv_bfloat16*>(X) + (size_t)m * K;
             __nv_bfloat16* ym = reinterpret_cast<__nv_bfloat16*>(Y) + (size_t)m * N;
-            gemv_bf16_fallback_kernel<false><<<(N + 7) / 8, 256, 0, g_glm5_stream>>>(xm, reinterpret_cast<const __nv_bfloat16*>(W), ym, N, K);
+            gemv_bf16_fallback_kernel<false><<<(N + 7) / 8, 256, 0, g_breadgin_stream>>>(xm, reinterpret_cast<const __nv_bfloat16*>(W), ym, N, K);
         }
         CHECK_RET(cudaGetLastError());
         return 0;
@@ -1036,7 +1036,7 @@ extern "C" int glm5_linear_bf16_q4(glm5_cublas_handle_t handle, const void* X, c
     return 0;
 }
 
-// S-INVARIANT variant of glm5_linear_bf16_to_f32 (qwen4 speculative-decode
+// S-INVARIANT variant of breadgin_linear_bf16_to_f32 (qwen4 speculative-decode
 // losslessness): identical dispatch EXCEPT the N<=576 && K>=512 branch drops
 // the M==1 special case, so M=1 and M>=2 take the SAME
 // gemm_bf16_mma_grid_splitk_kernel path (deterministic fixed-order partial
@@ -1044,27 +1044,27 @@ extern "C" int glm5_linear_bf16_q4(glm5_cublas_handle_t handle, const void* X, c
 // than the splitk kernel -> one-ULP logit diffs -> top-8 expert flips between
 // the s=1 chain pass and the s=N verify block. GLM keeps the original
 // function (its decode is bitwise-pinned by the golden recipe).
-extern "C" int glm5_linear_bf16_to_f32_sinv(glm5_cublas_handle_t handle, const void* X, const void* W, float* Y, int M, int N, int K) {
+extern "C" int breadgin_linear_bf16_to_f32_sinv(breadgin_cublas_handle_t handle, const void* X, const void* W, float* Y, int M, int N, int K) {
     if (M <= 0 || N <= 0 || K <= 0) return 0;
     if (M <= 8 && (K & 7) == 0) {
         if (N <= 576 && K >= 512) {
             if ((K & 63) == 0) {
                 int n_tiles = (N + 15) / 16;
                 int sk = (n_tiles <= 12) ? 8 : 4;
-                gemm_bf16_mma_grid_splitk_kernel<true, 4><<<dim3(n_tiles, sk), 128, 0, g_glm5_stream>>>(
+                gemm_bf16_mma_grid_splitk_kernel<true, 4><<<dim3(n_tiles, sk), 128, 0, g_breadgin_stream>>>(
                     reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K, sk);
             } else {
-                gemm_bf16_small_n_kernel<true, 8><<<N, 256, 0, g_glm5_stream>>>(
+                gemm_bf16_small_n_kernel<true, 8><<<N, 256, 0, g_breadgin_stream>>>(
                     reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
             }
         } else if (K >= 512 && N <= 12288) {
-            gemm_bf16_mma_splitk_kernel<true, 8><<<(N + 15) / 16, 256, 0, g_glm5_stream>>>(
+            gemm_bf16_mma_splitk_kernel<true, 8><<<(N + 15) / 16, 256, 0, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
         } else if (K >= 512 && N <= 24576) {
-            gemm_bf16_mma_splitk_kernel<true, 4><<<(N + 15) / 16, 128, 0, g_glm5_stream>>>(
+            gemm_bf16_mma_splitk_kernel<true, 4><<<(N + 15) / 16, 128, 0, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
         } else {
-            gemm_bf16_mma_splitk_kernel<true, 2><<<(N + 15) / 16, 64, 0, g_glm5_stream>>>(
+            gemm_bf16_mma_splitk_kernel<true, 2><<<(N + 15) / 16, 64, 0, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
         }
         CHECK_RET(cudaGetLastError());
@@ -1074,7 +1074,7 @@ extern "C" int glm5_linear_bf16_to_f32_sinv(glm5_cublas_handle_t handle, const v
         for (int m = 0; m < M; ++m) {
             const __nv_bfloat16* xm = reinterpret_cast<const __nv_bfloat16*>(X) + (size_t)m * K;
             float* ym = Y + (size_t)m * N;
-            gemv_bf16_fallback_kernel<true><<<(N + 7) / 8, 256, 0, g_glm5_stream>>>(xm, reinterpret_cast<const __nv_bfloat16*>(W), ym, N, K);
+            gemv_bf16_fallback_kernel<true><<<(N + 7) / 8, 256, 0, g_breadgin_stream>>>(xm, reinterpret_cast<const __nv_bfloat16*>(W), ym, N, K);
         }
         CHECK_RET(cudaGetLastError());
         return 0;
@@ -1093,25 +1093,25 @@ extern "C" int glm5_linear_bf16_to_f32_sinv(glm5_cublas_handle_t handle, const v
     return 0;
 }
 
-extern "C" int glm5_linear_bf16_to_f32_q4(glm5_cublas_handle_t handle, const void* X, const void* W, float* Y, int M, int N, int K) {
+extern "C" int breadgin_linear_bf16_to_f32_q4(breadgin_cublas_handle_t handle, const void* X, const void* W, float* Y, int M, int N, int K) {
     if (M <= 0 || N <= 0 || K <= 0) return 0;
     if (M <= 8 && (K & 7) == 0) {
         if (N <= 576 && K >= 512) {
             if (M == 1) {
-                gemm_bf16_small_n_kernel<true, 1><<<N, 256, 0, g_glm5_stream>>>(
+                gemm_bf16_small_n_kernel<true, 1><<<N, 256, 0, g_breadgin_stream>>>(
                     reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, 1, N, K);
             } else {
-                gemm_bf16_small_n_kernel<true, 8><<<N, 256, 0, g_glm5_stream>>>(
+                gemm_bf16_small_n_kernel<true, 8><<<N, 256, 0, g_breadgin_stream>>>(
                     reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
             }
         } else if (K >= 512 && N <= 12288) {
-            gemm_bf16_mma_splitk_kernel<true, 8><<<(N + 15) / 16, 256, 0, g_glm5_stream>>>(
+            gemm_bf16_mma_splitk_kernel<true, 8><<<(N + 15) / 16, 256, 0, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
         } else if (K >= 512 && N <= 24576) {
-            gemm_bf16_mma_splitk_kernel<true, 4><<<(N + 15) / 16, 128, 0, g_glm5_stream>>>(
+            gemm_bf16_mma_splitk_kernel<true, 4><<<(N + 15) / 16, 128, 0, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
         } else {
-            gemm_bf16_mma_splitk_kernel<true, 2><<<(N + 15) / 16, 64, 0, g_glm5_stream>>>(
+            gemm_bf16_mma_splitk_kernel<true, 2><<<(N + 15) / 16, 64, 0, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const __nv_bfloat16*>(W), Y, M, N, K);
         }
         CHECK_RET(cudaGetLastError());
@@ -1121,7 +1121,7 @@ extern "C" int glm5_linear_bf16_to_f32_q4(glm5_cublas_handle_t handle, const voi
         for (int m = 0; m < M; ++m) {
             const __nv_bfloat16* xm = reinterpret_cast<const __nv_bfloat16*>(X) + (size_t)m * K;
             float* ym = Y + (size_t)m * N;
-            gemv_bf16_fallback_kernel<true><<<(N + 7) / 8, 256, 0, g_glm5_stream>>>(xm, reinterpret_cast<const __nv_bfloat16*>(W), ym, N, K);
+            gemv_bf16_fallback_kernel<true><<<(N + 7) / 8, 256, 0, g_breadgin_stream>>>(xm, reinterpret_cast<const __nv_bfloat16*>(W), ym, N, K);
         }
         CHECK_RET(cudaGetLastError());
         return 0;
@@ -1145,7 +1145,7 @@ extern "C" int glm5_linear_bf16_to_f32_q4(glm5_cublas_handle_t handle, const voi
 // GDN layer (in_proj_qkv [qkv,D], in_proj_a [HV,D], in_proj_b [HV,D],
 // in_proj_z [val_dim,D]) in ONE launch instead of four cuBLAS-dispatched
 // kernels. Block index decodes (projection, row tile); each block runs the
-// EXACT body of the kernel the unfused glm5_linear_bf16_q4 dispatch would
+// EXACT body of the kernel the unfused breadgin_linear_bf16_q4 dispatch would
 // launch for that projection (mma split-K WARPS=8 for the large-N projs,
 // small_n for the N<=576 projs — MAX_M=8 is per-row bit-identical to MAX_M=1)
 // -> per-row math and accumulation order are BIT-IDENTICAL to the unfused
@@ -1363,7 +1363,7 @@ __global__ void q4_gdn_proj_grouped_kernel(
     }
 }
 
-extern "C" int glm5_qgdn_proj_grouped(
+extern "C" int breadgin_qgdn_proj_grouped(
     const void* x_bf16,
     const void* w_qkv, void* y_qkv, int n_qkv,
     const void* w_a, void* y_a, int n_a,
@@ -1377,7 +1377,7 @@ extern "C" int glm5_qgdn_proj_grouped(
     int t_qkv = (n_qkv + 15) / 16;
     int t_z = (n_z + 15) / 16;
     int blocks = t_qkv + t_z + n_a + n_b;
-    q4_gdn_proj_grouped_kernel<false><<<blocks, 256, 0, g_glm5_stream>>>(
+    q4_gdn_proj_grouped_kernel<false><<<blocks, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_bf16),
         reinterpret_cast<const __nv_bfloat16*>(w_qkv),
         reinterpret_cast<__nv_bfloat16*>(y_qkv), n_qkv,
@@ -1394,9 +1394,9 @@ extern "C" int glm5_qgdn_proj_grouped(
 
 // ---------------------------------------------------------------------------
 // qwen4 int8 W8A16 group-128 GDN decode projections (decode-perf lever 4
-// phase 1, GLM5_GDN_INT8=1, default OFF): weights int8 [N, K] + bf16 scales
+// phase 1, BREADGIN_GDN_INT8=1, default OFF): weights int8 [N, K] + bf16 scales
 // [N, K/128] (symmetric max-abs per 128-group along K, scale = max/127),
-// quantized at MODEL LOAD time by glm5_qgdn_quant_i8. The decode mma path
+// quantized at MODEL LOAD time by breadgin_qgdn_quant_i8. The decode mma path
 // dequantizes int8 -> bf16 IN-REGISTER at smem-store time (w = int8 * scale)
 // and feeds the EXACT same mma.sync.m16n8k16 bf16 sequence + fp32
 // accumulation as the BF16 kernel (q4_mma_splitk_rows) — accumulation
@@ -1482,10 +1482,10 @@ __device__ __forceinline__ void q4_mma_splitk_rows_i8(
                 uint4 xv = xvalid
                     ? __ldg(reinterpret_cast<const uint4*>(X + (size_t)xm * k_row_stride) + cur_k8 + x8)
                     : make_uint4(0, 0, 0, 0);
-                // NORMFUSE (HC int8 chain, GLM5_HC_INT8): apply the branch RMS
+                // NORMFUSE (HC int8 chain, BREADGIN_HC_INT8): apply the branch RMS
                 // norm on the x load — normed = x * inv_rms[m] *
                 // (1 + hc_norm[abs_k]), rounded to bf16 exactly like the
-                // standalone glm5_qhc_norm output the BF16 path consumes.
+                // standalone breadgin_qhc_norm output the BF16 path consumes.
                 // The K-chunk never straddles a branch (launcher guarantees
                 // d % k_chunk == 0), so one inv_rms per row covers the tile.
                 // w_norm/x_inv are null when NORMFUSE=false (default) — every
@@ -1582,7 +1582,7 @@ __device__ __forceinline__ void q4_mma_splitk_rows_i8(
         }
     } else {
         __nv_bfloat16* out = reinterpret_cast<__nv_bfloat16*>(Y);
-        // Optional epilogue (EPI=1: sigmoid — HC up-proj path, GLM5_HC_INT8).
+        // Optional epilogue (EPI=1: sigmoid — HC up-proj path, BREADGIN_HC_INT8).
         // Applied on the f32 accumulator BEFORE the single bf16 round; the
         // default EPI=0 keeps every existing instantiation bitwise unchanged.
         float e0 = c0, e1 = c1, e2 = c2, e3 = c3;
@@ -1629,7 +1629,7 @@ __global__ void q4_gdn_proj_grouped_i8_kernel(
     }
 }
 
-extern "C" int glm5_qgdn_proj_grouped_int8(
+extern "C" int breadgin_qgdn_proj_grouped_int8(
     const void* x_bf16,
     const void* w_qkv_i8, const void* s_qkv, void* y_qkv, int n_qkv,
     const void* w_a, void* y_a, int n_a,
@@ -1643,7 +1643,7 @@ extern "C" int glm5_qgdn_proj_grouped_int8(
     int t_qkv = (n_qkv + 15) / 16;
     int t_z = (n_z + 15) / 16;
     int blocks = t_qkv + t_z + n_a + n_b;
-    q4_gdn_proj_grouped_i8_kernel<false><<<blocks, 256, 0, g_glm5_stream>>>(
+    q4_gdn_proj_grouped_i8_kernel<false><<<blocks, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_bf16),
         reinterpret_cast<const int8_t*>(w_qkv_i8),
         reinterpret_cast<const __nv_bfloat16*>(s_qkv),
@@ -1661,7 +1661,7 @@ extern "C" int glm5_qgdn_proj_grouped_int8(
 }
 
 // int8 out_proj [D, val_dim] decode GEMM (M <= 8): same int8 mma framework,
-// single group, replaces the cuBLAS bf16 dispatch when GLM5_GDN_INT8=1.
+// single group, replaces the cuBLAS bf16 dispatch when BREADGIN_GDN_INT8=1.
 __global__ void q4_gdn_out_i8_kernel(
     const __nv_bfloat16* __restrict__ x,
     const int8_t* __restrict__ w_q, const __nv_bfloat16* __restrict__ w_s,
@@ -1671,13 +1671,13 @@ __global__ void q4_gdn_out_i8_kernel(
     q4_mma_splitk_rows_i8<8, false>(x, w_q, w_s, y, M, N, K, blockIdx.x * 16, n_groups, K, 0);
 }
 
-extern "C" int glm5_qgdn_out_i8(const void* x_bf16, const void* w_i8, const void* s_bf16,
+extern "C" int breadgin_qgdn_out_i8(const void* x_bf16, const void* w_i8, const void* s_bf16,
                                void* y_bf16, int M, int N, int K)
 {
     if (M <= 0 || M > 8) return -1;
     if (N <= 0 || K <= 0 || (K & 7) != 0 || (K & 127) != 0) return -1;
     int blocks = (N + 15) / 16;
-    q4_gdn_out_i8_kernel<<<blocks, 256, 0, g_glm5_stream>>>(
+    q4_gdn_out_i8_kernel<<<blocks, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_bf16),
         reinterpret_cast<const int8_t*>(w_i8),
         reinterpret_cast<const __nv_bfloat16*>(s_bf16),
@@ -1730,7 +1730,7 @@ __global__ void q4_gdn_out_i8_reduce_kernel(
     y[idx] = __float2bfloat16(acc);
 }
 
-extern "C" int glm5_qgdn_out_i8_splitk(const void* x_bf16, const void* w_i8, const void* s_bf16,
+extern "C" int breadgin_qgdn_out_i8_splitk(const void* x_bf16, const void* w_i8, const void* s_bf16,
                                        void* part_f32, void* y_bf16, int M, int N, int K)
 {
     if (M <= 0 || M > 8) return -1;
@@ -1738,7 +1738,7 @@ extern "C" int glm5_qgdn_out_i8_splitk(const void* x_bf16, const void* w_i8, con
     int ksplit = K >> 7;
     if (ksplit > Q4_GDN_OUT_I8_KSPLIT_MAX) ksplit = Q4_GDN_OUT_I8_KSPLIT_MAX;
     dim3 grid((N + 15) / 16, ksplit);
-    q4_gdn_out_i8_splitk_kernel<<<grid, 256, 0, g_glm5_stream>>>(
+    q4_gdn_out_i8_splitk_kernel<<<grid, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_bf16),
         reinterpret_cast<const int8_t*>(w_i8),
         reinterpret_cast<const __nv_bfloat16*>(s_bf16),
@@ -1746,7 +1746,7 @@ extern "C" int glm5_qgdn_out_i8_splitk(const void* x_bf16, const void* w_i8, con
         M, N, K, K >> 7, ksplit);
     CHECK_RET(cudaGetLastError());
     int total = M * N;
-    q4_gdn_out_i8_reduce_kernel<<<(total + 255) / 256, 256, 0, g_glm5_stream>>>(
+    q4_gdn_out_i8_reduce_kernel<<<(total + 255) / 256, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const float*>(part_f32),
         reinterpret_cast<__nv_bfloat16*>(y_bf16),
         total, ksplit);
@@ -1798,11 +1798,11 @@ __global__ void q4_quant_i8_kernel(
     }
 }
 
-extern "C" int glm5_qgdn_quant_i8(const void* w_bf16, void* w_i8, void* s_bf16,
+extern "C" int breadgin_qgdn_quant_i8(const void* w_bf16, void* w_i8, void* s_bf16,
                                  int N, int K)
 {
     if (N <= 0 || K <= 0 || (K & 127) != 0) return -1;
-    q4_quant_i8_kernel<<<N, 256, 0, g_glm5_stream>>>(
+    q4_quant_i8_kernel<<<N, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(w_bf16),
         reinterpret_cast<int8_t*>(w_i8),
         reinterpret_cast<__nv_bfloat16*>(s_bf16),
@@ -1813,9 +1813,9 @@ extern "C" int glm5_qgdn_quant_i8(const void* w_bf16, void* w_i8, void* s_bf16,
 
 // ---------------------------------------------------------------------------
 // qwen4 int8 HC mix-chain decode GEMMs (decode-perf DP5 phase 2,
-// GLM5_HC_INT8=1, default OFF): the chain's down [hc_lowrank=256, hcd=8192]
+// BREADGIN_HC_INT8=1, default OFF): the chain's down [hc_lowrank=256, hcd=8192]
 // and inj [16, hcd] GEMMs as int8 W8A16 group-128 (same format as the GDN
-// int8 path, quantized at MODEL LOAD by glm5_qgdn_quant_i8). down+inj share
+// int8 path, quantized at MODEL LOAD by breadgin_qgdn_quant_i8). down+inj share
 // ONE split-K launch: grid = (16 down row-tiles + 1 inj row-tile) x KSPLIT
 // K-chunks (KSPLIT = clamp(K/128, 1, 8) = 8 at hcd=8192 -> 136 blocks on
 // 170 SMs; the plain non-split launch would be occupancy-bound at 17).
@@ -1823,7 +1823,7 @@ extern "C" int glm5_qgdn_quant_i8(const void* w_bf16, void* w_i8, void* s_bf16,
 // address (qwen4 forward state, reused every decode step -> graph-safe),
 // then ONE fixed-chunk-order deterministic reduce -> bf16 y_down [M, 256]
 // and y_inj [M, 16]. 2 launches total. The up GEMM [8192, 256] reuses
-// glm5_qgdn_out_i8 directly (N=8192 -> 512 row-tile blocks, K=256 needs no
+// breadgin_qgdn_out_i8 directly (N=8192 -> 512 row-tile blocks, K=256 needs no
 // split). Elementwise chain kernels (norm/silu_div/sigmoid/mix_mean/
 // sigmoid2_div) stay BF16. Accumulation order differs from the BF16 cuBLAS
 // dispatch -> int8-path outputs re-baselined by design (parity gate
@@ -1843,7 +1843,7 @@ __global__ void q4_hc_down_inj_i8_splitk_kernel(
     int k_chunk = K / ksplit;                  // multiple of 128
     int k_base = kc * k_chunk;
     int t = blockIdx.x;
-    // FUSED branch RMS norm (replaces the standalone glm5_qhc_norm launch):
+    // FUSED branch RMS norm (replaces the standalone breadgin_qhc_norm launch):
     // the chunk lies within ONE branch h = k_base / (K/hc) (launcher
     // guarantees (K/hc) % k_chunk == 0). inv_rms per row computed with the
     // SAME reduction pattern as qhc_norm_kernel (strided thread sums + 256-
@@ -1933,7 +1933,7 @@ __global__ void q4_hc_down_inj_i8_reduce_kernel(
     }
 }
 
-extern "C" int glm5_qhc_down_inj_i8_splitk(
+extern "C" int breadgin_qhc_down_inj_i8_splitk(
     const void* x_bf16, const void* w_norm_bf16,
     const void* w_down_i8, const void* s_down,
     const void* w_inj_i8, const void* s_inj,
@@ -1949,7 +1949,7 @@ extern "C" int glm5_qhc_down_inj_i8_splitk(
     if ((K / hc) % (K / ksplit) != 0) return -1;
     int t_inj = has_inj ? 1 : 0;
     dim3 grid(16 + t_inj, ksplit);
-    q4_hc_down_inj_i8_splitk_kernel<<<grid, 256, 0, g_glm5_stream>>>(
+    q4_hc_down_inj_i8_splitk_kernel<<<grid, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_bf16),
         reinterpret_cast<const __nv_bfloat16*>(w_norm_bf16),
         reinterpret_cast<const int8_t*>(w_down_i8),
@@ -1962,7 +1962,7 @@ extern "C" int glm5_qhc_down_inj_i8_splitk(
     int total_down = M * 256;
     int total_inj = has_inj ? M * 16 : 0;
     int total = total_down + total_inj;
-    q4_hc_down_inj_i8_reduce_kernel<<<(total + 255) / 256, 256, 0, g_glm5_stream>>>(
+    q4_hc_down_inj_i8_reduce_kernel<<<(total + 255) / 256, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const float*>(part_f32),
         reinterpret_cast<__nv_bfloat16*>(y_down_bf16),
         reinterpret_cast<__nv_bfloat16*>(y_inj_bf16),
@@ -1973,8 +1973,8 @@ extern "C" int glm5_qhc_down_inj_i8_splitk(
 
 // up [hcd, hc_lowrank=256] int8 decode GEMM with FUSED sigmoid epilogue
 // (y = sigmoid(x) on the f32 accumulator, ONE bf16 round): the chain's
-// separate glm5_qhc_sigmoid launch is folded here (launch-bound decode
-// chain). Same int8 mma framework as glm5_qgdn_out_i8 (N=8192 -> 512
+// separate breadgin_qhc_sigmoid launch is folded here (launch-bound decode
+// chain). Same int8 mma framework as breadgin_qgdn_out_i8 (N=8192 -> 512
 // row-tile blocks; K=256 needs no split) via the EPI=1 mma instantiation.
 __global__ void q4_hc_up_i8_kernel(
     const __nv_bfloat16* __restrict__ x,
@@ -1985,13 +1985,13 @@ __global__ void q4_hc_up_i8_kernel(
     q4_mma_splitk_rows_i8<8, false, 1>(x, w_q, w_s, y, M, N, K, blockIdx.x * 16, n_groups, K, 0);
 }
 
-extern "C" int glm5_qhc_up_i8(const void* x_bf16, const void* w_i8, const void* s_bf16,
+extern "C" int breadgin_qhc_up_i8(const void* x_bf16, const void* w_i8, const void* s_bf16,
                              void* y_bf16, int M, int N, int K)
 {
     if (M <= 0 || M > 8) return -1;
     if (N <= 0 || K <= 0 || (K & 7) != 0 || (K & 127) != 0) return -1;
     int blocks = (N + 15) / 16;
-    q4_hc_up_i8_kernel<<<blocks, 256, 0, g_glm5_stream>>>(
+    q4_hc_up_i8_kernel<<<blocks, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_bf16),
         reinterpret_cast<const int8_t*>(w_i8),
         reinterpret_cast<const __nv_bfloat16*>(s_bf16),
@@ -2008,7 +2008,7 @@ extern "C" int glm5_qhc_up_i8(const void* x_bf16, const void* w_i8, const void* 
 // int8 decode chain: grid S*(H/256) blocks (the plain kernel's S blocks are
 // latency-bound at ~77 GB/s). Per-(s,d) math and accumulation order are
 // IDENTICAL to qhc_mix_mean_kernel -> bitwise-identical output for the same
-// normed values. Used ONLY on the GLM5_HC_INT8 path (default path untouched).
+// normed values. Used ONLY on the BREADGIN_HC_INT8 path (default path untouched).
 __global__ void q4_hc_mix_mean_norm_kernel(
     const __nv_bfloat16* __restrict__ mix_w,  // [S, HC*H] (post-sigmoid up out)
     const __nv_bfloat16* __restrict__ x,      // [S, HC*H] raw hyper stream
@@ -2055,14 +2055,14 @@ __global__ void q4_hc_mix_mean_norm_kernel(
     out[(size_t)s * H + d] = __float2bfloat16(acc / (float)HC);
 }
 
-extern "C" int glm5_qhc_mix_mean_norm(
+extern "C" int breadgin_qhc_mix_mean_norm(
     const void* mix_w_bf16, const void* x_bf16, const void* w_norm_bf16,
     void* out_bf16, int S, int HC, int H, float eps)
 {
     if (S <= 0 || HC <= 0 || HC > 8) return -1;
     if (H <= 0 || H % 256 != 0) return -1;
     int blocks = S * (H / 256);
-    q4_hc_mix_mean_norm_kernel<<<blocks, 256, 0, g_glm5_stream>>>(
+    q4_hc_mix_mean_norm_kernel<<<blocks, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(mix_w_bf16),
         reinterpret_cast<const __nv_bfloat16*>(x_bf16),
         reinterpret_cast<const __nv_bfloat16*>(w_norm_bf16),
@@ -2117,13 +2117,13 @@ __global__ void q4_lm_head_fast_kernel(
     if (lane == 0) Y[(size_t)m * N + row] = acc;
 }
 
-extern "C" int glm5_lm_head_fast(
+extern "C" int breadgin_lm_head_fast(
     const void* x_bf16, const void* w_bf16, float* y_f32, int M, int N, int K)
 {
     if (M <= 0 || M > 8 || N <= 0 || K <= 0) return -1;
     if ((K & 7) != 0) return -1;
     dim3 grid((N + 7) / 8, M);
-    q4_lm_head_fast_kernel<<<grid, 256, 0, g_glm5_stream>>>(
+    q4_lm_head_fast_kernel<<<grid, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_bf16),
         reinterpret_cast<const __nv_bfloat16*>(w_bf16),
         y_f32, M, N, K);
@@ -2183,10 +2183,10 @@ __global__ void linear_f32_wbf16_fast_kernel(
     }
 }
 
-extern "C" int glm5_linear_f32_wbf16_to_f32(const float* X, const void* W_bf16, float* Y, int M, int N, int K) {
+extern "C" int breadgin_linear_f32_wbf16_to_f32(const float* X, const void* W_bf16, float* Y, int M, int N, int K) {
     if (M <= 0 || N <= 0 || K <= 0) return 0;
     dim3 grid(N, M);
-    linear_f32_wbf16_fast_kernel<<<grid, 256, 0, g_glm5_stream>>>(X, reinterpret_cast<const __nv_bfloat16*>(W_bf16), Y, M, N, K);
+    linear_f32_wbf16_fast_kernel<<<grid, 256, 0, g_breadgin_stream>>>(X, reinterpret_cast<const __nv_bfloat16*>(W_bf16), Y, M, N, K);
     CHECK_RET(cudaGetLastError());
     return 0;
 }
@@ -2458,16 +2458,16 @@ __global__ void repack_scales_marlin_kernel(const __nv_bfloat16* __restrict__ S_
     S_out[((size_t)warp_tile * K_groups + grp) * 16 + r_l] = S_in[(size_t)r * K_groups + grp];
 }
 
-extern "C" int glm5_repack_w4a16_marlin(
+extern "C" int breadgin_repack_w4a16_marlin(
     const int32_t* W_in, const void* S_in_bf16, void* W_out, void* S_out_f16, int N, int K)
 {
     if (N <= 0 || K <= 0 || (N % 16) != 0 || (K % 128) != 0) return -1;
     int n_tiles = N / 16;
     int k_groups = K / 128;
-    repack_w4_marlin_interleaved_kernel<<<dim3(n_tiles, k_groups), 32, 0, g_glm5_stream>>>(
+    repack_w4_marlin_interleaved_kernel<<<dim3(n_tiles, k_groups), 32, 0, g_breadgin_stream>>>(
         W_in, reinterpret_cast<uint4*>(W_out), N, K);
     CHECK_RET(cudaGetLastError());
-    repack_scales_marlin_kernel<<<dim3(n_tiles, k_groups), 16, 0, g_glm5_stream>>>(
+    repack_scales_marlin_kernel<<<dim3(n_tiles, k_groups), 16, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(S_in_bf16), reinterpret_cast<__nv_bfloat16*>(S_out_f16), N, k_groups);
     CHECK_RET(cudaGetLastError());
     return 0;
@@ -5254,7 +5254,7 @@ void w4a16_marlin_down_prefill64_kernel(
     }
 }
 
-static int glm5_moe_w4a16_marlin_gpu_impl(
+static int breadgin_moe_w4a16_marlin_gpu_impl(
     const void* X_bf16,
     const int32_t* d_topk_idx,
     const float* d_topk_w,
@@ -5282,28 +5282,28 @@ static int glm5_moe_w4a16_marlin_gpu_impl(
     if (S >= 512) {
         int n_x = S * hidden_size;
         int blocks_x = ((n_x + 7) / 8 + 255) / 256;
-        bf16_to_f16_vec_kernel<<<blocks_x, 256, 0, g_glm5_stream>>>(Xb, Xh, n_x);
+        bf16_to_f16_vec_kernel<<<blocks_x, 256, 0, g_breadgin_stream>>>(Xb, Xh, n_x);
         CHECK_RET(cudaGetLastError());
 
         int max_tiles = (S * topk) / 64 + 288;
-        moe_group_prefill64_kernel<<<1, 256, 0, g_glm5_stream>>>(
+        moe_group_prefill64_kernel<<<1, 256, 0, g_breadgin_stream>>>(
             d_topk_idx, d_topk_w, scratch_dedup_i32, scratch_dedup_w, S, topk, max_tiles);
         CHECK_RET(cudaGetLastError());
 
         dim3 g1((moe_inter_size + 63) / 64, max_tiles);
-        w4a16_marlin_gate_up_swiglu_prefill64_kernel<<<g1, 256, 0, g_glm5_stream>>>(
+        w4a16_marlin_gate_up_swiglu_prefill64_kernel<<<g1, 256, 0, g_breadgin_stream>>>(
             Xh, scratch_dedup_i32, d_gate_p_ptrs, d_gate_s_ptrs, d_up_p_ptrs, d_up_s_ptrs,
             Ih, max_tiles, moe_inter_size, hidden_size, swiglu_limit);
         CHECK_RET(cudaGetLastError());
 
         dim3 g2((hidden_size + 127) / 128, max_tiles);
-        w4a16_marlin_down_prefill64_kernel<<<g2, 256, 0, g_glm5_stream>>>(
+        w4a16_marlin_down_prefill64_kernel<<<g2, 256, 0, g_breadgin_stream>>>(
             Ih, scratch_dedup_i32, scratch_dedup_w, d_down_p_ptrs, d_down_s_ptrs,
             scratch_partials_f32, max_tiles, topk, hidden_size, moe_inter_size);
         CHECK_RET(cudaGetLastError());
 
         dim3 g3(((hidden_size >> 2) + 255) / 256, S);
-        moe_reduce_partials_vec_kernel<<<g3, 256, 0, g_glm5_stream>>>(
+        moe_reduce_partials_vec_kernel<<<g3, 256, 0, g_breadgin_stream>>>(
             scratch_partials_f32, Y_f32, S, topk, hidden_size);
         CHECK_RET(cudaGetLastError());
         return 0;
@@ -5313,28 +5313,28 @@ static int glm5_moe_w4a16_marlin_gpu_impl(
     if (S >= 64) {
         int n_x = S * hidden_size;
         int blocks_x = ((n_x + 7) / 8 + 255) / 256;
-        bf16_to_f16_vec_kernel<<<blocks_x, 256, 0, g_glm5_stream>>>(Xb, Xh, n_x);
+        bf16_to_f16_vec_kernel<<<blocks_x, 256, 0, g_breadgin_stream>>>(Xb, Xh, n_x);
         CHECK_RET(cudaGetLastError());
 
         int max_tiles = (S * topk) / 32 + 288;
-        moe_group_prefill32_kernel<<<1, 256, 0, g_glm5_stream>>>(
+        moe_group_prefill32_kernel<<<1, 256, 0, g_breadgin_stream>>>(
             d_topk_idx, d_topk_w, scratch_dedup_i32, scratch_dedup_w, S, topk, max_tiles);
         CHECK_RET(cudaGetLastError());
 
         dim3 g1((moe_inter_size + 127) / 128, max_tiles);
-        w4a16_marlin_gate_up_swiglu_prefill32_kernel<8><<<g1, 256, 0, g_glm5_stream>>>(
+        w4a16_marlin_gate_up_swiglu_prefill32_kernel<8><<<g1, 256, 0, g_breadgin_stream>>>(
             Xh, scratch_dedup_i32, d_gate_p_ptrs, d_gate_s_ptrs, d_up_p_ptrs, d_up_s_ptrs,
             Ih, max_tiles, moe_inter_size, hidden_size, swiglu_limit);
         CHECK_RET(cudaGetLastError());
 
         dim3 g2((hidden_size + 127) / 128, max_tiles);
-        w4a16_marlin_down_prefill32_kernel<8><<<g2, 256, 0, g_glm5_stream>>>(
+        w4a16_marlin_down_prefill32_kernel<8><<<g2, 256, 0, g_breadgin_stream>>>(
             Ih, scratch_dedup_i32, scratch_dedup_w, d_down_p_ptrs, d_down_s_ptrs,
             scratch_partials_f32, max_tiles, topk, hidden_size, moe_inter_size);
         CHECK_RET(cudaGetLastError());
 
         dim3 g3(((hidden_size >> 2) + 255) / 256, S);
-        moe_reduce_partials_vec_kernel<<<g3, 256, 0, g_glm5_stream>>>(
+        moe_reduce_partials_vec_kernel<<<g3, 256, 0, g_breadgin_stream>>>(
             scratch_partials_f32, Y_f32, S, topk, hidden_size);
         CHECK_RET(cudaGetLastError());
         return 0;
@@ -5347,28 +5347,28 @@ static int glm5_moe_w4a16_marlin_gpu_impl(
     if (S > 8 || force_prefill16) {
         int n_x = S * hidden_size;
         int blocks_x = ((n_x + 7) / 8 + 255) / 256;
-        bf16_to_f16_vec_kernel<<<blocks_x, 256, 0, g_glm5_stream>>>(Xb, Xh, n_x);
+        bf16_to_f16_vec_kernel<<<blocks_x, 256, 0, g_breadgin_stream>>>(Xb, Xh, n_x);
         CHECK_RET(cudaGetLastError());
 
         int max_tiles = (S * topk) / 16 + 288;
-        moe_group_prefill16_kernel<<<1, 256, 0, g_glm5_stream>>>(
+        moe_group_prefill16_kernel<<<1, 256, 0, g_breadgin_stream>>>(
             d_topk_idx, d_topk_w, scratch_dedup_i32, scratch_dedup_w, S, topk, max_tiles);
         CHECK_RET(cudaGetLastError());
 
         dim3 g1((moe_inter_size + 63) / 64, max_tiles);
-        w4a16_marlin_gate_up_swiglu_prefill16_kernel<4><<<g1, 128, 0, g_glm5_stream>>>(
+        w4a16_marlin_gate_up_swiglu_prefill16_kernel<4><<<g1, 128, 0, g_breadgin_stream>>>(
             Xh, scratch_dedup_i32, d_gate_p_ptrs, d_gate_s_ptrs, d_up_p_ptrs, d_up_s_ptrs,
             Ih, max_tiles, moe_inter_size, hidden_size, swiglu_limit);
         CHECK_RET(cudaGetLastError());
 
         dim3 g2((hidden_size + 63) / 64, max_tiles);
-        w4a16_marlin_down_prefill16_kernel<4><<<g2, 128, 0, g_glm5_stream>>>(
+        w4a16_marlin_down_prefill16_kernel<4><<<g2, 128, 0, g_breadgin_stream>>>(
             Ih, scratch_dedup_i32, scratch_dedup_w, d_down_p_ptrs, d_down_s_ptrs,
             scratch_partials_f32, max_tiles, topk, hidden_size, moe_inter_size);
         CHECK_RET(cudaGetLastError());
 
         dim3 g3(((hidden_size >> 2) + 255) / 256, S);
-        moe_reduce_partials_vec_kernel<<<g3, 256, 0, g_glm5_stream>>>(
+        moe_reduce_partials_vec_kernel<<<g3, 256, 0, g_breadgin_stream>>>(
             scratch_partials_f32, Y_f32, S, topk, hidden_size);
         CHECK_RET(cudaGetLastError());
         return 0;
@@ -5377,38 +5377,38 @@ static int glm5_moe_w4a16_marlin_gpu_impl(
     // Decode / Speculative Verify Path (S <= 8, 100% static CUDA Graph compatible!)
     // v6 Paired-Warp PERM_X Gate+Up (1,383 GB/s) + Direct-Atomic Down (1,420 GB/s, zero reduce_partials!)
     int total_v4 = S * (hidden_size >> 2);
-    bf16_to_f16_perm_and_zero_y_kernel<<<(total_v4 + 255) / 256, 256, 0, g_glm5_stream>>>(
+    bf16_to_f16_perm_and_zero_y_kernel<<<(total_v4 + 255) / 256, 256, 0, g_breadgin_stream>>>(
         Xb, reinterpret_cast<uint2*>(Xh), reinterpret_cast<float4*>(Y_f32), S, hidden_size);
     CHECK_RET(cudaGetLastError());
 
-    moe_dedup_experts_kernel<<<1, 256, 0, g_glm5_stream>>>(
+    moe_dedup_experts_kernel<<<1, 256, 0, g_breadgin_stream>>>(
         d_topk_idx, d_topk_w, scratch_dedup_i32, scratch_dedup_w, S, topk);
     CHECK_RET(cudaGetLastError());
 
     int max_u = S * topk;
     if (S <= 2) {
         dim3 g1((moe_inter_size + 15) / 16, max_u);
-        w4a16_marlin_gate_up_swiglu_pair_d_kernel<1><<<g1, 64, 0, g_glm5_stream>>>(
+        w4a16_marlin_gate_up_swiglu_pair_d_kernel<1><<<g1, 64, 0, g_breadgin_stream>>>(
             reinterpret_cast<const uint4*>(Xh), scratch_dedup_i32,
             d_gate_p_ptrs, d_gate_s_ptrs, d_up_p_ptrs, d_up_s_ptrs,
             Ih, moe_inter_size, hidden_size, swiglu_limit);
         CHECK_RET(cudaGetLastError());
 
         dim3 g2((hidden_size + 15) / 16, max_u);
-        w4a16_marlin_down_atomic_d_kernel<1><<<g2, 32, 0, g_glm5_stream>>>(
+        w4a16_marlin_down_atomic_d_kernel<1><<<g2, 32, 0, g_breadgin_stream>>>(
             Ih, scratch_dedup_i32, scratch_dedup_w, d_down_p_ptrs, d_down_s_ptrs,
             Y_f32, hidden_size, moe_inter_size);
         CHECK_RET(cudaGetLastError());
     } else {
         dim3 g1((moe_inter_size + 31) / 32, max_u);
-        w4a16_marlin_gate_up_swiglu_pair_d_kernel<2><<<g1, 128, 0, g_glm5_stream>>>(
+        w4a16_marlin_gate_up_swiglu_pair_d_kernel<2><<<g1, 128, 0, g_breadgin_stream>>>(
             reinterpret_cast<const uint4*>(Xh), scratch_dedup_i32,
             d_gate_p_ptrs, d_gate_s_ptrs, d_up_p_ptrs, d_up_s_ptrs,
             Ih, moe_inter_size, hidden_size, swiglu_limit);
         CHECK_RET(cudaGetLastError());
 
         dim3 g2((hidden_size + 63) / 64, max_u);
-        w4a16_marlin_down_atomic_d_kernel<4><<<g2, 128, 0, g_glm5_stream>>>(
+        w4a16_marlin_down_atomic_d_kernel<4><<<g2, 128, 0, g_breadgin_stream>>>(
             Ih, scratch_dedup_i32, scratch_dedup_w, d_down_p_ptrs, d_down_s_ptrs,
             Y_f32, hidden_size, moe_inter_size);
         CHECK_RET(cudaGetLastError());
@@ -5416,7 +5416,7 @@ static int glm5_moe_w4a16_marlin_gpu_impl(
     return 0;
 }
 
-extern "C" int glm5_moe_w4a16_marlin_gpu(
+extern "C" int breadgin_moe_w4a16_marlin_gpu(
     const void* X_bf16,
     const int32_t* d_topk_idx,
     const float* d_topk_w,
@@ -5434,7 +5434,7 @@ extern "C" int glm5_moe_w4a16_marlin_gpu(
     float* Y_f32,
     int S, int topk, int hidden_size, int moe_inter_size, float swiglu_limit)
 {
-    return glm5_moe_w4a16_marlin_gpu_impl(
+    return breadgin_moe_w4a16_marlin_gpu_impl(
         X_bf16, d_topk_idx, d_topk_w,
         d_gate_p_ptrs, d_gate_s_ptrs, d_up_p_ptrs, d_up_s_ptrs, d_down_p_ptrs, d_down_s_ptrs,
         scratch_x_f16, scratch_dedup_i32, scratch_dedup_w, scratch_inter_f16,
@@ -5444,7 +5444,7 @@ extern "C" int glm5_moe_w4a16_marlin_gpu(
 // Deterministic variant (qwen4): routes S <= 8 through the prefill16
 // partials+reduce path instead of the FP32 atomicAdd decode path, whose
 // addition order is warp-scheduling dependent (run-to-run token jitter).
-extern "C" int glm5_moe_w4a16_marlin_gpu_deterministic(
+extern "C" int breadgin_moe_w4a16_marlin_gpu_deterministic(
     const void* X_bf16,
     const int32_t* d_topk_idx,
     const float* d_topk_w,
@@ -5462,7 +5462,7 @@ extern "C" int glm5_moe_w4a16_marlin_gpu_deterministic(
     float* Y_f32,
     int S, int topk, int hidden_size, int moe_inter_size, float swiglu_limit)
 {
-    return glm5_moe_w4a16_marlin_gpu_impl(
+    return breadgin_moe_w4a16_marlin_gpu_impl(
         X_bf16, d_topk_idx, d_topk_w,
         d_gate_p_ptrs, d_gate_s_ptrs, d_up_p_ptrs, d_up_s_ptrs, d_down_p_ptrs, d_down_s_ptrs,
         scratch_x_f16, scratch_dedup_i32, scratch_dedup_w, scratch_inter_f16,
@@ -5472,7 +5472,7 @@ extern "C" int glm5_moe_w4a16_marlin_gpu_deterministic(
 
 // ===========================================================================
 // QWEN4-ONLY MoE GEMV, decode/verify batch sizes (engine default for
-// S <= 8; GLM5_MOE_GEMV=0 opts out). W4A16 group-128
+// S <= 8; BREADGIN_MOE_GEMV=0 opts out). W4A16 group-128
 // dequant-in-register dot-product GEMV consuming the SAME Marlin-repacked
 // weight layout (no requantization): per (warp_tile, grp) tile of 64 uint4,
 // lane l covers rows r0 = tile*16 + (l>>2), r1 = r0 + 8 at k offsets
@@ -5654,14 +5654,14 @@ __global__ void qwen4_moe_gemv_down_kernel(
     }
 }
 
-// Qwen4-only GEMV MoE entry (engine default for S <= 8; GLM5_MOE_GEMV=0
+// Qwen4-only GEMV MoE entry (engine default for S <= 8; BREADGIN_MOE_GEMV=0
 // opts out). Per-row output is bitwise independent of S (independent per-slot
 // assignments, fixed-order reduce). Same argument contract as
-// glm5_moe_w4a16_marlin_gpu_deterministic, but scratch_inter_f16 is used as
+// breadgin_moe_w4a16_marlin_gpu_deterministic, but scratch_inter_f16 is used as
 // [S*topk, moe_inter_size] fp16 (the Marlin [64,8,N] layout is NOT reused) and
 // scratch_x_f16 / dedup scratch are unused. Y_f32 = sum_j w_j * down_out via
 // the deterministic partials reduce.
-extern "C" int glm5_qwen4_moe_gemv(
+extern "C" int breadgin_qwen4_moe_gemv(
     const void* X_bf16,
     const int32_t* d_topk_idx,
     const float* d_topk_w,
@@ -5682,7 +5682,7 @@ extern "C" int glm5_qwen4_moe_gemv(
     // (The previous grid.x = tiles launched 4x early-return blocks.)
     int gu_tiles = (moe_inter_size + 15) / 16;
     dim3 g1((gu_tiles + 3) / 4, slots);
-    qwen4_moe_gemv_gate_up_kernel<4><<<g1, 128, 0, g_glm5_stream>>>(
+    qwen4_moe_gemv_gate_up_kernel<4><<<g1, 128, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(X_bf16), d_topk_idx,
         d_gate_p_ptrs, d_gate_s_ptrs, d_up_p_ptrs, d_up_s_ptrs,
         reinterpret_cast<__half*>(scratch_inter_f16),
@@ -5691,14 +5691,14 @@ extern "C" int glm5_qwen4_moe_gemv(
 
     int dn_tiles = (hidden_size + 15) / 16;
     dim3 g2((dn_tiles + 3) / 4, slots);
-    qwen4_moe_gemv_down_kernel<4><<<g2, 128, 0, g_glm5_stream>>>(
+    qwen4_moe_gemv_down_kernel<4><<<g2, 128, 0, g_breadgin_stream>>>(
         reinterpret_cast<__half*>(scratch_inter_f16), d_topk_idx, d_topk_w,
         d_down_p_ptrs, d_down_s_ptrs, scratch_partials_f32,
         topk, moe_inter_size, hidden_size);
     CHECK_RET(cudaGetLastError());
 
     dim3 g3(((hidden_size >> 2) + 255) / 256, S);
-    moe_reduce_partials_vec_kernel<<<g3, 256, 0, g_glm5_stream>>>(
+    moe_reduce_partials_vec_kernel<<<g3, 256, 0, g_breadgin_stream>>>(
         scratch_partials_f32, Y_f32, S, topk, hidden_size);
     CHECK_RET(cudaGetLastError());
     return 0;
@@ -5706,7 +5706,7 @@ extern "C" int glm5_qwen4_moe_gemv(
 
 
 // ===========================================================================
-// QWEN4-ONLY persistent fused MoE decode kernel (GLM5_MOE_PERSIST=1, default
+// QWEN4-ONLY persistent fused MoE decode kernel (BREADGIN_MOE_PERSIST=1, default
 // OFF; additive qwen4-only diff, GLM untouched). ONE launch per MoE layer
 // replaces the GEMV path's three. Persistent co-resident grid; work is handed
 // out through global atomic counters — DISTRIBUTION only, output values are
@@ -6030,9 +6030,9 @@ __global__ void __launch_bounds__(32 * WARPS, 4) qwen4_moe_gemv_persist_kernel(
     }
 }
 
-// Qwen4-only persistent fused MoE entry (GLM5_MOE_PERSIST=1; default OFF —
+// Qwen4-only persistent fused MoE entry (BREADGIN_MOE_PERSIST=1; default OFF —
 // the 3-launch GEMV path stays the default). ONE launch per MoE layer. Same
-// argument contract as glm5_qwen4_moe_gemv plus `ctr`: a zeroed u32 buffer of
+// argument contract as breadgin_qwen4_moe_gemv plus `ctr`: a zeroed u32 buffer of
 // at least 5 + S entries (device-side persistent counters; the kernel
 // re-zeroes it at the end, so it stays valid across launches and graph
 // replays). scratch_inter_f16 is [S*topk, moe_inter_size] fp16 and
@@ -6040,7 +6040,7 @@ __global__ void __launch_bounds__(32 * WARPS, 4) qwen4_moe_gemv_persist_kernel(
 // GEMV path uses. Determinism contract identical to the GEMV path: per-row
 // fixed-order FP32 accumulation, output bitwise independent of S and
 // run-to-run.
-extern "C" int glm5_qwen4_moe_gemv_persist(
+extern "C" int breadgin_qwen4_moe_gemv_persist(
     const void* X_bf16,
     const int32_t* d_topk_idx,
     const float* d_topk_w,
@@ -6096,7 +6096,7 @@ extern "C" int glm5_qwen4_moe_gemv_persist(
     if (blocks > cap) blocks = cap;
     if (blocks < 1) blocks = 1;
 
-    qwen4_moe_gemv_persist_kernel<4><<<blocks, 128, 0, g_glm5_stream>>>(
+    qwen4_moe_gemv_persist_kernel<4><<<blocks, 128, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(X_bf16), d_topk_idx, d_topk_w,
         d_gate_p_ptrs, d_gate_s_ptrs, d_up_p_ptrs, d_up_s_ptrs,
         d_down_p_ptrs, d_down_s_ptrs,
@@ -6108,7 +6108,7 @@ extern "C" int glm5_qwen4_moe_gemv_persist(
 }
 
 
-extern "C" int glm5_moe_w4a16_gpu_all(
+extern "C" int breadgin_moe_w4a16_gpu_all(
     const void* X_bf16,
     const int32_t* d_topk_idx,
     const float* d_topk_w,
@@ -6123,9 +6123,9 @@ extern "C" int glm5_moe_w4a16_gpu_all(
     int S, int topk, int hidden_size, int moe_inter_size, float swiglu_limit)
 {
     if (S <= 0) return 0;
-    CHECK_RET(cudaMemsetAsync(Y_f32, 0, (size_t)S * hidden_size * sizeof(float), g_glm5_stream));
+    CHECK_RET(cudaMemsetAsync(Y_f32, 0, (size_t)S * hidden_size * sizeof(float), g_breadgin_stream));
     dim3 g1((moe_inter_size + 7) / 8, topk, S);
-    moe_w4a16_gate_up_swiglu_gpu_kernel<<<g1, 128, 0, g_glm5_stream>>>(
+    moe_w4a16_gate_up_swiglu_gpu_kernel<<<g1, 128, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(X_bf16),
         d_topk_idx, d_gate_p_ptrs, d_gate_s_ptrs, d_up_p_ptrs, d_up_s_ptrs,
         reinterpret_cast<__nv_bfloat16*>(scratch_inter_bf16),
@@ -6133,7 +6133,7 @@ extern "C" int glm5_moe_w4a16_gpu_all(
     CHECK_RET(cudaGetLastError());
 
     dim3 g2((hidden_size + 7) / 8, topk, S);
-    moe_w4a16_down_reduce_gpu_kernel<<<g2, 128, 0, g_glm5_stream>>>(
+    moe_w4a16_down_reduce_gpu_kernel<<<g2, 128, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(scratch_inter_bf16),
         d_topk_idx, d_topk_w, d_down_p_ptrs, d_down_s_ptrs,
         Y_f32, S, topk, hidden_size, moe_inter_size);
@@ -6175,7 +6175,7 @@ __global__ void w4a16_gate_up_swiglu_kernel(
     }
 }
 
-extern "C" int glm5_w4a16_gate_up_swiglu(
+extern "C" int breadgin_w4a16_gate_up_swiglu(
     const void* X_bf16,
     const int32_t* W_gate_packed, const void* W_gate_scale_bf16,
     const int32_t* W_up_packed, const void* W_up_scale_bf16,
@@ -6183,7 +6183,7 @@ extern "C" int glm5_w4a16_gate_up_swiglu(
 {
     if (M <= 0) return 0;
     dim3 grid((N_inter + 3) / 4, M);
-    w4a16_gate_up_swiglu_kernel<<<grid, 128, 0, g_glm5_stream>>>(
+    w4a16_gate_up_swiglu_kernel<<<grid, 128, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(X_bf16),
         W_gate_packed, reinterpret_cast<const __nv_bfloat16*>(W_gate_scale_bf16),
         W_up_packed, reinterpret_cast<const __nv_bfloat16*>(W_up_scale_bf16),
@@ -6219,13 +6219,13 @@ __global__ void w4a16_gemv_accum_kernel(
     }
 }
 
-extern "C" int glm5_w4a16_gemv_accum(
+extern "C" int breadgin_w4a16_gemv_accum(
     const void* X_bf16, const int32_t* W_packed, const void* W_scale_bf16,
     const float* weights_f32, float* Y_f32, int M, int N, int K)
 {
     if (M <= 0) return 0;
     dim3 grid((N + 3) / 4, M);
-    w4a16_gemv_accum_kernel<<<grid, 128, 0, g_glm5_stream>>>(
+    w4a16_gemv_accum_kernel<<<grid, 128, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(X_bf16),
         W_packed, reinterpret_cast<const __nv_bfloat16*>(W_scale_bf16),
         weights_f32, Y_f32, M, N, K);
@@ -6294,7 +6294,7 @@ __global__ void w4a16_down_accum_indexed_kernel(
     if (lane == 0) Y_f32[(size_t)tok * N_out + row] += w * acc;
 }
 
-extern "C" int glm5_w4a16_expert_tokens_accum(
+extern "C" int breadgin_w4a16_expert_tokens_accum(
     const void* X_bf16, const int32_t* d_tok_indices, const float* d_tok_weights, int n_tok,
     const int32_t* W_gate_packed, const void* W_gate_scale_bf16,
     const int32_t* W_up_packed, const void* W_up_scale_bf16,
@@ -6304,14 +6304,14 @@ extern "C" int glm5_w4a16_expert_tokens_accum(
 {
     if (n_tok <= 0) return 0;
     dim3 g1((moe_inter_size + 3) / 4, n_tok);
-    w4a16_gate_up_swiglu_indexed_kernel<<<g1, 128, 0, g_glm5_stream>>>(
+    w4a16_gate_up_swiglu_indexed_kernel<<<g1, 128, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(X_bf16), d_tok_indices, n_tok,
         W_gate_packed, reinterpret_cast<const __nv_bfloat16*>(W_gate_scale_bf16),
         W_up_packed, reinterpret_cast<const __nv_bfloat16*>(W_up_scale_bf16),
         reinterpret_cast<__nv_bfloat16*>(scratch_inter_bf16), moe_inter_size, hidden_size, swiglu_limit);
     CHECK_RET(cudaGetLastError());
     dim3 g2((hidden_size + 3) / 4, n_tok);
-    w4a16_down_accum_indexed_kernel<<<g2, 128, 0, g_glm5_stream>>>(
+    w4a16_down_accum_indexed_kernel<<<g2, 128, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(scratch_inter_bf16), d_tok_indices, d_tok_weights, n_tok,
         W_down_packed, reinterpret_cast<const __nv_bfloat16*>(W_down_scale_bf16),
         Y_f32, hidden_size, moe_inter_size);
@@ -6390,10 +6390,10 @@ __global__ void rmsnorm_bf16_kernel(const __nv_bfloat16* __restrict__ x, const _
     }
 }
 
-extern "C" int glm5_rmsnorm_bf16(const void* x, const void* weight, void* out, int M, int D, float eps) {
+extern "C" int breadgin_rmsnorm_bf16(const void* x, const void* weight, void* out, int M, int D, float eps) {
     if (M <= 0) return 0;
     int threads = (D >= 256) ? 256 : 128;
-    rmsnorm_bf16_kernel<<<M, threads, 0, g_glm5_stream>>>(
+    rmsnorm_bf16_kernel<<<M, threads, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x),
         reinterpret_cast<const __nv_bfloat16*>(weight),
         reinterpret_cast<__nv_bfloat16*>(out), M, D, eps);
@@ -6466,11 +6466,11 @@ __global__ void rmsnorm_gated_hd128_bf16_kernel(
     out[off] = ou;
 }
 
-extern "C" int glm5_rmsnorm_gated_bf16(const void* x, const void* gate, const void* weight, void* out, int M, int num_heads, int head_dim, float eps) {
+extern "C" int breadgin_rmsnorm_gated_bf16(const void* x, const void* gate, const void* weight, void* out, int M, int num_heads, int head_dim, float eps) {
     int rows = M * num_heads;
     if (rows <= 0) return 0;
     if (head_dim == 128) {
-        rmsnorm_gated_hd128_bf16_kernel<<<(rows + 3) / 4, 128, 0, g_glm5_stream>>>(
+        rmsnorm_gated_hd128_bf16_kernel<<<(rows + 3) / 4, 128, 0, g_breadgin_stream>>>(
             reinterpret_cast<const uint2*>(x),
             reinterpret_cast<const uint2*>(gate),
             reinterpret_cast<const uint2*>(weight),
@@ -6479,7 +6479,7 @@ extern "C" int glm5_rmsnorm_gated_bf16(const void* x, const void* gate, const vo
         return 0;
     }
     int threads = (head_dim <= 128) ? 128 : 256;
-    rmsnorm_gated_bf16_kernel<<<rows, threads, 0, g_glm5_stream>>>(
+    rmsnorm_gated_bf16_kernel<<<rows, threads, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x),
         reinterpret_cast<const __nv_bfloat16*>(gate),
         reinterpret_cast<const __nv_bfloat16*>(weight),
@@ -6531,10 +6531,10 @@ __global__ void layernorm_bf16_kernel(
     }
 }
 
-extern "C" int glm5_layernorm_bf16(const void* x, const void* weight, const void* bias, void* out, int M, int D, float eps) {
+extern "C" int breadgin_layernorm_bf16(const void* x, const void* weight, const void* bias, void* out, int M, int D, float eps) {
     if (M <= 0) return 0;
     int threads = (D <= 128) ? 128 : 256;
-    layernorm_bf16_kernel<<<M, threads, 0, g_glm5_stream>>>(
+    layernorm_bf16_kernel<<<M, threads, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x),
         reinterpret_cast<const __nv_bfloat16*>(weight),
         reinterpret_cast<const __nv_bfloat16*>(bias),
@@ -6551,9 +6551,9 @@ __global__ void clamped_swiglu_bf16_kernel(const __nv_bfloat16* gate, const __nv
     out[i] = __float2bfloat16(fast_silu(g) * u);
 }
 
-extern "C" int glm5_clamped_swiglu_bf16(const void* gate, const void* up, void* out, int n_elems, float limit) {
+extern "C" int breadgin_clamped_swiglu_bf16(const void* gate, const void* up, void* out, int n_elems, float limit) {
     if (n_elems <= 0) return 0;
-    clamped_swiglu_bf16_kernel<<<(n_elems + 255) / 256, 256, 0, g_glm5_stream>>>(
+    clamped_swiglu_bf16_kernel<<<(n_elems + 255) / 256, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(gate),
         reinterpret_cast<const __nv_bfloat16*>(up),
         reinterpret_cast<__nv_bfloat16*>(out), n_elems, limit);
@@ -6579,10 +6579,10 @@ __global__ void clamped_swiglu_fused_bf16_kernel(
     out[idx] = __float2bfloat16(fast_silu(g) * u);
 }
 
-extern "C" int glm5_clamped_swiglu_fused_bf16(const void* gate_up, void* out, int S, int inter, float limit) {
+extern "C" int breadgin_clamped_swiglu_fused_bf16(const void* gate_up, void* out, int S, int inter, float limit) {
     int total = S * inter;
     if (total <= 0) return 0;
-    clamped_swiglu_fused_bf16_kernel<<<(total + 255) / 256, 256, 0, g_glm5_stream>>>(
+    clamped_swiglu_fused_bf16_kernel<<<(total + 255) / 256, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(gate_up),
         reinterpret_cast<__nv_bfloat16*>(out), S, inter, limit);
     CHECK_RET(cudaGetLastError());
@@ -6604,10 +6604,10 @@ __global__ void split_2d_bf16_kernel(
     else out_b[(size_t)s * dim_b + (j - dim_a)] = v;
 }
 
-extern "C" int glm5_split_2d_bf16(const void* src, void* out_a, void* out_b, int S, int dim_a, int dim_b) {
+extern "C" int breadgin_split_2d_bf16(const void* src, void* out_a, void* out_b, int S, int dim_a, int dim_b) {
     int total = S * (dim_a + dim_b);
     if (total <= 0) return 0;
-    split_2d_bf16_kernel<<<(total + 255) / 256, 256, 0, g_glm5_stream>>>(
+    split_2d_bf16_kernel<<<(total + 255) / 256, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(src),
         reinterpret_cast<__nv_bfloat16*>(out_a),
         reinterpret_cast<__nv_bfloat16*>(out_b), S, dim_a, dim_b);
@@ -6632,10 +6632,10 @@ __global__ void split_fgb_bf16_kernel(
     else b_out[(size_t)s * h + (j - 2 * hd)] = v;
 }
 
-extern "C" int glm5_split_fgb_bf16(const void* fgb_in, void* f_out, void* g_out, void* b_out, int S, int hd, int h) {
+extern "C" int breadgin_split_fgb_bf16(const void* fgb_in, void* f_out, void* g_out, void* b_out, int S, int hd, int h) {
     int total = S * (2 * hd + h);
     if (total <= 0) return 0;
-    split_fgb_bf16_kernel<<<(total + 255) / 256, 256, 0, g_glm5_stream>>>(
+    split_fgb_bf16_kernel<<<(total + 255) / 256, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(fgb_in),
         reinterpret_cast<__nv_bfloat16*>(f_out),
         reinterpret_cast<__nv_bfloat16*>(g_out),
@@ -6733,7 +6733,7 @@ __global__ void dsa_split_norm_bf16_kernel(
     }
 }
 
-extern "C" int glm5_dsa_split_norm_bf16(
+extern "C" int breadgin_dsa_split_norm_bf16(
     const void* in_proj,
     const void* q_a_ln_w, const void* kv_a_ln_w,
     const void* idx_k_ln_w, const void* idx_k_ln_b,
@@ -6742,7 +6742,7 @@ extern "C" int glm5_dsa_split_norm_bf16(
 {
     if (S <= 0) return 0;
     dim3 grid(4, S);
-    dsa_split_norm_bf16_kernel<<<grid, 256, 0, g_glm5_stream>>>(
+    dsa_split_norm_bf16_kernel<<<grid, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(in_proj),
         reinterpret_cast<const __nv_bfloat16*>(q_a_ln_w),
         reinterpret_cast<const __nv_bfloat16*>(kv_a_ln_w),
@@ -6764,9 +6764,9 @@ __global__ void swiglu_bf16_kernel(const __nv_bfloat16* gate, const __nv_bfloat1
     out[i] = __float2bfloat16(fast_silu(__bfloat162float(gate[i])) * __bfloat162float(up[i]));
 }
 
-extern "C" int glm5_swiglu_bf16(const void* gate, const void* up, void* out, int n_elems) {
+extern "C" int breadgin_swiglu_bf16(const void* gate, const void* up, void* out, int n_elems) {
     if (n_elems <= 0) return 0;
-    swiglu_bf16_kernel<<<(n_elems + 255) / 256, 256, 0, g_glm5_stream>>>(
+    swiglu_bf16_kernel<<<(n_elems + 255) / 256, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(gate),
         reinterpret_cast<const __nv_bfloat16*>(up),
         reinterpret_cast<__nv_bfloat16*>(out), n_elems);
@@ -6779,9 +6779,9 @@ __global__ void add_bf16_kernel(const __nv_bfloat16* a, const __nv_bfloat16* b, 
     if (i < n) out[i] = __float2bfloat16(__bfloat162float(a[i]) + __bfloat162float(b[i]));
 }
 
-extern "C" int glm5_add_bf16(const void* a, const void* b, void* out, int n_elems) {
+extern "C" int breadgin_add_bf16(const void* a, const void* b, void* out, int n_elems) {
     if (n_elems <= 0) return 0;
-    add_bf16_kernel<<<(n_elems + 255) / 256, 256, 0, g_glm5_stream>>>(
+    add_bf16_kernel<<<(n_elems + 255) / 256, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(a),
         reinterpret_cast<const __nv_bfloat16*>(b),
         reinterpret_cast<__nv_bfloat16*>(out), n_elems);
@@ -6812,10 +6812,10 @@ __global__ void add_f32_bf16_to_bf16_kernel(const float* __restrict__ a, const _
     }
 }
 
-extern "C" int glm5_add_f32_bf16_to_bf16(const float* a_f32, const void* b_bf16, void* out_bf16, int n_elems) {
+extern "C" int breadgin_add_f32_bf16_to_bf16(const float* a_f32, const void* b_bf16, void* out_bf16, int n_elems) {
     if (n_elems <= 0) return 0;
     int blocks = ((n_elems + 7) / 8 + 255) / 256;
-    add_f32_bf16_to_bf16_kernel<<<blocks, 256, 0, g_glm5_stream>>>(
+    add_f32_bf16_to_bf16_kernel<<<blocks, 256, 0, g_breadgin_stream>>>(
         a_f32, reinterpret_cast<const __nv_bfloat16*>(b_bf16),
         reinterpret_cast<__nv_bfloat16*>(out_bf16), n_elems);
     CHECK_RET(cudaGetLastError());
@@ -6835,10 +6835,10 @@ __global__ void mhc_expand_kernel(const __nv_bfloat16* x, __nv_bfloat16* streams
     streams[idx] = x[(size_t)s * D + d];
 }
 
-extern "C" int glm5_mhc_expand_bf16(const void* x_bf16, void* streams_bf16, int S, int H, int D) {
+extern "C" int breadgin_mhc_expand_bf16(const void* x_bf16, void* streams_bf16, int S, int H, int D) {
     int total = S * H * D;
     if (total <= 0) return 0;
-    mhc_expand_kernel<<<(total + 255) / 256, 256, 0, g_glm5_stream>>>(
+    mhc_expand_kernel<<<(total + 255) / 256, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_bf16),
         reinterpret_cast<__nv_bfloat16*>(streams_bf16), S, H, D);
     CHECK_RET(cudaGetLastError());
@@ -6855,10 +6855,10 @@ __global__ void mhc_head_mean_kernel(const __nv_bfloat16* streams, __nv_bfloat16
     out[idx] = __float2bfloat16(acc / (float)H);
 }
 
-extern "C" int glm5_mhc_head_mean_bf16(const void* streams_bf16, void* out_bf16, int S, int H, int D) {
+extern "C" int breadgin_mhc_head_mean_bf16(const void* streams_bf16, void* out_bf16, int S, int H, int D) {
     int total = S * D;
     if (total <= 0) return 0;
-    mhc_head_mean_kernel<<<(total + 255) / 256, 256, 0, g_glm5_stream>>>(
+    mhc_head_mean_kernel<<<(total + 255) / 256, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(streams_bf16),
         reinterpret_cast<__nv_bfloat16*>(out_bf16), S, H, D);
     CHECK_RET(cudaGetLastError());
@@ -7645,8 +7645,8 @@ __global__ void mhc_sinkhorn_collapse_rmsnorm_h4_kernel(
     }
 }
 
-extern "C" int glm5_mhc_pre_norm(
-    glm5_cublas_handle_t handle,
+extern "C" int breadgin_mhc_pre_norm(
+    breadgin_cublas_handle_t handle,
     const void* streams_bf16, const void* fn_bf16, const float* base_f32, const float* scale_f32,
     const void* norm_weight_bf16,
     float* scratch_flat_f32, float* scratch_mix_f32, float* post_f32, float* comb_f32,
@@ -7658,12 +7658,12 @@ extern "C" int glm5_mhc_pre_norm(
     if (H == 4 && (D % 8) == 0 && D <= 4096) {
         if (S <= 8 && (flat_dim & 63) == 0) {
             float* d_partials = scratch_flat_f32;
-            mhc_fused_proj_sumsq_mma_kernel<<<dim3(2, 32), 256, 0, g_glm5_stream>>>(
+            mhc_fused_proj_sumsq_mma_kernel<<<dim3(2, 32), 256, 0, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(streams_bf16),
                 reinterpret_cast<const __nv_bfloat16*>(fn_bf16),
                 d_partials, S, flat_dim);
             CHECK_RET(cudaGetLastError());
-            mhc_sinkhorn_collapse_rmsnorm_h4_kernel<<<S, 256, 0, g_glm5_stream>>>(
+            mhc_sinkhorn_collapse_rmsnorm_h4_kernel<<<S, 256, 0, g_breadgin_stream>>>(
                 d_partials,
                 reinterpret_cast<const __nv_bfloat16*>(streams_bf16),
                 base_f32, scale_f32,
@@ -7678,22 +7678,22 @@ extern "C" int glm5_mhc_pre_norm(
             float* d_partials = scratch_flat_f32;
             float* d_pre = scratch_flat_f32 + S * 25 * 4;
             if (S == 1) {
-                mhc_fused_proj_sumsq_kernel<1><<<dim3(24, 4), 256, 0, g_glm5_stream>>>(
+                mhc_fused_proj_sumsq_kernel<1><<<dim3(24, 4), 256, 0, g_breadgin_stream>>>(
                     reinterpret_cast<const __nv_bfloat16*>(streams_bf16),
                     reinterpret_cast<const __nv_bfloat16*>(fn_bf16),
                     d_partials, 1, 24, flat_dim, 4);
             } else {
-                mhc_fused_proj_sumsq_kernel<8><<<dim3(24, 4), 256, 0, g_glm5_stream>>>(
+                mhc_fused_proj_sumsq_kernel<8><<<dim3(24, 4), 256, 0, g_breadgin_stream>>>(
                     reinterpret_cast<const __nv_bfloat16*>(streams_bf16),
                     reinterpret_cast<const __nv_bfloat16*>(fn_bf16),
                     d_partials, S, 24, flat_dim, 4);
             }
             CHECK_RET(cudaGetLastError());
-            mhc_sinkhorn_warp_h4_kernel<<<S, 32, 0, g_glm5_stream>>>(
+            mhc_sinkhorn_warp_h4_kernel<<<S, 32, 0, g_breadgin_stream>>>(
                 d_partials, base_f32, scale_f32,
                 d_pre, post_f32, comb_f32, S, flat_dim, rms_eps, hc_eps, sinkhorn_iters);
             CHECK_RET(cudaGetLastError());
-            mhc_collapse_rmsnorm_h4_kernel<<<S, 256, 0, g_glm5_stream>>>(
+            mhc_collapse_rmsnorm_h4_kernel<<<S, 256, 0, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(streams_bf16),
                 d_pre, reinterpret_cast<const __nv_bfloat16*>(norm_weight_bf16),
                 reinterpret_cast<__nv_bfloat16*>(normed_bf16), S, D, rms_eps);
@@ -7714,12 +7714,12 @@ extern "C" int glm5_mhc_pre_norm(
                 scratch_mix_f32, CUDA_R_32F, 24,
                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
             float* d_pre = scratch_flat_f32;
-            mhc_sumsq_sinkhorn_h4_kernel<<<S, 256, 0, g_glm5_stream>>>(
+            mhc_sumsq_sinkhorn_h4_kernel<<<S, 256, 0, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(streams_bf16),
                 scratch_mix_f32, base_f32, scale_f32,
                 d_pre, post_f32, comb_f32, S, flat_dim, rms_eps, hc_eps, sinkhorn_iters);
             CHECK_RET(cudaGetLastError());
-            mhc_collapse_rmsnorm_h4_kernel<<<S, 256, 0, g_glm5_stream>>>(
+            mhc_collapse_rmsnorm_h4_kernel<<<S, 256, 0, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(streams_bf16),
                 d_pre, reinterpret_cast<const __nv_bfloat16*>(norm_weight_bf16),
                 reinterpret_cast<__nv_bfloat16*>(normed_bf16), S, D, rms_eps);
@@ -7727,15 +7727,15 @@ extern "C" int glm5_mhc_pre_norm(
             return 0;
         }
     }
-    int rc = glm5_mhc_pre(
+    int rc = breadgin_mhc_pre(
         streams_bf16, fn_bf16, base_f32, scale_f32,
         scratch_flat_f32, scratch_mix_f32, post_f32, comb_f32,
         collapsed_bf16, S, H, D, rms_eps, hc_eps, sinkhorn_iters);
     if (rc != 0) return rc;
-    return glm5_rmsnorm_bf16(collapsed_bf16, norm_weight_bf16, normed_bf16, S, D, rms_eps);
+    return breadgin_rmsnorm_bf16(collapsed_bf16, norm_weight_bf16, normed_bf16, S, D, rms_eps);
 }
 
-extern "C" int glm5_mhc_pre(
+extern "C" int breadgin_mhc_pre(
     const void* streams_bf16, const void* fn_bf16, const float* base_f32, const float* scale_f32,
     float* scratch_flat_f32, float* scratch_mix_f32, float* post_f32, float* comb_f32, void* collapsed_bf16,
     int S, int H, int D, float rms_eps, float hc_eps, int sinkhorn_iters)
@@ -7746,33 +7746,33 @@ extern "C" int glm5_mhc_pre(
         float* d_partials = scratch_flat_f32;
         float* d_pre = scratch_flat_f32 + S * 25 * 4;
         if (S == 1) {
-            mhc_fused_proj_sumsq_kernel<1><<<dim3(24, 4), 256, 0, g_glm5_stream>>>(
+            mhc_fused_proj_sumsq_kernel<1><<<dim3(24, 4), 256, 0, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(streams_bf16),
                 reinterpret_cast<const __nv_bfloat16*>(fn_bf16),
                 d_partials, 1, 24, flat_dim, 4);
         } else {
-            mhc_fused_proj_sumsq_kernel<8><<<dim3(24, 4), 256, 0, g_glm5_stream>>>(
+            mhc_fused_proj_sumsq_kernel<8><<<dim3(24, 4), 256, 0, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(streams_bf16),
                 reinterpret_cast<const __nv_bfloat16*>(fn_bf16),
                 d_partials, S, 24, flat_dim, 4);
         }
         CHECK_RET(cudaGetLastError());
-        mhc_sinkhorn_warp_h4_kernel<<<S, 32, 0, g_glm5_stream>>>(
+        mhc_sinkhorn_warp_h4_kernel<<<S, 32, 0, g_breadgin_stream>>>(
             d_partials, base_f32, scale_f32,
             d_pre, post_f32, comb_f32, S, flat_dim, rms_eps, hc_eps, sinkhorn_iters);
         CHECK_RET(cudaGetLastError());
-        mhc_collapse_h4_vec_kernel<<<dim3(((D >> 3) + 127) / 128, S), 128, 0, g_glm5_stream>>>(
+        mhc_collapse_h4_vec_kernel<<<dim3(((D >> 3) + 127) / 128, S), 128, 0, g_breadgin_stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(streams_bf16),
             d_pre, reinterpret_cast<__nv_bfloat16*>(collapsed_bf16), S, D);
         CHECK_RET(cudaGetLastError());
         return 0;
     }
-    unweighted_rmsnorm_bf16_to_f32_kernel<<<S, 256, 0, g_glm5_stream>>>(
+    unweighted_rmsnorm_bf16_to_f32_kernel<<<S, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(streams_bf16), scratch_flat_f32, S, flat_dim, rms_eps);
     CHECK_RET(cudaGetLastError());
-    int rc = glm5_linear_f32_wbf16_to_f32(scratch_flat_f32, fn_bf16, scratch_mix_f32, S, mix_dim, flat_dim);
+    int rc = breadgin_linear_f32_wbf16_to_f32(scratch_flat_f32, fn_bf16, scratch_mix_f32, S, mix_dim, flat_dim);
     if (rc != 0) return rc;
-    mhc_sinkhorn_and_collapse_kernel<<<S, 256, 0, g_glm5_stream>>>(
+    mhc_sinkhorn_and_collapse_kernel<<<S, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(streams_bf16), scratch_mix_f32, base_f32, scale_f32,
         post_f32, comb_f32, reinterpret_cast<__nv_bfloat16*>(collapsed_bf16),
         S, H, D, hc_eps, sinkhorn_iters);
@@ -7801,21 +7801,21 @@ __global__ void mhc_combine_kernel(
     out_streams[idx] = __float2bfloat16(val);
 }
 
-extern "C" int glm5_mhc_combine(
+extern "C" int breadgin_mhc_combine(
     const void* residual_bf16, const void* sublayer_bf16, const float* post_f32, const float* comb_f32,
     void* out_streams_bf16, int S, int H, int D)
 {
     int total = S * H * D;
     if (total <= 0) return 0;
     if (H == 4 && (D % 8) == 0) {
-        mhc_combine_h4_vec_kernel<<<dim3(((D >> 3) + 127) / 128, S), 128, 0, g_glm5_stream>>>(
+        mhc_combine_h4_vec_kernel<<<dim3(((D >> 3) + 127) / 128, S), 128, 0, g_breadgin_stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(residual_bf16),
             reinterpret_cast<const __nv_bfloat16*>(sublayer_bf16),
             post_f32, comb_f32, reinterpret_cast<__nv_bfloat16*>(out_streams_bf16), S, D);
         CHECK_RET(cudaGetLastError());
         return 0;
     }
-    mhc_combine_kernel<<<(total + 255) / 256, 256, 0, g_glm5_stream>>>(
+    mhc_combine_kernel<<<(total + 255) / 256, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(residual_bf16),
         reinterpret_cast<const __nv_bfloat16*>(sublayer_bf16),
         post_f32, comb_f32, reinterpret_cast<__nv_bfloat16*>(out_streams_bf16), S, H, D);
@@ -7848,11 +7848,11 @@ __global__ void causal_conv1d_silu_bf16_kernel(
     for (int j = 0; j < K; ++j) conv_state[(size_t)c * K + j] = __float2bfloat16(st[j]);
 }
 
-extern "C" int glm5_causal_conv1d_silu_bf16(
+extern "C" int breadgin_causal_conv1d_silu_bf16(
     const void* x_in_bf16, const void* weight_bf16, void* conv_state_bf16, void* x_out_bf16, int S, int C, int K)
 {
     if (S <= 0 || C <= 0) return 0;
-    causal_conv1d_silu_bf16_kernel<<<(C + 255) / 256, 256, 0, g_glm5_stream>>>(
+    causal_conv1d_silu_bf16_kernel<<<(C + 255) / 256, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_in_bf16),
         reinterpret_cast<const __nv_bfloat16*>(weight_bf16),
         reinterpret_cast<__nv_bfloat16*>(conv_state_bf16),
@@ -7885,12 +7885,12 @@ __global__ void causal_conv1d_silu_spec_bf16_kernel(
     }
 }
 
-extern "C" int glm5_causal_conv1d_silu_spec_bf16(
+extern "C" int breadgin_causal_conv1d_silu_spec_bf16(
     const void* x_in_bf16, const void* weight_bf16, const void* conv_state_in_bf16,
     void* conv_hist_out_bf16, void* x_out_bf16, int S, int C, int K)
 {
     if (S <= 0 || C <= 0) return 0;
-    causal_conv1d_silu_spec_bf16_kernel<<<(C + 255) / 256, 256, 0, g_glm5_stream>>>(
+    causal_conv1d_silu_spec_bf16_kernel<<<(C + 255) / 256, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_in_bf16),
         reinterpret_cast<const __nv_bfloat16*>(weight_bf16),
         reinterpret_cast<const __nv_bfloat16*>(conv_state_in_bf16),
@@ -7962,12 +7962,12 @@ __global__ void causal_conv1d_silu_spec_d_bf16_kernel(
     }
 }
 
-extern "C" int glm5_causal_conv1d_silu_spec_d_bf16(
+extern "C" int breadgin_causal_conv1d_silu_spec_d_bf16(
     const void* x_in_bf16, const void* weight_bf16, void* conv_state_bf16,
     void* conv_hist_bf16, const int32_t* d_prev_accept, void* x_out_bf16, int S, int C, int K)
 {
     if (C <= 0) return 0;
-    causal_conv1d_silu_spec_d_bf16_kernel<<<(C + 255) / 256, 256, 0, g_glm5_stream>>>(
+    causal_conv1d_silu_spec_d_bf16_kernel<<<(C + 255) / 256, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_in_bf16),
         reinterpret_cast<const __nv_bfloat16*>(weight_bf16),
         reinterpret_cast<__nv_bfloat16*>(conv_state_bf16),
@@ -8063,7 +8063,7 @@ __global__ void causal_conv1d_qkv_update_state_kernel(
     }
 }
 
-extern "C" int glm5_causal_conv1d_silu_qkv_bf16(
+extern "C" int breadgin_causal_conv1d_silu_qkv_bf16(
     const void* qkv_in_bf16,
     const void* w_q, const void* w_k, const void* w_v,
     void* st_q, void* st_k, void* st_v,
@@ -8073,7 +8073,7 @@ extern "C" int glm5_causal_conv1d_silu_qkv_bf16(
     if (S <= 0 || C <= 0) return 0;
     if (S >= 64 && S >= K) {
         dim3 g1((C + 255) / 256, 3, (S + 31) / 32);
-        causal_conv1d_silu_qkv_prefill_bf16_kernel<<<g1, 256, 0, g_glm5_stream>>>(
+        causal_conv1d_silu_qkv_prefill_bf16_kernel<<<g1, 256, 0, g_breadgin_stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(qkv_in_bf16),
             reinterpret_cast<const __nv_bfloat16*>(w_q),
             reinterpret_cast<const __nv_bfloat16*>(w_k),
@@ -8086,7 +8086,7 @@ extern "C" int glm5_causal_conv1d_silu_qkv_bf16(
             reinterpret_cast<__nv_bfloat16*>(v_out), S, C, K);
         CHECK_RET(cudaGetLastError());
         dim3 g2((C + 255) / 256, 3);
-        causal_conv1d_qkv_update_state_kernel<<<g2, 256, 0, g_glm5_stream>>>(
+        causal_conv1d_qkv_update_state_kernel<<<g2, 256, 0, g_breadgin_stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(qkv_in_bf16),
             reinterpret_cast<__nv_bfloat16*>(st_q),
             reinterpret_cast<__nv_bfloat16*>(st_k),
@@ -8095,7 +8095,7 @@ extern "C" int glm5_causal_conv1d_silu_qkv_bf16(
         return 0;
     }
     dim3 grid((C + 255) / 256, 3);
-    causal_conv1d_silu_qkv_bf16_kernel<<<grid, 256, 0, g_glm5_stream>>>(
+    causal_conv1d_silu_qkv_bf16_kernel<<<grid, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(qkv_in_bf16),
         reinterpret_cast<const __nv_bfloat16*>(w_q),
         reinterpret_cast<const __nv_bfloat16*>(w_k),
@@ -8186,7 +8186,7 @@ __global__ void causal_conv1d_silu_qkv_spec_d_bf16_kernel(
     }
 }
 
-extern "C" int glm5_causal_conv1d_silu_qkv_spec_d_bf16(
+extern "C" int breadgin_causal_conv1d_silu_qkv_spec_d_bf16(
     const void* qkv_in_bf16,
     const void* w_q, const void* w_k, const void* w_v,
     void* st_q, void* st_k, void* st_v,
@@ -8197,7 +8197,7 @@ extern "C" int glm5_causal_conv1d_silu_qkv_spec_d_bf16(
 {
     if (C <= 0) return 0;
     dim3 grid((C + 255) / 256, 3);
-    causal_conv1d_silu_qkv_spec_d_bf16_kernel<<<grid, 256, 0, g_glm5_stream>>>(
+    causal_conv1d_silu_qkv_spec_d_bf16_kernel<<<grid, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(qkv_in_bf16),
         reinterpret_cast<const __nv_bfloat16*>(w_q),
         reinterpret_cast<const __nv_bfloat16*>(w_k),
@@ -8237,7 +8237,7 @@ __global__ void kda_save_pending_kernel(
     }
 }
 
-extern "C" int glm5_kda_save_pending(
+extern "C" int breadgin_kda_save_pending(
     const void* q_in, const void* k_in, const void* v_in,
     const float* g_in, const float* beta_in,
     void* pq_out, void* pk_out, void* pv_out,
@@ -8250,7 +8250,7 @@ extern "C" int glm5_kda_save_pending(
     int n_beta = S * num_heads;
     int max_n = (n_g_f4 > n_qkv_u4) ? n_g_f4 : n_qkv_u4;
     if (n_beta > max_n) max_n = n_beta;
-    kda_save_pending_kernel<<<(max_n + 255) / 256, 256, 0, g_glm5_stream>>>(
+    kda_save_pending_kernel<<<(max_n + 255) / 256, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const uint4*>(q_in),
         reinterpret_cast<const uint4*>(k_in),
         reinterpret_cast<const uint4*>(v_in),
@@ -8306,7 +8306,7 @@ __global__ void kda_forget_beta_vec4_kernel(
     if (idx < S * H) beta_out[idx] = fast_sigmoid(__bfloat162float(__ldg(b_raw + idx)));
 }
 
-extern "C" int glm5_kda_forget_beta(
+extern "C" int breadgin_kda_forget_beta(
     const void* fg_raw_bf16, const float* dt_bias_f32, const float* A_log_f32, const void* b_raw_bf16,
     float* g_out_f32, float* beta_out_f32, int S, int H, int D, float lower_bound)
 {
@@ -8315,14 +8315,14 @@ extern "C" int glm5_kda_forget_beta(
     if ((D & 3) == 0) {
         int D4 = D >> 2;
         int total4 = S * H * D4;
-        kda_forget_beta_vec4_kernel<<<(total4 + 255) / 256, 256, 0, g_glm5_stream>>>(
+        kda_forget_beta_vec4_kernel<<<(total4 + 255) / 256, 256, 0, g_breadgin_stream>>>(
             reinterpret_cast<const uint2*>(fg_raw_bf16), reinterpret_cast<const float4*>(dt_bias_f32), A_log_f32,
             reinterpret_cast<const __nv_bfloat16*>(b_raw_bf16), reinterpret_cast<float4*>(g_out_f32), beta_out_f32,
             S, H, D4, lower_bound);
         CHECK_RET(cudaGetLastError());
         return 0;
     }
-    kda_forget_beta_kernel<<<(total + 255) / 256, 256, 0, g_glm5_stream>>>(
+    kda_forget_beta_kernel<<<(total + 255) / 256, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(fg_raw_bf16), dt_bias_f32, A_log_f32,
         reinterpret_cast<const __nv_bfloat16*>(b_raw_bf16), g_out_f32, beta_out_f32, S, H, D, lower_bound);
     CHECK_RET(cudaGetLastError());
@@ -8980,7 +8980,7 @@ static int ensure_kda_chunk_ws(int dev, size_t need_bytes, void** out_ptr) {
     return 0;
 }
 
-extern "C" int glm5_kda_recurrent(
+extern "C" int breadgin_kda_recurrent(
     const void* q_bf16, const void* k_bf16, const void* v_bf16,
     const float* g_f32, const float* beta_f32, float* state_f32, void* out_bf16, int S, int H, int D)
 {
@@ -9006,7 +9006,7 @@ extern "C" int glm5_kda_recurrent(
         __nv_bfloat16* B_buf    = reinterpret_cast<__nv_bfloat16*>(p); p += sz_b;
         float* Glast_buf        = reinterpret_cast<float*>(p);
 
-        kda_chunk32_stage1_kernel<<<dim3(n_chunks, H), 128, 0, g_glm5_stream>>>(
+        kda_chunk32_stage1_kernel<<<dim3(n_chunks, H), 128, 0, g_breadgin_stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(q_bf16),
             reinterpret_cast<const __nv_bfloat16*>(k_bf16),
             reinterpret_cast<const __nv_bfloat16*>(v_bf16),
@@ -9014,7 +9014,7 @@ extern "C" int glm5_kda_recurrent(
             W_buf, U0_buf, Qhat_buf, Kbar_buf, B_buf, Glast_buf, H);
         CHECK_RET(cudaGetLastError());
 
-        kda_chunk32_stage2_tc_kernel<<<dim3(H, 4), 128, 0, g_glm5_stream>>>(
+        kda_chunk32_stage2_tc_kernel<<<dim3(H, 4), 128, 0, g_breadgin_stream>>>(
             W_buf, U0_buf, Qhat_buf, Kbar_buf, B_buf, Glast_buf,
             state_f32, reinterpret_cast<__nv_bfloat16*>(out_bf16), n_chunks, H);
         CHECK_RET(cudaGetLastError());
@@ -9023,7 +9023,7 @@ extern "C" int glm5_kda_recurrent(
             size_t off_hd = (size_t)S_full * H * 128;
             size_t off_h  = (size_t)S_full * H;
             dim3 grid(H, 4);
-            kda_recurrent_reg128_kernel<true><<<grid, 256, 0, g_glm5_stream>>>(
+            kda_recurrent_reg128_kernel<true><<<grid, 256, 0, g_breadgin_stream>>>(
                 nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr,
                 reinterpret_cast<const __nv_bfloat16*>(q_bf16) + off_hd,
                 reinterpret_cast<const __nv_bfloat16*>(k_bf16) + off_hd,
@@ -9036,7 +9036,7 @@ extern "C" int glm5_kda_recurrent(
     }
     if (D == 128) {
         dim3 grid(H, 4);
-        kda_recurrent_reg128_kernel<true><<<grid, 256, 0, g_glm5_stream>>>(
+        kda_recurrent_reg128_kernel<true><<<grid, 256, 0, g_breadgin_stream>>>(
             nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr,
             reinterpret_cast<const __nv_bfloat16*>(q_bf16),
             reinterpret_cast<const __nv_bfloat16*>(k_bf16),
@@ -9048,7 +9048,7 @@ extern "C" int glm5_kda_recurrent(
     size_t smem_bytes = ((size_t)D * (D + 1) + 3 * D + 8) * sizeof(float);
     int rc = ensure_kda_smem_attr(D);
     if (rc != 0) return rc;
-    kda_recurrent_smem_kernel<<<H, D, smem_bytes, g_glm5_stream>>>(
+    kda_recurrent_smem_kernel<<<H, D, smem_bytes, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(q_bf16),
         reinterpret_cast<const __nv_bfloat16*>(k_bf16),
         reinterpret_cast<const __nv_bfloat16*>(v_bf16),
@@ -9137,7 +9137,7 @@ __global__ void kda_recurrent_spec_smem_kernel(
     for (int t = 0; t < S; ++t) step_one(q_all, k_all, v_all, g_all, beta_all, t, out_all);
 }
 
-extern "C" int glm5_kda_recurrent_spec(
+extern "C" int breadgin_kda_recurrent_spec(
     const void* prev_q_bf16, const void* prev_k_bf16, const void* prev_v_bf16,
     const float* prev_g_f32, const float* prev_beta_f32, int prev_accept,
     const void* q_bf16, const void* k_bf16, const void* v_bf16,
@@ -9147,7 +9147,7 @@ extern "C" int glm5_kda_recurrent_spec(
     if (S <= 0 && prev_accept <= 0) return 0;
     if (D == 128) {
         dim3 grid(H, 4);
-        kda_recurrent_reg128_kernel<false><<<grid, 256, 0, g_glm5_stream>>>(
+        kda_recurrent_reg128_kernel<false><<<grid, 256, 0, g_breadgin_stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(prev_q_bf16),
             reinterpret_cast<const __nv_bfloat16*>(prev_k_bf16),
             reinterpret_cast<const __nv_bfloat16*>(prev_v_bf16),
@@ -9163,7 +9163,7 @@ extern "C" int glm5_kda_recurrent_spec(
     size_t smem_bytes = ((size_t)D * (D + 1) + 3 * D + 8) * sizeof(float);
     int rc = ensure_kda_smem_attr(D);
     if (rc != 0) return rc;
-    kda_recurrent_spec_smem_kernel<<<H, D, smem_bytes, g_glm5_stream>>>(
+    kda_recurrent_spec_smem_kernel<<<H, D, smem_bytes, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(prev_q_bf16),
         reinterpret_cast<const __nv_bfloat16*>(prev_k_bf16),
         reinterpret_cast<const __nv_bfloat16*>(prev_v_bf16),
@@ -9253,7 +9253,7 @@ __global__ void kda_recurrent_spec_d_smem_kernel(
     for (int t = 0; t < S; ++t) step_one(q_all, k_all, v_all, g_all, beta_all, t, out_all);
 }
 
-extern "C" int glm5_kda_recurrent_spec_d(
+extern "C" int breadgin_kda_recurrent_spec_d(
     const void* prev_q_bf16, const void* prev_k_bf16, const void* prev_v_bf16,
     const float* prev_g_f32, const float* prev_beta_f32, const int32_t* d_prev_accept,
     const void* q_bf16, const void* k_bf16, const void* v_bf16,
@@ -9262,7 +9262,7 @@ extern "C" int glm5_kda_recurrent_spec_d(
 {
     if (D == 128) {
         dim3 grid(H, 4);
-        kda_recurrent_reg128_kernel<false><<<grid, 256, 0, g_glm5_stream>>>(
+        kda_recurrent_reg128_kernel<false><<<grid, 256, 0, g_breadgin_stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(prev_q_bf16),
             reinterpret_cast<const __nv_bfloat16*>(prev_k_bf16),
             reinterpret_cast<const __nv_bfloat16*>(prev_v_bf16),
@@ -9278,7 +9278,7 @@ extern "C" int glm5_kda_recurrent_spec_d(
     size_t smem_bytes = ((size_t)D * (D + 1) + 3 * D + 8) * sizeof(float);
     int rc = ensure_kda_smem_attr(D);
     if (rc != 0) return rc;
-    kda_recurrent_spec_d_smem_kernel<<<H, D, smem_bytes, g_glm5_stream>>>(
+    kda_recurrent_spec_d_smem_kernel<<<H, D, smem_bytes, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(prev_q_bf16),
         reinterpret_cast<const __nv_bfloat16*>(prev_k_bf16),
         reinterpret_cast<const __nv_bfloat16*>(prev_v_bf16),
@@ -9316,7 +9316,7 @@ __global__ void dsa_append_caches_d_kernel(
     }
 }
 
-extern "C" int glm5_dsa_append_caches_d(
+extern "C" int breadgin_dsa_append_caches_d(
     void* kv_cache_bf16, void* idx_k_cache_bf16, void* idx_gate_cache_bf16,
     const void* kv_a_norm_bf16, const void* idx_k_bf16, const void* idx_gate_bf16,
     const int32_t* d_past_len, int S, int kv_lora_rank, int index_head_dim)
@@ -9324,7 +9324,7 @@ extern "C" int glm5_dsa_append_caches_d(
     if (S <= 0) return 0;
     int max_d = (kv_lora_rank > index_head_dim) ? kv_lora_rank : index_head_dim;
     dim3 grid((max_d + 255) / 256, S);
-    dsa_append_caches_d_kernel<<<grid, 256, 0, g_glm5_stream>>>(
+    dsa_append_caches_d_kernel<<<grid, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<__nv_bfloat16*>(kv_cache_bf16),
         reinterpret_cast<__nv_bfloat16*>(idx_k_cache_bf16),
         reinterpret_cast<__nv_bfloat16*>(idx_gate_cache_bf16),
@@ -9366,13 +9366,13 @@ __global__ void dsa_compress_pools_kernel(
     pool_keys[(size_t)p * head_dim + d] = __float2bfloat16(acc);
 }
 
-extern "C" int glm5_dsa_compress_pools_d(
+extern "C" int breadgin_dsa_compress_pools_d(
     const void* idx_k_cache_bf16, const void* idx_gate_cache_bf16, const void* ape_bf16,
     void* pool_keys_cache_bf16, const int32_t* d_past_len, int S, int kpool, int head_dim)
 {
     if (S <= 0) return 0;
     int max_new_pools = (S + kpool - 1) / kpool + 1;
-    dsa_compress_pools_kernel<<<max_new_pools, head_dim, 0, g_glm5_stream>>>(
+    dsa_compress_pools_kernel<<<max_new_pools, head_dim, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(idx_k_cache_bf16),
         reinterpret_cast<const __nv_bfloat16*>(idx_gate_cache_bf16),
         reinterpret_cast<const __nv_bfloat16*>(ape_bf16),
@@ -9382,13 +9382,13 @@ extern "C" int glm5_dsa_compress_pools_d(
     return 0;
 }
 
-extern "C" int glm5_dsa_compress_pools(
+extern "C" int breadgin_dsa_compress_pools(
     const void* idx_k_cache_bf16, const void* idx_gate_cache_bf16, const void* ape_bf16,
     void* pool_keys_cache_bf16, int start_pool, int end_pool, int kpool, int head_dim)
 {
     int n_pools = end_pool - start_pool;
     if (n_pools <= 0) return 0;
-    dsa_compress_pools_kernel<<<n_pools, head_dim, 0, g_glm5_stream>>>(
+    dsa_compress_pools_kernel<<<n_pools, head_dim, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(idx_k_cache_bf16),
         reinterpret_cast<const __nv_bfloat16*>(idx_gate_cache_bf16),
         reinterpret_cast<const __nv_bfloat16*>(ape_bf16),
@@ -10498,7 +10498,7 @@ static int ensure_dsa_prefill_scores(int dev, float** out_ptr) {
     return 0;
 }
 
-extern "C" int glm5_dsa_indexer_topk_d(
+extern "C" int breadgin_dsa_indexer_topk_d(
     const void* idx_q_bf16, const void* weights_raw_bf16, const void* pool_keys_cache_bf16,
     int32_t* topk_indices_out, int S, const int32_t* d_past_len, int n_heads, int head_dim, int kpool, int index_topk)
 {
@@ -10506,13 +10506,13 @@ extern "C" int glm5_dsa_indexer_topk_d(
     if (n_heads == 32 && head_dim == 128 && (index_topk / kpool) <= 512) {
         if (S <= 8) {
             dim3 g1(32, S);
-            dsa_indexer_score_tc32_kernel<<<g1, 256, 0, g_glm5_stream>>>(
+            dsa_indexer_score_tc32_kernel<<<g1, 256, 0, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(idx_q_bf16),
                 reinterpret_cast<const __nv_bfloat16*>(weights_raw_bf16),
                 reinterpret_cast<const __nv_bfloat16*>(pool_keys_cache_bf16),
                 topk_indices_out, S, 0, d_past_len, head_dim, kpool, index_topk, nullptr, 0);
             CHECK_RET(cudaGetLastError());
-            dsa_radix_topk512_kernel<<<S, 256, 0, g_glm5_stream>>>(
+            dsa_radix_topk512_kernel<<<S, 256, 0, g_breadgin_stream>>>(
                 topk_indices_out, S, 0, d_past_len, kpool, index_topk, nullptr, 0);
             CHECK_RET(cudaGetLastError());
             return 0;
@@ -10528,13 +10528,13 @@ extern "C" int glm5_dsa_indexer_topk_d(
         const size_t dsa_smem = (128 * 136 + 64 * 136) * 2 + (64 + 256) * 4;
         for (int s_off = 0; s_off < S; s_off += DSA_PREFILL_TILE_S) {
             int bs = min(DSA_PREFILL_TILE_S, S - s_off);
-            dsa_indexer_score_prefill_tc128_v6_kernel<<<148, 256, dsa_smem, g_glm5_stream>>>(
+            dsa_indexer_score_prefill_tc128_v6_kernel<<<148, 256, dsa_smem, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(idx_q_bf16),
                 reinterpret_cast<const __nv_bfloat16*>(weights_raw_bf16),
                 reinterpret_cast<const __nv_bfloat16*>(pool_keys_cache_bf16),
                 topk_indices_out, S, 0, d_past_len, head_dim, kpool, index_topk, scores_ws, s_off, bs);
             CHECK_RET(cudaGetLastError());
-            dsa_radix_topk512_kernel<<<bs, 256, 0, g_glm5_stream>>>(
+            dsa_radix_topk512_kernel<<<bs, 256, 0, g_breadgin_stream>>>(
                 topk_indices_out, S, 0, d_past_len, kpool, index_topk, scores_ws, s_off);
             CHECK_RET(cudaGetLastError());
         }
@@ -10542,18 +10542,18 @@ extern "C" int glm5_dsa_indexer_topk_d(
     }
     if (S <= 8 && n_heads == 64 && head_dim == 128 && (index_topk / kpool) <= 512) {
         dim3 g1(DSA_IDX_CHUNKS, S);
-        dsa_indexer_topk_tc_kernel<true><<<g1, 256, 0, g_glm5_stream>>>(
+        dsa_indexer_topk_tc_kernel<true><<<g1, 256, 0, g_breadgin_stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(idx_q_bf16),
             reinterpret_cast<const __nv_bfloat16*>(weights_raw_bf16),
             reinterpret_cast<const __nv_bfloat16*>(pool_keys_cache_bf16),
             topk_indices_out, S, 0, d_past_len, n_heads, head_dim, kpool, index_topk);
         CHECK_RET(cudaGetLastError());
-        dsa_indexer_topk_merge_kernel<<<S, 256, 0, g_glm5_stream>>>(
+        dsa_indexer_topk_merge_kernel<<<S, 256, 0, g_breadgin_stream>>>(
             topk_indices_out, S, 0, d_past_len, kpool, index_topk);
         CHECK_RET(cudaGetLastError());
         return 0;
     }
-    dsa_indexer_topk_tc_kernel<false><<<S, 256, 0, g_glm5_stream>>>(
+    dsa_indexer_topk_tc_kernel<false><<<S, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(idx_q_bf16),
         reinterpret_cast<const __nv_bfloat16*>(weights_raw_bf16),
         reinterpret_cast<const __nv_bfloat16*>(pool_keys_cache_bf16),
@@ -10562,7 +10562,7 @@ extern "C" int glm5_dsa_indexer_topk_d(
     return 0;
 }
 
-extern "C" int glm5_dsa_indexer_topk(
+extern "C" int breadgin_dsa_indexer_topk(
     const void* idx_q_bf16, const void* weights_raw_bf16, const void* pool_keys_cache_bf16,
     int32_t* topk_indices_out, int S, int past_len, int n_heads, int head_dim, int kpool, int index_topk)
 {
@@ -10570,13 +10570,13 @@ extern "C" int glm5_dsa_indexer_topk(
     if (n_heads == 32 && head_dim == 128 && (index_topk / kpool) <= 512) {
         if (S <= 8 && ((past_len + S) / kpool) <= DSA_SCORE_MAX_POOLS) {
             dim3 g1(32, S);
-            dsa_indexer_score_tc32_kernel<<<g1, 256, 0, g_glm5_stream>>>(
+            dsa_indexer_score_tc32_kernel<<<g1, 256, 0, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(idx_q_bf16),
                 reinterpret_cast<const __nv_bfloat16*>(weights_raw_bf16),
                 reinterpret_cast<const __nv_bfloat16*>(pool_keys_cache_bf16),
                 topk_indices_out, S, past_len, nullptr, head_dim, kpool, index_topk, nullptr, 0);
             CHECK_RET(cudaGetLastError());
-            dsa_radix_topk512_kernel<<<S, 256, 0, g_glm5_stream>>>(
+            dsa_radix_topk512_kernel<<<S, 256, 0, g_breadgin_stream>>>(
                 topk_indices_out, S, past_len, nullptr, kpool, index_topk, nullptr, 0);
             CHECK_RET(cudaGetLastError());
             return 0;
@@ -10592,19 +10592,19 @@ extern "C" int glm5_dsa_indexer_topk(
             const size_t dsa_smem = (128 * 136 + 64 * 136) * 2 + (64 + 256) * 4;
             for (int s_off = 0; s_off < S; s_off += DSA_PREFILL_TILE_S) {
                 int bs = min(DSA_PREFILL_TILE_S, S - s_off);
-                dsa_indexer_score_prefill_tc128_v6_kernel<<<148, 256, dsa_smem, g_glm5_stream>>>(
+                dsa_indexer_score_prefill_tc128_v6_kernel<<<148, 256, dsa_smem, g_breadgin_stream>>>(
                     reinterpret_cast<const __nv_bfloat16*>(idx_q_bf16),
                     reinterpret_cast<const __nv_bfloat16*>(weights_raw_bf16),
                     reinterpret_cast<const __nv_bfloat16*>(pool_keys_cache_bf16),
                     topk_indices_out, S, past_len, nullptr, head_dim, kpool, index_topk, scores_ws, s_off, bs);
                 CHECK_RET(cudaGetLastError());
-                dsa_radix_topk512_kernel<<<bs, 256, 0, g_glm5_stream>>>(
+                dsa_radix_topk512_kernel<<<bs, 256, 0, g_breadgin_stream>>>(
                     topk_indices_out, S, past_len, nullptr, kpool, index_topk, scores_ws, s_off);
                 CHECK_RET(cudaGetLastError());
             }
             return 0;
         }
-        dsa_indexer_topk_tc32_kernel<false><<<S, 256, 0, g_glm5_stream>>>(
+        dsa_indexer_topk_tc32_kernel<false><<<S, 256, 0, g_breadgin_stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(idx_q_bf16),
             reinterpret_cast<const __nv_bfloat16*>(weights_raw_bf16),
             reinterpret_cast<const __nv_bfloat16*>(pool_keys_cache_bf16),
@@ -10614,18 +10614,18 @@ extern "C" int glm5_dsa_indexer_topk(
     }
     if (S <= 8 && n_heads == 64 && head_dim == 128 && (index_topk / kpool) <= 512) {
         dim3 g1(DSA_IDX_CHUNKS, S);
-        dsa_indexer_topk_tc_kernel<true><<<g1, 256, 0, g_glm5_stream>>>(
+        dsa_indexer_topk_tc_kernel<true><<<g1, 256, 0, g_breadgin_stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(idx_q_bf16),
             reinterpret_cast<const __nv_bfloat16*>(weights_raw_bf16),
             reinterpret_cast<const __nv_bfloat16*>(pool_keys_cache_bf16),
             topk_indices_out, S, past_len, nullptr, n_heads, head_dim, kpool, index_topk);
         CHECK_RET(cudaGetLastError());
-        dsa_indexer_topk_merge_kernel<<<S, 256, 0, g_glm5_stream>>>(
+        dsa_indexer_topk_merge_kernel<<<S, 256, 0, g_breadgin_stream>>>(
             topk_indices_out, S, past_len, nullptr, kpool, index_topk);
         CHECK_RET(cudaGetLastError());
         return 0;
     }
-    dsa_indexer_topk_tc_kernel<false><<<S, 256, 0, g_glm5_stream>>>(
+    dsa_indexer_topk_tc_kernel<false><<<S, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(idx_q_bf16),
         reinterpret_cast<const __nv_bfloat16*>(weights_raw_bf16),
         reinterpret_cast<const __nv_bfloat16*>(pool_keys_cache_bf16),
@@ -10753,14 +10753,14 @@ __global__ void mla_absorb_q_mma_kernel(
     }
 }
 
-extern "C" int glm5_mla_absorb_q(
-    glm5_cublas_handle_t handle, const void* q_bf16, const void* kv_b_weight_bf16, void* q_abs_bf16,
+extern "C" int breadgin_mla_absorb_q(
+    breadgin_cublas_handle_t handle, const void* q_bf16, const void* kv_b_weight_bf16, void* q_abs_bf16,
     int S, int H, int qk_dim, int v_dim, int kv_lora_rank)
 {
     if (S <= 0) return 0;
     if (S >= 2 && S <= 8 && (kv_lora_rank % 64) == 0 && (qk_dim % 16) == 0 && qk_dim <= 256) {
         dim3 grid(kv_lora_rank / 64, H);
-        mla_absorb_q_mma_kernel<<<grid, 128, 0, g_glm5_stream>>>(
+        mla_absorb_q_mma_kernel<<<grid, 128, 0, g_breadgin_stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(q_bf16),
             reinterpret_cast<const __nv_bfloat16*>(kv_b_weight_bf16),
             reinterpret_cast<__nv_bfloat16*>(q_abs_bf16), S, H, qk_dim, v_dim, kv_lora_rank);
@@ -10770,12 +10770,12 @@ extern "C" int glm5_mla_absorb_q(
     if ((S <= 8 || handle == nullptr) && (kv_lora_rank % 128) == 0 && qk_dim <= 256) {
         dim3 grid(kv_lora_rank / 128, H);
         if (S == 1) {
-            mla_absorb_q_vec_kernel<1><<<grid, 64, 0, g_glm5_stream>>>(
+            mla_absorb_q_vec_kernel<1><<<grid, 64, 0, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(q_bf16),
                 reinterpret_cast<const __nv_bfloat16*>(kv_b_weight_bf16),
                 reinterpret_cast<__nv_bfloat16*>(q_abs_bf16), 1, H, qk_dim, v_dim, kv_lora_rank);
         } else {
-            mla_absorb_q_vec_kernel<8><<<grid, 64, 0, g_glm5_stream>>>(
+            mla_absorb_q_vec_kernel<8><<<grid, 64, 0, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(q_bf16),
                 reinterpret_cast<const __nv_bfloat16*>(kv_b_weight_bf16),
                 reinterpret_cast<__nv_bfloat16*>(q_abs_bf16), S, H, qk_dim, v_dim, kv_lora_rank);
@@ -11591,7 +11591,7 @@ __global__ void flash_mla_sparse_tc_bk32_kernel(
     }
 }
 
-extern "C" int glm5_mla_sparse_attn(
+extern "C" int breadgin_mla_sparse_attn(
     const void* q_abs_bf16, const void* kv_cache_bf16, const int32_t* topk_indices,
     void* latent_out_bf16, int S, int H, int kv_lora_rank, int topk_width, float scale)
 {
@@ -11603,20 +11603,20 @@ extern "C" int glm5_mla_sparse_attn(
         const size_t smem_bk32 = (32 * 520 + 32 * 520 + 32 * 40) * 2 + (32 * 32 + 32 * 4) * 4;
         if (S <= 8) {
             dim3 g1(MLA_SPLIT_K, n_hg, S);
-            flash_mla_sparse_tc_bk32_kernel<true><<<g1, 256, smem_bk32, g_glm5_stream>>>(
+            flash_mla_sparse_tc_bk32_kernel<true><<<g1, 256, smem_bk32, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(q_abs_bf16),
                 reinterpret_cast<const __nv_bfloat16*>(kv_cache_bf16),
                 topk_indices, reinterpret_cast<__nv_bfloat16*>(latent_out_bf16),
                 S, H, topk_width, scale);
             CHECK_RET(cudaGetLastError());
             dim3 g2(H, S);
-            flash_mla_splitk_merge_kernel<<<g2, 128, 0, g_glm5_stream>>>(
+            flash_mla_splitk_merge_kernel<<<g2, 128, 0, g_breadgin_stream>>>(
                 reinterpret_cast<__nv_bfloat16*>(latent_out_bf16), S, H);
             CHECK_RET(cudaGetLastError());
             return 0;
         } else {
             dim3 g1(n_hg, S);
-            flash_mla_sparse_tc_bk32_kernel<false><<<g1, 256, smem_bk32, g_glm5_stream>>>(
+            flash_mla_sparse_tc_bk32_kernel<false><<<g1, 256, smem_bk32, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(q_abs_bf16),
                 reinterpret_cast<const __nv_bfloat16*>(kv_cache_bf16),
                 topk_indices, reinterpret_cast<__nv_bfloat16*>(latent_out_bf16),
@@ -11626,7 +11626,7 @@ extern "C" int glm5_mla_sparse_attn(
         }
     }
     dim3 grid(H, S);
-    mla_sparse_attn_kernel<<<grid, 128, 0, g_glm5_stream>>>(
+    mla_sparse_attn_kernel<<<grid, 128, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(q_abs_bf16),
         reinterpret_cast<const __nv_bfloat16*>(kv_cache_bf16),
         topk_indices, reinterpret_cast<__nv_bfloat16*>(latent_out_bf16),
@@ -11807,14 +11807,14 @@ __global__ void mla_unabsorb_v_mma_kernel(
     }
 }
 
-extern "C" int glm5_mla_unabsorb_v(
-    glm5_cublas_handle_t handle, const void* latent_out_bf16, const void* kv_b_weight_bf16, void* attn_out_bf16,
+extern "C" int breadgin_mla_unabsorb_v(
+    breadgin_cublas_handle_t handle, const void* latent_out_bf16, const void* kv_b_weight_bf16, void* attn_out_bf16,
     int S, int H, int qk_dim, int v_dim, int kv_lora_rank)
 {
     if (S <= 0) return 0;
     if (S >= 2 && S <= 8 && kv_lora_rank == 512) {
         dim3 grid((v_dim + 63) / 64, H);
-        mla_unabsorb_v_mma_kernel<<<grid, 128, 0, g_glm5_stream>>>(
+        mla_unabsorb_v_mma_kernel<<<grid, 128, 0, g_breadgin_stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(latent_out_bf16),
             reinterpret_cast<const __nv_bfloat16*>(kv_b_weight_bf16),
             reinterpret_cast<__nv_bfloat16*>(attn_out_bf16), S, H, qk_dim, v_dim, kv_lora_rank);
@@ -11824,12 +11824,12 @@ extern "C" int glm5_mla_unabsorb_v(
     if ((S <= 8 || handle == nullptr) && (kv_lora_rank & 7) == 0) {
         dim3 grid((v_dim + 7) / 8, H);
         if (S == 1) {
-            mla_unabsorb_v_vec_kernel<1><<<grid, 256, 0, g_glm5_stream>>>(
+            mla_unabsorb_v_vec_kernel<1><<<grid, 256, 0, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(latent_out_bf16),
                 reinterpret_cast<const __nv_bfloat16*>(kv_b_weight_bf16),
                 reinterpret_cast<__nv_bfloat16*>(attn_out_bf16), 1, H, qk_dim, v_dim, kv_lora_rank);
         } else {
-            mla_unabsorb_v_vec_kernel<8><<<grid, 256, 0, g_glm5_stream>>>(
+            mla_unabsorb_v_vec_kernel<8><<<grid, 256, 0, g_breadgin_stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(latent_out_bf16),
                 reinterpret_cast<const __nv_bfloat16*>(kv_b_weight_bf16),
                 reinterpret_cast<__nv_bfloat16*>(attn_out_bf16), S, H, qk_dim, v_dim, kv_lora_rank);
@@ -11914,23 +11914,23 @@ __global__ void moe_router_topk_kernel(
     }
 }
 
-extern "C" int glm5_moe_router_topk(
+extern "C" int breadgin_moe_router_topk(
     const float* router_logits_f32, const float* bias_f32, int32_t* topk_idx_out, float* topk_weights_out,
     int S, int E, int K, int norm_topk_prob, float scaling_factor)
 {
     if (S <= 0) return 0;
-    moe_router_topk_kernel<<<S, 32, 0, g_glm5_stream>>>(
+    moe_router_topk_kernel<<<S, 32, 0, g_breadgin_stream>>>(
         router_logits_f32, bias_f32, topk_idx_out, topk_weights_out, S, E, K, norm_topk_prob, scaling_factor, nullptr);
     CHECK_RET(cudaGetLastError());
     return 0;
 }
 
-extern "C" int glm5_moe_router_topk_hist(
+extern "C" int breadgin_moe_router_topk_hist(
     const float* router_logits_f32, const float* bias_f32, int32_t* topk_idx_out, float* topk_weights_out,
     uint32_t* expert_hist_u32, int S, int E, int K, int norm_topk_prob, float scaling_factor)
 {
     if (S <= 0) return 0;
-    moe_router_topk_kernel<<<S, 32, 0, g_glm5_stream>>>(
+    moe_router_topk_kernel<<<S, 32, 0, g_breadgin_stream>>>(
         router_logits_f32, bias_f32, topk_idx_out, topk_weights_out, S, E, K, norm_topk_prob, scaling_factor, expert_hist_u32);
     CHECK_RET(cudaGetLastError());
     return 0;
@@ -11961,26 +11961,26 @@ __global__ void argmax_batch_f32_kernel(const float* logits, int S, int V, int32
     if (tid == 0) out_ids[s] = s_idx[0];
 }
 
-extern "C" int glm5_argmax_batch_f32_dev(const float* logits_f32, int S, int V, int32_t* d_out_ids) {
+extern "C" int breadgin_argmax_batch_f32_dev(const float* logits_f32, int S, int V, int32_t* d_out_ids) {
     if (S <= 0) return 0;
-    argmax_batch_f32_kernel<<<S, 256, 0, g_glm5_stream>>>(logits_f32, S, V, d_out_ids);
+    argmax_batch_f32_kernel<<<S, 256, 0, g_breadgin_stream>>>(logits_f32, S, V, d_out_ids);
     CHECK_RET(cudaGetLastError());
     return 0;
 }
 
-extern "C" int glm5_argmax_batch_f32(const float* logits_f32, int S, int V, int32_t* d_scratch_ids, int32_t* out_ids_host) {
+extern "C" int breadgin_argmax_batch_f32(const float* logits_f32, int S, int V, int32_t* d_scratch_ids, int32_t* out_ids_host) {
     if (S <= 0) return 0;
-    argmax_batch_f32_kernel<<<S, 256, 0, g_glm5_stream>>>(logits_f32, S, V, d_scratch_ids);
+    argmax_batch_f32_kernel<<<S, 256, 0, g_breadgin_stream>>>(logits_f32, S, V, d_scratch_ids);
     CHECK_RET(cudaGetLastError());
-    CHECK_RET(cudaMemcpyAsync(out_ids_host, d_scratch_ids, (size_t)S * sizeof(int32_t), cudaMemcpyDeviceToHost, g_glm5_stream));
-    CHECK_RET(cudaStreamSynchronize(g_glm5_stream));
+    CHECK_RET(cudaMemcpyAsync(out_ids_host, d_scratch_ids, (size_t)S * sizeof(int32_t), cudaMemcpyDeviceToHost, g_breadgin_stream));
+    CHECK_RET(cudaStreamSynchronize(g_breadgin_stream));
     return 0;
 }
 
-extern "C" int glm5_argmax_f32(const float* logits_f32, int V, int32_t* out_id_host) {
+extern "C" int breadgin_argmax_f32(const float* logits_f32, int V, int32_t* out_id_host) {
     int32_t* d_id = nullptr;
     CHECK_RET(cudaMalloc(&d_id, sizeof(int32_t)));
-    int rc = glm5_argmax_batch_f32(logits_f32, 1, V, d_id, out_id_host);
+    int rc = breadgin_argmax_batch_f32(logits_f32, 1, V, d_id, out_id_host);
     cudaFree(d_id);
     return rc;
 }
@@ -11993,18 +11993,18 @@ extern "C" int glm5_argmax_f32(const float* logits_f32, int V, int32_t* out_id_h
 // `seq` (written LAST, after __threadfence_system) instead of calling
 // cudaStreamSynchronize — the per-step driver sync leaves the decode critical
 // path. Layout is binary-fixed: {u64 seq, i32 token, i32 eos} = 16 bytes.
-struct glm5_doorbell_t {
+struct breadgin_doorbell_t {
     unsigned long long seq;
     int token;
     int eos;
 };
 
-__global__ void glm5_doorbell_write_kernel(
+__global__ void breadgin_doorbell_write_kernel(
     const int* __restrict__ argmax,        // device argmax ids (row 0 consumed)
     int* __restrict__ d_tokens,            // device next-input token buffer (self-feed)
     int eos,                               // EOS token id (flag only; never suppresses)
     unsigned long long* __restrict__ ctr,  // device monotonic execution counter
-    glm5_doorbell_t* __restrict__ out)     // mapped pinned host doorbell
+    breadgin_doorbell_t* __restrict__ out)     // mapped pinned host doorbell
 {
     int tok = *argmax;
     // Self-feed: the next graph replay's embedding reads d_tokens[0].
@@ -12017,21 +12017,21 @@ __global__ void glm5_doorbell_write_kernel(
     out->seq = seq;                       // release: host wakes on this
 }
 
-extern "C" int glm5_doorbell_write(const int* d_argmax, int* d_tokens, int eos,
+extern "C" int breadgin_doorbell_write(const int* d_argmax, int* d_tokens, int eos,
                                    unsigned long long* d_ctr, void* host_doorbell) {
-    glm5_doorbell_write_kernel<<<1, 1, 0, g_glm5_stream>>>(
-        d_argmax, d_tokens, eos, d_ctr, reinterpret_cast<glm5_doorbell_t*>(host_doorbell));
+    breadgin_doorbell_write_kernel<<<1, 1, 0, g_breadgin_stream>>>(
+        d_argmax, d_tokens, eos, d_ctr, reinterpret_cast<breadgin_doorbell_t*>(host_doorbell));
     CHECK_RET(cudaGetLastError());
     return 0;
 }
 
 // Multi-row variant for spec-verify readout: publishes b argmax ids + seq to
 // the pinned doorbell (tokens[] trailing the 16-byte header). No self-feed.
-__global__ void glm5_doorbell_write_b_kernel(
+__global__ void breadgin_doorbell_write_b_kernel(
     const int* __restrict__ argmax,
     int b,
     unsigned long long* __restrict__ ctr,
-    glm5_doorbell_t* __restrict__ out)
+    breadgin_doorbell_t* __restrict__ out)
 {
     for (int i = 0; i < b; ++i) {
         reinterpret_cast<int*>(out + 1)[i] = argmax[i];
@@ -12042,10 +12042,10 @@ __global__ void glm5_doorbell_write_b_kernel(
     out->seq = seq;
 }
 
-extern "C" int glm5_doorbell_write_b(const int* d_argmax, int b,
+extern "C" int breadgin_doorbell_write_b(const int* d_argmax, int b,
                                      unsigned long long* d_ctr, void* host_doorbell) {
-    glm5_doorbell_write_b_kernel<<<1, 1, 0, g_glm5_stream>>>(
-        d_argmax, b, d_ctr, reinterpret_cast<glm5_doorbell_t*>(host_doorbell));
+    breadgin_doorbell_write_b_kernel<<<1, 1, 0, g_breadgin_stream>>>(
+        d_argmax, b, d_ctr, reinterpret_cast<breadgin_doorbell_t*>(host_doorbell));
     CHECK_RET(cudaGetLastError());
     return 0;
 }
@@ -12200,7 +12200,7 @@ __global__ void dflash2_conv_add_rmsnorm_kernel(
     }
 }
 
-extern "C" int glm5_dflash2_grouped_conv(
+extern "C" int breadgin_dflash2_grouped_conv(
     const void* x_bf16, const void* coeffs_bf16, const void* base_bf16, void* out_bf16,
     int B, int D, int group_size, int taps, int side)
 {
@@ -12208,7 +12208,7 @@ extern "C" int glm5_dflash2_grouped_conv(
     if ((D & 7) == 0 && (group_size & 7) == 0) {
         int D8 = D >> 3;
         dim3 grid((D8 + 255) / 256, B);
-        dflash2_grouped_conv_vec8_kernel<<<grid, 256, 0, g_glm5_stream>>>(
+        dflash2_grouped_conv_vec8_kernel<<<grid, 256, 0, g_breadgin_stream>>>(
             reinterpret_cast<const uint4*>(x_bf16),
             reinterpret_cast<const __nv_bfloat16*>(coeffs_bf16),
             reinterpret_cast<const uint4*>(base_bf16),
@@ -12218,7 +12218,7 @@ extern "C" int glm5_dflash2_grouped_conv(
         return 0;
     }
     dim3 grid((D + 255) / 256, B);
-    dflash2_grouped_conv_kernel<<<grid, 256, 0, g_glm5_stream>>>(
+    dflash2_grouped_conv_kernel<<<grid, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_bf16),
         reinterpret_cast<const __nv_bfloat16*>(coeffs_bf16),
         reinterpret_cast<const __nv_bfloat16*>(base_bf16),
@@ -12228,14 +12228,14 @@ extern "C" int glm5_dflash2_grouped_conv(
     return 0;
 }
 
-extern "C" int glm5_dflash2_conv_add_rmsnorm(
+extern "C" int breadgin_dflash2_conv_add_rmsnorm(
     const void* x_bf16, const void* coeffs_bf16, const void* base_bf16,
     void* h_a_inout_bf16, const void* norm_w_bf16, void* normed_out_bf16,
     int B, int D, int group_size, int taps, float eps)
 {
     if (B <= 0) return 0;
     if ((D & 7) == 0 && (group_size & 7) == 0 && D <= 4096) {
-        dflash2_conv_add_rmsnorm_kernel<<<B, 256, 0, g_glm5_stream>>>(
+        dflash2_conv_add_rmsnorm_kernel<<<B, 256, 0, g_breadgin_stream>>>(
             reinterpret_cast<const uint4*>(x_bf16),
             reinterpret_cast<const __nv_bfloat16*>(coeffs_bf16),
             reinterpret_cast<const uint4*>(base_bf16),
@@ -12266,14 +12266,14 @@ __global__ void dflash2_pack_aux5_kernel(
     out[dst_base + 4 * D_v8] = __ldg(t4 + src_i);
 }
 
-extern "C" int glm5_dflash2_pack_aux5(
+extern "C" int breadgin_dflash2_pack_aux5(
     const void* t0, const void* t1, const void* t2, const void* t3, const void* t4,
     void* aux_concat_bf16, int n_accept, int D)
 {
     if (n_accept <= 0) return 0;
     int D_v8 = D >> 3;
     dim3 grid((D_v8 + 255) / 256, n_accept);
-    dflash2_pack_aux5_kernel<<<grid, 256, 0, g_glm5_stream>>>(
+    dflash2_pack_aux5_kernel<<<grid, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const uint4*>(t0), reinterpret_cast<const uint4*>(t1),
         reinterpret_cast<const uint4*>(t2), reinterpret_cast<const uint4*>(t3),
         reinterpret_cast<const uint4*>(t4), reinterpret_cast<uint4*>(aux_concat_bf16),
@@ -12324,11 +12324,11 @@ __global__ void rmsnorm_rope_neox_bf16_kernel(
     }
 }
 
-extern "C" int glm5_rmsnorm_rope_neox_d_bf16(
+extern "C" int breadgin_rmsnorm_rope_neox_d_bf16(
     void* x_bf16, const void* norm_weight_bf16, const int32_t* d_start_pos, int S, int H, int head_dim, float eps, float rope_theta)
 {
     if (S <= 0) return 0;
-    rmsnorm_rope_neox_bf16_kernel<<<S * H, head_dim, 0, g_glm5_stream>>>(
+    rmsnorm_rope_neox_bf16_kernel<<<S * H, head_dim, 0, g_breadgin_stream>>>(
         reinterpret_cast<__nv_bfloat16*>(x_bf16),
         reinterpret_cast<const __nv_bfloat16*>(norm_weight_bf16),
         0, d_start_pos, S, H, head_dim, eps, rope_theta);
@@ -12336,11 +12336,11 @@ extern "C" int glm5_rmsnorm_rope_neox_d_bf16(
     return 0;
 }
 
-extern "C" int glm5_rmsnorm_rope_neox_bf16(
+extern "C" int breadgin_rmsnorm_rope_neox_bf16(
     void* x_bf16, const void* norm_weight_bf16, int start_pos, int S, int H, int head_dim, float eps, float rope_theta)
 {
     if (S <= 0) return 0;
-    rmsnorm_rope_neox_bf16_kernel<<<S * H, head_dim, 0, g_glm5_stream>>>(
+    rmsnorm_rope_neox_bf16_kernel<<<S * H, head_dim, 0, g_breadgin_stream>>>(
         reinterpret_cast<__nv_bfloat16*>(x_bf16),
         reinterpret_cast<const __nv_bfloat16*>(norm_weight_bf16),
         start_pos, nullptr, S, H, head_dim, eps, rope_theta);
@@ -12406,14 +12406,14 @@ __global__ void dflash2_split_qkv_rope_d_bf16_kernel(
     }
 }
 
-extern "C" int glm5_dflash2_split_qkv_rope_d_bf16(
+extern "C" int breadgin_dflash2_split_qkv_rope_d_bf16(
     const void* qkv_in_bf16, const void* q_norm_bf16, const void* k_norm_bf16,
     const int32_t* d_start_pos, void* q_out_bf16, void* k_out_bf16, void* v_out_bf16,
     int B, int num_q_heads, int num_kv_heads, int head_dim, float eps, float rope_theta)
 {
     if (B <= 0) return 0;
     int total_rows = B * (num_q_heads + 2 * num_kv_heads);
-    dflash2_split_qkv_rope_d_bf16_kernel<<<total_rows, head_dim, 0, g_glm5_stream>>>(
+    dflash2_split_qkv_rope_d_bf16_kernel<<<total_rows, head_dim, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(qkv_in_bf16),
         reinterpret_cast<const __nv_bfloat16*>(q_norm_bf16),
         reinterpret_cast<const __nv_bfloat16*>(k_norm_bf16),
@@ -12769,7 +12769,7 @@ __global__ void dflash2_gqa_splitk_merge_kernel(__nv_bfloat16* __restrict__ out)
     out[((size_t)b * 32 + qh) * 128 + d] = __float2bfloat16(val * inv_l);
 }
 
-extern "C" int glm5_dflash2_gqa_attn_d_bf16(
+extern "C" int breadgin_dflash2_gqa_attn_d_bf16(
     const void* q_bf16, const void* k_ctx_bf16, const void* v_ctx_bf16,
     const void* k_blk_bf16, const void* v_blk_bf16, void* out_bf16,
     int B, const int32_t* d_ctx_params, int num_q_heads, int num_kv_heads, int head_dim)
@@ -12777,7 +12777,7 @@ extern "C" int glm5_dflash2_gqa_attn_d_bf16(
     if (B <= 0) return 0;
     if (B == 8 && num_q_heads == 32 && num_kv_heads == 8 && head_dim == 128) {
         dim3 g1(DF_GQA_SPLIT_K, 8);
-        dflash2_gqa_attn_tc_kernel<<<g1, 128, 0, g_glm5_stream>>>(
+        dflash2_gqa_attn_tc_kernel<<<g1, 128, 0, g_breadgin_stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(q_bf16),
             reinterpret_cast<const __nv_bfloat16*>(k_ctx_bf16),
             reinterpret_cast<const __nv_bfloat16*>(v_ctx_bf16),
@@ -12786,14 +12786,14 @@ extern "C" int glm5_dflash2_gqa_attn_d_bf16(
             0, 0, d_ctx_params);
         CHECK_RET(cudaGetLastError());
         dim3 g2(32, 8);
-        dflash2_gqa_splitk_merge_kernel<<<g2, 128, 0, g_glm5_stream>>>(
+        dflash2_gqa_splitk_merge_kernel<<<g2, 128, 0, g_breadgin_stream>>>(
             reinterpret_cast<__nv_bfloat16*>(out_bf16));
         CHECK_RET(cudaGetLastError());
         return 0;
     }
     if (head_dim == 128) {
         int blocks = (num_q_heads * B + 3) / 4;
-        dflash2_gqa_attn_warp128_kernel<<<blocks, 128, 0, g_glm5_stream>>>(
+        dflash2_gqa_attn_warp128_kernel<<<blocks, 128, 0, g_breadgin_stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(q_bf16),
             reinterpret_cast<const __nv_bfloat16*>(k_ctx_bf16),
             reinterpret_cast<const __nv_bfloat16*>(v_ctx_bf16),
@@ -12805,7 +12805,7 @@ extern "C" int glm5_dflash2_gqa_attn_d_bf16(
         return 0;
     }
     dim3 grid(num_q_heads, B);
-    dflash2_gqa_attn_bf16_kernel<<<grid, head_dim, 0, g_glm5_stream>>>(
+    dflash2_gqa_attn_bf16_kernel<<<grid, head_dim, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(q_bf16),
         reinterpret_cast<const __nv_bfloat16*>(k_ctx_bf16),
         reinterpret_cast<const __nv_bfloat16*>(v_ctx_bf16),
@@ -12817,7 +12817,7 @@ extern "C" int glm5_dflash2_gqa_attn_d_bf16(
     return 0;
 }
 
-extern "C" int glm5_dflash2_gqa_attn_bf16(
+extern "C" int breadgin_dflash2_gqa_attn_bf16(
     const void* q_bf16, const void* k_ctx_bf16, const void* v_ctx_bf16,
     const void* k_blk_bf16, const void* v_blk_bf16, void* out_bf16,
     int B, int ctx_start, int ctx_len, int num_q_heads, int num_kv_heads, int head_dim)
@@ -12825,7 +12825,7 @@ extern "C" int glm5_dflash2_gqa_attn_bf16(
     if (B <= 0) return 0;
     if (B == 8 && num_q_heads == 32 && num_kv_heads == 8 && head_dim == 128) {
         dim3 g1(DF_GQA_SPLIT_K, 8);
-        dflash2_gqa_attn_tc_kernel<<<g1, 128, 0, g_glm5_stream>>>(
+        dflash2_gqa_attn_tc_kernel<<<g1, 128, 0, g_breadgin_stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(q_bf16),
             reinterpret_cast<const __nv_bfloat16*>(k_ctx_bf16),
             reinterpret_cast<const __nv_bfloat16*>(v_ctx_bf16),
@@ -12834,14 +12834,14 @@ extern "C" int glm5_dflash2_gqa_attn_bf16(
             ctx_start, ctx_len, nullptr);
         CHECK_RET(cudaGetLastError());
         dim3 g2(32, 8);
-        dflash2_gqa_splitk_merge_kernel<<<g2, 128, 0, g_glm5_stream>>>(
+        dflash2_gqa_splitk_merge_kernel<<<g2, 128, 0, g_breadgin_stream>>>(
             reinterpret_cast<__nv_bfloat16*>(out_bf16));
         CHECK_RET(cudaGetLastError());
         return 0;
     }
     if (head_dim == 128) {
         int blocks = (num_q_heads * B + 3) / 4;
-        dflash2_gqa_attn_warp128_kernel<<<blocks, 128, 0, g_glm5_stream>>>(
+        dflash2_gqa_attn_warp128_kernel<<<blocks, 128, 0, g_breadgin_stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(q_bf16),
             reinterpret_cast<const __nv_bfloat16*>(k_ctx_bf16),
             reinterpret_cast<const __nv_bfloat16*>(v_ctx_bf16),
@@ -12853,7 +12853,7 @@ extern "C" int glm5_dflash2_gqa_attn_bf16(
         return 0;
     }
     dim3 grid(num_q_heads, B);
-    dflash2_gqa_attn_bf16_kernel<<<grid, head_dim, 0, g_glm5_stream>>>(
+    dflash2_gqa_attn_bf16_kernel<<<grid, head_dim, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(q_bf16),
         reinterpret_cast<const __nv_bfloat16*>(k_ctx_bf16),
         reinterpret_cast<const __nv_bfloat16*>(v_ctx_bf16),
@@ -12920,13 +12920,13 @@ __global__ void dflash2_ctx_kv_rope_ring_store_kernel(
     }
 }
 
-extern "C" int glm5_dflash2_ctx_kv_rope_ring_store(
+extern "C" int breadgin_dflash2_ctx_kv_rope_ring_store(
     const void* kv_in_bf16, const void* k_norm_w_bf16,
     void* k_ring_bf16, void* v_ring_bf16,
     int N, int start_pos, int ring_cap, int H_kv, int head_dim, float eps, float rope_theta)
 {
     if (N <= 0) return 0;
-    dflash2_ctx_kv_rope_ring_store_kernel<<<N * H_kv, head_dim, 0, g_glm5_stream>>>(
+    dflash2_ctx_kv_rope_ring_store_kernel<<<N * H_kv, head_dim, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(kv_in_bf16),
         reinterpret_cast<const __nv_bfloat16*>(k_norm_w_bf16),
         reinterpret_cast<__nv_bfloat16*>(k_ring_bf16),
@@ -13094,8 +13094,8 @@ __global__ void dflash2_topk_stage2_kernel(
 
 static inline void launch_dflash2_topk(const float* logits_f32, int num_steps, int V, int top_k, int32_t* d_cand_ids, float* d_cand_logits) {
     dim3 g1(DF_TOPK_CHUNKS, num_steps);
-    dflash2_topk_stage1_kernel<<<g1, 256, 0, g_glm5_stream>>>(logits_f32, num_steps, V, top_k);
-    dflash2_topk_stage2_kernel<<<num_steps, 256, 0, g_glm5_stream>>>(num_steps, top_k, d_cand_ids, d_cand_logits);
+    dflash2_topk_stage1_kernel<<<g1, 256, 0, g_breadgin_stream>>>(logits_f32, num_steps, V, top_k);
+    dflash2_topk_stage2_kernel<<<num_steps, 256, 0, g_breadgin_stream>>>(num_steps, top_k, d_cand_ids, d_cand_logits);
 }
 
 // v7 Zero-Syncthreads 1-Warp Vectorized CandidateSelector Walk (rank=256 -> 1 uint4/lane, 0 block barriers!)
@@ -13196,7 +13196,7 @@ __global__ void dflash2_selector_walk_kernel(
     }
 }
 
-extern "C" int glm5_dflash2_select_tokens_d(
+extern "C" int breadgin_dflash2_select_tokens_d(
     const float* logits_f32, const void* h_sel_bf16, const void* pred_cb_bf16, const void* succ_cb_bf16,
     const int32_t* d_anchor_id, int num_steps, int V, int rank, int top_k,
     int32_t* d_cand_ids, float* d_cand_logits, int32_t* d_out_ids)
@@ -13205,14 +13205,14 @@ extern "C" int glm5_dflash2_select_tokens_d(
     launch_dflash2_topk(logits_f32, num_steps, V, top_k, d_cand_ids, d_cand_logits);
     CHECK_RET(cudaGetLastError());
     if (rank == 256) {
-        dflash2_selector_walk_warp256_kernel<<<1, 32, 0, g_glm5_stream>>>(
+        dflash2_selector_walk_warp256_kernel<<<1, 32, 0, g_breadgin_stream>>>(
             d_cand_ids, d_cand_logits,
             reinterpret_cast<const __nv_bfloat16*>(h_sel_bf16),
             reinterpret_cast<const __nv_bfloat16*>(pred_cb_bf16),
             reinterpret_cast<const __nv_bfloat16*>(succ_cb_bf16),
             0, d_anchor_id, num_steps, top_k, d_out_ids);
     } else {
-        dflash2_selector_walk_kernel<<<1, 256, 0, g_glm5_stream>>>(
+        dflash2_selector_walk_kernel<<<1, 256, 0, g_breadgin_stream>>>(
             d_cand_ids, d_cand_logits,
             reinterpret_cast<const __nv_bfloat16*>(h_sel_bf16),
             reinterpret_cast<const __nv_bfloat16*>(pred_cb_bf16),
@@ -13223,7 +13223,7 @@ extern "C" int glm5_dflash2_select_tokens_d(
     return 0;
 }
 
-extern "C" int glm5_dflash2_select_tokens(
+extern "C" int breadgin_dflash2_select_tokens(
     const float* logits_f32, const void* h_sel_bf16, const void* pred_cb_bf16, const void* succ_cb_bf16,
     int anchor_token_id, int num_steps, int V, int rank, int top_k,
     int32_t* d_cand_ids, float* d_cand_logits, int32_t* d_out_ids, int32_t* out_draft_ids_host)
@@ -13232,14 +13232,14 @@ extern "C" int glm5_dflash2_select_tokens(
     launch_dflash2_topk(logits_f32, num_steps, V, top_k, d_cand_ids, d_cand_logits);
     CHECK_RET(cudaGetLastError());
     if (rank == 256) {
-        dflash2_selector_walk_warp256_kernel<<<1, 32, 0, g_glm5_stream>>>(
+        dflash2_selector_walk_warp256_kernel<<<1, 32, 0, g_breadgin_stream>>>(
             d_cand_ids, d_cand_logits,
             reinterpret_cast<const __nv_bfloat16*>(h_sel_bf16),
             reinterpret_cast<const __nv_bfloat16*>(pred_cb_bf16),
             reinterpret_cast<const __nv_bfloat16*>(succ_cb_bf16),
             anchor_token_id, nullptr, num_steps, top_k, d_out_ids);
     } else {
-        dflash2_selector_walk_kernel<<<1, 256, 0, g_glm5_stream>>>(
+        dflash2_selector_walk_kernel<<<1, 256, 0, g_breadgin_stream>>>(
             d_cand_ids, d_cand_logits,
             reinterpret_cast<const __nv_bfloat16*>(h_sel_bf16),
             reinterpret_cast<const __nv_bfloat16*>(pred_cb_bf16),
@@ -13247,8 +13247,8 @@ extern "C" int glm5_dflash2_select_tokens(
             anchor_token_id, nullptr, num_steps, rank, top_k, d_out_ids);
     }
     CHECK_RET(cudaGetLastError());
-    CHECK_RET(cudaMemcpyAsync(out_draft_ids_host, d_out_ids, (size_t)num_steps * sizeof(int32_t), cudaMemcpyDeviceToHost, g_glm5_stream));
-    CHECK_RET(cudaStreamSynchronize(g_glm5_stream));
+    CHECK_RET(cudaMemcpyAsync(out_draft_ids_host, d_out_ids, (size_t)num_steps * sizeof(int32_t), cudaMemcpyDeviceToHost, g_breadgin_stream));
+    CHECK_RET(cudaStreamSynchronize(g_breadgin_stream));
     return 0;
 }
 
@@ -13289,16 +13289,16 @@ __global__ void add_bias_bf16_vec8_kernel(
     x[idx] = ou;
 }
 
-extern "C" int glm5_add_bias_bf16(void* x_inout_bf16, const void* bias_bf16, int M, int N) {
+extern "C" int breadgin_add_bias_bf16(void* x_inout_bf16, const void* bias_bf16, int M, int N) {
     if (M <= 0 || N <= 0) return 0;
     if ((N & 7) == 0) {
         int N8 = N >> 3;
         dim3 grid((N8 + 255) / 256, M);
-        add_bias_bf16_vec8_kernel<<<grid, 256, 0, g_glm5_stream>>>(
+        add_bias_bf16_vec8_kernel<<<grid, 256, 0, g_breadgin_stream>>>(
             reinterpret_cast<uint4*>(x_inout_bf16), reinterpret_cast<const uint4*>(bias_bf16), M, N8);
     } else {
         dim3 grid((N + 255) / 256, M);
-        add_bias_bf16_kernel<<<grid, 256, 0, g_glm5_stream>>>(
+        add_bias_bf16_kernel<<<grid, 256, 0, g_breadgin_stream>>>(
             reinterpret_cast<__nv_bfloat16*>(x_inout_bf16), reinterpret_cast<const __nv_bfloat16*>(bias_bf16), M, N);
     }
     CHECK_RET(cudaGetLastError());
@@ -13313,9 +13313,9 @@ __global__ void gelu_exact_bf16_kernel(__nv_bfloat16* __restrict__ x, int n_elem
     x[idx] = __float2bfloat16(g);
 }
 
-extern "C" int glm5_gelu_exact_bf16(void* x_inout_bf16, int n_elems) {
+extern "C" int breadgin_gelu_exact_bf16(void* x_inout_bf16, int n_elems) {
     if (n_elems <= 0) return 0;
-    gelu_exact_bf16_kernel<<<(n_elems + 255) / 256, 256, 0, g_glm5_stream>>>(
+    gelu_exact_bf16_kernel<<<(n_elems + 255) / 256, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<__nv_bfloat16*>(x_inout_bf16), n_elems);
     CHECK_RET(cudaGetLastError());
     return 0;
@@ -13387,14 +13387,14 @@ __global__ void vision_qkv_norm_rope_d64_kernel(
     }
 }
 
-extern "C" int glm5_vision_qkv_norm_rope_bf16(
+extern "C" int breadgin_vision_qkv_norm_rope_bf16(
     const void* qkv_in_bf16, const void* q_norm_w_bf16, const void* k_norm_w_bf16,
     const int32_t* d_pos_hw, void* q_out_bf16, void* k_out_bf16, void* v_out_bf16,
     int N, int H, int head_dim, float eps, float rope_theta)
 {
     if (N <= 0) return 0;
     if (head_dim != 64) return -1;
-    vision_qkv_norm_rope_d64_kernel<<<N * H, 64, 0, g_glm5_stream>>>(
+    vision_qkv_norm_rope_d64_kernel<<<N * H, 64, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(qkv_in_bf16),
         reinterpret_cast<const __nv_bfloat16*>(q_norm_w_bf16),
         reinterpret_cast<const __nv_bfloat16*>(k_norm_w_bf16),
@@ -13600,14 +13600,14 @@ __global__ void vision_flash_attn_d64_tc_kernel(
     }
 }
 
-extern "C" int glm5_vision_flash_attn_d64_bf16(
+extern "C" int breadgin_vision_flash_attn_d64_bf16(
     const void* q_bf16, const void* k_bf16, const void* v_bf16, void* out_bf16,
     int N, int H, int head_dim, float scale)
 {
     if (N <= 0) return 0;
     if (head_dim != 64) return -1;
     dim3 grid((N + 63) / 64, H);
-    vision_flash_attn_d64_tc_kernel<<<grid, 128, 0, g_glm5_stream>>>(
+    vision_flash_attn_d64_tc_kernel<<<grid, 128, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(q_bf16),
         reinterpret_cast<const __nv_bfloat16*>(k_bf16),
         reinterpret_cast<const __nv_bfloat16*>(v_bf16),
@@ -13618,7 +13618,7 @@ extern "C" int glm5_vision_flash_attn_d64_bf16(
 }
 
 // ============================================================================
-// QWEN4 GATED DELTANET (GDN) KERNELS  (glm5_qgdn_*)
+// QWEN4 GATED DELTANET (GDN) KERNELS  (breadgin_qgdn_*)
 // Linear attention of Qwen4-35B-A3B (30 of 40 layers). Math source of truth:
 // notes/qwen4/GDN_MATH.md (transformers modeling_qwen4_moe.py).
 // Deltas vs GLM KDA: per-(token,head) SCALAR decay g (not per-dim), GQA
@@ -13721,7 +13721,7 @@ static __global__ void qgdn_conv1d_update_state_kernel(
     stp[2] = xp[(size_t)(S - 1) * C];
 }
 
-extern "C" int glm5_qgdn_conv1d_silu(
+extern "C" int breadgin_qgdn_conv1d_silu(
     const void* x_in_bf16, const void* w_bf16,
     const void* st_in_bf16, void* st_out_bf16,
     void* y_out_bf16, int S, int C, int K, int B)
@@ -13730,21 +13730,21 @@ extern "C" int glm5_qgdn_conv1d_silu(
     if (K != 4) return -1;
     if (S >= 64) {
         dim3 g1((C + 255) / 256, B, (S + 31) / 32);
-        qgdn_conv1d_silu_prefill_kernel<<<g1, 256, 0, g_glm5_stream>>>(
+        qgdn_conv1d_silu_prefill_kernel<<<g1, 256, 0, g_breadgin_stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(x_in_bf16),
             reinterpret_cast<const __nv_bfloat16*>(w_bf16),
             reinterpret_cast<const __nv_bfloat16*>(st_in_bf16),
             reinterpret_cast<__nv_bfloat16*>(y_out_bf16), S, C, K);
         CHECK_RET(cudaGetLastError());
         dim3 g2((C + 255) / 256, B);
-        qgdn_conv1d_update_state_kernel<<<g2, 256, 0, g_glm5_stream>>>(
+        qgdn_conv1d_update_state_kernel<<<g2, 256, 0, g_breadgin_stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(x_in_bf16),
             reinterpret_cast<__nv_bfloat16*>(st_out_bf16), S, C, K);
         CHECK_RET(cudaGetLastError());
         return 0;
     }
     // Decode / short-seq path: state updated in place (st_out == st_in).
-    qgdn_conv1d_silu_decode_kernel<<<dim3((C + 255) / 256, B), 256, 0, g_glm5_stream>>>(
+    qgdn_conv1d_silu_decode_kernel<<<dim3((C + 255) / 256, B), 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_in_bf16),
         reinterpret_cast<const __nv_bfloat16*>(w_bf16),
         reinterpret_cast<__nv_bfloat16*>(st_out_bf16),
@@ -13780,14 +13780,14 @@ static __global__ void qgdn_gating_kernel(
     beta_out[idx] = 1.0f / (1.0f + __expf(-b));
 }
 
-extern "C" int glm5_qgdn_gating(
+extern "C" int breadgin_qgdn_gating(
     const void* a_bf16, const void* b_bf16,
     const float* A_log_f32, const float* dt_bias_f32,
     float* g_out_f32, float* beta_out_f32, int N, int HV)
 {
     int total = N * HV;
     if (total <= 0) return 0;
-    qgdn_gating_kernel<<<(total + 255) / 256, 256, 0, g_glm5_stream>>>(
+    qgdn_gating_kernel<<<(total + 255) / 256, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(a_bf16),
         reinterpret_cast<const __nv_bfloat16*>(b_bf16),
         A_log_f32, dt_bias_f32, g_out_f32, beta_out_f32, N, HV);
@@ -13923,7 +13923,7 @@ __global__ void qgdn_recurrent_reg128_kernel(
     }
 }
 
-extern "C" int glm5_qgdn_recurrent(
+extern "C" int breadgin_qgdn_recurrent(
     const void* q_bf16, const void* k_bf16, const void* v_bf16,
     const float* g_f32, const float* beta_f32,
     float* state_f32, void* out_bf16,
@@ -13931,7 +13931,7 @@ extern "C" int glm5_qgdn_recurrent(
 {
     if (S <= 0 || B <= 0) return 0;
     dim3 grid(HV, 4, B);
-    qgdn_recurrent_reg128_kernel<true, false><<<grid, 256, 0, g_glm5_stream>>>(
+    qgdn_recurrent_reg128_kernel<true, false><<<grid, 256, 0, g_breadgin_stream>>>(
         nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr,
         reinterpret_cast<const __nv_bfloat16*>(q_bf16),
         reinterpret_cast<const __nv_bfloat16*>(k_bf16),
@@ -13942,7 +13942,7 @@ extern "C" int glm5_qgdn_recurrent(
     return 0;
 }
 
-extern "C" int glm5_qgdn_recurrent_spec(
+extern "C" int breadgin_qgdn_recurrent_spec(
     const void* prev_q_bf16, const void* prev_k_bf16, const void* prev_v_bf16,
     const float* prev_g_f32, const float* prev_beta_f32, int prev_accept,
     const void* q_bf16, const void* k_bf16, const void* v_bf16,
@@ -13952,7 +13952,7 @@ extern "C" int glm5_qgdn_recurrent_spec(
 {
     if (S <= 0 && prev_accept <= 0) return 0;
     dim3 grid(HV, 4, B);
-    qgdn_recurrent_reg128_kernel<false, false><<<grid, 256, 0, g_glm5_stream>>>(
+    qgdn_recurrent_reg128_kernel<false, false><<<grid, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(prev_q_bf16),
         reinterpret_cast<const __nv_bfloat16*>(prev_k_bf16),
         reinterpret_cast<const __nv_bfloat16*>(prev_v_bf16),
@@ -13970,7 +13970,7 @@ extern "C" int glm5_qgdn_recurrent_spec(
 // (d_prev_accept[0], the shared d_step_params[1] scratch) so CUDA-graph
 // captures see the per-step value. Replays prev_accept pending rows into the
 // committed state, then steps S candidates WITHOUT mutating state.
-extern "C" int glm5_qgdn_recurrent_spec_d(
+extern "C" int breadgin_qgdn_recurrent_spec_d(
     const void* prev_q_bf16, const void* prev_k_bf16, const void* prev_v_bf16,
     const float* prev_g_f32, const float* prev_beta_f32,
     const int* d_prev_accept,
@@ -13980,7 +13980,7 @@ extern "C" int glm5_qgdn_recurrent_spec_d(
     int B, int HK, int HV)
 {
     dim3 grid(HV, 4, B);
-    qgdn_recurrent_reg128_kernel<false, true><<<grid, 256, 0, g_glm5_stream>>>(
+    qgdn_recurrent_reg128_kernel<false, true><<<grid, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(prev_q_bf16),
         reinterpret_cast<const __nv_bfloat16*>(prev_k_bf16),
         reinterpret_cast<const __nv_bfloat16*>(prev_v_bf16),
@@ -13998,7 +13998,7 @@ extern "C" int glm5_qgdn_recurrent_spec_d(
 // FUSED decode recurrent (DP4): ONE launch replacing {split x2, gating,
 // recurrent, norm_gate} on the decode paths. Reads q/k/v DIRECTLY from the
 // fused conv output (per-token layout [q HK*128 | k HK*128 | v HV*128],
-// matching the glm5_split_2d_bf16 call order in run_gdn_forward), computes
+// matching the breadgin_split_2d_bf16 call order in run_gdn_forward), computes
 // the scalar gates in-kernel (identical formula/expression order to
 // qgdn_gating_kernel), and applies RMSNormGated + sigmoid z gate in the
 // epilogue (identical reduction order to qgdn_norm_gate_kernel, including
@@ -14195,7 +14195,7 @@ __global__ void qgdn_recurrent_fused_kernel(
     }
 }
 
-extern "C" int glm5_qgdn_recurrent_fused(
+extern "C" int breadgin_qgdn_recurrent_fused(
     const void* y_fused_bf16,
     const void* a_bf16, const void* b_bf16,
     const float* A_log_f32, const float* dt_bias_f32,
@@ -14205,7 +14205,7 @@ extern "C" int glm5_qgdn_recurrent_fused(
 {
     if (S <= 0 || B <= 0) return 0;
     dim3 grid(HV, 1, B);
-    qgdn_recurrent_fused_kernel<true, false><<<grid, 1024, 0, g_glm5_stream>>>(
+    qgdn_recurrent_fused_kernel<true, false><<<grid, 1024, 0, g_breadgin_stream>>>(
         nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr,
         reinterpret_cast<const __nv_bfloat16*>(y_fused_bf16),
         reinterpret_cast<const __nv_bfloat16*>(a_bf16),
@@ -14223,7 +14223,7 @@ extern "C" int glm5_qgdn_recurrent_fused(
 // buffers (with stored f32 gates), candidate rows from the fused conv output
 // with in-kernel gates. prev_accept is read from DEVICE memory
 // (d_prev_accept[0]) so CUDA-graph captures see the per-step value.
-extern "C" int glm5_qgdn_recurrent_fused_spec_d(
+extern "C" int breadgin_qgdn_recurrent_fused_spec_d(
     const void* prev_q_bf16, const void* prev_k_bf16, const void* prev_v_bf16,
     const float* prev_g_f32, const float* prev_beta_f32,
     const int* d_prev_accept,
@@ -14236,7 +14236,7 @@ extern "C" int glm5_qgdn_recurrent_fused_spec_d(
     int B, int HK, int HV)
 {
     dim3 grid(HV, 1, B);
-    qgdn_recurrent_fused_kernel<false, true><<<grid, 1024, 0, g_glm5_stream>>>(
+    qgdn_recurrent_fused_kernel<false, true><<<grid, 1024, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(prev_q_bf16),
         reinterpret_cast<const __nv_bfloat16*>(prev_k_bf16),
         reinterpret_cast<const __nv_bfloat16*>(prev_v_bf16),
@@ -14295,7 +14295,7 @@ static __global__ void qgdn_save_pending_fused_kernel(
     }
 }
 
-extern "C" int glm5_qgdn_save_pending_fused(
+extern "C" int breadgin_qgdn_save_pending_fused(
     const void* y_fused_bf16,
     const void* a_bf16, const void* b_bf16,
     const float* A_log_f32, const float* dt_bias_f32,
@@ -14311,7 +14311,7 @@ extern "C" int glm5_qgdn_save_pending_fused(
     int max_n = total_qk;
     if (total_v > max_n) max_n = total_v;
     if (total_hv > max_n) max_n = total_hv;
-    qgdn_save_pending_fused_kernel<<<(max_n + 255) / 256, 256, 0, g_glm5_stream>>>(
+    qgdn_save_pending_fused_kernel<<<(max_n + 255) / 256, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(y_fused_bf16),
         reinterpret_cast<const __nv_bfloat16*>(a_bf16),
         reinterpret_cast<const __nv_bfloat16*>(b_bf16),
@@ -14716,7 +14716,7 @@ static __global__ void qgdn_chunk32_stage2_tc_kernel(
     }
 }
 
-extern "C" int glm5_qgdn_prefill(
+extern "C" int breadgin_qgdn_prefill(
     const void* q_bf16, const void* k_bf16, const void* v_bf16,
     const float* g_f32, const float* beta_f32,
     float* state_f32, void* out_bf16,
@@ -14744,7 +14744,7 @@ extern "C" int glm5_qgdn_prefill(
         __nv_bfloat16* B_buf    = reinterpret_cast<__nv_bfloat16*>(p); p += sz_b;
         float* Glast_buf        = reinterpret_cast<float*>(p);
 
-        qgdn_chunk32_stage1_kernel<<<dim3(n_chunks, B * HV), 128, 0, g_glm5_stream>>>(
+        qgdn_chunk32_stage1_kernel<<<dim3(n_chunks, B * HV), 128, 0, g_breadgin_stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(q_bf16),
             reinterpret_cast<const __nv_bfloat16*>(k_bf16),
             reinterpret_cast<const __nv_bfloat16*>(v_bf16),
@@ -14752,7 +14752,7 @@ extern "C" int glm5_qgdn_prefill(
             W_buf, U0_buf, Qhat_buf, Kbar_buf, B_buf, Glast_buf, S, HK, HV);
         CHECK_RET(cudaGetLastError());
 
-        qgdn_chunk32_stage2_tc_kernel<<<dim3(HV, 4, B), 128, 0, g_glm5_stream>>>(
+        qgdn_chunk32_stage2_tc_kernel<<<dim3(HV, 4, B), 128, 0, g_breadgin_stream>>>(
             W_buf, U0_buf, Qhat_buf, Kbar_buf, B_buf, Glast_buf,
             state_f32, reinterpret_cast<__nv_bfloat16*>(out_bf16), S_full, HV);
         CHECK_RET(cudaGetLastError());
@@ -14762,7 +14762,7 @@ extern "C" int glm5_qgdn_prefill(
         size_t off_v = (size_t)S_full * HV * 128;
         size_t off_h = (size_t)S_full * HV;
         dim3 grid(HV, 4, B);
-        qgdn_recurrent_reg128_kernel<true, false><<<grid, 256, 0, g_glm5_stream>>>(
+        qgdn_recurrent_reg128_kernel<true, false><<<grid, 256, 0, g_breadgin_stream>>>(
             nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr,
             reinterpret_cast<const __nv_bfloat16*>(q_bf16) + off_k,
             reinterpret_cast<const __nv_bfloat16*>(k_bf16) + off_k,
@@ -14830,7 +14830,7 @@ static __global__ void qgdn_conv1d_silu_spec_d_kernel(
     }
 }
 
-extern "C" int glm5_qgdn_conv1d_silu_spec_d(
+extern "C" int breadgin_qgdn_conv1d_silu_spec_d(
     const void* x_in_bf16, const void* w_bf16,
     void* st_bf16, void* hist_bf16,
     const int* d_prev_accept,
@@ -14838,7 +14838,7 @@ extern "C" int glm5_qgdn_conv1d_silu_spec_d(
 {
     if (C <= 0) return 0;
     if (K != 4) return -1;
-    qgdn_conv1d_silu_spec_d_kernel<<<(C + 255) / 256, 256, 0, g_glm5_stream>>>(
+    qgdn_conv1d_silu_spec_d_kernel<<<(C + 255) / 256, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_in_bf16),
         reinterpret_cast<const __nv_bfloat16*>(w_bf16),
         reinterpret_cast<__nv_bfloat16*>(st_bf16),
@@ -14878,7 +14878,7 @@ static __global__ void qgdn_save_pending_kernel(
     }
 }
 
-extern "C" int glm5_qgdn_save_pending(
+extern "C" int breadgin_qgdn_save_pending(
     const void* q_bf16, const void* k_bf16, const void* v_bf16,
     const float* g_f32, const float* beta_f32,
     void* pq_bf16, void* pk_bf16, void* pv_bf16,
@@ -14892,7 +14892,7 @@ extern "C" int glm5_qgdn_save_pending(
     int max_n = total_qk;
     if (total_v > max_n) max_n = total_v;
     if (total_hv > max_n) max_n = total_hv;
-    qgdn_save_pending_kernel<<<(max_n + 255) / 256, 256, 0, g_glm5_stream>>>(
+    qgdn_save_pending_kernel<<<(max_n + 255) / 256, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(q_bf16),
         reinterpret_cast<const __nv_bfloat16*>(k_bf16),
         reinterpret_cast<const __nv_bfloat16*>(v_bf16),
@@ -14945,13 +14945,13 @@ static __global__ void qgdn_norm_gate_kernel(
     op[d] = __float2bfloat16(__bfloat162float(xn) * wv * gate);
 }
 
-extern "C" int glm5_qgdn_norm_gate(
+extern "C" int breadgin_qgdn_norm_gate(
     const void* x_bf16, const void* z_bf16, const void* w_bf16,
     void* out_bf16, int N, int HV, int D)
 {
     int total = N * HV;
     if (total <= 0) return 0;
-    qgdn_norm_gate_kernel<<<total, 128, 0, g_glm5_stream>>>(
+    qgdn_norm_gate_kernel<<<total, 128, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_bf16),
         reinterpret_cast<const __nv_bfloat16*>(z_bf16),
         reinterpret_cast<const __nv_bfloat16*>(w_bf16),
@@ -14978,7 +14978,7 @@ extern "C" int glm5_qgdn_norm_gate(
 #define QSA_NUM_INDICES (QSA_GROUP_BUDGET * QSA_GROUP + QSA_TAIL) // 2051
 
 // ---------------------------------------------------------------------------
-// glm5_qsa_rope: partial half-split RoPE on the first 64 dims of every head.
+// breadgin_qsa_rope: partial half-split RoPE on the first 64 dims of every head.
 // q: [B,S,HQ,D] bf16 (in/out), k: [B,S,HKV,D] bf16 (in/out, nullable),
 // cos/sin: [S,64] f32 (duplicated halves, transformers layout).
 // ---------------------------------------------------------------------------
@@ -15023,7 +15023,7 @@ __global__ void qsa_rope_kernel(
     dst[d] = __float2bfloat16(fmaf(s_x[d], c, rot * s));
 }
 
-extern "C" int glm5_qsa_rope(
+extern "C" int breadgin_qsa_rope(
     void* q_bf16, void* k_bf16,
     const float* cos_f32, const float* sin_f32,
     int S, int B, int HQ, int HKV, int D)
@@ -15032,7 +15032,7 @@ extern "C" int glm5_qsa_rope(
     int heads = HQ + HKV;
     dim3 grid(S * heads, B);
     int threads = 256;
-    qsa_rope_kernel<<<grid, threads, 0, g_glm5_stream>>>(
+    qsa_rope_kernel<<<grid, threads, 0, g_breadgin_stream>>>(
         reinterpret_cast<__nv_bfloat16*>(q_bf16),
         reinterpret_cast<__nv_bfloat16*>(k_bf16),
         cos_f32, sin_f32, S, HQ, HKV, D);
@@ -15041,7 +15041,7 @@ extern "C" int glm5_qsa_rope(
 }
 
 // ---------------------------------------------------------------------------
-// glm5_qsa_pool_append: append new tokens' raw indexer keys, emit pooled keys
+// breadgin_qsa_pool_append: append new tokens' raw indexer keys, emit pooled keys
 // for newly complete blocks (mean over 4 -> RMSNorm(128) -> group-start RoPE).
 // k_raw: [B,S,128] bf16 in; cos/sin: [S,64] f32;
 // pool: [B,max_blocks,128] bf16 in/out (appended);
@@ -15173,7 +15173,7 @@ __global__ void qsa_tail_update_kernel(
     }
 }
 
-extern "C" int glm5_qsa_pool_append(
+extern "C" int breadgin_qsa_pool_append(
     const void* k_raw_bf16, const float* cos_f32, const float* sin_f32,
     void* tail_k_bf16, float* tail_cs_f32,
     const int* d_past, void* pool_bf16, const void* w_bf16,
@@ -15181,7 +15181,7 @@ extern "C" int glm5_qsa_pool_append(
 {
     if (S <= 0 || B <= 0) return 0;
     dim3 grid(max_blocks, B);
-    qsa_pool_append_kernel<<<grid, QSA_IDX_DIM, 0, g_glm5_stream>>>(
+    qsa_pool_append_kernel<<<grid, QSA_IDX_DIM, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(k_raw_bf16),
         cos_f32, sin_f32,
         reinterpret_cast<__nv_bfloat16*>(tail_k_bf16),
@@ -15190,7 +15190,7 @@ extern "C" int glm5_qsa_pool_append(
         reinterpret_cast<const __nv_bfloat16*>(w_bf16), S, max_blocks);
     CHECK_RET(cudaGetLastError());
     dim3 grid2(B, QSA_TAIL);
-    qsa_tail_update_kernel<<<grid2, 2 * QSA_IDX_DIM, 0, g_glm5_stream>>>(
+    qsa_tail_update_kernel<<<grid2, 2 * QSA_IDX_DIM, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(k_raw_bf16),
         cos_f32, sin_f32, d_past,
         reinterpret_cast<__nv_bfloat16*>(tail_k_bf16), tail_cs_f32, S);
@@ -15204,7 +15204,7 @@ extern "C" int glm5_qsa_pool_append(
 // tail_roll_d: if d_prev_accept[0] = pa > 0, roll the persistent tail
 // (tail_k/tail_cs) to hist[pa-1] — the tail state as of after row pa-1 of the
 // PREVIOUS chunk (i.e. exactly the state at absolute position `past`). Must be
-// launched BEFORE glm5_qsa_pool_append so the group-mean gather sees the
+// launched BEFORE breadgin_qsa_pool_append so the group-mean gather sees the
 // rolled tail. Flush path (S=0 elsewhere) uses this alone to commit.
 // ---------------------------------------------------------------------------
 static __global__ void qsa_tail_roll_d_kernel(
@@ -15224,12 +15224,12 @@ static __global__ void qsa_tail_roll_d_kernel(
     }
 }
 
-extern "C" int glm5_qsa_tail_roll_d(
+extern "C" int breadgin_qsa_tail_roll_d(
     const void* hist_k_bf16, const float* hist_cs_f32,
     const int* d_prev_accept,
     void* tail_k_bf16, float* tail_cs_f32)
 {
-    qsa_tail_roll_d_kernel<<<QSA_TAIL, 2 * QSA_IDX_DIM, 0, g_glm5_stream>>>(
+    qsa_tail_roll_d_kernel<<<QSA_TAIL, 2 * QSA_IDX_DIM, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(hist_k_bf16),
         hist_cs_f32, d_prev_accept,
         reinterpret_cast<__nv_bfloat16*>(tail_k_bf16), tail_cs_f32);
@@ -15290,7 +15290,7 @@ static __global__ void qsa_tail_update_spec_d_kernel(
     }
 }
 
-extern "C" int glm5_qsa_tail_update_spec_d(
+extern "C" int breadgin_qsa_tail_update_spec_d(
     const void* k_raw_bf16, const float* cos_f32, const float* sin_f32,
     const int* d_past,
     const void* tail_k_bf16, const float* tail_cs_f32,
@@ -15299,7 +15299,7 @@ extern "C" int glm5_qsa_tail_update_spec_d(
 {
     if (S <= 0 || B <= 0) return 0;
     dim3 grid(B, QSA_TAIL);
-    qsa_tail_update_spec_d_kernel<<<grid, 2 * QSA_IDX_DIM, 0, g_glm5_stream>>>(
+    qsa_tail_update_spec_d_kernel<<<grid, 2 * QSA_IDX_DIM, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(k_raw_bf16),
         cos_f32, sin_f32, d_past,
         reinterpret_cast<const __nv_bfloat16*>(tail_k_bf16), tail_cs_f32,
@@ -15309,7 +15309,7 @@ extern "C" int glm5_qsa_tail_update_spec_d(
 }
 
 // ---------------------------------------------------------------------------
-// glm5_qsa_indexer_topk: scores = relu(sum_h q_h . k_pool[g]) / sqrt(128) per
+// breadgin_qsa_indexer_topk: scores = relu(sum_h q_h . k_pool[g]) / sqrt(128) per
 // (query, visible block); stable top-512 blocks; expand to 2048 token ranks +
 // up to 3 tail ranks. out: [B,S,2051] i32 (-1 = unselected).
 // q_idx: [B,S,4,128] bf16 (normed+roped); pool: [B,max_blocks,128] bf16;
@@ -15421,7 +15421,7 @@ __global__ void qsa_indexer_topk_kernel(
     }
 }
 
-extern "C" int glm5_qsa_indexer_topk(
+extern "C" int breadgin_qsa_indexer_topk(
     const void* q_idx_bf16, const void* pool_bf16,
     const int* d_past, int* indices_out,
     int S, int B, int max_blocks)
@@ -15429,7 +15429,7 @@ extern "C" int glm5_qsa_indexer_topk(
     if (S <= 0 || B <= 0) return 0;
     if (max_blocks > QSA_MAX_BLOCKS) return -1;
     dim3 grid(S, B);
-    qsa_indexer_topk_kernel<<<grid, 128, 0, g_glm5_stream>>>(
+    qsa_indexer_topk_kernel<<<grid, 128, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(q_idx_bf16),
         reinterpret_cast<const __nv_bfloat16*>(pool_bf16),
         d_past, indices_out, S, max_blocks);
@@ -15438,7 +15438,7 @@ extern "C" int glm5_qsa_indexer_topk(
 }
 
 // ---------------------------------------------------------------------------
-// glm5_qsa_attn: sparse attention over selected indices (prefill S>1 and
+// breadgin_qsa_attn: sparse attention over selected indices (prefill S>1 and
 // decode S=1; fixed shapes, no allocs -> graph-safe).
 // q: [B,S,16,256] bf16; k_cache/v_cache: [B,2,max_seq,256] bf16;
 // indices: [B,S,2051] i32; out: [B,S,16,256] bf16; scale = 1/sqrt(256).
@@ -15519,7 +15519,7 @@ __global__ void qsa_attn_kernel(
     out[((long)(b * S + t) * HQ + h) * D + d] = __float2bfloat16(acc);
 }
 
-extern "C" int glm5_qsa_attn(
+extern "C" int breadgin_qsa_attn(
     const void* q_bf16, const void* k_cache_bf16, const void* v_cache_bf16,
     const int* indices_i32, void* out_bf16,
     int S, int B, int max_seq, int HQ, int HKV)
@@ -15527,7 +15527,7 @@ extern "C" int glm5_qsa_attn(
     if (S <= 0 || B <= 0) return 0;
     float scale = 1.0f / sqrtf((float)256);
     dim3 grid(HQ, B, S);
-    qsa_attn_kernel<<<grid, 256, 0, g_glm5_stream>>>(
+    qsa_attn_kernel<<<grid, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(q_bf16),
         reinterpret_cast<const __nv_bfloat16*>(k_cache_bf16),
         reinterpret_cast<const __nv_bfloat16*>(v_cache_bf16),
@@ -15634,7 +15634,7 @@ __global__ void qsa_indexer_topk_mtp_kernel(
     }
 }
 
-extern "C" int glm5_qsa_indexer_topk_mtp(
+extern "C" int breadgin_qsa_indexer_topk_mtp(
     const void* q_idx_bf16, const void* pool_bf16,
     const int* d_past, int* indices_out,
     int S, int B, int max_blocks)
@@ -15642,7 +15642,7 @@ extern "C" int glm5_qsa_indexer_topk_mtp(
     if (S <= 0 || B <= 0) return 0;
     if (max_blocks > QSA_MAX_BLOCKS) return -1;
     dim3 grid(S, B);
-    qsa_indexer_topk_mtp_kernel<<<grid, 256, 0, g_glm5_stream>>>(
+    qsa_indexer_topk_mtp_kernel<<<grid, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(q_idx_bf16),
         reinterpret_cast<const __nv_bfloat16*>(pool_bf16),
         d_past, indices_out, S, max_blocks);
@@ -15652,8 +15652,8 @@ extern "C" int glm5_qsa_indexer_topk_mtp(
 
 
 // ---------------------------------------------------------------------------
-// glm5_qsa_indexer_topk_par: MAIN-MODEL-PATH variant of the shared QSA indexer
-// topk (env GLM5_QSA_TOPK_PAR=1). Identical score computation and identical
+// breadgin_qsa_indexer_topk_par: MAIN-MODEL-PATH variant of the shared QSA indexer
+// topk (env BREADGIN_QSA_TOPK_PAR=1). Identical score computation and identical
 // output contract ([B,S,2051] i32, -1 = unselected); the shared kernel's
 // 512-iteration serial block-wide argmax is replaced by the MTP variant's
 // parallel stable rank-count:
@@ -15740,7 +15740,7 @@ __global__ void qsa_indexer_topk_par_kernel(
     }
 }
 
-extern "C" int glm5_qsa_indexer_topk_par(
+extern "C" int breadgin_qsa_indexer_topk_par(
     const void* q_idx_bf16, const void* pool_bf16,
     const int* d_past, int* indices_out,
     int S, int B, int max_blocks)
@@ -15748,7 +15748,7 @@ extern "C" int glm5_qsa_indexer_topk_par(
     if (S <= 0 || B <= 0) return 0;
     if (max_blocks > QSA_MAX_BLOCKS) return -1;
     dim3 grid(S, B);
-    qsa_indexer_topk_par_kernel<<<grid, 256, 0, g_glm5_stream>>>(
+    qsa_indexer_topk_par_kernel<<<grid, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(q_idx_bf16),
         reinterpret_cast<const __nv_bfloat16*>(pool_bf16),
         d_past, indices_out, S, max_blocks);
@@ -15895,7 +15895,7 @@ __global__ void qsa_attn_mtp_kernel(
     op[6] = __float2bfloat16(o6); op[7] = __float2bfloat16(o7);
 }
 
-extern "C" int glm5_qsa_attn_mtp(
+extern "C" int breadgin_qsa_attn_mtp(
     const void* q_bf16, const void* k_cache_bf16, const void* v_cache_bf16,
     const int* indices_i32, void* out_bf16,
     int S, int B, int max_seq, int HQ, int HKV)
@@ -15903,7 +15903,7 @@ extern "C" int glm5_qsa_attn_mtp(
     if (S <= 0 || B <= 0) return 0;
     float scale = 1.0f / sqrtf((float)256);
     dim3 grid(HQ, B, S);
-    qsa_attn_mtp_kernel<<<grid, 256, 0, g_glm5_stream>>>(
+    qsa_attn_mtp_kernel<<<grid, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(q_bf16),
         reinterpret_cast<const __nv_bfloat16*>(k_cache_bf16),
         reinterpret_cast<const __nv_bfloat16*>(v_cache_bf16),
@@ -15998,23 +15998,23 @@ __global__ void qwen4_router_topk_kernel(
     }
 }
 
-extern "C" int glm5_qwen4_router_topk(
+extern "C" int breadgin_qwen4_router_topk(
     const float* router_logits_f32, int32_t* topk_idx_out, float* topk_weights_out,
     int S, int E, int K)
 {
     if (S <= 0) return 0;
-    qwen4_router_topk_kernel<<<S, 32, 0, g_glm5_stream>>>(
+    qwen4_router_topk_kernel<<<S, 32, 0, g_breadgin_stream>>>(
         router_logits_f32, topk_idx_out, topk_weights_out, S, E, K, nullptr);
     CHECK_RET(cudaGetLastError());
     return 0;
 }
 
-extern "C" int glm5_qwen4_router_topk_hist(
+extern "C" int breadgin_qwen4_router_topk_hist(
     const float* router_logits_f32, int32_t* topk_idx_out, float* topk_weights_out,
     uint32_t* expert_hist_u32, int S, int E, int K)
 {
     if (S <= 0) return 0;
-    qwen4_router_topk_kernel<<<S, 32, 0, g_glm5_stream>>>(
+    qwen4_router_topk_kernel<<<S, 32, 0, g_breadgin_stream>>>(
         router_logits_f32, topk_idx_out, topk_weights_out, S, E, K, expert_hist_u32);
     CHECK_RET(cudaGetLastError());
     return 0;
@@ -16059,13 +16059,13 @@ __global__ void qhc_norm_kernel(
     }
 }
 
-extern "C" int glm5_qhc_norm(
+extern "C" int breadgin_qhc_norm(
     const void* x_bf16, const void* w_bf16, void* out_bf16,
     int S, int C, int G, float eps)
 {
     if (S <= 0 || C <= 0 || G <= 0 || C % G != 0) return -1;
     int blocks = S * (C / G);
-    qhc_norm_kernel<<<blocks, 256, 0, g_glm5_stream>>>(
+    qhc_norm_kernel<<<blocks, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_bf16),
         reinterpret_cast<const __nv_bfloat16*>(w_bf16),
         reinterpret_cast<__nv_bfloat16*>(out_bf16), C, G, eps);
@@ -16085,12 +16085,12 @@ __global__ void qhc_silu_div_kernel(
     }
 }
 
-extern "C" int glm5_qhc_silu_div(const void* x_bf16, void* y_bf16, long n, float div)
+extern "C" int breadgin_qhc_silu_div(const void* x_bf16, void* y_bf16, long n, float div)
 {
     if (n <= 0) return 0;
     long blocks = (n + 255) / 256;
     if (blocks > 65535) blocks = 65535;
-    qhc_silu_div_kernel<<<(int)blocks, 256, 0, g_glm5_stream>>>(
+    qhc_silu_div_kernel<<<(int)blocks, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_bf16),
         reinterpret_cast<__nv_bfloat16*>(y_bf16), n, div);
     CHECK_RET(cudaGetLastError());
@@ -16108,12 +16108,12 @@ __global__ void qhc_sigmoid_kernel(const __nv_bfloat16* x, __nv_bfloat16* y, lon
     }
 }
 
-extern "C" int glm5_qhc_sigmoid(const void* x_bf16, void* y_bf16, long n)
+extern "C" int breadgin_qhc_sigmoid(const void* x_bf16, void* y_bf16, long n)
 {
     if (n <= 0) return 0;
     long blocks = (n + 255) / 256;
     if (blocks > 65535) blocks = 65535;
-    qhc_sigmoid_kernel<<<(int)blocks, 256, 0, g_glm5_stream>>>(
+    qhc_sigmoid_kernel<<<(int)blocks, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_bf16),
         reinterpret_cast<__nv_bfloat16*>(y_bf16), n);
     CHECK_RET(cudaGetLastError());
@@ -16132,12 +16132,12 @@ __global__ void qhc_sigmoid2_div_kernel(
     }
 }
 
-extern "C" int glm5_qhc_sigmoid2_div(const void* x_bf16, void* y_bf16, long n, float div)
+extern "C" int breadgin_qhc_sigmoid2_div(const void* x_bf16, void* y_bf16, long n, float div)
 {
     if (n <= 0) return 0;
     long blocks = (n + 255) / 256;
     if (blocks > 65535) blocks = 65535;
-    qhc_sigmoid2_div_kernel<<<(int)blocks, 256, 0, g_glm5_stream>>>(
+    qhc_sigmoid2_div_kernel<<<(int)blocks, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_bf16),
         reinterpret_cast<__nv_bfloat16*>(y_bf16), n, div);
     CHECK_RET(cudaGetLastError());
@@ -16162,12 +16162,12 @@ __global__ void qhc_mix_mean_kernel(
     }
 }
 
-extern "C" int glm5_qhc_mix_mean(
+extern "C" int breadgin_qhc_mix_mean(
     const void* mix_w_bf16, const void* normed_bf16, void* out_bf16,
     int S, int HC, int H)
 {
     if (S <= 0) return 0;
-    qhc_mix_mean_kernel<<<S, 256, 0, g_glm5_stream>>>(
+    qhc_mix_mean_kernel<<<S, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(mix_w_bf16),
         reinterpret_cast<const __nv_bfloat16*>(normed_bf16),
         reinterpret_cast<__nv_bfloat16*>(out_bf16), S, HC, H);
@@ -16196,7 +16196,7 @@ __global__ void qhc_inject_apply_kernel(
     }
 }
 
-extern "C" int glm5_qhc_inject_apply(
+extern "C" int breadgin_qhc_inject_apply(
     const void* hyper_bf16, const void* layer_out_bf16, const void* inj_w_bf16,
     void* out_bf16, int S, int HC, int H, int inj_stride)
 {
@@ -16204,7 +16204,7 @@ extern "C" int glm5_qhc_inject_apply(
     long total = (long)S * HC * H;
     long blocks = (total + 255) / 256;
     if (blocks > 65535) blocks = 65535;
-    qhc_inject_apply_kernel<<<(int)blocks, 256, 0, g_glm5_stream>>>(
+    qhc_inject_apply_kernel<<<(int)blocks, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(hyper_bf16),
         reinterpret_cast<const __nv_bfloat16*>(layer_out_bf16),
         reinterpret_cast<const __nv_bfloat16*>(inj_w_bf16),
@@ -16319,14 +16319,14 @@ __global__ void qhc_fused_down_kernel(
     }
 }
 
-extern "C" int glm5_qhc_fused_down(
+extern "C" int breadgin_qhc_fused_down(
     const void* x_bf16, const void* w_norm_bf16, const void* w_down_bf16,
     float* inv_rms_f32, void* normed_bf16, void* low_bf16,
     int S, int D, int HC, int LR, float eps)
 {
     if (S <= 0 || D <= 0 || HC <= 0 || LR <= 0) return -1;
     if (HC > 8 || (HC * D) / LR == 0 || (HC * D) % LR != 0 || (HC * D) / LR > 32) return -1;
-    qhc_fused_down_kernel<<<S * LR, 256, 0, g_glm5_stream>>>(
+    qhc_fused_down_kernel<<<S * LR, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_bf16),
         reinterpret_cast<const __nv_bfloat16*>(w_norm_bf16),
         reinterpret_cast<const __nv_bfloat16*>(w_down_bf16),
@@ -16402,7 +16402,7 @@ __global__ void qhc_fused_up_kernel(
     }
 }
 
-extern "C" int glm5_qhc_fused_up(
+extern "C" int breadgin_qhc_fused_up(
     const void* normed_bf16, const void* w_up_bf16, const void* w_inj_bf16,
     const void* low_bf16, void* mixw_bf16, void* mixed_bf16, void* inj_bf16,
     int S, int D, int HC, int LR)
@@ -16410,7 +16410,7 @@ extern "C" int glm5_qhc_fused_up(
     if (S <= 0 || D <= 0 || HC <= 0 || LR <= 0) return -1;
     if (HC > 8 || D % QHC_FUSED_DT != 0) return -1;
     int tiles = D / QHC_FUSED_DT;
-    qhc_fused_up_kernel<<<S * (tiles + 1), 256, 0, g_glm5_stream>>>(
+    qhc_fused_up_kernel<<<S * (tiles + 1), 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(normed_bf16),
         reinterpret_cast<const __nv_bfloat16*>(w_up_bf16),
         reinterpret_cast<const __nv_bfloat16*>(w_inj_bf16),
@@ -16476,7 +16476,7 @@ __global__ void qple_hash_gather_kernel(
     }
 }
 
-extern "C" int glm5_qple_hash_gather(
+extern "C" int breadgin_qple_hash_gather(
     const int* tok_cur, const int* tok_prev1, const int* tok_prev2,
     const unsigned long long* multipliers,
     const unsigned long long* head_sizes, const unsigned long long* head_offsets,
@@ -16484,7 +16484,7 @@ extern "C" int glm5_qple_hash_gather(
     void* out_bf16, int S, int heads, int heads_per_block, int row_dim)
 {
     if (S <= 0) return 0;
-    qple_hash_gather_kernel<<<S, 256, 0, g_glm5_stream>>>(
+    qple_hash_gather_kernel<<<S, 256, 0, g_breadgin_stream>>>(
         tok_cur, tok_prev1, tok_prev2, multipliers, head_sizes, head_offsets,
         reinterpret_cast<const uint8_t*>(table_fp8),
         reinterpret_cast<const __nv_bfloat16*>(weight_scale_bf16),
@@ -16534,13 +16534,13 @@ __global__ void qple_gate_value_kernel(
     }
 }
 
-extern "C" int glm5_qple_gate_value(
+extern "C" int breadgin_qple_gate_value(
     const void* key_normed_bf16, const void* query_normed_bf16, const void* value_bf16,
     void* gated_bf16, int S, int HC, int H)
 {
     if (S <= 0) return 0;
     float inv_sqrt_h = 1.0f / sqrtf((float)H);
-    qple_gate_value_kernel<<<S, 256, 0, g_glm5_stream>>>(
+    qple_gate_value_kernel<<<S, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(key_normed_bf16),
         reinterpret_cast<const __nv_bfloat16*>(query_normed_bf16),
         reinterpret_cast<const __nv_bfloat16*>(value_bf16),
@@ -16593,13 +16593,13 @@ __global__ void qple_conv1d_silu_kernel(
     }
 }
 
-extern "C" int glm5_qple_conv1d_silu(
+extern "C" int breadgin_qple_conv1d_silu(
     const void* x_bf16, const void* w_bf16, void* state_bf16,
     const void* residual_bf16, void* y_bf16, int S, int C, int K, int DIL)
 {
     if (S <= 0 || C <= 0) return 0;
     int st = (K - 1) * DIL;
-    qple_conv1d_silu_kernel<<<C, 1, 0, g_glm5_stream>>>(
+    qple_conv1d_silu_kernel<<<C, 1, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_bf16),
         reinterpret_cast<const __nv_bfloat16*>(w_bf16),
         reinterpret_cast<__nv_bfloat16*>(state_bf16),
@@ -16660,14 +16660,14 @@ __global__ void qple_conv1d_silu_spec_d_kernel(
     }
 }
 
-extern "C" int glm5_qple_conv1d_silu_spec_d(
+extern "C" int breadgin_qple_conv1d_silu_spec_d(
     const void* x_bf16, const void* w_bf16, void* state_bf16,
     void* hist_bf16, const int* d_prev_accept,
     const void* residual_bf16, void* y_bf16, int S, int C, int K, int DIL)
 {
     if (C <= 0) return 0;
     int st = (K - 1) * DIL;
-    qple_conv1d_silu_spec_d_kernel<<<C, 1, 0, g_glm5_stream>>>(
+    qple_conv1d_silu_spec_d_kernel<<<C, 1, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_bf16),
         reinterpret_cast<const __nv_bfloat16*>(w_bf16),
         reinterpret_cast<__nv_bfloat16*>(state_bf16),
@@ -16706,7 +16706,7 @@ __global__ void qsa_split_qgate_kernel(
     }
 }
 
-extern "C" int glm5_qsa_split_qgate(
+extern "C" int breadgin_qsa_split_qgate(
     const void* src_bf16, void* q_out_bf16, void* gate_out_bf16,
     int S, int H, int D)
 {
@@ -16714,7 +16714,7 @@ extern "C" int glm5_qsa_split_qgate(
     long total = (long)S * H * D;
     long blocks = (total + 255) / 256;
     if (blocks > 65535) blocks = 65535;
-    qsa_split_qgate_kernel<<<(int)blocks, 256, 0, g_glm5_stream>>>(
+    qsa_split_qgate_kernel<<<(int)blocks, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(src_bf16),
         reinterpret_cast<__nv_bfloat16*>(q_out_bf16),
         reinterpret_cast<__nv_bfloat16*>(gate_out_bf16), total, H, D);
@@ -16749,7 +16749,7 @@ __global__ void qsa_head_norm_kernel(
     }
 }
 
-extern "C" int glm5_qsa_head_norm(
+extern "C" int breadgin_qsa_head_norm(
     const void* x_bf16, const void* w_bf16, void* out_bf16,
     int S, int H, int D, float eps)
 {
@@ -16757,7 +16757,7 @@ extern "C" int glm5_qsa_head_norm(
     long heads_total = (long)S * H;
     long blocks = (heads_total + 63) / 64;
     if (blocks > 65535) blocks = 65535;
-    qsa_head_norm_kernel<<<(int)blocks, 64, 0, g_glm5_stream>>>(
+    qsa_head_norm_kernel<<<(int)blocks, 64, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_bf16),
         reinterpret_cast<const __nv_bfloat16*>(w_bf16),
         reinterpret_cast<__nv_bfloat16*>(out_bf16), heads_total, D, eps);
@@ -16786,7 +16786,7 @@ __global__ void qsa_cache_append_kernel(
     }
 }
 
-extern "C" int glm5_qsa_cache_append(
+extern "C" int breadgin_qsa_cache_append(
     const void* k_bf16, const void* v_bf16,
     void* k_cache_bf16, void* v_cache_bf16,
     const int* d_past, int S, int HKV, int D, int max_seq)
@@ -16795,7 +16795,7 @@ extern "C" int glm5_qsa_cache_append(
     long total = (long)S * HKV * D;
     long blocks = (total + 255) / 256;
     if (blocks > 65535) blocks = 65535;
-    qsa_cache_append_kernel<<<(int)blocks, 256, 0, g_glm5_stream>>>(
+    qsa_cache_append_kernel<<<(int)blocks, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(k_bf16),
         reinterpret_cast<const __nv_bfloat16*>(v_bf16),
         reinterpret_cast<__nv_bfloat16*>(k_cache_bf16),
@@ -16818,12 +16818,12 @@ __global__ void qsa_mul_sigmoid_kernel(
     }
 }
 
-extern "C" int glm5_qsa_mul_sigmoid(void* out_bf16, const void* gate_bf16, long n)
+extern "C" int breadgin_qsa_mul_sigmoid(void* out_bf16, const void* gate_bf16, long n)
 {
     if (n <= 0) return 0;
     long blocks = (n + 255) / 256;
     if (blocks > 65535) blocks = 65535;
-    qsa_mul_sigmoid_kernel<<<(int)blocks, 256, 0, g_glm5_stream>>>(
+    qsa_mul_sigmoid_kernel<<<(int)blocks, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<__nv_bfloat16*>(out_bf16),
         reinterpret_cast<const __nv_bfloat16*>(gate_bf16), n);
     CHECK_RET(cudaGetLastError());
@@ -16848,7 +16848,7 @@ __global__ void qwen4_shared_gate_kernel(
     }
 }
 
-extern "C" int glm5_qwen4_shared_gate(
+extern "C" int breadgin_qwen4_shared_gate(
     const void* gate_bf16, const void* shared_bf16, const float* routed_f32,
     void* out_bf16, int S, int D)
 {
@@ -16856,7 +16856,7 @@ extern "C" int glm5_qwen4_shared_gate(
     long total = (long)S * D;
     long blocks = (total + 255) / 256;
     if (blocks > 65535) blocks = 65535;
-    qwen4_shared_gate_kernel<<<(int)blocks, 256, 0, g_glm5_stream>>>(
+    qwen4_shared_gate_kernel<<<(int)blocks, 256, 0, g_breadgin_stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(gate_bf16),
         reinterpret_cast<const __nv_bfloat16*>(shared_bf16),
         routed_f32, reinterpret_cast<__nv_bfloat16*>(out_bf16), total, D);
@@ -16889,14 +16889,14 @@ __global__ void qwen4_moe_scatter_add_kernel(
     }
 }
 
-extern "C" int glm5_qwen4_moe_scatter_add(
+extern "C" int breadgin_qwen4_moe_scatter_add(
     const float* y, const float* w, float* out, int S, int TOPK, int D)
 {
     if (S <= 0) return 0;
     long total = (long)S * D;
     long blocks = (total + 255) / 256;
     if (blocks > 65535) blocks = 65535;
-    qwen4_moe_scatter_add_kernel<<<(int)blocks, 256, 0, g_glm5_stream>>>(
+    qwen4_moe_scatter_add_kernel<<<(int)blocks, 256, 0, g_breadgin_stream>>>(
         y, w, out, total, S, TOPK, D);
     CHECK_RET(cudaGetLastError());
     return 0;

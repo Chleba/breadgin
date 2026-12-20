@@ -3,7 +3,7 @@
 
 Downloads official `math-ai/aime25/test.jsonl` (AIME 2025 I & II, 30 problems, integer answers 0..999)
 and compares multiple models/modes (e.g. `glm-5.3-flash@high` vs `glm-5.3-flash-pro@high`)
-against our OpenAI-compatible `glm53f-sm80` server.
+against our OpenAI-compatible `breadgin` server.
 """
 import argparse
 import concurrent.futures
@@ -26,7 +26,7 @@ SYSTEM_PROMPT = (
 
 def load_aime25() -> list[dict]:
     if not os.path.exists(CACHE_PATH):
-        req = urllib.request.Request(AIME25_URL, headers={"User-Agent": "glm53f-sm80-bench"})
+        req = urllib.request.Request(AIME25_URL, headers={"User-Agent": "breadgin-bench"})
         with urllib.request.urlopen(req, timeout=60) as r:
             raw = r.read()
         with open(CACHE_PATH, "wb") as f:

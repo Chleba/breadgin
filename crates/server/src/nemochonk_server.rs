@@ -11,15 +11,15 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use glm5_engine::chat::ChatMessage;
-use glm5_engine::model::SamplingParams;
-use glm5_engine::nemochonk::chat::{
+use breadgin_engine::chat::ChatMessage;
+use breadgin_engine::model::SamplingParams;
+use breadgin_engine::nemochonk::chat::{
     parse_tool_calls_v15, split_reasoning_v15, NemoChonkChatTemplate, ReasoningEffort,
     V15StreamDelta, V15StreamParser,
 };
-use glm5_engine::nemochonk::pipeline::{NemoChonkPipeline, NemoChonkTokenizer};
-use glm5_engine::nemochonk::pool::{NemoChonkReplicaPool, PoolSlotLease};
-use glm5_engine::pipeline::PrefillReady;
+use breadgin_engine::nemochonk::pipeline::{NemoChonkPipeline, NemoChonkTokenizer};
+use breadgin_engine::nemochonk::pool::{NemoChonkReplicaPool, PoolSlotLease};
+use breadgin_engine::pipeline::PrefillReady;
 use infer_kit::backend::{
     BackendMessage, GenOutput, GenParams, InferenceBackend, ParsedToolCalls, PrefillMeta,
     ToolCallInfo,

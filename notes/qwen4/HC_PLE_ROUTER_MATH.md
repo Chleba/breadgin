@@ -17,7 +17,7 @@ top_v, top_i = topk(probs, 8)      # top-8 ON PROBABILITIES
 scores = top_v / sum(top_v)        # norm_topk_prob=true renorm, NO scaling factor
 ```
 
-Contrast with GLM (`moe_router_topk_kernel`, cuda/glm5_kernels.cu ~:9993): GLM is
+Contrast with GLM (`moe_router_topk_kernel`, cuda/breadgin_kernels.cu ~:9993): GLM is
 sigmoid + `e_score_correction_bias` + `routed_scaling_factor`. Qwen4 is softmax +
 renorm, no bias, no scaling. **These are separate kernels** — the GLM kernel is NOT
 modified; the new `qwen4_router_topk_kernel` implements the softmax path and mirrors
@@ -74,20 +74,20 @@ group_size = hidden = 2048, weight semantics `(1 + w)`, computed in f32, cast ba
 to input dtype — `Qwen4MoeTextRMSNorm`, lines 75–101). The same grouped norm is used
 for PLE's `norm_key`/`norm_query`/`norm_conv` ([8192] weights, group 2048).
 
-Comparison with GLM mHC kernels (`mhc_*` in glm5_kernels.cu): GLM mHC is a
+Comparison with GLM mHC kernels (`mhc_*` in breadgin_kernels.cu): GLM mHC is a
 Sinkhorn-normalized matrix mixer (hc_mult 8, sinkhorn iters, eps) — DIFFERENT math
-family. Fresh `glm5_qhc_*` kernels are written; no GLM kernel is touched.
+family. Fresh `breadgin_qhc_*` kernels are written; no GLM kernel is touched.
 
-Kernel decomposition (matmuls via existing cuBLAS `glm5_linear_bf16`, torch-linear
+Kernel decomposition (matmuls via existing cuBLAS `breadgin_linear_bf16`, torch-linear
 convention y = x·W^T):
 
 | kernel | math |
 |---|---|
-| `glm5_qhc_norm` | grouped RMSNorm (1+w): x [S,C] → out [S,C], group G, eps; f32 accum |
-| `glm5_qhc_silu_div` | y = silu(x / hc) elementwise (down-proj output, [S,256]) |
-| `glm5_qhc_sigmoid2_div` | y = 2·sigmoid(x / hc) elementwise (block_inject output, [S,4]) |
-| `glm5_qhc_mix_mean` | mixed[s,d] = (1/hc)·Σ_h sigmoid-mix_w[s,h,d]·normed[s,h,d] → [S,2048] |
-| `glm5_qhc_inject_apply` | out[s,h,d] = hyper[s,h,d] + layer_out[s,d]·inj_w[s,h] → [S,8192] |
+| `breadgin_qhc_norm` | grouped RMSNorm (1+w): x [S,C] → out [S,C], group G, eps; f32 accum |
+| `breadgin_qhc_silu_div` | y = silu(x / hc) elementwise (down-proj output, [S,256]) |
+| `breadgin_qhc_sigmoid2_div` | y = 2·sigmoid(x / hc) elementwise (block_inject output, [S,4]) |
+| `breadgin_qhc_mix_mean` | mixed[s,d] = (1/hc)·Σ_h sigmoid-mix_w[s,h,d]·normed[s,h,d] → [S,2048] |
+| `breadgin_qhc_inject_apply` | out[s,h,d] = hyper[s,h,d] + layer_out[s,d]·inj_w[s,h] → [S,8192] |
 
 All elementwise/norm kernels are graph-safe (no allocs, no sync, grid-stride or
 block-per-token).
@@ -127,7 +127,7 @@ head h in 0..16: row[h] = (mixed_block % head_vocab_sizes[h]) + head_offsets[h]
 Table: FP8 E4M3 [padded_vocab, 128] (synth: [65536, 128]), single BF16
 `weight_scale` [1]. `ngram_embedding(ngram_ids).flatten(-2)` → [S, 16×128 = 2048]:
 row[h] gathered, E4M3 → f32 (exact), × f32(weight_scale), → BF16.
-Kernel: `glm5_qple_hash_gather` — one block per token; computes both mixed values,
+Kernel: `breadgin_qple_hash_gather` — one block per token; computes both mixed values,
 16 row indices, gathers 16×128 FP8 bytes, converts, scales, writes [S,2048] BF16.
 Table is a raw device pointer (placement-agnostic: synth 8 MiB on GPU, real 19 GiB
 placement is a later workstream). Graph-safe.
@@ -155,18 +155,18 @@ Short conv: depthwise causal conv1d, kernel 4, dilation = ngram_size = 3,
 groups = 8192, bias none, activation silu AFTER the conv (`causal_conv1d_fn`,
 lines 155–170: F.conv1d with padding (k-1)·dilation, truncate to seq_len, then silu).
 Conv state length = (k-1)·dilation = 9 time steps (`short_conv_state_len`).
-Kernel: `glm5_qple_conv1d_silu` — x [S,8192], w [8192,4], state [8192,9] bf16
+Kernel: `breadgin_qple_conv1d_silu` — x [S,8192], w [8192,4], state [8192,9] bf16
 in/out (oldest first), optional residual add (the `+ gated`), y [S,8192].
 Mirrors the qgdn conv kernel pattern but with dilation 3 and state 9.
 
-Kernel decomposition (matmuls via `glm5_linear_bf16`):
+Kernel decomposition (matmuls via `breadgin_linear_bf16`):
 
 | kernel | math |
 |---|---|
-| `glm5_qple_hash_gather` | §3a + §3b: tokens → 16 rows → FP8 gather → ×scale → BF16 [S,2048] |
-| `glm5_qple_gate_value` | gate dot/sqrt/sign-clamp + sigmoid·value broadcast → [S,8192] |
-| `glm5_qhc_norm` | reused for norm_key / norm_query / norm_conv (grouped RMSNorm) |
-| `glm5_qple_conv1d_silu` | dilated depthwise causal conv k=4 d=3 + silu + optional residual, state [C,9] |
+| `breadgin_qple_hash_gather` | §3a + §3b: tokens → 16 rows → FP8 gather → ×scale → BF16 [S,2048] |
+| `breadgin_qple_gate_value` | gate dot/sqrt/sign-clamp + sigmoid·value broadcast → [S,8192] |
+| `breadgin_qhc_norm` | reused for norm_key / norm_query / norm_conv (grouped RMSNorm) |
+| `breadgin_qple_conv1d_silu` | dilated depthwise causal conv k=4 d=3 + silu + optional residual, state [C,9] |
 
 ## 4. Assumptions / conventions
 

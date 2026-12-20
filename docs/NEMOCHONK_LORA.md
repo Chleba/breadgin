@@ -1,4 +1,4 @@
-# Native PEFT LoRA Support for NemoChonk-Nano-95B (`glm53f-sm80`)
+# Native PEFT LoRA Support for NemoChonk-Nano-95B (`breadgin`)
 
 Implemented on branch `feat/nemochonk-lora` for zero-overhead inference and sub-second live hot-swapping during Latent JEPA + Verifiable RSI / GRPO training.
 
@@ -39,13 +39,13 @@ All native BF16 linear projections in NemoChonk-Nano-95B are supported; quantize
 
 ```bash
 # Serve with an initial PEFT LoRA adapter
-./target/release/glm53f-sm80 serve \
+./target/release/breadgin serve \
   --model-dir /path/to/NemoChonk-Nano-95B-A7B-Preview \
   --lora-dir /path/to/peft_lora_adapter \
   --port 8001
 
 # One-shot CLI generation with LoRA
-./target/release/glm53f-sm80 generate \
+./target/release/breadgin generate \
   --model-dir /path/to/NemoChonk-Nano-95B-A7B-Preview \
   --lora-dir /path/to/peft_lora_adapter \
   --chat --thinking --prompt "Solve ..."

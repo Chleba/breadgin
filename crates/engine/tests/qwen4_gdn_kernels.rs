@@ -10,8 +10,8 @@
 //! bf16, g/beta [B,S,HV] f32, state [B,HV,128,128] f32, conv x/y [B,S,C]
 //! bf16, conv state [B,C,3] bf16.
 
-use glm5_engine::safetensors::{bf16_bytes_to_f32_vec, f32_slice_to_bf16_bytes, round_bf16};
-use glm5_kernels::{device_count, set_device, sync_device, DeviceBuf};
+use breadgin_engine::safetensors::{bf16_bytes_to_f32_vec, f32_slice_to_bf16_bytes, round_bf16};
+use breadgin_kernels::{device_count, set_device, sync_device, DeviceBuf};
 
 const HK: usize = 16; // q/k heads
 const HV: usize = 32; // v heads (GQA: v-head h reads k-head h>>1)
@@ -325,7 +325,7 @@ fn qgdn_conv1d_silu_parity() {
             DeviceBuf::alloc_zeroed(dev, CONV_C * 3 * 2).unwrap()
         };
         check_rc(unsafe {
-            glm5_kernels::glm5_qgdn_conv1d_silu(
+            breadgin_kernels::breadgin_qgdn_conv1d_silu(
                 d_x.as_ptr(), d_w.as_ptr(),
                 if with_state { d_st.as_ptr() } else { std::ptr::null() },
                 d_st.as_mut_ptr(), d_y.as_mut_ptr(),
@@ -375,7 +375,7 @@ fn qgdn_gating_parity() {
     let d_g = DeviceBuf::alloc(dev, n * HV * 4).unwrap();
     let d_beta = DeviceBuf::alloc(dev, n * HV * 4).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_qgdn_gating(
+        breadgin_kernels::breadgin_qgdn_gating(
             d_a.as_ptr(), d_b.as_ptr(), d_alog.as_f32_ptr(), d_dtb.as_f32_ptr(),
             d_g.as_f32_mut_ptr(), d_beta.as_f32_mut_ptr(), n as i32, HV as i32,
         )
@@ -405,7 +405,7 @@ fn qgdn_prefill_parity_s512() {
     let d_state = DeviceBuf::alloc_zeroed(dev, HV * D * D * 4).unwrap();
     let d_out = DeviceBuf::alloc(dev, s * HV * D * 2).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_qgdn_prefill(
+        breadgin_kernels::breadgin_qgdn_prefill(
             d_q.as_ptr(), d_k.as_ptr(), d_v.as_ptr(), d_g.as_f32_ptr(), d_beta.as_f32_ptr(),
             d_state.as_f32_mut_ptr(), d_out.as_mut_ptr(), s as i32, 1, HK as i32, HV as i32,
         )
@@ -455,7 +455,7 @@ fn qgdn_prefill_parity_batch4() {
     let d_state = DeviceBuf::alloc_zeroed(dev, b * HV * D * D * 4).unwrap();
     let d_out = DeviceBuf::alloc(dev, b * s * HV * D * 2).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_qgdn_prefill(
+        breadgin_kernels::breadgin_qgdn_prefill(
             d_q.as_ptr(), d_k.as_ptr(), d_v.as_ptr(), d_g.as_f32_ptr(), d_beta.as_f32_ptr(),
             d_state.as_f32_mut_ptr(), d_out.as_mut_ptr(), s as i32, b as i32, HK as i32, HV as i32,
         )
@@ -522,7 +522,7 @@ fn qgdn_decode_only_parity() {
             let dg_t = upload_f32(dev, &g_t).unwrap();
             let dbeta_t = upload_f32(dev, &beta_t).unwrap();
             check_rc(unsafe {
-                glm5_kernels::glm5_qgdn_recurrent(
+                breadgin_kernels::breadgin_qgdn_recurrent(
                     dq_t.as_ptr(), dk_t.as_ptr(), dv_t.as_ptr(),
                     dg_t.as_f32_ptr(), dbeta_t.as_f32_ptr(),
                     d_state.as_f32_mut_ptr(), d_out.as_mut_ptr(), 1, b as i32, HK as i32, HV as i32,
@@ -579,7 +579,7 @@ fn qgdn_prefill_decode_continuity() {
     let d_state = DeviceBuf::alloc_zeroed(dev, HV * D * D * 4).unwrap();
     let d_out = DeviceBuf::alloc(dev, s_pre * HV * D * 2).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_qgdn_prefill(
+        breadgin_kernels::breadgin_qgdn_prefill(
             d_q.as_ptr(), d_k.as_ptr(), d_v.as_ptr(), d_g.as_f32_ptr(), d_beta.as_f32_ptr(),
             d_state.as_f32_mut_ptr(), d_out.as_mut_ptr(), s_pre as i32, 1, HK as i32, HV as i32,
         )
@@ -591,7 +591,7 @@ fn qgdn_prefill_decode_continuity() {
     let dbeta = upload_f32(dev, &fx_dec.beta).unwrap();
     let d_out_dec = DeviceBuf::alloc(dev, s_dec * HV * D * 2).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_qgdn_recurrent(
+        breadgin_kernels::breadgin_qgdn_recurrent(
             dq.as_ptr(), dk.as_ptr(), dv.as_ptr(), dg.as_f32_ptr(), dbeta.as_f32_ptr(),
             d_state.as_f32_mut_ptr(), d_out_dec.as_mut_ptr(), s_dec as i32, 1, HK as i32, HV as i32,
         )
@@ -644,13 +644,13 @@ fn qgdn_state_rollback() {
     let d_state = DeviceBuf::alloc_zeroed(dev, HV * D * D * 4).unwrap();
     let d_out = DeviceBuf::alloc(dev, std::cmp::max(s_a, s_b) * HV * D * 2).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_qgdn_recurrent(
+        breadgin_kernels::breadgin_qgdn_recurrent(
             d_qa.as_ptr(), d_ka.as_ptr(), d_va.as_ptr(), d_ga.as_f32_ptr(), d_betaa.as_f32_ptr(),
             d_state.as_f32_mut_ptr(), d_out.as_mut_ptr(), s_a as i32, 1, HK as i32, HV as i32,
         )
     });
     let snapshot_gpu = DeviceBuf::alloc(dev, HV * D * D * 4).unwrap();
-    glm5_kernels::copy_between_devices(&snapshot_gpu, &d_state, HV * D * D * 4).unwrap();
+    breadgin_kernels::copy_between_devices(&snapshot_gpu, &d_state, HV * D * D * 4).unwrap();
 
     let d_qb = upload_bf16(dev, &fx_b.q).unwrap();
     let d_kb = upload_bf16(dev, &fx_b.k).unwrap();
@@ -658,20 +658,20 @@ fn qgdn_state_rollback() {
     let d_gb = upload_f32(dev, &fx_b.g).unwrap();
     let d_betab = upload_f32(dev, &fx_b.beta).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_qgdn_recurrent(
+        breadgin_kernels::breadgin_qgdn_recurrent(
             d_qb.as_ptr(), d_kb.as_ptr(), d_vb.as_ptr(), d_gb.as_f32_ptr(), d_betab.as_f32_ptr(),
             d_state.as_f32_mut_ptr(), d_out.as_mut_ptr(), s_b as i32, 1, HK as i32, HV as i32,
         )
     });
     // rollback
-    glm5_kernels::copy_between_devices(&d_state, &snapshot_gpu, HV * D * D * 4).unwrap();
+    breadgin_kernels::copy_between_devices(&d_state, &snapshot_gpu, HV * D * D * 4).unwrap();
     let d_qc = upload_bf16(dev, &fx_c.q).unwrap();
     let d_kc = upload_bf16(dev, &fx_c.k).unwrap();
     let d_vc = upload_bf16(dev, &fx_c.v).unwrap();
     let d_gc = upload_f32(dev, &fx_c.g).unwrap();
     let d_betac = upload_f32(dev, &fx_c.beta).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_qgdn_recurrent(
+        breadgin_kernels::breadgin_qgdn_recurrent(
             d_qc.as_ptr(), d_kc.as_ptr(), d_vc.as_ptr(), d_gc.as_f32_ptr(), d_betac.as_f32_ptr(),
             d_state.as_f32_mut_ptr(), d_out.as_mut_ptr(), s_b as i32, 1, HK as i32, HV as i32,
         )
@@ -718,7 +718,7 @@ fn qgdn_spec_kernel_rollback() {
     let d_state = DeviceBuf::alloc_zeroed(dev, HV * D * D * 4).unwrap();
     let d_out = DeviceBuf::alloc(dev, s_cand * HV * D * 2).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_qgdn_recurrent_spec(
+        breadgin_kernels::breadgin_qgdn_recurrent_spec(
             d_pq.as_ptr(), d_pk.as_ptr(), d_pv.as_ptr(), d_pg.as_f32_ptr(), d_pbeta.as_f32_ptr(), s_prev as i32,
             d_q.as_ptr(), d_k.as_ptr(), d_v.as_ptr(), d_g.as_f32_ptr(), d_beta.as_f32_ptr(), s_cand as i32,
             d_state.as_f32_mut_ptr(), d_out.as_mut_ptr(), 1, HK as i32, HV as i32,
@@ -736,7 +736,7 @@ fn qgdn_spec_kernel_rollback() {
     assert!(err_o <= 2e-2, "spec candidate out: max abs err {err_o:.6} > 2e-2");
     // 3. committing the candidates afterwards reaches the full sequential state
     check_rc(unsafe {
-        glm5_kernels::glm5_qgdn_recurrent(
+        breadgin_kernels::breadgin_qgdn_recurrent(
             d_q.as_ptr(), d_k.as_ptr(), d_v.as_ptr(), d_g.as_f32_ptr(), d_beta.as_f32_ptr(),
             d_state.as_f32_mut_ptr(), d_out.as_mut_ptr(), s_cand as i32, 1, HK as i32, HV as i32,
         )
@@ -764,7 +764,7 @@ fn qgdn_norm_gate_parity() {
     let d_w = upload_bf16(dev, &w).unwrap();
     let d_out = DeviceBuf::alloc(dev, heads * D * 2).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_qgdn_norm_gate(
+        breadgin_kernels::breadgin_qgdn_norm_gate(
             d_x.as_ptr(), d_z.as_ptr(), d_w.as_ptr(), d_out.as_mut_ptr(),
             n as i32, HV as i32, D as i32,
         )
@@ -792,7 +792,7 @@ fn qgdn_microbench() {
         // warmup
         for _ in 0..10 {
             check_rc(unsafe {
-                glm5_kernels::glm5_qgdn_recurrent(
+                breadgin_kernels::breadgin_qgdn_recurrent(
                     d_q.as_ptr(), d_k.as_ptr(), d_v.as_ptr(), d_g.as_f32_ptr(), d_beta.as_f32_ptr(),
                     d_state.as_f32_mut_ptr(), d_out.as_mut_ptr(), 1, b as i32, HK as i32, HV as i32,
                 )
@@ -803,7 +803,7 @@ fn qgdn_microbench() {
         let t0 = std::time::Instant::now();
         for _ in 0..iters {
             check_rc(unsafe {
-                glm5_kernels::glm5_qgdn_recurrent(
+                breadgin_kernels::breadgin_qgdn_recurrent(
                     d_q.as_ptr(), d_k.as_ptr(), d_v.as_ptr(), d_g.as_f32_ptr(), d_beta.as_f32_ptr(),
                     d_state.as_f32_mut_ptr(), d_out.as_mut_ptr(), 1, b as i32, HK as i32, HV as i32,
                 )
@@ -826,7 +826,7 @@ fn qgdn_microbench() {
     let d_out = DeviceBuf::alloc(dev, s * HV * D * 2).unwrap();
     for _ in 0..5 {
         check_rc(unsafe {
-            glm5_kernels::glm5_qgdn_prefill(
+            breadgin_kernels::breadgin_qgdn_prefill(
                 d_q.as_ptr(), d_k.as_ptr(), d_v.as_ptr(), d_g.as_f32_ptr(), d_beta.as_f32_ptr(),
                 d_state.as_f32_mut_ptr(), d_out.as_mut_ptr(), s as i32, 1, HK as i32, HV as i32,
             )
@@ -837,7 +837,7 @@ fn qgdn_microbench() {
     let t0 = std::time::Instant::now();
     for _ in 0..iters {
         check_rc(unsafe {
-            glm5_kernels::glm5_qgdn_prefill(
+            breadgin_kernels::breadgin_qgdn_prefill(
                 d_q.as_ptr(), d_k.as_ptr(), d_v.as_ptr(), d_g.as_f32_ptr(), d_beta.as_f32_ptr(),
                 d_state.as_f32_mut_ptr(), d_out.as_mut_ptr(), s as i32, 1, HK as i32, HV as i32,
             )

@@ -49,7 +49,7 @@ def decode_tests(raw_field: str) -> list[dict]:
 def load_stratified_lcb(per_diff: int = 10, cleanup_after: bool = False):
     if not os.path.exists(CACHE_PATH):
         print(f"Downloading official LiveCodeBench v6 (test6.jsonl, ~134 MB)...", flush=True)
-        req = urllib.request.Request(LCB_V6_URL, headers={"User-Agent": "glm53f-sm80-bench"})
+        req = urllib.request.Request(LCB_V6_URL, headers={"User-Agent": "breadgin-bench"})
         with urllib.request.urlopen(req, timeout=180) as r, open(CACHE_PATH, "wb") as f:
             while True:
                 chunk = r.read(1024 * 1024)
@@ -340,7 +340,7 @@ def main():
     ap.add_argument("--difficulties", nargs="+", default=["easy", "medium", "hard"])
     ap.add_argument("--max-tokens", type=int, default=8192)
     ap.add_argument("--models", nargs="+", default=["glm-5.3-flash@low", "glm-5.3-flash-pro@high"])
-    ap.add_argument("--out", default="/home/chleba/glm53f-sm80/evidence/livecodebench-v6-report.json")
+    ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "evidence", "livecodebench-v6-report.json"))
     ap.add_argument("--cleanup", action="store_true")
     args = ap.parse_args()
 

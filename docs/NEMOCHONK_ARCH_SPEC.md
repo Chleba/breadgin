@@ -4,7 +4,7 @@ Verified 2026-12-18 against:
 - Real HuggingFace snapshot `734979ee6f2e51b194a223139ce58b00f7a6dde2` (`params.json`, `consolidated.safetensors.index.json`, all 4 shard headers + sampled weight bytes, `tekken.json` v15)
 - Upstream vLLM reference PR [`vllm-project/vllm#75326`](https://github.com/vllm-project/vllm/pull/75326) (`b4ba5f85`)
 - Upstream `mistralai/mistral-common` (`InstructTokenizerV15` + `tests/unit/tokens/tokenizers/instruct/test_v15.py`)
-- This engine (`glm53f-sm80`: `crates/engine`, `crates/server`, `cuda/glm5_kernels.cu`, `evidence/hardware.json`)
+- This engine (`breadgin`: `crates/engine`, `crates/server`, `cuda/breadgin_kernels.cu`, `evidence/hardware.json`)
 
 Companion roadmap: [NEMOCHONK_PORT_PLAN.md](file:///home/chleba/glm5.3-flash-sm80/docs/NEMOCHONK_PORT_PLAN.md).
 
@@ -193,7 +193,7 @@ Forward pass on `x = mixer_in [S, 3072]`:
    u[j] = f32(o[t, h, j]) * silu(f32(gate[t, h, j]))
    y[t, h, j] = round_bf16( u[j] * rsqrt(mean_j(u[j]^2) + 1e-5) * f32(o_norm.weight[h * 64 + j]) )
    ```
-   *(Contrast with GLM's `glm5_rmsnorm_gated_bf16`, which normalizes BEFORE gating, uses sigmoid, and shares a `[head_dim]` weight across heads!)*
+   *(Contrast with GLM's `breadgin_rmsnorm_gated_bf16`, which normalizes BEFORE gating, uses sigmoid, and shares a `[head_dim]` weight across heads!)*
 7. Output projection: `mixer_out = y @ wo^T` `[S, 3072]`.
 
 ### 3.6 DSA — DeepSeek Sparse MQA + Lightning Indexer (8 `*` layers)
@@ -252,11 +252,11 @@ Rules verified from `InstructTokenizerV13` / `InstructTokenizerV15`:
 
 ## 5. SM 8.0 Kernel Inventory (Phase 1 Implementation Blueprint)
 
-New kernels go into `cuda/nemochonk_kernels.cu` (compiled into `libglm5_sm80.a`, `sm_80` SASS verified via `cuobjdump`) with C FFI in `cuda/glm5_kernels.h` and Rust bindings in `crates/kernels/src/lib.rs`:
+New kernels go into `cuda/nemochonk_kernels.cu` (compiled into `libbreadgin_sm80.a`, `sm_80` SASS verified via `cuobjdump`) with C FFI in `cuda/breadgin_kernels.h` and Rust bindings in `crates/kernels/src/lib.rs`:
 
 | Kernel | Reuses / Replaces | Shape & Smem Budget (SM 8.0) |
 |---|---|---|
-| `nemochonk_wide_residual_write_read_rmsnorm_bf16` | New (~50 LoC); `glm5_mhc_expand_bf16(..., H=3, D=3072)` reused for embed | `S` blocks × 256 threads; optional write (1 or 2 updates) + up to 2 reads + RMSNorm in 1 pass |
+| `nemochonk_wide_residual_write_read_rmsnorm_bf16` | New (~50 LoC); `breadgin_mhc_expand_bf16(..., H=3, D=3072)` reused for embed | `S` blocks × 256 threads; optional write (1 or 2 updates) + up to 2 reads + RMSNorm in 1 pass |
 | `nemochonk_clamped_relu2_bf16` | New (~20 LoC) | Vectorized BF16x2 elementwise `relu(16 * tanh(x/16))^2` |
 | `nemochonk_rmsnorm_gated_mamba2_bf16` | New (~40 LoC) | 1 warp/head (`head_dim=64`), `RMSNorm(x * silu(gate)) * w[h*64 + d]` |
 | `nemochonk_gdp_gates_f32` | New (~25 LoC) | FP32 `g = -exp(A_log) * softplus(decay + dt_bias)` + `beta = sigmoid(beta_raw)` |

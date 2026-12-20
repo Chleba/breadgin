@@ -24,7 +24,7 @@ SYSTEM_PROMPT = (
 
 def load_dataset():
     if not os.path.exists(CACHE_PATH):
-        req = urllib.request.Request(HE_PLUS_URL, headers={"User-Agent": "glm53f-sm80-bench"})
+        req = urllib.request.Request(HE_PLUS_URL, headers={"User-Agent": "breadgin-bench"})
         with urllib.request.urlopen(req, timeout=60) as r:
             with open(CACHE_PATH, "wb") as f:
                 f.write(r.read())
@@ -228,7 +228,7 @@ def main():
     ap.add_argument("--pro-rescue", action="store_true", help="Re-run all HumanEval+ failures using glm-5.3-flash-pro")
     ap.add_argument("--max-tokens", type=int, default=4096)
     ap.add_argument("--concurrency", type=int, default=4)
-    ap.add_argument("--out", default="/home/chleba/glm53f-sm80/evidence/humaneval-plus-report.json")
+    ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "evidence", "humaneval-plus-report.json"))
     args = ap.parse_args()
 
     tasks = load_dataset()

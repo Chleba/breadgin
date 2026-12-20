@@ -1,20 +1,20 @@
 //! DP2c decode-perf parity gates (qwen4-only kernel variants):
-//! 1. `glm5_qhc_fused_down` + `glm5_qhc_fused_up` (GLM5_HC_FUSED=1) vs the
+//! 1. `breadgin_qhc_fused_down` + `breadgin_qhc_fused_up` (BREADGIN_HC_FUSED=1) vs the
 //!    unfused 7-launch hyper-connection mix chain: `normed` must be BITWISE
 //!    identical (the fused kernel replicates qhc_norm's reduction order);
 //!    low/mixw/mixed/inj within tolerance (different accumulation orders —
 //!    re-baselined by design, losslessness gates are the arbiter); plus fused
 //!    row-invariance (S=1 rows bitwise vs the S=4 launch) and run-to-run
 //!    determinism.
-//! 2. `glm5_qgdn_proj_grouped` (GLM5_GDN_PROJ_GROUP=1) vs 4x
-//!    `glm5_linear_bf16_q4`: BITWISE for M=1 and M=4 (the grouped kernel runs
+//! 2. `breadgin_qgdn_proj_grouped` (BREADGIN_GDN_PROJ_GROUP=1) vs 4x
+//!    `breadgin_linear_bf16_q4`: BITWISE for M=1 and M=4 (the grouped kernel runs
 //!    body copies of exactly the kernels the unfused dispatch launches).
-//! 3. `glm5_lm_head_fast` (GLM5_HEAD_FAST=1) vs `glm5_linear_bf16_to_f32_sinv`:
+//! 3. `breadgin_lm_head_fast` (BREADGIN_HEAD_FAST=1) vs `breadgin_linear_bf16_to_f32_sinv`:
 //!    tolerance + row-invariance (bitwise) + run-to-run determinism.
 //!
-//! Run: cargo test --release -p glm5-engine --test qwen4_dp2c_kernels
+//! Run: cargo test --release -p breadgin-engine --test qwen4_dp2c_kernels
 
-use glm5_kernels::{device_count, set_device, sync_device, DeviceBuf};
+use breadgin_kernels::{device_count, set_device, sync_device, DeviceBuf};
 
 fn check_rc(rc: i32) {
     assert_eq!(rc, 0, "kernel launch failed: rc={rc}");
@@ -122,33 +122,33 @@ fn hc_chain_unfused(dev: i32, s: usize, x: &DeviceBuf, w_norm: &DeviceBuf,
     let mixed = DeviceBuf::alloc(dev, s * HC_D * 2).unwrap();
     let inj = DeviceBuf::alloc(dev, s * 16 * 2).unwrap();
     unsafe {
-        check_rc(glm5_kernels::glm5_qhc_norm(
+        check_rc(breadgin_kernels::breadgin_qhc_norm(
             x.as_ptr(), w_norm.as_ptr(), normed.as_mut_ptr(),
             s as i32, HC_HCD as i32, HC_D as i32, HC_EPS,
         ));
-        check_rc(glm5_kernels::glm5_linear_bf16_q4(
+        check_rc(breadgin_kernels::breadgin_linear_bf16_q4(
             std::ptr::null_mut(), normed.as_ptr(), w_down.as_ptr(), low.as_mut_ptr(),
             s as i32, HC_LR as i32, HC_HCD as i32,
         ));
-        check_rc(glm5_kernels::glm5_qhc_silu_div(
+        check_rc(breadgin_kernels::breadgin_qhc_silu_div(
             low.as_ptr(), low.as_mut_ptr(), (s * HC_LR) as i64, HC_HC as f32,
         ));
-        check_rc(glm5_kernels::glm5_linear_bf16_q4(
+        check_rc(breadgin_kernels::breadgin_linear_bf16_q4(
             std::ptr::null_mut(), low.as_ptr(), w_up.as_ptr(), mixw.as_mut_ptr(),
             s as i32, HC_HCD as i32, HC_LR as i32,
         ));
-        check_rc(glm5_kernels::glm5_qhc_sigmoid(
+        check_rc(breadgin_kernels::breadgin_qhc_sigmoid(
             mixw.as_ptr(), mixw.as_mut_ptr(), (s * HC_HCD) as i64,
         ));
-        check_rc(glm5_kernels::glm5_qhc_mix_mean(
+        check_rc(breadgin_kernels::breadgin_qhc_mix_mean(
             mixw.as_ptr(), normed.as_ptr(), mixed.as_mut_ptr(),
             s as i32, HC_HC as i32, HC_D as i32,
         ));
-        check_rc(glm5_kernels::glm5_linear_bf16_q4(
+        check_rc(breadgin_kernels::breadgin_linear_bf16_q4(
             std::ptr::null_mut(), normed.as_ptr(), w_inj.as_ptr(), inj.as_mut_ptr(),
             s as i32, 16, HC_HCD as i32,
         ));
-        check_rc(glm5_kernels::glm5_qhc_sigmoid2_div(
+        check_rc(breadgin_kernels::breadgin_qhc_sigmoid2_div(
             inj.as_ptr(), inj.as_mut_ptr(), (s * 16) as i64, HC_HC as f32,
         ));
     }
@@ -171,12 +171,12 @@ fn hc_chain_fused(dev: i32, s: usize, x: &DeviceBuf, w_norm: &DeviceBuf,
     let inj = DeviceBuf::alloc(dev, s * 16 * 2).unwrap();
     let inv_rms = DeviceBuf::alloc(dev, s * HC_HC * 4).unwrap();
     unsafe {
-        check_rc(glm5_kernels::glm5_qhc_fused_down(
+        check_rc(breadgin_kernels::breadgin_qhc_fused_down(
             x.as_ptr(), w_norm.as_ptr(), w_down.as_ptr(),
             inv_rms.as_f32_mut_ptr(), normed.as_mut_ptr(), low.as_mut_ptr(),
             s as i32, HC_D as i32, HC_HC as i32, HC_LR as i32, HC_EPS,
         ));
-        check_rc(glm5_kernels::glm5_qhc_fused_up(
+        check_rc(breadgin_kernels::breadgin_qhc_fused_up(
             normed.as_ptr(), w_up.as_ptr(), w_inj.as_ptr(),
             low.as_ptr(), mixw.as_mut_ptr(), mixed.as_mut_ptr(), inj.as_mut_ptr(),
             s as i32, HC_D as i32, HC_HC as i32, HC_LR as i32,
@@ -263,7 +263,7 @@ fn qwen4_hc_fused_chain_parity() {
 }
 
 // ===========================================================================
-// 2. Grouped GDN in-projections vs 4x glm5_linear_bf16_q4 (BITWISE)
+// 2. Grouped GDN in-projections vs 4x breadgin_linear_bf16_q4 (BITWISE)
 // ===========================================================================
 
 const GDN_K: usize = 2048;
@@ -290,19 +290,19 @@ fn gdn_proj_case(dev: i32, m: usize, rng: &mut Rng) {
     let y_b_u = DeviceBuf::alloc(dev, m * GDN_N_B * 2).unwrap();
     let y_z_u = DeviceBuf::alloc(dev, m * GDN_N_Z * 2).unwrap();
     unsafe {
-        check_rc(glm5_kernels::glm5_linear_bf16_q4(
+        check_rc(breadgin_kernels::breadgin_linear_bf16_q4(
             std::ptr::null_mut(), x_b.as_ptr(), w_qkv_b.as_ptr(), y_qkv_u.as_mut_ptr(),
             m as i32, GDN_N_QKV as i32, GDN_K as i32,
         ));
-        check_rc(glm5_kernels::glm5_linear_bf16_q4(
+        check_rc(breadgin_kernels::breadgin_linear_bf16_q4(
             std::ptr::null_mut(), x_b.as_ptr(), w_a_b.as_ptr(), y_a_u.as_mut_ptr(),
             m as i32, GDN_N_A as i32, GDN_K as i32,
         ));
-        check_rc(glm5_kernels::glm5_linear_bf16_q4(
+        check_rc(breadgin_kernels::breadgin_linear_bf16_q4(
             std::ptr::null_mut(), x_b.as_ptr(), w_b_b.as_ptr(), y_b_u.as_mut_ptr(),
             m as i32, GDN_N_B as i32, GDN_K as i32,
         ));
-        check_rc(glm5_kernels::glm5_linear_bf16_q4(
+        check_rc(breadgin_kernels::breadgin_linear_bf16_q4(
             std::ptr::null_mut(), x_b.as_ptr(), w_z_b.as_ptr(), y_z_u.as_mut_ptr(),
             m as i32, GDN_N_Z as i32, GDN_K as i32,
         ));
@@ -313,7 +313,7 @@ fn gdn_proj_case(dev: i32, m: usize, rng: &mut Rng) {
     let y_b_g = DeviceBuf::alloc(dev, m * GDN_N_B * 2).unwrap();
     let y_z_g = DeviceBuf::alloc(dev, m * GDN_N_Z * 2).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_qgdn_proj_grouped(
+        breadgin_kernels::breadgin_qgdn_proj_grouped(
             x_b.as_ptr(),
             w_qkv_b.as_ptr(), y_qkv_g.as_mut_ptr(), GDN_N_QKV as i32,
             w_a_b.as_ptr(), y_a_g.as_mut_ptr(), GDN_N_A as i32,
@@ -347,7 +347,7 @@ fn qwen4_gdn_proj_grouped_bitwise() {
 }
 
 // ===========================================================================
-// 3. lm_head fast GEMV vs glm5_linear_bf16_to_f32_sinv
+// 3. lm_head fast GEMV vs breadgin_linear_bf16_to_f32_sinv
 // ===========================================================================
 
 const HEAD_N: usize = 4096; // subsampled vocab (kernel is N-generic)
@@ -361,14 +361,14 @@ fn head_case(dev: i32, m: usize, rng: &mut Rng) {
 
     let y_sinv = DeviceBuf::alloc(dev, m * HEAD_N * 4).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_linear_bf16_to_f32_sinv(
+        breadgin_kernels::breadgin_linear_bf16_to_f32_sinv(
             std::ptr::null_mut(), x_b.as_ptr(), w_b.as_ptr(), y_sinv.as_f32_mut_ptr(),
             m as i32, HEAD_N as i32, HEAD_K as i32,
         )
     });
     let y_fast = DeviceBuf::alloc(dev, m * HEAD_N * 4).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_lm_head_fast(
+        breadgin_kernels::breadgin_lm_head_fast(
             x_b.as_ptr(), w_b.as_ptr(), y_fast.as_f32_mut_ptr(),
             m as i32, HEAD_N as i32, HEAD_K as i32,
         )
@@ -402,7 +402,7 @@ fn head_case(dev: i32, m: usize, rng: &mut Rng) {
         let x_row_b = upload_bf16(dev, &x_row);
         let y_solo = DeviceBuf::alloc(dev, HEAD_N * 4).unwrap();
         check_rc(unsafe {
-            glm5_kernels::glm5_lm_head_fast(
+            breadgin_kernels::breadgin_lm_head_fast(
                 x_row_b.as_ptr(), w_b.as_ptr(), y_solo.as_f32_mut_ptr(),
                 1, HEAD_N as i32, HEAD_K as i32,
             )
@@ -419,7 +419,7 @@ fn head_case(dev: i32, m: usize, rng: &mut Rng) {
     // Run-to-run determinism (bitwise).
     let y_fast2 = DeviceBuf::alloc(dev, m * HEAD_N * 4).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_lm_head_fast(
+        breadgin_kernels::breadgin_lm_head_fast(
             x_b.as_ptr(), w_b.as_ptr(), y_fast2.as_f32_mut_ptr(),
             m as i32, HEAD_N as i32, HEAD_K as i32,
         )

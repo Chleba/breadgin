@@ -555,7 +555,7 @@ mod tests {
     }
 
     /// Real-snapshot check against the downloaded consolidated index.
-    /// `cargo test -p glm5-engine nemochonk -- --ignored --nocapture`
+    /// `cargo test -p breadgin-engine nemochonk -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn real_index_classification_and_stages() {

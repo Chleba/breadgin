@@ -1,16 +1,16 @@
 //! DP2 decode-perf parity gates (qwen4-only kernel variants):
-//! 1. `glm5_qsa_indexer_topk_par` (GLM5_QSA_TOPK_PAR=1) must select BITWISE
-//!    identically to the shared serial-argmax `glm5_qsa_indexer_topk` —
+//! 1. `breadgin_qsa_indexer_topk_par` (BREADGIN_QSA_TOPK_PAR=1) must select BITWISE
+//!    identically to the shared serial-argmax `breadgin_qsa_indexer_topk` —
 //!    randomized score tables incl. tie-heavy and all-tied pools.
-//! 2. `glm5_qwen4_moe_gemv` (GLM5_MOE_GEMV=1) consumes the SAME Marlin-repacked
-//!    weight layout: cross-checked against `glm5_moe_w4a16_marlin_gpu_deterministic`
+//! 2. `breadgin_qwen4_moe_gemv` (BREADGIN_MOE_GEMV=1) consumes the SAME Marlin-repacked
+//!    weight layout: cross-checked against `breadgin_moe_w4a16_marlin_gpu_deterministic`
 //!    (tolerance — FP32 products vs FP16 mma) and against a CPU reference of the
 //!    full GEMV math decoded independently from the repacked buffers; plus
 //!    run-to-run determinism (bitwise).
 //!
-//! Run: cargo test --release -p glm5-engine --test qwen4_dp2_kernels
+//! Run: cargo test --release -p breadgin-engine --test qwen4_dp2_kernels
 
-use glm5_kernels::{device_count, set_device, sync_device, DeviceBuf};
+use breadgin_kernels::{device_count, set_device, sync_device, DeviceBuf};
 use std::os::raw::c_void;
 
 fn check_rc(rc: i32) {
@@ -140,12 +140,12 @@ fn run_topk_case(name: &str, dev: i32, max_blocks: usize, past: usize, pool: &[f
     let past_buf = upload_i32(dev, &[past as i32]);
 
     unsafe {
-        check_rc(glm5_kernels::glm5_qsa_indexer_topk(
+        check_rc(breadgin_kernels::breadgin_qsa_indexer_topk(
             q_buf.as_ptr(), pool_buf.as_ptr(),
             past_buf.as_i32_ptr(), indices_ser.as_i32_mut_ptr(),
             s as i32, 1, max_blocks as i32,
         ));
-        check_rc(glm5_kernels::glm5_qsa_indexer_topk_par(
+        check_rc(breadgin_kernels::breadgin_qsa_indexer_topk_par(
             q_buf.as_ptr(), pool_buf.as_ptr(),
             past_buf.as_i32_ptr(), indices_par.as_i32_mut_ptr(),
             s as i32, 1, max_blocks as i32,

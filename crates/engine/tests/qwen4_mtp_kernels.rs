@@ -3,9 +3,9 @@
 //! CPU reference implements the RESOLVED formula (design doc §2) in plain f32
 //! with bf16 rounding at storage boundaries — the same convention as the
 //! qwen4_{gdn,qsa,router_hc_ple} tests. Kernel semantics encoded here:
-//! - `glm5_qhc_norm`: grouped RMSNorm with (1 + w) weight semantics (f32 math,
+//! - `breadgin_qhc_norm`: grouped RMSNorm with (1 + w) weight semantics (f32 math,
 //!   bf16 out) — used for pre_fc_norm_hidden/embedding and all HC norms.
-//! - `glm5_qsa_head_norm`: per-head RMSNorm with PLAIN w (the main model's QSA
+//! - `breadgin_qsa_head_norm`: per-head RMSNorm with PLAIN w (the main model's QSA
 //!   convention, inherited by the drafter — see design doc §2 norm note).
 //! - GEMMs: bf16 in, f32 accumulate; bf16 out for bf16 kernels, f32 out for
 //!   the `*_to_f32` variants (router logits, expert down, lm_head).
@@ -21,10 +21,10 @@
 //!     state continuity;
 //! (e) real-checkpoint loader test (all 31 mtp tensors, shape-validated).
 
-use glm5_engine::config::TextConfig;
-use glm5_engine::mtp::{MtpDrafter, MtpSlotState, MtpWeights};
-use glm5_engine::safetensors::{bf16_bytes_to_f32_vec, f32_slice_to_bf16_bytes, round_bf16};
-use glm5_kernels::{device_count, set_device, sync_device, DeviceBuf};
+use breadgin_engine::config::TextConfig;
+use breadgin_engine::mtp::{MtpDrafter, MtpSlotState, MtpWeights};
+use breadgin_engine::safetensors::{bf16_bytes_to_f32_vec, f32_slice_to_bf16_bytes, round_bf16};
+use breadgin_kernels::{device_count, set_device, sync_device, DeviceBuf};
 use std::path::Path;
 
 const D: usize = 2048;
@@ -76,7 +76,7 @@ impl Rng {
 // CPU reference — norms / activations
 // ---------------------------------------------------------------------------
 
-/// Grouped RMSNorm with (1 + w) semantics (glm5_qhc_norm).
+/// Grouped RMSNorm with (1 + w) semantics (breadgin_qhc_norm).
 fn cpu_grouped_rmsnorm(x: &[f32], w: &[f32], c: usize, g: usize, eps: f32) -> Vec<f32> {
     let mut out = vec![0.0f32; x.len()];
     for seg in 0..x.len() / g {
@@ -91,7 +91,7 @@ fn cpu_grouped_rmsnorm(x: &[f32], w: &[f32], c: usize, g: usize, eps: f32) -> Ve
     out
 }
 
-/// Per-head RMSNorm with PLAIN w (glm5_qsa_head_norm).
+/// Per-head RMSNorm with PLAIN w (breadgin_qsa_head_norm).
 fn cpu_head_norm(x: &[f32], w: &[f32], heads: usize, d: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; x.len()];
     for h in 0..heads {
@@ -120,7 +120,7 @@ fn cpu_gemm(x: &[f32], w: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
     out
 }
 
-/// f32-output GEMM (glm5_linear_bf16_to_f32 / _sinv): no output rounding.
+/// f32-output GEMM (breadgin_linear_bf16_to_f32 / _sinv): no output rounding.
 fn cpu_gemm_f32(x: &[f32], w: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; m * n];
     for r in 0..m {
@@ -139,7 +139,7 @@ fn silu(v: f32) -> f32 {
     v / (1.0 + (-v).exp())
 }
 
-/// glm5_qhc_silu_div: y = round_bf16(silu(x / div)).
+/// breadgin_qhc_silu_div: y = round_bf16(silu(x / div)).
 fn cpu_silu_div(x: &[f32], div: f32) -> Vec<f32> {
     x.iter().map(|v| round_bf16(silu(v / div))).collect()
 }
@@ -148,12 +148,12 @@ fn cpu_sigmoid(x: &[f32]) -> Vec<f32> {
     x.iter().map(|v| round_bf16(1.0 / (1.0 + (-v).exp()))).collect()
 }
 
-/// glm5_qhc_sigmoid2_div: y = round_bf16(2 * sigmoid(x / div)).
+/// breadgin_qhc_sigmoid2_div: y = round_bf16(2 * sigmoid(x / div)).
 fn cpu_sigmoid2_div(x: &[f32], div: f32) -> Vec<f32> {
     x.iter().map(|v| round_bf16(2.0 / (1.0 + (-v / div).exp()))).collect()
 }
 
-/// glm5_qhc_mix_mean: mixed[t, d] = round_bf16(mean_b mixw[t, b, d] * normed[t, b, d]).
+/// breadgin_qhc_mix_mean: mixed[t, d] = round_bf16(mean_b mixw[t, b, d] * normed[t, b, d]).
 fn cpu_mix_mean(mix_w: &[f32], normed: &[f32], s: usize, hc: usize, h: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; s * h];
     for t in 0..s {
@@ -169,7 +169,7 @@ fn cpu_mix_mean(mix_w: &[f32], normed: &[f32], s: usize, hc: usize, h: usize) ->
     out
 }
 
-/// glm5_qhc_inject_apply: out[t, b, d] = round_bf16(hyper + layer_out * inj_w[t, b]).
+/// breadgin_qhc_inject_apply: out[t, b, d] = round_bf16(hyper + layer_out * inj_w[t, b]).
 fn cpu_inject_apply(hyper: &[f32], layer_out: &[f32], inj_w: &[f32], s: usize, hc: usize, h: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; s * hc * h];
     for t in 0..s {
@@ -183,7 +183,7 @@ fn cpu_inject_apply(hyper: &[f32], layer_out: &[f32], inj_w: &[f32], s: usize, h
     out
 }
 
-/// glm5_clamped_swiglu_fused_bf16 (limit 0): out[i] = round_bf16(silu(gu[i]) * gu[inter + i]).
+/// breadgin_clamped_swiglu_fused_bf16 (limit 0): out[i] = round_bf16(silu(gu[i]) * gu[inter + i]).
 fn cpu_swiglu_fused(gu: &[f32], inter: usize) -> Vec<f32> {
     (0..inter).map(|i| round_bf16(silu(gu[i]) * gu[inter + i])).collect()
 }
@@ -829,8 +829,8 @@ fn build_synthetic(dev: i32) -> Result<SynthW, String> {
         bytes.resize(16 * HCD * 2, 0);
         DeviceBuf::from_bytes(dev, &bytes)
     };
-    let dev_hc = |dev: i32, hc: &CpuHc, with_inj: bool| -> Result<glm5_engine::model::Qwen4HcWeights, String> {
-        Ok(glm5_engine::model::Qwen4HcWeights {
+    let dev_hc = |dev: i32, hc: &CpuHc, with_inj: bool| -> Result<breadgin_engine::model::Qwen4HcWeights, String> {
+        Ok(breadgin_engine::model::Qwen4HcWeights {
             block_inject: if with_inj { Some(inj_pad(dev, &hc.inj)?) } else { None },
             hc_norm: upload_bf16(dev, &hc.norm)?,
             mix_down: upload_bf16(dev, &hc.down)?,
@@ -846,7 +846,7 @@ fn build_synthetic(dev: i32) -> Result<SynthW, String> {
         mixer: dev_hc(dev, &mixer, false)?,
         hc_attn: dev_hc(dev, &hc_attn, true)?,
         hc_ffn: dev_hc(dev, &hc_ffn, true)?,
-        attn: glm5_engine::model::QsaWeights {
+        attn: breadgin_engine::model::QsaWeights {
             q_proj: upload_bf16(dev, &attn.q)?,
             k_proj: upload_bf16(dev, &attn.k)?,
             v_proj: upload_bf16(dev, &attn.v)?,
@@ -860,7 +860,7 @@ fn build_synthetic(dev: i32) -> Result<SynthW, String> {
         router_weight: upload_bf16(dev, &router)?,
         experts_gate_up: upload_bf16(dev, &exp_gu)?,
         experts_down: upload_bf16(dev, &exp_dn)?,
-        shared: glm5_engine::model::DenseMlpWeights {
+        shared: breadgin_engine::model::DenseMlpWeights {
             gate_up_proj: upload_bf16(dev, &shared_gu)?,
             down_proj: upload_bf16(dev, &shared_dn)?,
         },
@@ -1035,13 +1035,13 @@ fn mtp_qsa_stack_parity() {
         let max_blocks = MAX_SEQ / GROUP;
 
         check_rc(unsafe {
-            glm5_kernels::glm5_qsa_rope(
+            breadgin_kernels::breadgin_qsa_rope(
                 d_q.as_mut_ptr(), d_k.as_mut_ptr(), d_cos.as_f32_ptr(), d_sin.as_f32_ptr(),
                 s as i32, 1, HQ as i32, HKV as i32, HD as i32,
             )
         });
         check_rc(unsafe {
-            glm5_kernels::glm5_qsa_rope(
+            breadgin_kernels::breadgin_qsa_rope(
                 d_qi.as_mut_ptr(), std::ptr::null_mut(), d_cos.as_f32_ptr(), d_sin.as_f32_ptr(),
                 s as i32, 1, IH as i32, 0, ID as i32,
             )
@@ -1050,7 +1050,7 @@ fn mtp_qsa_stack_parity() {
         let tail_k = DeviceBuf::alloc_zeroed(dev, TAIL * ID * 2).unwrap();
         let tail_cs = DeviceBuf::alloc_zeroed(dev, TAIL * 2 * ROT * 4).unwrap();
         check_rc(unsafe {
-            glm5_kernels::glm5_qsa_pool_append(
+            breadgin_kernels::breadgin_qsa_pool_append(
                 d_kraw.as_ptr(), d_cos.as_f32_ptr(), d_sin.as_f32_ptr(),
                 tail_k.as_mut_ptr(), tail_cs.as_f32_mut_ptr(),
                 d_past.as_i32_ptr(), pool.as_mut_ptr(), d_wkln.as_ptr(),
@@ -1062,7 +1062,7 @@ fn mtp_qsa_stack_parity() {
         // max_blocks visible ones.
         let d_idx = DeviceBuf::alloc(dev, s * NI * 4).unwrap();
         check_rc(unsafe {
-            glm5_kernels::glm5_qsa_indexer_topk(
+            breadgin_kernels::breadgin_qsa_indexer_topk(
                 d_qi.as_ptr(), pool.as_ptr(), d_past.as_i32_ptr(),
                 d_idx.as_i32_mut_ptr(), s as i32, 1, max_blocks as i32,
             )
@@ -1071,7 +1071,7 @@ fn mtp_qsa_stack_parity() {
         let v_cache = DeviceBuf::alloc_zeroed(dev, HKV * MAX_SEQ * HD * 2).unwrap();
         let d_v = upload_bf16(dev, &v).unwrap();
         check_rc(unsafe {
-            glm5_kernels::glm5_qsa_cache_append(
+            breadgin_kernels::breadgin_qsa_cache_append(
                 d_k.as_ptr(), d_v.as_ptr(),
                 k_cache.as_mut_ptr(), v_cache.as_mut_ptr(),
                 d_past.as_i32_ptr(), s as i32, HKV as i32, HD as i32, MAX_SEQ as i32,
@@ -1079,7 +1079,7 @@ fn mtp_qsa_stack_parity() {
         });
         let d_out = DeviceBuf::alloc(dev, s * HQ * HD * 2).unwrap();
         check_rc(unsafe {
-            glm5_kernels::glm5_qsa_attn(
+            breadgin_kernels::breadgin_qsa_attn(
                 d_q.as_ptr(), k_cache.as_ptr(), v_cache.as_ptr(),
                 d_idx.as_i32_ptr(), d_out.as_mut_ptr(),
                 s as i32, 1, MAX_SEQ as i32, HQ as i32, HKV as i32,
@@ -1124,13 +1124,13 @@ fn run_qsa_stack_gpu(
     let max_blocks = MAX_SEQ / GROUP;
 
     check_rc(unsafe {
-        glm5_kernels::glm5_qsa_rope(
+        breadgin_kernels::breadgin_qsa_rope(
             d_q.as_mut_ptr(), d_k.as_mut_ptr(), d_cos.as_f32_ptr(), d_sin.as_f32_ptr(),
             s as i32, 1, HQ as i32, HKV as i32, HD as i32,
         )
     });
     check_rc(unsafe {
-        glm5_kernels::glm5_qsa_rope(
+        breadgin_kernels::breadgin_qsa_rope(
             d_qi.as_mut_ptr(), std::ptr::null_mut(), d_cos.as_f32_ptr(), d_sin.as_f32_ptr(),
             s as i32, 1, IH as i32, 0, ID as i32,
         )
@@ -1139,7 +1139,7 @@ fn run_qsa_stack_gpu(
     let tail_k = DeviceBuf::alloc_zeroed(dev, TAIL * ID * 2)?;
     let tail_cs = DeviceBuf::alloc_zeroed(dev, TAIL * 2 * ROT * 4)?;
     check_rc(unsafe {
-        glm5_kernels::glm5_qsa_pool_append(
+        breadgin_kernels::breadgin_qsa_pool_append(
             d_kraw.as_ptr(), d_cos.as_f32_ptr(), d_sin.as_f32_ptr(),
             tail_k.as_mut_ptr(), tail_cs.as_f32_mut_ptr(),
             d_past.as_i32_ptr(), pool.as_mut_ptr(), d_wkln.as_ptr(),
@@ -1149,14 +1149,14 @@ fn run_qsa_stack_gpu(
     let d_idx = DeviceBuf::alloc(dev, s * NI * 4)?;
     if topk_mtp {
         check_rc(unsafe {
-            glm5_kernels::glm5_qsa_indexer_topk_mtp(
+            breadgin_kernels::breadgin_qsa_indexer_topk_mtp(
                 d_qi.as_ptr(), pool.as_ptr(), d_past.as_i32_ptr(),
                 d_idx.as_i32_mut_ptr(), s as i32, 1, max_blocks as i32,
             )
         });
     } else {
         check_rc(unsafe {
-            glm5_kernels::glm5_qsa_indexer_topk(
+            breadgin_kernels::breadgin_qsa_indexer_topk(
                 d_qi.as_ptr(), pool.as_ptr(), d_past.as_i32_ptr(),
                 d_idx.as_i32_mut_ptr(), s as i32, 1, max_blocks as i32,
             )
@@ -1166,7 +1166,7 @@ fn run_qsa_stack_gpu(
     let v_cache = DeviceBuf::alloc_zeroed(dev, HKV * MAX_SEQ * HD * 2)?;
     let d_v = upload_bf16(dev, v)?;
     check_rc(unsafe {
-        glm5_kernels::glm5_qsa_cache_append(
+        breadgin_kernels::breadgin_qsa_cache_append(
             d_k.as_ptr(), d_v.as_ptr(),
             k_cache.as_mut_ptr(), v_cache.as_mut_ptr(),
             d_past.as_i32_ptr(), s as i32, HKV as i32, HD as i32, MAX_SEQ as i32,
@@ -1175,7 +1175,7 @@ fn run_qsa_stack_gpu(
     let d_out = DeviceBuf::alloc(dev, s * HQ * HD * 2)?;
     if attn_mtp {
         check_rc(unsafe {
-            glm5_kernels::glm5_qsa_attn_mtp(
+            breadgin_kernels::breadgin_qsa_attn_mtp(
                 d_q.as_ptr(), k_cache.as_ptr(), v_cache.as_ptr(),
                 d_idx.as_i32_ptr(), d_out.as_mut_ptr(),
                 s as i32, 1, MAX_SEQ as i32, HQ as i32, HKV as i32,
@@ -1183,7 +1183,7 @@ fn run_qsa_stack_gpu(
         });
     } else {
         check_rc(unsafe {
-            glm5_kernels::glm5_qsa_attn(
+            breadgin_kernels::breadgin_qsa_attn(
                 d_q.as_ptr(), k_cache.as_ptr(), v_cache.as_ptr(),
                 d_idx.as_i32_ptr(), d_out.as_mut_ptr(),
                 s as i32, 1, MAX_SEQ as i32, HQ as i32, HKV as i32,
@@ -1313,7 +1313,7 @@ fn mtp_qsa_mtp_variant_parity() {
         let d_past2 = DeviceBuf::from_bytes(dev, &i32_bytes(&[past2 as i32])).unwrap();
         let d_idx2 = DeviceBuf::alloc(dev, NI * 4).unwrap();
         check_rc(unsafe {
-            glm5_kernels::glm5_qsa_indexer_topk(
+            breadgin_kernels::breadgin_qsa_indexer_topk(
                 d_qi2.as_ptr(), d_pool2.as_ptr(), d_past2.as_i32_ptr(),
                 d_idx2.as_i32_mut_ptr(), 1, 1, mb2 as i32,
             )
@@ -1325,7 +1325,7 @@ fn mtp_qsa_mtp_variant_parity() {
             .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         check_rc(unsafe {
-            glm5_kernels::glm5_qsa_indexer_topk_mtp(
+            breadgin_kernels::breadgin_qsa_indexer_topk_mtp(
                 d_qi2.as_ptr(), d_pool2.as_ptr(), d_past2.as_i32_ptr(),
                 d_idx2.as_i32_mut_ptr(), 1, 1, mb2 as i32,
             )
@@ -1511,7 +1511,7 @@ fn mtp_real_checkpoint_loads() {
     });
 }
 
-/// (f) glm5_qwen4_moe_scatter_add — bitwise parity vs the host accumulation
+/// (f) breadgin_qwen4_moe_scatter_add — bitwise parity vs the host accumulation
 /// the GPU kernel replaced (per-token k-ascending f32 accumulation, the exact
 /// order the old host loop used: acc[t*D+i] += wgt * y in k order). The MTP
 /// routed-MoE swap is lossless ONLY if this is bitwise.
@@ -1542,7 +1542,7 @@ fn moe_scatter_add_parity() {
             let wd = upload_f32(dev, &w).unwrap();
             let out = DeviceBuf::alloc(dev, s * D * 4).unwrap();
             check_rc(unsafe {
-                glm5_kernels::glm5_qwen4_moe_scatter_add(
+                breadgin_kernels::breadgin_qwen4_moe_scatter_add(
                     yd.as_f32_ptr(),
                     wd.as_f32_ptr(),
                     out.as_f32_mut_ptr(),

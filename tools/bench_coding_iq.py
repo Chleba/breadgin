@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Executable Hard Coding & Systems-Debugging Benchmark for glm53f-sm80.
+"""Executable Hard Coding & Systems-Debugging Benchmark for breadgin.
 
 Compares `glm-5.3-flash` (standard) vs `glm-5.3-flash-think` (2-pass Self-Verify)
 vs `glm-5.3-flash-pro` (3-path Parallel Deep Synthesis) by executing every generated

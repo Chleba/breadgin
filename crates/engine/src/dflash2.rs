@@ -4,7 +4,7 @@
 //! decoder layers [5, 14, 24, 33, 42] (matching vLLM eagle3_utils: layer_ids = [i+1], if idx+1 in layer_ids).
 
 use crate::safetensors::TensorMeta;
-use glm5_kernels::{capture_graph, check, set_device, CublasHandle, CudaGraphExec, CudaStream, DeviceBuf};
+use breadgin_kernels::{capture_graph, check, set_device, CublasHandle, CudaGraphExec, CudaStream, DeviceBuf};
 use memmap2::Mmap;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -143,7 +143,7 @@ impl DFlash2Cache {
         for i in 0..self.k_ctx.len() {
             unsafe {
                 check(
-                    glm5_kernels::glm5_memcpy_d2d_async(
+                    breadgin_kernels::breadgin_memcpy_d2d_async(
                         snap.k_ctx[i].as_mut_ptr(),
                         self.k_ctx[i].as_ptr(),
                         self.k_ctx[i].bytes,
@@ -151,7 +151,7 @@ impl DFlash2Cache {
                     "df_save_k",
                 )?;
                 check(
-                    glm5_kernels::glm5_memcpy_d2d_async(
+                    breadgin_kernels::breadgin_memcpy_d2d_async(
                         snap.v_ctx[i].as_mut_ptr(),
                         self.v_ctx[i].as_ptr(),
                         self.v_ctx[i].bytes,
@@ -168,7 +168,7 @@ impl DFlash2Cache {
         for i in 0..self.k_ctx.len() {
             unsafe {
                 check(
-                    glm5_kernels::glm5_memcpy_d2d_async(
+                    breadgin_kernels::breadgin_memcpy_d2d_async(
                         self.k_ctx[i].as_mut_ptr(),
                         snap.k_ctx[i].as_ptr(),
                         self.k_ctx[i].bytes,
@@ -176,7 +176,7 @@ impl DFlash2Cache {
                     "df_rest_k",
                 )?;
                 check(
-                    glm5_kernels::glm5_memcpy_d2d_async(
+                    breadgin_kernels::breadgin_memcpy_d2d_async(
                         self.v_ctx[i].as_mut_ptr(),
                         snap.v_ctx[i].as_ptr(),
                         self.v_ctx[i].bytes,
@@ -194,7 +194,7 @@ impl DFlash2Cache {
         for i in 0..self.k_ctx.len() {
             unsafe {
                 check(
-                    glm5_kernels::glm5_memcpy_d2d_async(
+                    breadgin_kernels::breadgin_memcpy_d2d_async(
                         dst.k_ctx[i].as_mut_ptr(),
                         self.k_ctx[i].as_ptr(),
                         self.k_ctx[i].bytes,
@@ -202,7 +202,7 @@ impl DFlash2Cache {
                     "df_clone_k",
                 )?;
                 check(
-                    glm5_kernels::glm5_memcpy_d2d_async(
+                    breadgin_kernels::breadgin_memcpy_d2d_async(
                         dst.v_ctx[i].as_mut_ptr(),
                         self.v_ctx[i].as_ptr(),
                         self.v_ctx[i].bytes,
@@ -250,7 +250,7 @@ impl DFlash2Model {
             .map_err(|e| format!("read dflash2 config: {}", e))?;
         let mut cfg: DFlash2Config =
             serde_json::from_str(&cfg_txt).map_err(|e| format!("parse dflash2 config: {}", e))?;
-        // Qwen4-only K override (GLM5_DFLASH2_K, wired from model.rs for qwen4
+        // Qwen4-only K override (BREADGIN_DFLASH2_K, wired from model.rs for qwen4
         // family only): shrink the drafter block to K+1 rows so the drafter
         // proposes exactly K tokens per step. Lossless by construction: the
         // verify pass still checks every draft against target argmax, so
@@ -301,7 +301,7 @@ impl DFlash2Model {
             for sl in slices {
                 unsafe {
                     let dst = (buf.as_mut_ptr() as *mut u8).add(off) as *mut c_void;
-                    check(glm5_kernels::glm5_memcpy_h2d(dst, sl.as_ptr() as *const c_void, sl.len()), "df_concat_h2d")?;
+                    check(breadgin_kernels::breadgin_memcpy_h2d(dst, sl.as_ptr() as *const c_void, sl.len()), "df_concat_h2d")?;
                 }
                 off += sl.len();
             }
@@ -310,7 +310,7 @@ impl DFlash2Model {
 
         // Copy embed_tokens from GPU 0 to GPU `dev`
         let embed_tokens = DeviceBuf::alloc(dev, target_embed_on_gpu0.bytes)?;
-        glm5_kernels::copy_between_devices(&embed_tokens, target_embed_on_gpu0, target_embed_on_gpu0.bytes)?;
+        breadgin_kernels::copy_between_devices(&embed_tokens, target_embed_on_gpu0, target_embed_on_gpu0.bytes)?;
 
         let fc = load_t("fc.weight")?;
         let hidden_norm = load_t("hidden_norm.weight")?;
@@ -430,7 +430,7 @@ impl DFlash2Model {
         // 0. Vectorized GPU pack of 5 tap buffers -> aux_concat [n_new, 5*4096]
         check(
             unsafe {
-                glm5_kernels::glm5_dflash2_pack_aux5(
+                breadgin_kernels::breadgin_dflash2_pack_aux5(
                     cache.aux_tap_bufs[0].as_ptr(),
                     cache.aux_tap_bufs[1].as_ptr(),
                     cache.aux_tap_bufs[2].as_ptr(),
@@ -447,7 +447,7 @@ impl DFlash2Model {
         // 1. fc(aux_concat) -> hidden_norm -> ctx_h [n_new, 4096]
         check(
             unsafe {
-                glm5_kernels::glm5_linear_bf16(
+                breadgin_kernels::breadgin_linear_bf16(
                     cublas.raw,
                     self.scratch.aux_concat.as_ptr(),
                     self.fc.as_ptr(),
@@ -461,7 +461,7 @@ impl DFlash2Model {
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_rmsnorm_bf16(
+                breadgin_kernels::breadgin_rmsnorm_bf16(
                     self.scratch.ctx_h.as_ptr(),
                     self.hidden_norm.as_ptr(),
                     self.scratch.ctx_h.as_mut_ptr(),
@@ -481,7 +481,7 @@ impl DFlash2Model {
             let kv_w_ptr = unsafe { (lw.qkv_proj.as_ptr() as *const u8).add(lw.q_bytes) as *const c_void };
             check(
                 unsafe {
-                    glm5_kernels::glm5_linear_bf16(
+                    breadgin_kernels::breadgin_linear_bf16(
                         cublas.raw,
                         self.scratch.ctx_h.as_ptr(),
                         kv_w_ptr,
@@ -498,7 +498,7 @@ impl DFlash2Model {
             };
             check(
                 unsafe {
-                    glm5_kernels::glm5_dflash2_ctx_kv_rope_ring_store(
+                    breadgin_kernels::breadgin_dflash2_ctx_kv_rope_ring_store(
                         kv_src,
                         lw.k_norm.as_ptr(),
                         cache.k_ctx[li].as_mut_ptr(),
@@ -541,7 +541,7 @@ impl DFlash2Model {
 
         check(
             unsafe {
-                glm5_kernels::glm5_embedding_bf16(
+                breadgin_kernels::breadgin_embedding_bf16(
                     self.embed_tokens.as_ptr(),
                     self.scratch.d_block_ids.as_i32_ptr(),
                     self.scratch.h_a.as_mut_ptr(),
@@ -554,14 +554,14 @@ impl DFlash2Model {
 
         let qkv_i = q_i + 2 * kv_i;
         let n_layers = self.layers.len();
-        check(unsafe { glm5_kernels::glm5_rmsnorm_bf16(self.scratch.h_a.as_ptr(), self.layers[0].input_layernorm.as_ptr(), self.scratch.h_b.as_mut_ptr(), b_i, d_i, self.cfg.rms_norm_eps) }, "df_in_ln0")?;
+        check(unsafe { breadgin_kernels::breadgin_rmsnorm_bf16(self.scratch.h_a.as_ptr(), self.layers[0].input_layernorm.as_ptr(), self.scratch.h_b.as_mut_ptr(), b_i, d_i, self.cfg.rms_norm_eps) }, "df_in_ln0")?;
         for (li, lw) in self.layers.iter().enumerate() {
-            check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, self.scratch.h_b.as_ptr(), lw.attn_conv_proj.as_ptr(), self.scratch.conv_coeffs.as_mut_ptr(), b_i, conv_proj_dim, d_i) }, "df_aconv_p")?;
-            check(unsafe { glm5_kernels::glm5_dflash2_grouped_conv(self.scratch.h_b.as_ptr(), self.scratch.conv_coeffs.as_ptr(), lw.attn_conv_base.as_ptr(), self.scratch.conv_out.as_mut_ptr(), b_i, d_i, gs, taps, 0) }, "df_aconv_0")?;
+            check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, self.scratch.h_b.as_ptr(), lw.attn_conv_proj.as_ptr(), self.scratch.conv_coeffs.as_mut_ptr(), b_i, conv_proj_dim, d_i) }, "df_aconv_p")?;
+            check(unsafe { breadgin_kernels::breadgin_dflash2_grouped_conv(self.scratch.h_b.as_ptr(), self.scratch.conv_coeffs.as_ptr(), lw.attn_conv_base.as_ptr(), self.scratch.conv_out.as_mut_ptr(), b_i, d_i, gs, taps, 0) }, "df_aconv_0")?;
 
-            check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, self.scratch.conv_out.as_ptr(), lw.qkv_proj.as_ptr(), self.scratch.qkv_blk.as_mut_ptr(), b_i, qkv_i, d_i) }, "df_qkv")?;
+            check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, self.scratch.conv_out.as_ptr(), lw.qkv_proj.as_ptr(), self.scratch.qkv_blk.as_mut_ptr(), b_i, qkv_i, d_i) }, "df_qkv")?;
             check(unsafe {
-                glm5_kernels::glm5_dflash2_split_qkv_rope_d_bf16(
+                breadgin_kernels::breadgin_dflash2_split_qkv_rope_d_bf16(
                     self.scratch.qkv_blk.as_ptr(), lw.q_norm.as_ptr(), lw.k_norm.as_ptr(), d_params,
                     self.scratch.q_blk.as_mut_ptr(), self.scratch.k_blk.as_mut_ptr(), self.scratch.v_blk.as_mut_ptr(),
                     b_i, self.cfg.num_attention_heads as i32, self.cfg.num_key_value_heads as i32, self.cfg.head_dim as i32,
@@ -570,7 +570,7 @@ impl DFlash2Model {
             }, "df_qkv_rope")?;
             check(
                 unsafe {
-                    glm5_kernels::glm5_dflash2_gqa_attn_d_bf16(
+                    breadgin_kernels::breadgin_dflash2_gqa_attn_d_bf16(
                         self.scratch.q_blk.as_ptr(),
                         cache.k_ctx[li].as_ptr(),
                         cache.v_ctx[li].as_ptr(),
@@ -587,27 +587,27 @@ impl DFlash2Model {
                 "df_gqa",
             )?;
             // Write o_proj into conv_out so conv_add_rmsnorm reads conv_out (non-aliasing!) and outputs normed h_b!
-            check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, self.scratch.attn_out.as_ptr(), lw.o_proj.as_ptr(), self.scratch.conv_out.as_mut_ptr(), b_i, d_i, q_i) }, "df_o")?;
+            check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, self.scratch.attn_out.as_ptr(), lw.o_proj.as_ptr(), self.scratch.conv_out.as_mut_ptr(), b_i, d_i, q_i) }, "df_o")?;
             check(unsafe {
-                glm5_kernels::glm5_dflash2_conv_add_rmsnorm(
+                breadgin_kernels::breadgin_dflash2_conv_add_rmsnorm(
                     self.scratch.conv_out.as_ptr(), self.scratch.conv_coeffs.as_ptr(), lw.attn_conv_base.as_ptr(),
                     self.scratch.h_a.as_mut_ptr(), lw.post_attention_layernorm.as_ptr(), self.scratch.h_b.as_mut_ptr(),
                     b_i, d_i, gs, taps, self.cfg.rms_norm_eps,
                 )
             }, "df_aconv1_add_ln")?;
 
-            check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, self.scratch.h_b.as_ptr(), lw.mlp_conv_proj.as_ptr(), self.scratch.conv_coeffs.as_mut_ptr(), b_i, conv_proj_dim, d_i) }, "df_mconv_p")?;
-            check(unsafe { glm5_kernels::glm5_dflash2_grouped_conv(self.scratch.h_b.as_ptr(), self.scratch.conv_coeffs.as_ptr(), lw.mlp_conv_base.as_ptr(), self.scratch.conv_out.as_mut_ptr(), b_i, d_i, gs, taps, 0) }, "df_mconv_0")?;
-            check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, self.scratch.conv_out.as_ptr(), lw.gate_up_proj.as_ptr(), self.scratch.mlp_gate_up.as_mut_ptr(), b_i, 2 * inter_i, d_i) }, "df_mgu")?;
-            check(unsafe { glm5_kernels::glm5_clamped_swiglu_fused_bf16(self.scratch.mlp_gate_up.as_ptr(), self.scratch.mlp_inter.as_mut_ptr(), b_i, inter_i, 0.0) }, "df_mswiglu")?;
-            check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, self.scratch.mlp_inter.as_ptr(), lw.down_proj.as_ptr(), self.scratch.conv_out.as_mut_ptr(), b_i, d_i, inter_i) }, "df_md")?;
+            check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, self.scratch.h_b.as_ptr(), lw.mlp_conv_proj.as_ptr(), self.scratch.conv_coeffs.as_mut_ptr(), b_i, conv_proj_dim, d_i) }, "df_mconv_p")?;
+            check(unsafe { breadgin_kernels::breadgin_dflash2_grouped_conv(self.scratch.h_b.as_ptr(), self.scratch.conv_coeffs.as_ptr(), lw.mlp_conv_base.as_ptr(), self.scratch.conv_out.as_mut_ptr(), b_i, d_i, gs, taps, 0) }, "df_mconv_0")?;
+            check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, self.scratch.conv_out.as_ptr(), lw.gate_up_proj.as_ptr(), self.scratch.mlp_gate_up.as_mut_ptr(), b_i, 2 * inter_i, d_i) }, "df_mgu")?;
+            check(unsafe { breadgin_kernels::breadgin_clamped_swiglu_fused_bf16(self.scratch.mlp_gate_up.as_ptr(), self.scratch.mlp_inter.as_mut_ptr(), b_i, inter_i, 0.0) }, "df_mswiglu")?;
+            check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, self.scratch.mlp_inter.as_ptr(), lw.down_proj.as_ptr(), self.scratch.conv_out.as_mut_ptr(), b_i, d_i, inter_i) }, "df_md")?;
             let next_norm_ptr = if li + 1 < n_layers {
                 self.layers[li + 1].input_layernorm.as_ptr()
             } else {
                 self.norm.as_ptr()
             };
             check(unsafe {
-                glm5_kernels::glm5_dflash2_conv_add_rmsnorm(
+                breadgin_kernels::breadgin_dflash2_conv_add_rmsnorm(
                     self.scratch.conv_out.as_ptr(), self.scratch.conv_coeffs.as_ptr(), lw.mlp_conv_base.as_ptr(),
                     self.scratch.h_a.as_mut_ptr(), next_norm_ptr, self.scratch.h_b.as_mut_ptr(),
                     b_i, d_i, gs, taps, self.cfg.rms_norm_eps,
@@ -619,7 +619,7 @@ impl DFlash2Model {
 
         check(
             unsafe {
-                glm5_kernels::glm5_linear_bf16_to_f32(
+                breadgin_kernels::breadgin_linear_bf16_to_f32(
                     cublas.raw,
                     masked_h_ptr,
                     lm_head.as_ptr(),
@@ -633,7 +633,7 @@ impl DFlash2Model {
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_linear_bf16(
+                breadgin_kernels::breadgin_linear_bf16(
                     cublas.raw,
                     masked_h_ptr,
                     self.sel_hidden_proj.as_ptr(),
@@ -647,7 +647,7 @@ impl DFlash2Model {
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_dflash2_select_tokens_d(
+                breadgin_kernels::breadgin_dflash2_select_tokens_d(
                     self.scratch.draft_logits.as_f32_ptr(),
                     self.scratch.h_sel.as_ptr(),
                     self.pred_codebook.as_ptr(),
@@ -691,7 +691,7 @@ impl DFlash2Model {
         let mask_id = self.cfg.dflash_config.mask_token_id;
         check(
             unsafe {
-                glm5_kernels::glm5_write_i32_8(
+                breadgin_kernels::breadgin_write_i32_8(
                     self.scratch.d_block_ids.as_i32_mut_ptr(),
                     b as i32,
                     anchor_token_id, mask_id, mask_id, mask_id, mask_id, mask_id, mask_id, mask_id,
@@ -701,7 +701,7 @@ impl DFlash2Model {
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_write_i32_4(
+                breadgin_kernels::breadgin_write_i32_4(
                     self.scratch.d_draft_params.as_i32_mut_ptr(),
                     block_start_pos, ctx_start, ctx_len, anchor_token_id,
                 )

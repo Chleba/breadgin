@@ -3,8 +3,8 @@
 //! HC_PLE_ROUTER_MATH.md). These are minimal composition kernels — each has a
 //! direct CPU reference implementing the transformers op exactly.
 
-use glm5_engine::safetensors::{bf16_bytes_to_f32_vec, f32_slice_to_bf16_bytes, round_bf16};
-use glm5_kernels::{device_count, set_device, sync_device, DeviceBuf};
+use breadgin_engine::safetensors::{bf16_bytes_to_f32_vec, f32_slice_to_bf16_bytes, round_bf16};
+use breadgin_kernels::{device_count, set_device, sync_device, DeviceBuf};
 
 fn setup() -> Result<i32, String> {
     let n = device_count()?;
@@ -100,7 +100,7 @@ fn qsa_split_qgate_parity() {
     let d_q = DeviceBuf::alloc(dev, s * h * d * 2).unwrap();
     let d_g = DeviceBuf::alloc(dev, s * h * d * 2).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_qsa_split_qgate(
+        breadgin_kernels::breadgin_qsa_split_qgate(
             d_src.as_ptr(), d_q.as_mut_ptr(), d_g.as_mut_ptr(),
             s as i32, h as i32, d as i32,
         )
@@ -139,7 +139,7 @@ fn qsa_head_norm_parity() {
         let d_w = upload_bf16(dev, &w).unwrap();
         let d_o = DeviceBuf::alloc(dev, s * h * d * 2).unwrap();
         check_rc(unsafe {
-            glm5_kernels::glm5_qsa_head_norm(
+            breadgin_kernels::breadgin_qsa_head_norm(
                 d_x.as_ptr(), d_w.as_ptr(), d_o.as_mut_ptr(),
                 s as i32, h as i32, d as i32, 1e-6,
             )
@@ -193,7 +193,7 @@ fn qsa_cache_append_parity() {
         let past_bytes: Vec<u8> = (past as i32).to_le_bytes().to_vec();
         let d_past = DeviceBuf::from_bytes(dev, &past_bytes).unwrap();
         check_rc(unsafe {
-            glm5_kernels::glm5_qsa_cache_append(
+            breadgin_kernels::breadgin_qsa_cache_append(
                 d_k.as_ptr(), d_v.as_ptr(), d_kc.as_mut_ptr(), d_vc.as_mut_ptr(),
                 d_past.as_ptr() as *const i32,
                 s as i32, hkv as i32, d as i32, max_seq as i32,
@@ -219,7 +219,7 @@ fn qsa_mul_sigmoid_parity() {
         .collect();
     let d_o = upload_bf16(dev, &out).unwrap();
     let d_g = upload_bf16(dev, &gate).unwrap();
-    check_rc(unsafe { glm5_kernels::glm5_qsa_mul_sigmoid(d_o.as_mut_ptr(), d_g.as_ptr(), n as i64) });
+    check_rc(unsafe { breadgin_kernels::breadgin_qsa_mul_sigmoid(d_o.as_mut_ptr(), d_g.as_ptr(), n as i64) });
     sync_device().unwrap();
     // __expf vs exact exp can flip the last bf16 ulp at rounding boundaries —
     // BF16-scale tolerance (same convention as the qhc kernel tests).
@@ -251,7 +251,7 @@ fn qwen4_shared_gate_parity() {
         let d_routed = upload_f32(dev, &routed).unwrap();
         let d_o = DeviceBuf::alloc(dev, s * d * 2).unwrap();
         check_rc(unsafe {
-            glm5_kernels::glm5_qwen4_shared_gate(
+            breadgin_kernels::breadgin_qwen4_shared_gate(
                 d_gate.as_ptr(), d_shared.as_ptr(), d_routed.as_f32_ptr(), d_o.as_mut_ptr(),
                 s as i32, d as i32,
             )

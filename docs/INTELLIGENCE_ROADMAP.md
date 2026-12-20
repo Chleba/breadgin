@@ -1,4 +1,4 @@
-# GLM-5.3-Flash Intelligence Upgrade Roadmap (`glm53f-sm80`)
+# GLM-5.3-Flash Intelligence Upgrade Roadmap (`breadgin`)
 
 This document records the concrete architecture, hardware budgets, and implementation plans for pushing local **GLM-5.3-Flash (320B MoE / 18B active)** coding intelligence further on a **4× NVIDIA CMP 170HX (256 GiB total HBM2e, `sm_80`, PCIe Gen2 ×4, P2P disabled)** rig once additional disk space (`>= 60–80 GiB` free) is available.
 
@@ -52,17 +52,17 @@ Do **NOT** put LoRA on all 288 routed experts initially (huge parameter count, s
 - **Hyperparams:** `r = 32`, `alpha = 64`, `lr = 1e-4` (cosine decay), `seq_len = 8192–16384`, gradient checkpointing, pipeline-parallel across 4 GPUs (keeping backward activations on-device; only `[S, H]` hidden gradients cross PCIe — tiny!).
 
 #### Stage B — Online RLVR via GRPO (Biggest Intelligence Gain!)
-- **Rollout Generator:** Use **`glm53f-sm80` itself** (`n=4` parallel `CloneSlot` trajectories at `temp=0.7, min_p=0.05`!) to generate 4 candidate solutions per coding problem at **~260 tok/s aggregate**!
+- **Rollout Generator:** Use **`breadgin` itself** (`n=4` parallel `CloneSlot` trajectories at `temp=0.7, min_p=0.05`!) to generate 4 candidate solutions per coding problem at **~260 tok/s aggregate**!
 - **Verifiable Reward Function (`R(y) ∈ [0.0, 1.0]`):**
   - `+0.10`: Cleanly closes `</think>` without looping and emits valid fenced code / valid tool JSON
   - `+0.20`: Compiles cleanly (`rustc --edition 2021` / `python3 -m py_compile`)
   - `+0.70 × (passed_tests / total_tests)`: Fraction of sandboxed unit/hidden tests passed within timeout
   - `-0.10`: Penalty for degenerate repetition or duplicate tool calls
 - **GRPO Update:** Compute group-relative advantage `A_i = (R_i - mean(R)) / (std(R) + eps)` over the 4 rollouts, run clipped policy-gradient + small KL penalty (`beta = 0.01–0.04`) updating ONLY the LoRA weights!
-- **Why this fits your hardware:** Because `glm53f-sm80` already runs at `260+ tok/s` for 4-way rollouts and sandboxed execution takes `< 0.5s`, rollout generation is super fast and training stays completely local!
+- **Why this fits your hardware:** Because `breadgin` already runs at `260+ tok/s` for 4-way rollouts and sandboxed execution takes `< 0.5s`, rollout generation is super fast and training stays completely local!
 
-### Native LoRA Inference Integration in `glm53f-sm80`
-When an adapter (`adapter_model.safetensors` + `adapter_config.json`) is ready, we add `--lora-dir /path/to/adapter` to `glm53f-sm80 serve`:
+### Native LoRA Inference Integration in `breadgin`
+When an adapter (`adapter_model.safetensors` + `adapter_config.json`) is ready, we add `--lora-dir /path/to/adapter` to `breadgin serve`:
 1. **Zero-overhead path for BF16 layers (`KDA`/`DSA` attention, router, dense layers):**
    - For layers stored in BF16/FP16 on GPU, **merge directly at startup**: `W_merged = W_base + (alpha / r) * (B @ A)` -> literally **0.0% runtime latency overhead** and 100% CUDA-Graph compatible!
 2. **Low-rank side-branch path for W4A16 quantized layers (shared expert / Marlin INT4 weights):**
@@ -79,7 +79,7 @@ Currently, the W4A16 checkpoint uses **`~178 GiB / 256 GiB`** HBM2e across your 
   1. First 3 dense layers (`layers 0..2`) — already small, high leverage on representation quality.
   2. All 45 layers' **KDA/DSA attention projections** and **shared experts** (touched on 100% of tokens!).
   3. Final 4–6 layers (`layers 39..44`) where logit calibration & code syntax precision concentrate.
-- Requires repacking those selected tensors from `zai-org/GLM-5.3-Flash` (BF16/FP8) and adding an `INT8` Marlin/dequant GEMV path in `cuda/glm5_kernels.cu`.
+- Requires repacking those selected tensors from `zai-org/GLM-5.3-Flash` (BF16/FP8) and adding an `INT8` Marlin/dequant GEMV path in `cuda/breadgin_kernels.cu`.
 
 ---
 

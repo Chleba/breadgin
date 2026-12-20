@@ -22,7 +22,7 @@
 //!
 //! Usage: gen_synth_qwen4 --out <dir> [--seed 42] [--moe-inter 512]
 #![recursion_limit = "512"]
-use glm5_engine::safetensors::f32_to_bf16_u16;
+use breadgin_engine::safetensors::f32_to_bf16_u16;
 use serde_json::json;
 use std::fs::File;
 use std::io::{BufWriter, Write};

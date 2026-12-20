@@ -169,7 +169,7 @@ Currently `batch2_graphs` keys on `(slot_0, slot_1, s_each, argmax)` — for `B=
 Execute strictly in order, verifying every gate before moving to the next workstream:
 
 1. **Milestone 2.1 (Workstream A: `2× PP2` + `4× DP1` + `NemoChonkReplicaPool`):**
-   - Gates: `make -C cuda verify_elf`, `cargo test --release -p glm5-engine`, byte-identical greedy MD5 (`18ff132d40b5`) across `pp4` / `dp2-pp2` / `dp4`, LoRA load/unload parity across replicas, and `conc_4u` / `conc_8u` benchmark reaching **`>= 550 tok/s`** on `2× PP2` and **`>= 650 tok/s`** on `4× DP1`.
+   - Gates: `make -C cuda verify_elf`, `cargo test --release -p breadgin-engine`, byte-identical greedy MD5 (`18ff132d40b5`) across `pp4` / `dp2-pp2` / `dp4`, LoRA load/unload parity across replicas, and `conc_4u` / `conc_8u` benchmark reaching **`>= 550 tok/s`** on `2× PP2` and **`>= 650 tok/s`** on `4× DP1`.
 2. **Milestone 2.2 (Workstream B: `B=4/8` generalized batching + `S<=4` W4 draft head):**
    - Gates: zero regression on `B=1` single-stream (`>= 116 tok/s` greedy, `>= 89 tok/s` sampled), bit-identical outputs for `B=1` vs `B=4` greedy, and `conc_8u` reaching **`>= 700 tok/s`** on `2× PP2`.
 3. **Milestone 2.3 (Workstream D: Long-context DSA parallel top-K):**

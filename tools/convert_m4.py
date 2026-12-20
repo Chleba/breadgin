@@ -25,12 +25,12 @@ HF checkpoint (M4 logit-comparison stretch).
   ngram_heads_vocab_sizes/offsets=(h+1)*1024) so HF gathers the same rows.
 - Drop quantization_config from config.json.
 """
-import json, math, sys, importlib.util
+import json, math, os, sys, importlib.util
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-SRC = "/home/chleba/Documents/glm5.3-flash-sm80/synth-qwen4"
+SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "synth-qwen4")
 DST = "/home/chleba/m4hf_conv"
 NL = 40
 NE = 256

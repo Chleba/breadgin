@@ -16,15 +16,15 @@ On the host (Bash — the commands below are POSIX-sh compatible, so `sh` works 
 
 ```bash
 ssh user@gpu-host   # same user@gpu-host replacement as above
-mkdir -p ~/glm53f-sm80/evidence ~/glm53f-sm80/metadata ~/glm53f-sm80/tools ~/glm53f-sm80/notes
-cp "$HOME/GLM-5.3-Flash-SM80-RUNBOOK.md" "$HOME/glm53f-sm80/"
-cd ~/glm53f-sm80
+mkdir -p ~/breadgin/evidence ~/breadgin/metadata ~/breadgin/tools ~/breadgin/notes
+cp "$HOME/GLM-5.3-Flash-SM80-RUNBOOK.md" "$HOME/breadgin/"
+cd ~/breadgin
 ```
 
 Stage 0, step 1 — read-only host inventory into `evidence/`. No network; works in a brand-new workdir; every optional tool reports `UNAVAILABLE` instead of failing or being installed:
 
 ```bash
-cd ~/glm53f-sm80 && mkdir -p evidence && { echo "== nvidia-smi -L =="; nvidia-smi -L 2>&1 || echo UNAVAILABLE;
+cd ~/breadgin && mkdir -p evidence && { echo "== nvidia-smi -L =="; nvidia-smi -L 2>&1 || echo UNAVAILABLE;
   echo "== topology =="; nvidia-smi topo -m 2>&1 || echo UNAVAILABLE;
   echo "== full query =="; nvidia-smi -q 2>&1 || echo UNAVAILABLE;
   echo "== cpu =="; lscpu 2>&1 || echo UNAVAILABLE; echo "== ram =="; free -h 2>&1 || echo UNAVAILABLE;
@@ -39,7 +39,7 @@ Optionally run the same capture on your laptop first and keep a copy in a local 
 
 **Paste-ready launch prompt (single agent, plain English):**
 
-> You are the operator agent for this runbook (`~/glm53f-sm80/GLM-5.3-Flash-SM80-RUNBOOK.md`; workdir `~/glm53f-sm80/`). Execute **Stage 0 only**: read-only host inventory and offline artifact-metadata validation. Produce `~/glm53f-sm80/evidence/host-inventory.txt`, `~/glm53f-sm80/evidence/hardware.json`, `~/glm53f-sm80/evidence/STATUS.md` and `~/glm53f-sm80/evidence/manifest-inputs.json` (inputs: repo id, commit, per-file expected vs verified hashes, tool versions), each check explicitly `PASS` / `BLOCKED` / `UNKNOWN` with why and the next action. Never ignore or downgrade an `UNKNOWN`/`BLOCKED` result. Stop and ask before: any network access — including a metadata-only fetch of config.json/index.json (never weights), builds, stress tests or large allocations, privilege escalation, driver/firmware changes, clock or unlock changes. Never log secrets or prompt content. One hardware run on one card at a time; never run a second agent against the same card.
+> You are the operator agent for this runbook (`~/breadgin/GLM-5.3-Flash-SM80-RUNBOOK.md`; workdir `~/breadgin/`). Execute **Stage 0 only**: read-only host inventory and offline artifact-metadata validation. Produce `~/breadgin/evidence/host-inventory.txt`, `~/breadgin/evidence/hardware.json`, `~/breadgin/evidence/STATUS.md` and `~/breadgin/evidence/manifest-inputs.json` (inputs: repo id, commit, per-file expected vs verified hashes, tool versions), each check explicitly `PASS` / `BLOCKED` / `UNKNOWN` with why and the next action. Never ignore or downgrade an `UNKNOWN`/`BLOCKED` result. Stop and ask before: any network access — including a metadata-only fetch of config.json/index.json (never weights), builds, stress tests or large allocations, privilege escalation, driver/firmware changes, clock or unlock changes. Never log secrets or prompt content. One hardware run on one card at a time; never run a second agent against the same card.
 
 **Working rules**
 - Responsible party: one named human operator, or the single agent above acting for them. Handoff artifacts live in `evidence/` (`host-inventory.txt`, `hardware.json`, `STATUS.md`, `manifest-inputs.json`; later `probe-report.json`, gate results).
@@ -71,10 +71,10 @@ Architecture facts to honor (from the pinned config; re-verify in Stage 0):
 - `mlp_layer_types` is exactly `['dense']*3 + ['sparse']*42` (layers 3–44 routed); 288 routed experts, top-8 + 1 shared; FP32 sigmoid `noaux_tc` routing, `norm_topk_prob=true`, `routed_scaling_factor=2.5`; `num_nextn_predict_layers=1`.
 - `quantization_config`: FP8 E4M3, [128,128] blocks, dynamic activations, `modules_to_not_convert` exclusions → mixed dtypes; honor exactly.
 
-Stage-0 metadata validation (offline, stdlib only; run from `~/glm53f-sm80/`). The two input JSON files go in `metadata/`: either a local copy the operator already has, or a metadata-only fetch via the pinned raw URLs — **only with explicit operator authorization, never weights** (a missing file is reported UNKNOWN; it is never a prompt to download). If the repo is gated, pass a token via env, never echo it:
+Stage-0 metadata validation (offline, stdlib only; run from `~/breadgin/`). The two input JSON files go in `metadata/`: either a local copy the operator already has, or a metadata-only fetch via the pinned raw URLs — **only with explicit operator authorization, never weights** (a missing file is reported UNKNOWN; it is never a prompt to download). If the repo is gated, pass a token via env, never echo it:
 
 ```bash
-cd ~/glm53f-sm80
+cd ~/breadgin
 # authorized metadata-only fetch (uncomment only after explicit operator authorization):
 # curl -fsSL -H "Authorization: Bearer $HF_TOKEN" \
 #   https://huggingface.co/zai-org/GLM-5.3-Flash/raw/46a050bec13002ad29ee795c16e61cf4fa3c4a9c/config.json -o metadata/config.json
@@ -83,7 +83,7 @@ python3 - <<'EOF'
 import hashlib, json, sys
 from pathlib import Path
 
-META = Path("metadata")   # run from ~/glm53f-sm80
+META = Path("metadata")   # run from ~/breadgin
 CONFIG_PATH = META / "config.json"
 INDEX_PATH = META / "model.safetensors.index.json"
 EXPECTED_PATH = META / "expected-hashes.json"  # optional; operator-supplied trusted record only
@@ -332,5 +332,5 @@ Deliverable checks:
 ## 6. What exists vs what doesn't
 
 - **Exists today:** this plan; the pinned URLs; the Stage 0 inventory and metadata-validation commands in §0.
-- **Does not exist yet** (to be built on the host under `~/glm53f-sm80/`, or another operator-chosen workdir — not in this repo): inventory/manifest tooling, correctness oracle + fixtures, capture/replay, bench harness emitting versioned JSON. Minimal roles only — no remote service, no mandatory agent.
+- **Does not exist yet** (to be built on the host under `~/breadgin/`, or another operator-chosen workdir — not in this repo): inventory/manifest tooling, correctness oracle + fixtures, capture/replay, bench harness emitting versioned JSON. Minimal roles only — no remote service, no mandatory agent.
 - Nothing has been built, downloaded, installed or benchmarked for this runbook.

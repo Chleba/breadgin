@@ -193,6 +193,52 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "breadgin"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "breadgin-engine",
+ "breadgin-kernels",
+ "breadgin-profiler",
+ "clap",
+ "infer-kit",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "uuid",
+]
+
+[[package]]
+name = "breadgin-engine"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "breadgin-kernels",
+ "breadgin-profiler",
+ "fancy-regex",
+ "image",
+ "memmap2",
+ "rand 0.8.8",
+ "rayon",
+ "serde",
+ "serde_json",
+ "tokenizers",
+]
+
+[[package]]
+name = "breadgin-kernels"
+version = "0.1.0"
+
+[[package]]
+name = "breadgin-profiler"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -559,52 +605,6 @@ checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
 dependencies = [
  "color_quant",
  "weezl",
-]
-
-[[package]]
-name = "glm5-engine"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "fancy-regex",
- "glm5-kernels",
- "glm5-profiler",
- "image",
- "memmap2",
- "rand 0.8.8",
- "rayon",
- "serde",
- "serde_json",
- "tokenizers",
-]
-
-[[package]]
-name = "glm5-kernels"
-version = "0.1.0"
-
-[[package]]
-name = "glm5-profiler"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "glm53f-sm80"
-version = "0.1.0"
-dependencies = [
- "axum",
- "clap",
- "glm5-engine",
- "glm5-kernels",
- "glm5-profiler",
- "infer-kit",
- "serde",
- "serde_json",
- "tokio",
- "tokio-stream",
- "uuid",
 ]
 
 [[package]]

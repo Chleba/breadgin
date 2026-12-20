@@ -62,7 +62,7 @@ fn main() {
     let cuda_dir = manifest_dir.join("../../cuda").canonicalize().unwrap();
     let cuda_home = detect_cuda_home();
     let cuda_arch = std::env::var("CUDA_ARCH").unwrap_or_else(|_| "sm_80".to_string());
-    let lib_name = format!("glm5_{}", cuda_arch.replace('_', ""));
+    let lib_name = format!("breadgin_{}", cuda_arch.replace('_', ""));
 
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
@@ -71,11 +71,11 @@ fn main() {
     // checkout` of an older/newer commit may not change the archive's mtime
     // (or may change source without touching it), leaving a STALE binary that
     // silently runs old kernels/code. After ANY git checkout in this repo,
-    // force a rebuild: `touch cuda/glm5_kernels.cu crates/kernels/src/lib.rs
-    // crates/engine/src/lib.rs` (or `cargo clean -p glm5-kernels -p glm5-engine`).
-    println!("cargo:rerun-if-changed={}", cuda_dir.join("glm5_kernels.cu").display());
+    // force a rebuild: `touch cuda/breadgin_kernels.cu crates/kernels/src/lib.rs
+    // crates/engine/src/lib.rs` (or `cargo clean -p breadgin-kernels -p breadgin-engine`).
+    println!("cargo:rerun-if-changed={}", cuda_dir.join("breadgin_kernels.cu").display());
     println!("cargo:rerun-if-changed={}", cuda_dir.join("nemochonk_kernels.cu").display());
-    println!("cargo:rerun-if-changed={}", cuda_dir.join("glm5_kernels.h").display());
+    println!("cargo:rerun-if-changed={}", cuda_dir.join("breadgin_kernels.h").display());
     println!("cargo:rerun-if-changed={}", cuda_dir.join("Makefile").display());
     println!("cargo:rerun-if-changed={}", cuda_dir.join(format!("lib{}.a", lib_name)).display());
 

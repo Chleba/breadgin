@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Project: `glm53f-sm80` — native Rust + CUDA inference engine for TWO model families. Zero-Python.
+Project: `breadgin` — native Rust + CUDA inference engine for TWO model families. Zero-Python.
 OpenAI-compatible HTTP/SSE server + live web dashboard.
 
 - **GLM-5.3-Flash** (sm_80, 4× CMP 170HX 64 GiB, PCIe Gen2 ×4, P2P disabled): W4A16 INT4 MoE +
@@ -12,20 +12,20 @@ OpenAI-compatible HTTP/SSE server + live web dashboard.
 
 ## Workspace layout
 
-- `crates/kernels` (`glm5-kernels`): Rust FFI bindings to native CUDA kernels; `build.rs`
-  auto-detects `CUDA_HOME`/`nvcc`, links the arch-tagged archive (`cuda/libglm5_sm80.a` or
-  `cuda/libglm5_sm120.a` per `CUDA_ARCH`).
-- `crates/engine` (`glm5-engine`): model loader (safetensors mmap), GLM 4-GPU pipeline +
+- `crates/kernels` (`breadgin-kernels`): Rust FFI bindings to native CUDA kernels; `build.rs`
+  auto-detects `CUDA_HOME`/`nvcc`, links the arch-tagged archive (`cuda/libbreadgin_sm80.a` or
+  `cuda/libbreadgin_sm120.a` per `CUDA_ARCH`).
+- `crates/engine` (`breadgin-engine`): model loader (safetensors mmap), GLM 4-GPU pipeline +
   qwen4 single-GPU pipeline, DFlash2 + MTP drafters, CPU oracle, vision. Modules: `chat`,
   `config`, `cpu_oracle`, `dflash2`, `gates`, `mtp`, `model`, `pipeline`, `safetensors`,
   `vision`, `models/{glm5,qwen4}.rs` (per-family adapters).
-- `crates/profiler` (`glm5-profiler`): op profiler (`ProfilerLevel` Off/Counters/Sampled/Trace),
+- `crates/profiler` (`breadgin-profiler`): op profiler (`ProfilerLevel` Off/Counters/Sampled/Trace),
   constants `NUM_ROUTED_LAYERS=42`, `NUM_EXPERTS=288`; exports JSONL + offline HTML dashboard.
-- `crates/server` (bin `glm53f-sm80`): clap CLI + Axum server. `main.rs` (routes, handlers),
+- `crates/server` (bin `breadgin`): clap CLI + Axum server. `main.rs` (routes, handlers),
   `dashboard.rs` — the entire dashboard is ONE Rust string constant `DASHBOARD_HTML`; edit
   JS/CSS there, there are no separate web assets.
-- `cuda/`: `glm5_kernels.cu` (~11.7k lines, all kernels), `glm5_kernels.h` (C FFI),
-  `Makefile` (`nvcc -arch=$CUDA_ARCH` → `libglm5_sm80.a` / `libglm5_sm120.a`; `verify_elf`
+- `cuda/`: `breadgin_kernels.cu` (~11.7k lines, all kernels), `breadgin_kernels.h` (C FFI),
+  `Makefile` (`nvcc -arch=$CUDA_ARCH` → `libbreadgin_sm80.a` / `libbreadgin_sm120.a`; `verify_elf`
   target enforces real SASS, no PTX-only fallback).
 - `tools/`: `compare_engines.py` (OpenAI SSE benchmark suite), `gpu_probe`, `profile_ops`,
   `k_sweep.sh` (qwen4 5-mode drafter perf sweep: plain/dfk3/mtp1/2/3),
@@ -54,7 +54,7 @@ OpenAI-compatible HTTP/SSE server + live web dashboard.
   `e_score_correction_bias`; `norm_topk_prob=true`; `routed_scaling_factor=2.5`.
 - Weights: `canada-quant/GLM-5.3-Flash-W4A16-MTP` (177.7 GiB, compressed-tensors symmetric
   group-128); router/gate weights BF16/F32 unquantized; per-expert W4A16 Marlin repack happens
-  ON GPU at load time (`glm5_repack_w4a16_marlin`).
+  ON GPU at load time (`breadgin_repack_w4a16_marlin`).
 - Optional DFlash2 drafter (~2.18 GiB, K=7, block_size=8); BF16 vision ViT on GPU 0
   (~1.05 GiB, ~15 ms per 448×336 image).
 
@@ -72,28 +72,28 @@ OpenAI-compatible HTTP/SSE server + live web dashboard.
     RTX 5090 (700-token server completions; plain decode itself gained 1.76x over the
     decode-perf campaign, 67.5 → 118.5, step 14.3 → 8.40 ms); MTP = the checkpoint's native 1-layer QSA draft
     head (`mtp.*` tensors, BF16, shared embed/lm_head), loads from the main checkpoint.
-  - `--drafter dflash2` (K=3 via `GLM5_DFLASH2_K=3`) — 141.6 tok/s (1.19x), needs
+  - `--drafter dflash2` (K=3 via `BREADGIN_DFLASH2_K=3`) — 141.6 tok/s (1.19x), needs
     `./models/Qwen4-35B-A3B-Dflash2` (separate 5-layer sliding-attn drafter).
   - Full table + acceptance stats: `evidence/mtp/sweep/SUMMARY.md`.
 
 ## Build & run
 
 - `CUDA_ARCH=sm_80` (default, 4× CMP 170HX rig) or `CUDA_ARCH=sm_120 CUDA_HOME=/opt/cuda`
-  (RTX 5090). Multi-arch builds produce arch-tagged libs (`libglm5_sm80.a` /
-  `libglm5_sm120.a`); `verify_elf` enforces real SASS.
+  (RTX 5090). Multi-arch builds produce arch-tagged libs (`libbreadgin_sm80.a` /
+  `libbreadgin_sm120.a`); `verify_elf` enforces real SASS.
 - **GOTCHA (stale binary):** after ANY `git checkout`, force-rebuild:
-  `touch cuda/glm5_kernels.cu crates/kernels/src/lib.rs` — build.rs `rerun-if-changed` keys
+  `touch cuda/breadgin_kernels.cu crates/kernels/src/lib.rs` — build.rs `rerun-if-changed` keys
   on the archive file, which a checkout may not change (documented in
   `crates/kernels/build.rs` comment).
 - `./install.sh` — checks toolchain, detects `CUDA_ARCH` (default `sm_80`) + CUDA Toolkit
-  12.x/13.x, runs `make -C cuda all` + `cargo build --release --bin glm53f-sm80`, verifies
+  12.x/13.x, runs `make -C cuda all` + `cargo build --release --bin breadgin`, verifies
   embedded SASS via `cuobjdump`. Flags: `--no-install`, `--test`, `--download-models`,
   `--models-dir=`, `--prefix=`.
-- Manual: `make -C cuda all && cargo build --release --bin glm53f-sm80`. Tests:
-  `cargo test --release` (67 tests in `cargo test --release -p glm5-engine -p glm5-kernels`,
+- Manual: `make -C cuda all && cargo build --release --bin breadgin`. Tests:
+  `cargo test --release` (67 tests in `cargo test --release -p breadgin-engine -p breadgin-kernels`,
   incl. per-kernel-family CPU-reference parity suites + 7 MTP parity tests + 3 DP2c kernel
   parity tests).
-- `./serve.sh` — wrapper for `glm53f-sm80 serve`. Env: `MODEL_DIR`
+- `./serve.sh` — wrapper for `breadgin serve`. Env: `MODEL_DIR`
   (default `./models/GLM-5.3-Flash-W4A16-MTP`), `DFLASH2_DIR`, `HOST=0.0.0.0`, `PORT=8000`,
   `GPU_MEMORY_UTILIZATION=0.95`, `MAX_SEQ_LEN=0` (auto-size KV to fill VRAM, up to 1M ctx),
   `MAX_NUM_SEQS=4`, `PROFILER=off`; extra args pass through.
@@ -103,19 +103,19 @@ OpenAI-compatible HTTP/SSE server + live web dashboard.
   `--gpu-memory-utilization`, `--max-num-seqs`, `--max-chunk-tokens`,
   `--profiler` (off|counters|sampled|trace), `--drafter` (mtp|dflash2|none),
   `--mtp-k` (1..=3, only with `--drafter mtp`).
-- Key env vars: `GLM5_DFLASH2_K` (force draft K, qwen4), `GLM5_SPEC_PROFILE` (per-phase
-  `[specprof]` timing), `GLM5_SPEC_REJECT_ALL` (debug: force all drafts rejected),
-  `GLM5_SPEC_DEBUG` (past/seq_len drift log), `GLM5_DUMP_LOGITS` (logit dump for parity
-  testing), `GLM5_MTP_PROFILE`, `GLM5_NO_GRAPH`, `GLM5_MOE_GEMV` (qwen4 decode: routed-expert
-  GEMV for S<=8, default ON; `=0` opts out → Marlin everywhere), `GLM5_QSA_TOPK_PAR`
+- Key env vars: `BREADGIN_DFLASH2_K` (force draft K, qwen4), `BREADGIN_SPEC_PROFILE` (per-phase
+  `[specprof]` timing), `BREADGIN_SPEC_REJECT_ALL` (debug: force all drafts rejected),
+  `BREADGIN_SPEC_DEBUG` (past/seq_len drift log), `BREADGIN_DUMP_LOGITS` (logit dump for parity
+  testing), `BREADGIN_MTP_PROFILE`, `BREADGIN_NO_GRAPH`, `BREADGIN_MOE_GEMV` (qwen4 decode: routed-expert
+  GEMV for S<=8, default ON; `=0` opts out → Marlin everywhere), `BREADGIN_QSA_TOPK_PAR`
   (qwen4 decode S==1 parallel QSA indexer topk, default ON; `=0` opts out),
-  `GLM5_QSA_ATTN_FAST` (qwen4 decode warp-per-index QSA attention, default ON; `=0` opts out
-  → legacy serial kernel), `GLM5_DECODE_PROFILE` (qwen4 per-phase decode profiler; `=2` CUDA
+  `BREADGIN_QSA_ATTN_FAST` (qwen4 decode warp-per-index QSA attention, default ON; `=0` opts out
+  → legacy serial kernel), `BREADGIN_DECODE_PROFILE` (qwen4 per-phase decode profiler; `=2` CUDA
   events, `=3` fine-grained phase accumulator).
 - Server: family-aware `/v1/models` ids (`qwen4-35b-a3b` / `glm-5.3-flash`;
   `--served-model-name` overrides), config-driven dashboard dims (40×256 vs 42×288),
   topology-aware CLI about strings.
-- Validation gates: `cargo test --release -p glm5-engine -p glm5-kernels` (67 tests);
+- Validation gates: `cargo test --release -p breadgin-engine -p breadgin-kernels` (67 tests);
   losslessness: CLI `generate` cmp + `tools/spec_losslessness_server.sh`; perf sweep:
   `tools/k_sweep.sh`; GLM golden regression (tok4715 recipe); M4 transformers logit parity
   (max diff 0.0191/0.0162 ≤ 2e-2; `tools/convert_m4.py` + `notes/qwen4/M4_TRANSFORMERS_PARITY.md`).
@@ -132,7 +132,7 @@ OpenAI-compatible HTTP/SSE server + live web dashboard.
 - Per-expert activation counters ALREADY EXIST: `MoeWeights.d_expert_hist`: `DeviceBuf`
   (one u32 per expert, per MoE layer, allocated zeroed at `model.rs` ~line 380); CUDA kernel
   `moe_router_topk_kernel` does `atomicAdd(&expert_hist[chosen], 1)`
-  (`cuda/glm5_kernels.cu` ~lines 9993–10065, graph-safe); read via
+  (`cuda/breadgin_kernels.cu` ~lines 9993–10065, graph-safe); read via
   `PipelineEngine::read_expert_hist()` (`pipeline.rs` ~1091–1098, `StageMsg::ReadExpertHist`,
   ~11 KiB D2H per GPU); reset via `reset_telemetry()`/`StageMsg::ResetExpertHist`.
 - Server aggregates into `ExpertMatrixSnapshot` (`dashboard.rs` ~470–540): cumulative + delta
@@ -146,39 +146,39 @@ OpenAI-compatible HTTP/SSE server + live web dashboard.
 
 - Expert count 288 appears as floor/headroom in scratch sizing:
   `tc.n_routed_experts.max(288)` (`model.rs` ~522–524), `+288` tile headroom in
-  `glm5_moe_w4a16_marlin_gpu` (`glm5_kernels.cu` ~4114–4176), shared-mem arrays sized 512 in
+  `breadgin_moe_w4a16_marlin_gpu` (`breadgin_kernels.cu` ~4114–4176), shared-mem arrays sized 512 in
   router/dedup kernels. Config-driven elsewhere.
 - No expert masking/disabling mechanism exists at inference time (verified by grep — no
   `expert_mask`/blacklist anywhere).
 - sm_80/sm_120 native SASS only — no PTX fallback; CUDA toolkit required at build time.
 - **Stale-binary checkout trap:** `git checkout` may leave a stale binary (see Build & run
-  above) — always `touch cuda/glm5_kernels.cu crates/kernels/src/lib.rs` after switching
+  above) — always `touch cuda/breadgin_kernels.cu crates/kernels/src/lib.rs` after switching
   commits.
 - **Test serialization:** the two `qwen4_layer_trace` full-checkpoint tests are serialized
   behind a static `VRAM_MUTEX` (`crates/engine/tests/qwen4_layer_trace.rs`) — concurrent
   22 GiB loads OOM a 32 GiB card.
 - **qwen4 decode-perf defaults (DP2a/DP2b/DP2c):** routed-expert MoE uses the dequant-in-register
-  GEMV for every decode/verify batch S<=8 (Marlin stays for prefill; `GLM5_MOE_GEMV=0` opts
-  out), QSA indexer topk uses parallel stable rank-count at decode S==1 (`GLM5_QSA_TOPK_PAR=0`
-  opts out), QSA decode attention uses the warp-per-index kernel (`GLM5_QSA_ATTN_FAST=0`
+  GEMV for every decode/verify batch S<=8 (Marlin stays for prefill; `BREADGIN_MOE_GEMV=0` opts
+  out), QSA indexer topk uses parallel stable rank-count at decode S==1 (`BREADGIN_QSA_TOPK_PAR=0`
+  opts out), QSA decode attention uses the warp-per-index kernel (`BREADGIN_QSA_ATTN_FAST=0`
   opts out), and the four GDN in-projection GEMMs run as ONE grouped launch for S<=8
-  (`GLM5_GDN_PROJ_GROUP=0` opts out; bit-identical per-row math, 1.20 -> 1.06 ms/step).
+  (`BREADGIN_GDN_PROJ_GROUP=0` opts out; bit-identical per-row math, 1.20 -> 1.06 ms/step).
   Opt-in DP2c candidates that FAILED their perf gates and stay OFF — do NOT re-try them
-  standalone: `GLM5_HC_FUSED=1` (fused HC mix chain — custom GEMV 1.86 vs cuBLAS chain
+  standalone: `BREADGIN_HC_FUSED=1` (fused HC mix chain — custom GEMV 1.86 vs cuBLAS chain
   0.89 ms at 8192×2048, ~2x slower; beating it needs fusion into NEIGHBORING projection
-  epilogues/prologues, not a standalone kernel) and `GLM5_HEAD_FAST=1` (fast lm_head GEMV —
+  epilogues/prologues, not a standalone kernel) and `BREADGIN_HEAD_FAST=1` (fast lm_head GEMV —
   0.911 vs 0.905 ms; sinv mma is already at the bandwidth floor). Numerics re-baselines, by
 design: MoE GEMV changed
   accumulation order (CLI determinism baseline md5 `7c104e94…`), QSA attn restructure
   re-baselined again (sweep md5 `aff36907…`; CLI md5 `e62d0498…`, prompt not archived —
   fresh-prompt reference `e1b674f9…`). Drafter-vs-no-drafter losslessness holds
-  byte-identical throughout. Server-path `GLM5_DECODE_PROFILE=3` graph-capture bug fixed
-  in DP2c (pipeline.rs `use_graph_s1*` now mirrors the model.rs prof3/`GLM5_NO_GRAPH` guards).
+  byte-identical throughout. Server-path `BREADGIN_DECODE_PROFILE=3` graph-capture bug fixed
+  in DP2c (pipeline.rs `use_graph_s1*` now mirrors the model.rs prof3/`BREADGIN_NO_GRAPH` guards).
   Next-stage decode-perf roadmap (ranked levers, basalt references, gates recipe):
   `notes/qwen4/PERF_ROADMAP.md`.
 - **qwen4 max_seq cap:** 16384 tokens per slot — `family_max_seq_cap()`
   (`crates/engine/src/model.rs` ~2082): the QSA indexer kernel keeps its per-block score
-  table in STATIC shared memory (`QSA_MAX_BLOCKS 4096` in `glm5_kernels.cu`); with
+  table in STATIC shared memory (`QSA_MAX_BLOCKS 4096` in `breadgin_kernels.cu`); with
   `indexer_compress_ratio 4` that bounds the addressable sequence at 4096×4 = 16384. GLM:
   uncapped.
 - **qwen4 Marlin path is deterministic** (unlike GLM's atomic MoE kernel — see below).
@@ -199,8 +199,8 @@ design: MoE GEMV changed
   recipes). For decode-perf work, read `notes/qwen4/PERF_ROADMAP.md` first (banked state,
   failed-candidate evidence, ranked next levers, gates recipe).
 - Which gates to run for which change:
-  - Kernel changes → `cargo test --release -p glm5-kernels` (CPU-reference parity suites).
-  - Engine/model changes → `cargo test --release -p glm5-engine` (+ qwen4 layer-trace tests
+  - Kernel changes → `cargo test --release -p breadgin-kernels` (CPU-reference parity suites).
+  - Engine/model changes → `cargo test --release -p breadgin-engine` (+ qwen4 layer-trace tests
     for full-checkpoint paths; they need the real checkpoint and are VRAM-mutex-serialized).
   - Spec-decode changes → losslessness gates: CLI `generate` cmp +
     `tools/spec_losslessness_server.sh`; perf changes → `tools/k_sweep.sh`.
@@ -208,8 +208,8 @@ design: MoE GEMV changed
 - Dashboard UI changes → edit the `DASHBOARD_HTML` string in `crates/server/src/dashboard.rs`
   (self-contained HTML/CSS/JS, zero CDN deps); dashboard dims are config-driven per family
   (40×256 qwen4 vs 42×288 GLM).
-- Kernel changes → `cuda/glm5_kernels.cu` + FFI decl in `crates/kernels/src/lib.rs` + header
-  `cuda/glm5_kernels.h`; rebuild with `make -C cuda all` (remember the checkout trap above).
+- Kernel changes → `cuda/breadgin_kernels.cu` + FFI decl in `crates/kernels/src/lib.rs` + header
+  `cuda/breadgin_kernels.h`; rebuild with `make -C cuda all` (remember the checkout trap above).
 
 ---
 Last verified: 2026-12-13 — facts gathered by a repo inspection pass.

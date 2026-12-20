@@ -77,7 +77,7 @@ Evidence:
   a broadcast combine.
 - The per-branch GEMM is a plain `nn.Linear(2048, 2048)` over a [S, 4, 2048]
   tensor — natural PyTorch; the broadcast-add of `e_proj` over branches mirrors
-  the main model's embedding→stream expand (`glm5_mhc_expand_bf16`).
+  the main model's embedding→stream expand (`breadgin_mhc_expand_bf16`).
 
 Layer body (identical kernel composition to a main-model layer, MTP's own weights):
 
@@ -90,7 +90,7 @@ head mixer chain (no block_inject) -> mixed [S, 2048] -> shared lm_head -> logit
 ## 3. BF16 fused-MoE path
 
 Router: `mlp.gate.weight` [256, 2048], FP32 logits (`linear_bf16_to_f32_sinv`)
-→ `glm5_qwen4_router_topk` (softmax → top-8 ON PROBABILITIES → renorm; NO
+→ `breadgin_qwen4_router_topk` (softmax → top-8 ON PROBABILITIES → renorm; NO
 correction bias, NO scaling factor — same as the main model).
 
 Routed experts (batch ≤ 2, ≤ 16 assignments): per assignment, a BF16 GEMV
@@ -101,11 +101,11 @@ expert / main-model fused `gate_up_proj` convention) → `swiglu_fused` →
 `down[e]` rows [e*2048, (e+1)*2048) of [256*2048, 512] via
 `linear_bf16_to_f32` (f32 out). The routed sum ∑ w_k · expert_k(x) is
 accumulated ON GPU (per-assignment accumulation D2H removed — GPU-side
-`glm5_qwen4_moe_scatter_add` landed in f797e27); one s*8*4-byte topk-index
+`breadgin_qwen4_moe_scatter_add` landed in f797e27); one s*8*4-byte topk-index
 download remains per MoE call for pointer dispatch (selecting expert slices
 for the GEMV launches; `topk_w` stays on device). The f32 routed sum is
 uploaded and combined with the sigmoid-gated shared expert via
-`glm5_qwen4_shared_gate` (GPU, existing kernel).
+`breadgin_qwen4_shared_gate` (GPU, existing kernel).
 
 ## 4. Hidden-source decision + state
 
@@ -156,8 +156,8 @@ sd 0.052, q/k/indexer norms and all hc_norms mean≈0 sd 0.02–0.07) — the
 be 1 centered as the RMSNorm here does (1 + weight)"). Kernel mapping used:
 
 - `pre_fc_norm_hidden` / `pre_fc_norm_embedding` / all HC norms →
-  `glm5_qhc_norm` which applies `(1 + w)` (validated by the HC parity test).
-- q/k/indexer head norms → `glm5_qsa_head_norm` which applies PLAIN `w` — the
+  `breadgin_qhc_norm` which applies `(1 + w)` (validated by the HC parity test).
+- q/k/indexer head norms → `breadgin_qsa_head_norm` which applies PLAIN `w` — the
   exact kernel + convention the main model's QSA layers use. The MTP drafter
   inherits the main model's QSA convention BY DESIGN: draft acceptance is
   measured against the ENGINE's target, so the drafter must compute the same
@@ -184,7 +184,7 @@ be 1 centered as the RMSNorm here does (1 + weight)"). Kernel mapping used:
 - K sweep: K=1 first (no rollback), then K∈{2,3} with the §4 recompute
   strategy; acceptance-rate comparison vs DFlash2's 1.70x lossless baseline.
 - The drafter's argmax over its own logits gives the draft token
-  (`glm5_argmax_f32`).
+  (`breadgin_argmax_f32`).
 
 ## 7. Parity gates (crates/engine/tests/qwen4_mtp_kernels.rs)
 

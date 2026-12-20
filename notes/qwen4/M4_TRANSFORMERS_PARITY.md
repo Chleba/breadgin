@@ -18,7 +18,7 @@ persists the recipe and results).
 | Converter script | `tools/convert_m4.py` (copied from `/tmp/convert_m4.py`) |
 | Python venv | `/tmp/m4venv` |
 | Converted HF checkpoint | `/home/chleba/m4hf_conv` |
-| Engine logit-dump hook | `GLM5_DUMP_LOGITS` env in `crates/engine/src/model.rs` (commit `5fb9f4e`) |
+| Engine logit-dump hook | `BREADGIN_DUMP_LOGITS` env in `crates/engine/src/model.rs` (commit `5fb9f4e`) |
 
 ## Venv setup
 
@@ -56,12 +56,12 @@ Reads `synth-qwen4/` (engine-shaped safetensors) and writes
 
 ## Engine hook usage
 
-Set `GLM5_DUMP_LOGITS` when running the engine (see `crates/engine/src/model.rs`,
+Set `BREADGIN_DUMP_LOGITS` when running the engine (see `crates/engine/src/model.rs`,
 commit `5fb9f4e`) to dump per-token logits for the comparison.
 
 ## Comparison method
 
-Run the same token sequences through (a) the engine with `GLM5_DUMP_LOGITS`
+Run the same token sequences through (a) the engine with `BREADGIN_DUMP_LOGITS`
 and (b) the HF `transformers` forward on the converted checkpoint, then compare
 logits element-wise per position: max absolute difference vs. the gate, plus
 argmax token agreement.
@@ -86,7 +86,7 @@ argmax token agreement.
 
 Attempted to extend the parity gate to S==1 DECODE steps (needed to validate the
 persistent-MoE kernel's numerics, commit `95c9541`). Added hook
-`GLM5_DUMP_LOGITS_DECODE` (commit `2ea9114`): one-shot dump of the first
+`BREADGIN_DUMP_LOGITS_DECODE` (commit `2ea9114`): one-shot dump of the first
 post-prefill S==1 decode step's pre-sampling logits (f32 LE [vocab] + i32
 `.tokens` sidecar with the fed token; default-off byte-identical; qwen4
 doorbell path only).

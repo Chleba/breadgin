@@ -1,5 +1,5 @@
 [package]
-name = "glm5-profiler"
+name = "breadgin-profiler"
 version.workspace = true
 edition.workspace = true
 

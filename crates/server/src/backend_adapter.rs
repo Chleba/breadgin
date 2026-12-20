@@ -4,13 +4,13 @@
 //! (different model architecture or different GPU/accelerator hardware) to `infer-kit`'s
 //! `-think`, `-pro`, `-verify`, hardened sandbox, and live orchestration telemetry!
 
-use glm5_engine::chat::{
+use breadgin_engine::chat::{
     format_chat_prompt_full, normalize_reasoning_effort, parse_tool_calls, split_reasoning,
     ChatMessage, ModelTokenizer, ToolArgTypes,
 };
-use glm5_engine::model::SamplingParams;
-use glm5_engine::pipeline::{PipelineEngine, PrefillReady, SlotLease};
-use glm5_engine::vision::PreparedImage;
+use breadgin_engine::model::SamplingParams;
+use breadgin_engine::pipeline::{PipelineEngine, PrefillReady, SlotLease};
+use breadgin_engine::vision::PreparedImage;
 use infer_kit::backend::{
     BackendMessage, GenOutput, GenParams, InferenceBackend, ParsedToolCalls, PrefillMeta,
     ToolCallInfo,
@@ -58,12 +58,12 @@ fn to_sampling_params(p: &GenParams) -> SamplingParams {
     }
 }
 
-pub struct PreparedGlm5Prompt {
+pub struct PreparedBreadginPrompt {
     pub ids: Vec<i32>,
     pub images: Vec<PreparedImage>,
 }
 
-pub struct Glm5Backend<'a> {
+pub struct BreadginBackend<'a> {
     pub pipeline: &'a Arc<PipelineEngine>,
     pub tokenizer: &'a Arc<ModelTokenizer>,
     pub tools: Option<&'a [serde_json::Value]>,
@@ -71,9 +71,9 @@ pub struct Glm5Backend<'a> {
     pub arg_types: &'a ToolArgTypes,
 }
 
-impl<'a> InferenceBackend for Glm5Backend<'a> {
+impl<'a> InferenceBackend for BreadginBackend<'a> {
     type Slot = SlotLease;
-    type PreparedPrompt = PreparedGlm5Prompt;
+    type PreparedPrompt = PreparedBreadginPrompt;
     type PrefillState = PrefillReady;
 
     fn max_seq_per_slot(&self) -> usize {
@@ -100,7 +100,7 @@ impl<'a> InferenceBackend for Glm5Backend<'a> {
             self.pipeline.vision_cfg.as_ref(),
         )?;
         let ids = self.tokenizer.encode(&prompt_str)?;
-        Ok(PreparedGlm5Prompt { ids, images })
+        Ok(PreparedBreadginPrompt { ids, images })
     }
 
     fn prompt_len(&self, prompt: &Self::PreparedPrompt) -> usize {

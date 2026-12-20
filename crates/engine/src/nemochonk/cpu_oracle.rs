@@ -746,7 +746,7 @@ mod tests {
     /// Real-snapshot end-to-end CPU oracle smoke test:
     /// Exercises real weights from Block 0 (slots 0 + 1: GDP + Dense FFN) and
     /// Slot 5 (`*E`: DSA Sparse MQA + Shortcut Latent MXFP4 MoE) on 2 tokens.
-    /// Run with: `cargo test -p glm5-engine nemochonk::cpu_oracle -- --ignored --nocapture`
+    /// Run with: `cargo test -p breadgin-engine nemochonk::cpu_oracle -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn real_block0_and_slot5_oracle_smoke() {

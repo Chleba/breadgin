@@ -4,11 +4,11 @@ use crate::mtp::{MtpDrafter, MtpSlotState};
 use crate::models::{AttnKind, LayerPlan, MlpKind, ModelFamily};
 use crate::safetensors::ModelShards;
 use crate::vision::VisionEncoder;
-use glm5_kernels::{
+use breadgin_kernels::{
     capture_graph, check, copy_between_devices, device_count, mem_get_info, set_device, set_stream,
     sync_device, CublasHandle, CudaEvent, CudaGraphExec, CudaStream, DeviceBuf, HostPinnedBuf,
 };
-use glm5_profiler::{DeviceMemoryLedger, Phase, Profiler, ProfilerLevel};
+use breadgin_profiler::{DeviceMemoryLedger, Phase, Profiler, ProfilerLevel};
 use rand::Rng;
 use std::ffi::c_void;
 use std::path::Path;
@@ -84,7 +84,7 @@ pub struct GdnWeights {
     pub out_proj: DeviceBuf,   // [hidden, v_heads*head_dim] BF16
     pub a_log: DeviceBuf,       // [v_heads] BF16
     pub dt_bias: DeviceBuf,     // [v_heads] BF16
-    /// int8 W8A16 group-128 decode variants of qkv/z/out_proj (GLM5_GDN_INT8=1,
+    /// int8 W8A16 group-128 decode variants of qkv/z/out_proj (BREADGIN_GDN_INT8=1,
     /// default OFF). Quantized at LOAD from the BF16 originals above (which stay
     /// loaded — prefill keeps reading BF16; dual format ~+0.9 GB VRAM over the
     /// 30 GDN layers). None when the flag is unset at load.
@@ -93,7 +93,7 @@ pub struct GdnWeights {
 
 /// int8 W8A16 group-128 GDN projection weights (decode-perf lever 4 phase 1).
 /// Symmetric max-abs per 128-group along K: weights int8 [N, K], scales bf16
-/// [N, K/128] (scale = max/127). Quantized on-GPU at load by glm5_qgdn_quant_i8.
+/// [N, K/128] (scale = max/127). Quantized on-GPU at load by breadgin_qgdn_quant_i8.
 pub struct GdnInt8Weights {
     pub qkv: DeviceBuf,   // [n_qkv, hidden] int8
     pub qkv_s: DeviceBuf, // [n_qkv, hidden/128] bf16 scales
@@ -120,7 +120,7 @@ pub struct QsaWeights {
 
 /// Qwen4 hyper-connection block (attn_hyper_connection / mlp_hyper_connection /
 /// top-level hyper_connection_mixer). BF16, plus optional int8 W8A16 group-128
-/// decode variants of the chain GEMMs (GLM5_HC_INT8=1, dual format).
+/// decode variants of the chain GEMMs (BREADGIN_HC_INT8=1, dual format).
 pub struct Qwen4HcWeights {
     /// [hc_count, hc_count*hidden] BF16 — present on per-layer blocks, absent on
     /// the top-level mixer.
@@ -128,7 +128,7 @@ pub struct Qwen4HcWeights {
     pub hc_norm: DeviceBuf,  // [hc_count*hidden] BF16
     pub mix_down: DeviceBuf, // [hc_lowrank, hc_count*hidden] BF16
     pub mix_up: DeviceBuf,   // [hc_count*hidden, hc_lowrank] BF16
-    /// int8 W8A16 group-128 decode variants of the chain GEMMs (GLM5_HC_INT8=1,
+    /// int8 W8A16 group-128 decode variants of the chain GEMMs (BREADGIN_HC_INT8=1,
     /// default OFF; DP5 phase 2). Quantized at LOAD from the BF16 originals
     /// above (which stay loaded — prefill keeps reading BF16; dual format
     /// ~+330 MiB over the 40 layers x 2 chains). None when the flag is unset
@@ -139,7 +139,7 @@ pub struct Qwen4HcWeights {
 
 /// int8 W8A16 group-128 HC mix-chain GEMM weights (decode-perf DP5 phase 2).
 /// Symmetric max-abs per 128-group along K: weights int8 [N, K], scales bf16
-/// [N, K/128] (scale = max/127). Quantized on-GPU at load by glm5_qgdn_quant_i8
+/// [N, K/128] (scale = max/127). Quantized on-GPU at load by breadgin_qgdn_quant_i8
 /// (generic in N, K). down = mix_down [hc_lowrank, hcd], up = mix_up
 /// [hcd, hc_lowrank], inj = zero-padded block_inject [16, hcd].
 pub struct HcInt8Weights {
@@ -164,7 +164,7 @@ pub struct Qwen4PleWeights {
     /// [total_padded_rows, head_dim_per_ngram] (real: [160,003,584, 128];
     /// shards concatenate along dim0 directly — see notes/qwen4/PLE_LAYOUT.md).
     /// PINNED HOST RAM (cudaMallocHost, UVA device-visible) — zero-copy gathered
-    /// by glm5_qple_hash_gather; NOT in VRAM (real table ~19 GiB cannot fit).
+    /// by breadgin_qple_hash_gather; NOT in VRAM (real table ~19 GiB cannot fit).
     pub ngram_table: HostPinnedBuf,
     pub ngram_rows: usize,
     /// Per-head embedding dim (ple_embed_dim / ngram_heads; real: 128).
@@ -284,7 +284,7 @@ fn load_bf16_concat(shards: &ModelShards, dev: i32, names: &[String]) -> Result<
         };
         unsafe {
             let dst = (buf.as_mut_ptr() as *mut u8).add(off) as *mut c_void;
-            check(glm5_kernels::glm5_memcpy_h2d(dst, slice.as_ptr() as *const c_void, slice.len()), "concat_bf16_h2d")?;
+            check(breadgin_kernels::breadgin_memcpy_h2d(dst, slice.as_ptr() as *const c_void, slice.len()), "concat_bf16_h2d")?;
         }
         off += slice.len();
     }
@@ -321,7 +321,7 @@ fn load_marlin_w4(
     let s_out = DeviceBuf::alloc(dev, n * (k / 128) * 2)?;
     check(
         unsafe {
-            glm5_kernels::glm5_repack_w4a16_marlin(
+            breadgin_kernels::breadgin_repack_w4a16_marlin(
                 tmp_p.as_i32_ptr(),
                 tmp_s.as_ptr(),
                 w_out.as_mut_ptr(),
@@ -569,7 +569,7 @@ impl LayerWeights {
             let inj_cols = qc.hc_count * qc.hidden_size;
             let inj_pad = DeviceBuf::alloc_zeroed(dev, 16 * inj_cols * 2)?;
             unsafe {
-                check(glm5_kernels::glm5_memcpy_d2d_async(
+                check(breadgin_kernels::breadgin_memcpy_d2d_async(
                     inj_pad.as_mut_ptr(), inj_raw.as_ptr(), (qc.hc_count * inj_cols * 2) as usize,
                 ), "qwen4_inj_pad")?;
             }
@@ -581,20 +581,20 @@ impl LayerWeights {
                 mix_up: load_bf16_buf(shards, dev, &format!("{}.input_mix_weight_up.weight", prefix))?,
                 int8: None,
             };
-            // GLM5_HC_INT8=1 (decode-perf DP5 phase 2): quantize the three
+            // BREADGIN_HC_INT8=1 (decode-perf DP5 phase 2): quantize the three
             // chain GEMMs (down/up/inj) to int8 W8A16 group-128 at load.
             // Decode-only use (the hc_mix_chain call site re-checks the flag);
             // prefill keeps reading the BF16 originals -> dual format, ~+330
             // MiB over the 40 layers x 2 chains (documented, accepted). The
             // top-level mixer is not loaded here and stays BF16.
-            if std::env::var("GLM5_HC_INT8").map_or(false, |v| v == "1") {
+            if std::env::var("BREADGIN_HC_INT8").map_or(false, |v| v == "1") {
                 let n_low = qc.hc_lowrank;                  // 256
                 let k_hcd = qc.hc_count * qc.hidden_size;   // 8192
                 let quant = |w: &DeviceBuf, n: usize, k: usize, op: &str| -> Result<(DeviceBuf, DeviceBuf), String> {
                     let q = DeviceBuf::alloc(dev, n * k)?;
                     let s = DeviceBuf::alloc(dev, n * (k / 128) * 2)?;
                     check(
-                        unsafe { glm5_kernels::glm5_qgdn_quant_i8(w.as_ptr(), q.as_mut_ptr(), s.as_mut_ptr(), n as i32, k as i32) },
+                        unsafe { breadgin_kernels::breadgin_qgdn_quant_i8(w.as_ptr(), q.as_mut_ptr(), s.as_mut_ptr(), n as i32, k as i32) },
                         op,
                     )?;
                     Ok((q, s))
@@ -630,16 +630,16 @@ impl LayerWeights {
                 let conv1d = load_bf16_buf(shards, dev, &format!("{}.linear_attn.conv1d.weight", lp))?;
                 let norm = load_bf16_buf(shards, dev, &format!("{}.linear_attn.norm.weight", lp))?;
                 let out_proj = load_bf16_buf(shards, dev, &format!("{}.linear_attn.out_proj.weight", lp))?;
-                // F32 on device: glm5_qgdn_gating consumes f32 A_log/dt_bias
+                // F32 on device: breadgin_qgdn_gating consumes f32 A_log/dt_bias
                 // (checkpoint stores BF16 [32]; converted at load).
                 let a_log = load_f32_buf(shards, dev, &format!("{}.linear_attn.A_log", lp))?;
                 let dt_bias = load_f32_buf(shards, dev, &format!("{}.linear_attn.dt_bias", lp))?;
-                // GLM5_GDN_INT8=1 (decode-perf lever 4 phase 1): quantize
+                // BREADGIN_GDN_INT8=1 (decode-perf lever 4 phase 1): quantize
                 // qkv/z/out_proj to int8 W8A16 group-128 at load. Decode-only
                 // use (the decode call site re-checks the flag); prefill keeps
                 // reading the BF16 originals -> dual format, ~+0.9 GB VRAM
                 // over the 30 GDN layers (documented, accepted for phase 1).
-                let int8 = if std::env::var("GLM5_GDN_INT8").map_or(false, |v| v == "1") {
+                let int8 = if std::env::var("BREADGIN_GDN_INT8").map_or(false, |v| v == "1") {
                     let d = tc.hidden_size;
                     let n_qkv = tc.linear_num_heads * tc.linear_head_dim;
                     let val_dim = tc.gdn_value_heads * tc.linear_head_dim;
@@ -647,7 +647,7 @@ impl LayerWeights {
                         let q = DeviceBuf::alloc(dev, n * k)?;
                         let s = DeviceBuf::alloc(dev, n * (k / 128) * 2)?;
                         check(
-                            unsafe { glm5_kernels::glm5_qgdn_quant_i8(w.as_ptr(), q.as_mut_ptr(), s.as_mut_ptr(), n as i32, k as i32) },
+                            unsafe { breadgin_kernels::breadgin_qgdn_quant_i8(w.as_ptr(), q.as_mut_ptr(), s.as_mut_ptr(), n as i32, k as i32) },
                             op,
                         )?;
                         Ok((q, s))
@@ -753,7 +753,7 @@ impl LayerWeights {
                 off += raw.len();
             }
             eprintln!(
-                "[glm5-engine] qwen4 PLE n-gram table: {} rows x {} FP8 = {:.2} GiB in PINNED HOST RAM (zero-copy gather, not VRAM)",
+                "[breadgin-engine] qwen4 PLE n-gram table: {} rows x {} FP8 = {:.2} GiB in PINNED HOST RAM (zero-copy gather, not VRAM)",
                 total_rows,
                 head_dim,
                 ngram_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
@@ -1162,10 +1162,10 @@ impl KdaLayerState {
     /// Caller must ensure `pending_accept == 0` (flushed).
     pub fn save_to(&self, snap: &KdaStateSnapshot) -> Result<(), String> {
         unsafe {
-            check(glm5_kernels::glm5_memcpy_d2d_async(snap.conv_q.as_mut_ptr(), self.conv_q.as_ptr(), self.conv_q.bytes), "kda_save_cq")?;
-            check(glm5_kernels::glm5_memcpy_d2d_async(snap.conv_k.as_mut_ptr(), self.conv_k.as_ptr(), self.conv_k.bytes), "kda_save_ck")?;
-            check(glm5_kernels::glm5_memcpy_d2d_async(snap.conv_v.as_mut_ptr(), self.conv_v.as_ptr(), self.conv_v.bytes), "kda_save_cv")?;
-            check(glm5_kernels::glm5_memcpy_d2d_async(snap.recurrent.as_mut_ptr(), self.recurrent.as_ptr(), self.recurrent.bytes), "kda_save_rec")?;
+            check(breadgin_kernels::breadgin_memcpy_d2d_async(snap.conv_q.as_mut_ptr(), self.conv_q.as_ptr(), self.conv_q.bytes), "kda_save_cq")?;
+            check(breadgin_kernels::breadgin_memcpy_d2d_async(snap.conv_k.as_mut_ptr(), self.conv_k.as_ptr(), self.conv_k.bytes), "kda_save_ck")?;
+            check(breadgin_kernels::breadgin_memcpy_d2d_async(snap.conv_v.as_mut_ptr(), self.conv_v.as_ptr(), self.conv_v.bytes), "kda_save_cv")?;
+            check(breadgin_kernels::breadgin_memcpy_d2d_async(snap.recurrent.as_mut_ptr(), self.recurrent.as_ptr(), self.recurrent.bytes), "kda_save_rec")?;
         }
         Ok(())
     }
@@ -1174,10 +1174,10 @@ impl KdaLayerState {
     pub fn restore_from(&mut self, snap: &KdaStateSnapshot) -> Result<(), String> {
         self.pending_accept = 0;
         unsafe {
-            check(glm5_kernels::glm5_memcpy_d2d_async(self.conv_q.as_mut_ptr(), snap.conv_q.as_ptr(), self.conv_q.bytes), "kda_rest_cq")?;
-            check(glm5_kernels::glm5_memcpy_d2d_async(self.conv_k.as_mut_ptr(), snap.conv_k.as_ptr(), self.conv_k.bytes), "kda_rest_ck")?;
-            check(glm5_kernels::glm5_memcpy_d2d_async(self.conv_v.as_mut_ptr(), snap.conv_v.as_ptr(), self.conv_v.bytes), "kda_rest_cv")?;
-            check(glm5_kernels::glm5_memcpy_d2d_async(self.recurrent.as_mut_ptr(), snap.recurrent.as_ptr(), self.recurrent.bytes), "kda_rest_rec")?;
+            check(breadgin_kernels::breadgin_memcpy_d2d_async(self.conv_q.as_mut_ptr(), snap.conv_q.as_ptr(), self.conv_q.bytes), "kda_rest_cq")?;
+            check(breadgin_kernels::breadgin_memcpy_d2d_async(self.conv_k.as_mut_ptr(), snap.conv_k.as_ptr(), self.conv_k.bytes), "kda_rest_ck")?;
+            check(breadgin_kernels::breadgin_memcpy_d2d_async(self.conv_v.as_mut_ptr(), snap.conv_v.as_ptr(), self.conv_v.bytes), "kda_rest_cv")?;
+            check(breadgin_kernels::breadgin_memcpy_d2d_async(self.recurrent.as_mut_ptr(), snap.recurrent.as_ptr(), self.recurrent.bytes), "kda_rest_rec")?;
         }
         Ok(())
     }
@@ -1186,22 +1186,22 @@ impl KdaLayerState {
     pub fn copy_to(&self, dst: &mut KdaLayerState) -> Result<(), String> {
         dst.pending_accept = 0;
         unsafe {
-            check(glm5_kernels::glm5_memcpy_d2d_async(dst.conv_q.as_mut_ptr(), self.conv_q.as_ptr(), self.conv_q.bytes), "kda_clone_cq")?;
-            check(glm5_kernels::glm5_memcpy_d2d_async(dst.conv_k.as_mut_ptr(), self.conv_k.as_ptr(), self.conv_k.bytes), "kda_clone_ck")?;
-            check(glm5_kernels::glm5_memcpy_d2d_async(dst.conv_v.as_mut_ptr(), self.conv_v.as_ptr(), self.conv_v.bytes), "kda_clone_cv")?;
-            check(glm5_kernels::glm5_memcpy_d2d_async(dst.recurrent.as_mut_ptr(), self.recurrent.as_ptr(), self.recurrent.bytes), "kda_clone_rec")?;
+            check(breadgin_kernels::breadgin_memcpy_d2d_async(dst.conv_q.as_mut_ptr(), self.conv_q.as_ptr(), self.conv_q.bytes), "kda_clone_cq")?;
+            check(breadgin_kernels::breadgin_memcpy_d2d_async(dst.conv_k.as_mut_ptr(), self.conv_k.as_ptr(), self.conv_k.bytes), "kda_clone_ck")?;
+            check(breadgin_kernels::breadgin_memcpy_d2d_async(dst.conv_v.as_mut_ptr(), self.conv_v.as_ptr(), self.conv_v.bytes), "kda_clone_cv")?;
+            check(breadgin_kernels::breadgin_memcpy_d2d_async(dst.recurrent.as_mut_ptr(), self.recurrent.as_ptr(), self.recurrent.bytes), "kda_clone_rec")?;
         }
         Ok(())
     }
 }
 
 /// Compact GPU-resident KDA state snapshot (~4.19 MiB/layer) for exact multi-turn prefix caching.
-/// Qwen4-only layer-trace bisect tooling: GLM5_Q4_TRACE_LAYERS="0,1,2,..."
+/// Qwen4-only layer-trace bisect tooling: BREADGIN_Q4_TRACE_LAYERS="0,1,2,..."
 /// turns on post-layer aux taps (HC-head mean) for the listed layers on the
 /// engine path, WITHOUT requiring the dflash2 drafter. Used by the
 /// chain-vs-block per-layer divergence test.
 fn qwen4_trace_layers() -> Option<Vec<usize>> {
-    let v = std::env::var("GLM5_Q4_TRACE_LAYERS").ok()?;
+    let v = std::env::var("BREADGIN_Q4_TRACE_LAYERS").ok()?;
     Some(
         v.split(',')
             .filter_map(|x| x.trim().parse::<usize>().ok())
@@ -1266,11 +1266,11 @@ impl DsaLayerState {
         let n_pools = n / tc.index_kpool.max(1);
         let pool_b = n_pools * tc.index_head_dim * 2;
         unsafe {
-            check(glm5_kernels::glm5_memcpy_d2d_async(dst.kv_cache.as_mut_ptr(), self.kv_cache.as_ptr(), kv_b), "dsa_clone_kv")?;
-            check(glm5_kernels::glm5_memcpy_d2d_async(dst.idx_k_cache.as_mut_ptr(), self.idx_k_cache.as_ptr(), ik_b), "dsa_clone_ik")?;
-            check(glm5_kernels::glm5_memcpy_d2d_async(dst.idx_gate_cache.as_mut_ptr(), self.idx_gate_cache.as_ptr(), ik_b), "dsa_clone_ig")?;
+            check(breadgin_kernels::breadgin_memcpy_d2d_async(dst.kv_cache.as_mut_ptr(), self.kv_cache.as_ptr(), kv_b), "dsa_clone_kv")?;
+            check(breadgin_kernels::breadgin_memcpy_d2d_async(dst.idx_k_cache.as_mut_ptr(), self.idx_k_cache.as_ptr(), ik_b), "dsa_clone_ik")?;
+            check(breadgin_kernels::breadgin_memcpy_d2d_async(dst.idx_gate_cache.as_mut_ptr(), self.idx_gate_cache.as_ptr(), ik_b), "dsa_clone_ig")?;
             if pool_b > 0 {
-                check(glm5_kernels::glm5_memcpy_d2d_async(dst.pool_keys_cache.as_mut_ptr(), self.pool_keys_cache.as_ptr(), pool_b), "dsa_clone_pool")?;
+                check(breadgin_kernels::breadgin_memcpy_d2d_async(dst.pool_keys_cache.as_mut_ptr(), self.pool_keys_cache.as_ptr(), pool_b), "dsa_clone_pool")?;
             }
         }
         Ok(())
@@ -1307,7 +1307,7 @@ impl GdnLayerState {
         let v_heads = tc.gdn_value_heads;
         let hd = tc.linear_head_dim;
         let hk = (tc.linear_num_heads - v_heads) / 2;
-        // Conv state is PACKED [C, K-1] (glm5_qgdn_conv1d_silu indexes
+        // Conv state is PACKED [C, K-1] (breadgin_qgdn_conv1d_silu indexes
         // st[(b*C+c)*(K-1) + j]) — NOT [C, K].
         let conv = DeviceBuf::alloc_zeroed(dev, qkv * (ksz - 1) * 2)?;
         let recurrent = DeviceBuf::alloc_zeroed(dev, v_heads * hd * hd * 4)?;
@@ -1340,7 +1340,7 @@ impl GdnLayerState {
 ///
 /// Geometry per notes/qwen4/QSA_MATH.md §4 (transformers `Qwen4MoeTextQSAIndexer`):
 /// full K/V for every token (head-major [kv_heads, max_seq, head_dim], the layout
-/// `glm5_qsa_attn` gathers from), ONE pooled+normed+roped indexer key per
+/// `breadgin_qsa_attn` gathers from), ONE pooled+normed+roped indexer key per
 /// COMPLETE 4-token block (ceil(max_seq/4) entries x 128 dims), and the raw
 /// state of the incomplete block as a 3-slot tail (k 128 BF16 + cos||sin 128 F32
 /// per slot). `d_past` is the device-side absolute token count consumed by the
@@ -1447,7 +1447,7 @@ pub fn run_layer_forward_d(
 
     check(
         unsafe {
-            glm5_kernels::glm5_mhc_pre_norm(
+            breadgin_kernels::breadgin_mhc_pre_norm(
                 cublas.raw,
                 in_streams.as_ptr(), layer.attn_hc.as_ref().unwrap().fn_w.as_ptr(),
                 layer.attn_hc.as_ref().unwrap().base.as_f32_ptr(), layer.attn_hc.as_ref().unwrap().scale.as_f32_ptr(),
@@ -1473,7 +1473,7 @@ pub fn run_layer_forward_d(
 
     check(
         unsafe {
-            glm5_kernels::glm5_mhc_combine(
+            breadgin_kernels::breadgin_mhc_combine(
                 in_streams.as_ptr(), sc.sublayer_out.as_ptr(),
                 sc.mhc_post_f32.as_f32_ptr(), sc.mhc_comb_f32.as_f32_ptr(),
                 out_streams.as_mut_ptr(), s_i, h_i, d_i,
@@ -1484,7 +1484,7 @@ pub fn run_layer_forward_d(
 
     check(
         unsafe {
-            glm5_kernels::glm5_mhc_pre_norm(
+            breadgin_kernels::breadgin_mhc_pre_norm(
                 cublas.raw,
                 out_streams.as_ptr(), layer.ffn_hc.as_ref().unwrap().fn_w.as_ptr(),
                 layer.ffn_hc.as_ref().unwrap().base.as_f32_ptr(), layer.ffn_hc.as_ref().unwrap().scale.as_f32_ptr(),
@@ -1512,7 +1512,7 @@ pub fn run_layer_forward_d(
 
     check(
         unsafe {
-            glm5_kernels::glm5_mhc_combine(
+            breadgin_kernels::breadgin_mhc_combine(
                 out_streams.as_ptr(), sc.sublayer_out.as_ptr(),
                 sc.mhc_post_f32.as_f32_ptr(), sc.mhc_comb_f32.as_f32_ptr(),
                 in_streams.as_mut_ptr(), s_i, h_i, d_i,
@@ -1528,9 +1528,9 @@ pub fn run_dense_mlp_forward(
     x: &DeviceBuf, out: &DeviceBuf, s: usize, inter_size: usize,
 ) -> Result<(), String> {
     let (s_i, d_i, i_i) = (s as i32, tc.hidden_size as i32, inter_size as i32);
-    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, x.as_ptr(), mlp.gate_up_proj.as_ptr(), sc.mlp_gate_up.as_mut_ptr(), s_i, 2 * i_i, d_i) }, "mlp_gate_up")?;
-    check(unsafe { glm5_kernels::glm5_clamped_swiglu_fused_bf16(sc.mlp_gate_up.as_ptr(), sc.mlp_inter.as_mut_ptr(), s_i, i_i, tc.swiglu_limit) }, "mlp_swiglu_fused")?;
-    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.mlp_inter.as_ptr(), mlp.down_proj.as_ptr(), out.as_mut_ptr(), s_i, d_i, i_i) }, "mlp_down")?;
+    check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, x.as_ptr(), mlp.gate_up_proj.as_ptr(), sc.mlp_gate_up.as_mut_ptr(), s_i, 2 * i_i, d_i) }, "mlp_gate_up")?;
+    check(unsafe { breadgin_kernels::breadgin_clamped_swiglu_fused_bf16(sc.mlp_gate_up.as_ptr(), sc.mlp_inter.as_mut_ptr(), s_i, i_i, tc.swiglu_limit) }, "mlp_swiglu_fused")?;
+    check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, sc.mlp_inter.as_ptr(), mlp.down_proj.as_ptr(), out.as_mut_ptr(), s_i, d_i, i_i) }, "mlp_down")?;
     Ok(())
 }
 
@@ -1554,10 +1554,10 @@ pub fn run_kda_forward_d(
     let ksz = tc.linear_conv_kernel_dim as i32;
 
     // 1 fused Q+K+V GEMM + 1 fused Q/K/V causal conv1d+SiLU launch!
-    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, x.as_ptr(), kda.qkv_proj.as_ptr(), sc.qkv_fused.as_mut_ptr(), s_i, 3 * qkv_i, d_i) }, "kda_qkv")?;
+    check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, x.as_ptr(), kda.qkv_proj.as_ptr(), sc.qkv_fused.as_mut_ptr(), s_i, 3 * qkv_i, d_i) }, "kda_qkv")?;
     if speculative_mode {
         check(unsafe {
-            glm5_kernels::glm5_causal_conv1d_silu_qkv_spec_d_bf16(
+            breadgin_kernels::breadgin_causal_conv1d_silu_qkv_spec_d_bf16(
                 sc.qkv_fused.as_ptr(),
                 kda.q_conv1d.as_ptr(), kda.k_conv1d.as_ptr(), kda.v_conv1d.as_ptr(),
                 kst.conv_q.as_mut_ptr(), kst.conv_k.as_mut_ptr(), kst.conv_v.as_mut_ptr(),
@@ -1568,7 +1568,7 @@ pub fn run_kda_forward_d(
         }, "kda_conv_qkv_spec_d")?;
     } else {
         check(unsafe {
-            glm5_kernels::glm5_causal_conv1d_silu_qkv_bf16(
+            breadgin_kernels::breadgin_causal_conv1d_silu_qkv_bf16(
                 sc.qkv_fused.as_ptr(),
                 kda.q_conv1d.as_ptr(), kda.k_conv1d.as_ptr(), kda.v_conv1d.as_ptr(),
                 kst.conv_q.as_mut_ptr(), kst.conv_k.as_mut_ptr(), kst.conv_v.as_mut_ptr(),
@@ -1580,12 +1580,12 @@ pub fn run_kda_forward_d(
 
     // 1 fused f_a + g_a + b GEMM -> split -> f_b, g_b!
     let fgb_i = 2 * hd_i + h_i;
-    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, x.as_ptr(), kda.fgb_proj.as_ptr(), sc.fgb_fused.as_mut_ptr(), s_i, fgb_i, d_i) }, "kda_fgb")?;
-    check(unsafe { glm5_kernels::glm5_split_fgb_bf16(sc.fgb_fused.as_ptr(), sc.f_mid.as_mut_ptr(), sc.g_mid.as_mut_ptr(), sc.b_raw.as_mut_ptr(), s_i, hd_i, h_i) }, "kda_split_fgb")?;
-    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.f_mid.as_ptr(), kda.f_b_proj.as_ptr(), sc.qkv_a.as_mut_ptr(), s_i, qkv_i, hd_i) }, "kda_fb")?;
+    check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, x.as_ptr(), kda.fgb_proj.as_ptr(), sc.fgb_fused.as_mut_ptr(), s_i, fgb_i, d_i) }, "kda_fgb")?;
+    check(unsafe { breadgin_kernels::breadgin_split_fgb_bf16(sc.fgb_fused.as_ptr(), sc.f_mid.as_mut_ptr(), sc.g_mid.as_mut_ptr(), sc.b_raw.as_mut_ptr(), s_i, hd_i, h_i) }, "kda_split_fgb")?;
+    check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, sc.f_mid.as_ptr(), kda.f_b_proj.as_ptr(), sc.qkv_a.as_mut_ptr(), s_i, qkv_i, hd_i) }, "kda_fb")?;
     check(
         unsafe {
-            glm5_kernels::glm5_kda_forget_beta(
+            breadgin_kernels::breadgin_kda_forget_beta(
                 sc.qkv_a.as_ptr(), kda.dt_bias.as_f32_ptr(), kda.a_log.as_f32_ptr(),
                 sc.b_raw.as_ptr(), sc.g_f32.as_f32_mut_ptr(), sc.beta_f32.as_f32_mut_ptr(),
                 s_i, h_i, hd_i, tc.linear_lower_bound,
@@ -1597,7 +1597,7 @@ pub fn run_kda_forward_d(
     if speculative_mode {
         check(
             unsafe {
-                glm5_kernels::glm5_kda_recurrent_spec_d(
+                breadgin_kernels::breadgin_kda_recurrent_spec_d(
                     kst.pend_q.as_ptr(), kst.pend_k.as_ptr(), kst.pend_v.as_ptr(),
                     kst.pend_g.as_f32_ptr(), kst.pend_beta.as_f32_ptr(), d_prev_accept,
                     sc.qkv_d.as_ptr(), sc.qkv_e.as_ptr(), sc.qkv_f.as_ptr(),
@@ -1609,7 +1609,7 @@ pub fn run_kda_forward_d(
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_kda_save_pending(
+                breadgin_kernels::breadgin_kda_save_pending(
                     sc.qkv_d.as_ptr(), sc.qkv_e.as_ptr(), sc.qkv_f.as_ptr(),
                     sc.g_f32.as_f32_ptr(), sc.beta_f32.as_f32_ptr(),
                     kst.pend_q.as_mut_ptr(), kst.pend_k.as_mut_ptr(), kst.pend_v.as_mut_ptr(),
@@ -1622,7 +1622,7 @@ pub fn run_kda_forward_d(
     } else {
         check(
             unsafe {
-                glm5_kernels::glm5_kda_recurrent(
+                breadgin_kernels::breadgin_kda_recurrent(
                     sc.qkv_d.as_ptr(), sc.qkv_e.as_ptr(), sc.qkv_f.as_ptr(),
                     sc.g_f32.as_f32_ptr(), sc.beta_f32.as_f32_ptr(),
                     kst.recurrent.as_f32_mut_ptr(), sc.qkv_c.as_mut_ptr(), s_i, h_i, hd_i,
@@ -1632,9 +1632,9 @@ pub fn run_kda_forward_d(
         )?;
     }
 
-    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.g_mid.as_ptr(), kda.g_b_proj.as_ptr(), sc.qkv_b.as_mut_ptr(), s_i, qkv_i, hd_i) }, "kda_gb")?;
-    check(unsafe { glm5_kernels::glm5_rmsnorm_gated_bf16(sc.qkv_c.as_ptr(), sc.qkv_b.as_ptr(), kda.o_norm.as_ptr(), sc.qkv_d.as_mut_ptr(), s_i, h_i, hd_i, tc.rms_norm_eps) }, "kda_onorm")?;
-    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.qkv_d.as_ptr(), kda.o_proj.as_ptr(), out.as_mut_ptr(), s_i, d_i, qkv_i) }, "kda_o")?;
+    check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, sc.g_mid.as_ptr(), kda.g_b_proj.as_ptr(), sc.qkv_b.as_mut_ptr(), s_i, qkv_i, hd_i) }, "kda_gb")?;
+    check(unsafe { breadgin_kernels::breadgin_rmsnorm_gated_bf16(sc.qkv_c.as_ptr(), sc.qkv_b.as_ptr(), kda.o_norm.as_ptr(), sc.qkv_d.as_mut_ptr(), s_i, h_i, hd_i, tc.rms_norm_eps) }, "kda_onorm")?;
+    check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, sc.qkv_d.as_ptr(), kda.o_proj.as_ptr(), out.as_mut_ptr(), s_i, d_i, qkv_i) }, "kda_o")?;
     Ok(())
 }
 
@@ -1665,9 +1665,9 @@ pub fn run_dsa_forward_d(
     let in_dim = q_rank + kv_rank + 2 * id + ih;
     let qb_dim = h_i * qk_dim;
     let idxq_dim = ih * id;
-    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, x.as_ptr(), dsa.in_proj.as_ptr(), sc.dsa_in_fused.as_mut_ptr(), s_i, in_dim, d_i) }, "dsa_in_proj")?;
+    check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, x.as_ptr(), dsa.in_proj.as_ptr(), sc.dsa_in_fused.as_mut_ptr(), s_i, in_dim, d_i) }, "dsa_in_proj")?;
     check(unsafe {
-        glm5_kernels::glm5_dsa_split_norm_bf16(
+        breadgin_kernels::breadgin_dsa_split_norm_bf16(
             sc.dsa_in_fused.as_ptr(),
             dsa.q_a_layernorm.as_ptr(), dsa.kv_a_layernorm.as_ptr(),
             dsa.idx_k_norm_w.as_ptr(), dsa.idx_k_norm_b.as_ptr(),
@@ -1675,11 +1675,11 @@ pub fn run_dsa_forward_d(
             s_i, q_rank, kv_rank, id, ih, tc.rms_norm_eps, 1e-6,
         )
     }, "dsa_split_norm")?;
-    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.q_resid.as_ptr(), dsa.qb_idxq_proj.as_ptr(), sc.dsa_qb_idxq.as_mut_ptr(), s_i, qb_dim + idxq_dim, q_rank) }, "dsa_qb_idxq")?;
-    check(unsafe { glm5_kernels::glm5_split_2d_bf16(sc.dsa_qb_idxq.as_ptr(), sc.q_b.as_mut_ptr(), sc.idx_q.as_mut_ptr(), s_i, qb_dim, idxq_dim) }, "dsa_qb_idxq_split")?;
+    check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, sc.q_resid.as_ptr(), dsa.qb_idxq_proj.as_ptr(), sc.dsa_qb_idxq.as_mut_ptr(), s_i, qb_dim + idxq_dim, q_rank) }, "dsa_qb_idxq")?;
+    check(unsafe { breadgin_kernels::breadgin_split_2d_bf16(sc.dsa_qb_idxq.as_ptr(), sc.q_b.as_mut_ptr(), sc.idx_q.as_mut_ptr(), s_i, qb_dim, idxq_dim) }, "dsa_qb_idxq_split")?;
 
     check(unsafe {
-        glm5_kernels::glm5_dsa_append_caches_d(
+        breadgin_kernels::breadgin_dsa_append_caches_d(
             dst.kv_cache.as_mut_ptr(), dst.idx_k_cache.as_mut_ptr(), dst.idx_gate_cache.as_mut_ptr(),
             sc.kv_a_norm.as_ptr(), sc.idx_k.as_ptr(), sc.idx_gate.as_ptr(),
             d_past_len, s_i, kv_rank, id,
@@ -1687,7 +1687,7 @@ pub fn run_dsa_forward_d(
     }, "dsa_append_caches_d")?;
 
     check(unsafe {
-        glm5_kernels::glm5_dsa_compress_pools_d(
+        breadgin_kernels::breadgin_dsa_compress_pools_d(
             dst.idx_k_cache.as_ptr(), dst.idx_gate_cache.as_ptr(),
             dsa.idx_compress_ape.as_ptr(), dst.pool_keys_cache.as_mut_ptr(),
             d_past_len, s_i, kpool, id,
@@ -1695,18 +1695,18 @@ pub fn run_dsa_forward_d(
     }, "dsa_compress_pools_d")?;
 
     check(unsafe {
-        glm5_kernels::glm5_dsa_indexer_topk_d(
+        breadgin_kernels::breadgin_dsa_indexer_topk_d(
             sc.idx_q.as_ptr(), sc.idx_w.as_ptr(), dst.pool_keys_cache.as_ptr(),
             sc.topk_idx_dsa.as_i32_mut_ptr(), s_i, d_past_len, ih, id, kpool, tc.index_topk as i32,
         )
     }, "dsa_indexer_topk_d")?;
 
-    check(unsafe { glm5_kernels::glm5_mla_absorb_q(cublas.raw, sc.q_b.as_ptr(), dsa.kv_b_proj.as_ptr(), sc.q_abs.as_mut_ptr(), s_i, h_i, qk_dim, v_dim, kv_rank) }, "mla_absorb_q")?;
+    check(unsafe { breadgin_kernels::breadgin_mla_absorb_q(cublas.raw, sc.q_b.as_ptr(), dsa.kv_b_proj.as_ptr(), sc.q_abs.as_mut_ptr(), s_i, h_i, qk_dim, v_dim, kv_rank) }, "mla_absorb_q")?;
     let scale = 1.0f32 / (tc.qk_nope_head_dim as f32).sqrt();
     let topk_w = (tc.index_topk + tc.index_kpool - 1) as i32;
-    check(unsafe { glm5_kernels::glm5_mla_sparse_attn(sc.q_abs.as_ptr(), dst.kv_cache.as_ptr(), sc.topk_idx_dsa.as_i32_ptr(), sc.latent_out.as_mut_ptr(), s_i, h_i, kv_rank, topk_w, scale) }, "mla_sparse_attn")?;
-    check(unsafe { glm5_kernels::glm5_mla_unabsorb_v(cublas.raw, sc.latent_out.as_ptr(), dsa.kv_b_proj.as_ptr(), sc.dsa_attn_out.as_mut_ptr(), s_i, h_i, qk_dim, v_dim, kv_rank) }, "mla_unabsorb_v")?;
-    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.dsa_attn_out.as_ptr(), dsa.o_proj.as_ptr(), out.as_mut_ptr(), s_i, d_i, h_i * v_dim) }, "dsa_o_proj")?;
+    check(unsafe { breadgin_kernels::breadgin_mla_sparse_attn(sc.q_abs.as_ptr(), dst.kv_cache.as_ptr(), sc.topk_idx_dsa.as_i32_ptr(), sc.latent_out.as_mut_ptr(), s_i, h_i, kv_rank, topk_w, scale) }, "mla_sparse_attn")?;
+    check(unsafe { breadgin_kernels::breadgin_mla_unabsorb_v(cublas.raw, sc.latent_out.as_ptr(), dsa.kv_b_proj.as_ptr(), sc.dsa_attn_out.as_mut_ptr(), s_i, h_i, qk_dim, v_dim, kv_rank) }, "mla_unabsorb_v")?;
+    check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, sc.dsa_attn_out.as_ptr(), dsa.o_proj.as_ptr(), out.as_mut_ptr(), s_i, d_i, h_i * v_dim) }, "dsa_o_proj")?;
     Ok(())
 }
 
@@ -1739,9 +1739,9 @@ pub fn run_moe_forward_ov(
         ov.main_stream.activate()?;
     }
 
-    check(unsafe { glm5_kernels::glm5_linear_bf16_to_f32(cublas.raw, x.as_ptr(), moe.router_weight.as_ptr(), sc.router_logits.as_f32_mut_ptr(), s_i, e_i, d_i) }, "moe_router_logits")?;
+    check(unsafe { breadgin_kernels::breadgin_linear_bf16_to_f32(cublas.raw, x.as_ptr(), moe.router_weight.as_ptr(), sc.router_logits.as_f32_mut_ptr(), s_i, e_i, d_i) }, "moe_router_logits")?;
     check(unsafe {
-        glm5_kernels::glm5_moe_router_topk_hist(
+        breadgin_kernels::breadgin_moe_router_topk_hist(
             sc.router_logits.as_f32_ptr(),
             moe.router_bias.as_ref().map(|b| b.as_f32_ptr()).unwrap_or(std::ptr::null()),
             sc.moe_topk_idx.as_i32_mut_ptr(), sc.moe_topk_w.as_f32_mut_ptr(),
@@ -1754,7 +1754,7 @@ pub fn run_moe_forward_ov(
     // Deduplicates experts on GPU, fuses gate+up+SwiGLU, 100% static grid -> CUDA Graph compatible!
     check(
         unsafe {
-            glm5_kernels::glm5_moe_w4a16_marlin_gpu(
+            breadgin_kernels::breadgin_moe_w4a16_marlin_gpu(
                 x.as_ptr(),
                 sc.moe_topk_idx.as_i32_ptr(),
                 sc.moe_topk_w.as_f32_ptr(),
@@ -1785,7 +1785,7 @@ pub fn run_moe_forward_ov(
     } else {
         run_dense_mlp_forward(&moe.shared, cublas, sc, tc, x, out, s, tc.moe_intermediate_size)?;
     }
-    check(unsafe { glm5_kernels::glm5_add_f32_bf16_to_bf16(sc.moe_acc_f32.as_f32_ptr(), out.as_ptr(), out.as_mut_ptr(), s_i * d_i) }, "moe_add_shared")?;
+    check(unsafe { breadgin_kernels::breadgin_add_f32_bf16_to_bf16(sc.moe_acc_f32.as_f32_ptr(), out.as_ptr(), out.as_mut_ptr(), s_i * d_i) }, "moe_add_shared")?;
 
     if let (Some(prof), Some(start)) = (profiler, t0) {
         let n_assign = s * tc.num_experts_per_tok;
@@ -1840,7 +1840,7 @@ pub struct StageRunner {
 /// of cudaStreamSynchronize. Allocated lazily on the first doorbell decode
 /// step of a SeqCache; qwen4-only (single stage, single stream).
 pub struct Qwen4Doorbell {
-    pub host: std::sync::Arc<glm5_kernels::DoorbellBuf>,
+    pub host: std::sync::Arc<breadgin_kernels::DoorbellBuf>,
     /// Device u64 execution counter (incremented by the doorbell kernel).
     pub d_ctr: DeviceBuf,
     pub eos_id: i32,
@@ -1895,7 +1895,7 @@ impl SeqCache {
     }
 }
 
-pub struct Glm5Engine {
+pub struct BreadginEngine {
     pub config: RootConfig,
     /// Model-family adapter (config + loading knowledge for the loaded family).
     pub family: Box<dyn ModelFamily>,
@@ -1909,7 +1909,7 @@ pub struct Glm5Engine {
     pub max_seq_len: usize,
 }
 
-impl Glm5Engine {
+impl BreadginEngine {
     /// Clean rejection for families whose forward pass is not implemented yet
     /// (qwen4 loads fully and runs; DFlash2 speculative decoding is supported
     /// for qwen4 via the RadixArk drafter). Called at every forward entry point.
@@ -1943,7 +1943,7 @@ impl Glm5Engine {
     }
 
     /// Runtime profiler dims for the loaded family (feeds the op profiler).
-    pub fn profiler_dims(&self) -> Result<glm5_profiler::ProfilerDims, String> {
+    pub fn profiler_dims(&self) -> Result<breadgin_profiler::ProfilerDims, String> {
         self.family.profiler_dims(&self.config)
     }
     pub fn load_4gpu(
@@ -2034,7 +2034,7 @@ impl Glm5Engine {
 
         let t0 = Instant::now();
         eprintln!(
-            "[glm5-engine] Loading {} W4A16 (Marlin-repacked sm_80, vision={}) across {} (splits={:?})...",
+            "[breadgin-engine] Loading {} W4A16 (Marlin-repacked sm_80, vision={}) across {} (splits={:?})...",
             family.display_name(),
             enable_vision && config.vision_config.is_some(),
             topology_desc,
@@ -2066,7 +2066,7 @@ impl Glm5Engine {
             let ev_join = CudaEvent::new(dev)?;
             // Count DFlash2 tap layers landing in this stage's [lo, hi) range so aux_slots is
             // sized correctly (4-GPU splits hold <= 2 taps per stage; 1 GPU holds all 5).
-            // GLM5_Q4_TRACE_LAYERS=0,1,... overrides: one aux slot per traced layer
+            // BREADGIN_Q4_TRACE_LAYERS=0,1,... overrides: one aux slot per traced layer
             // (qwen4-only layer-trace bisect tooling, no dflash2 required).
             let df_taps_in_stage = dflash2_dir
                 .map(|dir| -> Result<usize, String> {
@@ -2084,7 +2084,7 @@ impl Glm5Engine {
                 .transpose()?
                 .unwrap_or(0);
             let aux_taps_in_stage = qwen4_trace_layers()
-                .map(|t| if std::env::var("GLM5_Q4_TRACE_INTRA").is_ok() { t.len() * 7 } else { t.len() })
+                .map(|t| if std::env::var("BREADGIN_Q4_TRACE_INTRA").is_ok() { t.len() * 7 } else { t.len() })
                 .unwrap_or(df_taps_in_stage);
             let scratch = DeviceScratch::new(
                 dev,
@@ -2149,7 +2149,7 @@ impl Glm5Engine {
             sync_device()?;
             let (free_after, _) = mem_get_info(dev)?;
             eprintln!(
-                "[glm5-engine] GPU {} ready: layers {}..{} | fixed={:.2} GiB experts={:.2} GiB free={:.2} GiB",
+                "[breadgin-engine] GPU {} ready: layers {}..{} | fixed={:.2} GiB experts={:.2} GiB free={:.2} GiB",
                 dev, lo, hi - 1,
                 fixed_bytes as f64 / 1073741824.0,
                 expert_bytes as f64 / 1073741824.0,
@@ -2187,10 +2187,10 @@ impl Glm5Engine {
             let last_dev = stages.last().unwrap().dev;
             set_device(last_dev)?;
             set_stream(std::ptr::null_mut())?;
-            // Qwen4-only drafter K override (GLM5_DFLASH2_K, 1..=7): GLM drafter
+            // Qwen4-only drafter K override (BREADGIN_DFLASH2_K, 1..=7): GLM drafter
             // path is untouched (force_k = None).
             let force_k = if family.id() == "qwen4" {
-                std::env::var("GLM5_DFLASH2_K")
+                std::env::var("BREADGIN_DFLASH2_K")
                     .ok()
                     .and_then(|v| v.parse::<usize>().ok())
                     .filter(|k| (1..=7).contains(k))
@@ -2204,7 +2204,7 @@ impl Glm5Engine {
             None
         };
 
-        eprintln!("[glm5-engine] All {} loaded in {:.2}s!", done_desc, t0.elapsed().as_secs_f64());
+        eprintln!("[breadgin-engine] All {} loaded in {:.2}s!", done_desc, t0.elapsed().as_secs_f64());
         Ok(Self { config, family, stages, dflash2, mtp: None, vision, max_chunk_tokens, max_seq_len })
     }
 
@@ -2213,7 +2213,7 @@ impl Glm5Engine {
     /// If `requested_max_seq == 0`, maximizes context length per slot up to the VRAM ceiling (capped at 1,048,576 by default if > 1M, or exact pool).
     /// Family-specific hard cap on per-slot max_seq. Qwen4's QSA indexer
     /// kernel keeps its per-block score table in STATIC shared memory
-    /// (QSA_MAX_BLOCKS 4096 in glm5_kernels.cu); with indexer_compress_ratio 4
+    /// (QSA_MAX_BLOCKS 4096 in breadgin_kernels.cu); with indexer_compress_ratio 4
     /// that bounds the addressable sequence at 16384 tokens. GLM: uncapped.
     pub fn family_max_seq_cap(&self) -> Option<usize> {
         if self.family.id() == "qwen4" {
@@ -2442,7 +2442,7 @@ impl Glm5Engine {
             for (li, lw) in st.layers.iter().enumerate() {
                 if let (AttnWeights::Kda(kda), LayerState::Kda(kst)) = (&lw.attn, &mut cache.stage_states[stage_idx][li]) {
                     check(unsafe {
-                        glm5_kernels::glm5_causal_conv1d_silu_qkv_spec_d_bf16(
+                        breadgin_kernels::breadgin_causal_conv1d_silu_qkv_spec_d_bf16(
                             st.scratch.qkv_fused.as_ptr(),
                             kda.q_conv1d.as_ptr(), kda.k_conv1d.as_ptr(), kda.v_conv1d.as_ptr(),
                             kst.conv_q.as_mut_ptr(), kst.conv_k.as_mut_ptr(), kst.conv_v.as_mut_ptr(),
@@ -2452,7 +2452,7 @@ impl Glm5Engine {
                         )
                     }, "flush_cqkv")?;
                     check(unsafe {
-                        glm5_kernels::glm5_kda_recurrent_spec_d(
+                        breadgin_kernels::breadgin_kda_recurrent_spec_d(
                             kst.pend_q.as_ptr(), kst.pend_k.as_ptr(), kst.pend_v.as_ptr(),
                             kst.pend_g.as_f32_ptr(), kst.pend_beta.as_f32_ptr(), d_prev,
                             st.scratch.qkv_d.as_ptr(), st.scratch.qkv_e.as_ptr(), st.scratch.qkv_f.as_ptr(),
@@ -2499,14 +2499,14 @@ impl Glm5Engine {
                 match (&lw.attn, &mut cache.stage_states[stage_idx][li]) {
                     (AttnWeights::Gdn(g), LayerState::Gdn(gst)) => {
                         check(unsafe {
-                            glm5_kernels::glm5_qgdn_conv1d_silu_spec_d(
+                            breadgin_kernels::breadgin_qgdn_conv1d_silu_spec_d(
                                 q4.gdn_qkv.as_ptr(), g.conv1d.as_ptr(),
                                 gst.conv.as_mut_ptr(), gst.conv_hist.as_mut_ptr(),
                                 d_prev, q4.gdn_y.as_mut_ptr(), 0, qkv, ksz,
                             )
                         }, "flush_q4_gdn_conv")?;
                         check(unsafe {
-                            glm5_kernels::glm5_qgdn_recurrent_fused_spec_d(
+                            breadgin_kernels::breadgin_qgdn_recurrent_fused_spec_d(
                                 gst.pend_q.as_ptr(), gst.pend_k.as_ptr(), gst.pend_v.as_ptr(),
                                 gst.pend_g.as_f32_ptr(), gst.pend_beta.as_f32_ptr(),
                                 d_prev,
@@ -2522,7 +2522,7 @@ impl Glm5Engine {
                     }
                     (AttnWeights::Qsa(_), LayerState::Qsa(qst)) => {
                         check(unsafe {
-                            glm5_kernels::glm5_qsa_tail_roll_d(
+                            breadgin_kernels::breadgin_qsa_tail_roll_d(
                                 qst.tail_hist_k.as_ptr(), qst.tail_hist_cs.as_f32_ptr(),
                                 d_prev,
                                 qst.tail_k.as_mut_ptr(), qst.tail_cs.as_f32_mut_ptr(),
@@ -2539,7 +2539,7 @@ impl Glm5Engine {
             {
                 if let Some(ple) = &lw.qwen4_ple {
                     check(unsafe {
-                        glm5_kernels::glm5_qple_conv1d_silu_spec_d(
+                        breadgin_kernels::breadgin_qple_conv1d_silu_spec_d(
                             q4.hc_normed.as_ptr(), ple.conv1d.as_ptr(), p.conv.as_mut_ptr(),
                             p.conv_hist.as_mut_ptr(), d_prev,
                             q4.ple_gated.as_ptr(), q4.ple_key.as_mut_ptr(),
@@ -2603,16 +2603,16 @@ impl Glm5Engine {
 
         if is_first_stage {
             let d_toks = st.d_tokens.as_ref().unwrap();
-            check(unsafe { glm5_kernels::glm5_embedding_bf16(st.embed_tokens.as_ref().unwrap().as_ptr(), d_toks.as_i32_ptr(), st.scratch.collapsed.as_mut_ptr(), s_i, d_i) }, "embedding")?;
+            check(unsafe { breadgin_kernels::breadgin_embedding_bf16(st.embed_tokens.as_ref().unwrap().as_ptr(), d_toks.as_i32_ptr(), st.scratch.collapsed.as_mut_ptr(), s_i, d_i) }, "embedding")?;
             if let Some((vis_buf, splices)) = visual_splices {
                 let row_bytes = tc.hidden_size * 2;
                 for &(chunk_off, vis_off, cnt) in splices {
                     let dst = unsafe { (st.scratch.collapsed.as_mut_ptr() as *mut u8).add(chunk_off * row_bytes) as *mut c_void };
                     let src = unsafe { (vis_buf.as_ptr() as *const u8).add(vis_off * row_bytes) as *const c_void };
-                    check(unsafe { glm5_kernels::glm5_memcpy_d2d_async(dst, src, cnt * row_bytes) }, "visual_splice_d2d")?;
+                    check(unsafe { breadgin_kernels::breadgin_memcpy_d2d_async(dst, src, cnt * row_bytes) }, "visual_splice_d2d")?;
                 }
             }
-            check(unsafe { glm5_kernels::glm5_mhc_expand_bf16(st.scratch.collapsed.as_ptr(), st.scratch.streams_a.as_mut_ptr(), s_i, h_i, d_i) }, "mhc_expand")?;
+            check(unsafe { breadgin_kernels::breadgin_mhc_expand_bf16(st.scratch.collapsed.as_ptr(), st.scratch.streams_a.as_mut_ptr(), s_i, h_i, d_i) }, "mhc_expand")?;
         }
 
         let overlap = SideOverlap {
@@ -2643,7 +2643,7 @@ impl Glm5Engine {
                 if let Some(taps) = tap_layers_0based {
                     if taps.contains(&lw.layer_idx) {
                         check(unsafe {
-                            glm5_kernels::glm5_mhc_head_mean_bf16(
+                            breadgin_kernels::breadgin_mhc_head_mean_bf16(
                                 st.scratch.streams_a.as_ptr(),
                                 st.scratch.aux_slots[local_tap_slot].as_mut_ptr(),
                                 s_i, h_i, d_i,
@@ -2656,8 +2656,8 @@ impl Glm5Engine {
         }
 
         if is_last_stage {
-            check(unsafe { glm5_kernels::glm5_mhc_head_mean_bf16(st.scratch.streams_a.as_ptr(), st.scratch.collapsed.as_mut_ptr(), s_i, h_i, d_i) }, "mhc_head_mean")?;
-            check(unsafe { glm5_kernels::glm5_rmsnorm_bf16(st.scratch.collapsed.as_ptr(), st.final_norm.as_ref().unwrap().as_ptr(), st.scratch.normed.as_mut_ptr(), s_i, d_i, tc.rms_norm_eps) }, "final_norm")?;
+            check(unsafe { breadgin_kernels::breadgin_mhc_head_mean_bf16(st.scratch.streams_a.as_ptr(), st.scratch.collapsed.as_mut_ptr(), s_i, h_i, d_i) }, "mhc_head_mean")?;
+            check(unsafe { breadgin_kernels::breadgin_rmsnorm_bf16(st.scratch.collapsed.as_ptr(), st.final_norm.as_ref().unwrap().as_ptr(), st.scratch.normed.as_mut_ptr(), s_i, d_i, tc.rms_norm_eps) }, "final_norm")?;
             if let Some(n_logits) = include_head_argmax {
                 let d_logits = st.d_logits.as_ref().unwrap();
                 let d_argmax = st.d_argmax_ids.as_ref().unwrap();
@@ -2667,13 +2667,13 @@ impl Glm5Engine {
                     st.scratch.normed.as_ptr()
                 };
                 check(unsafe {
-                    glm5_kernels::glm5_linear_bf16_to_f32(
+                    breadgin_kernels::breadgin_linear_bf16_to_f32(
                         st.cublas.raw, src_ptr, st.lm_head.as_ref().unwrap().as_ptr(),
                         d_logits.as_f32_mut_ptr(), n_logits as i32, tc.vocab_size as i32, d_i,
                     )
                 }, "lm_head")?;
                 check(unsafe {
-                    glm5_kernels::glm5_argmax_batch_f32_dev(
+                    breadgin_kernels::breadgin_argmax_batch_f32_dev(
                         d_logits.as_f32_ptr(), n_logits as i32, tc.vocab_size as i32, d_argmax.as_i32_mut_ptr(),
                     )
                 }, "argmax_dev")?;
@@ -2713,8 +2713,8 @@ impl Glm5Engine {
 
         if is_first_stage {
             let d_toks = st.d_tokens.as_ref().unwrap();
-            check(unsafe { glm5_kernels::glm5_embedding_bf16(st.embed_tokens.as_ref().unwrap().as_ptr(), d_toks.as_i32_ptr(), sc.collapsed.as_mut_ptr(), s_i, d_i) }, "b_embed")?;
-            check(unsafe { glm5_kernels::glm5_mhc_expand_bf16(sc.collapsed.as_ptr(), sc.streams_a.as_mut_ptr(), s_i, h_i, d_i) }, "b_mhc_exp")?;
+            check(unsafe { breadgin_kernels::breadgin_embedding_bf16(st.embed_tokens.as_ref().unwrap().as_ptr(), d_toks.as_i32_ptr(), sc.collapsed.as_mut_ptr(), s_i, d_i) }, "b_embed")?;
+            check(unsafe { breadgin_kernels::breadgin_mhc_expand_bf16(sc.collapsed.as_ptr(), sc.streams_a.as_mut_ptr(), s_i, h_i, d_i) }, "b_mhc_exp")?;
         }
 
         let lin_h = tc.linear_num_heads as i32;
@@ -2741,7 +2741,7 @@ impl Glm5Engine {
         for (li, lw) in st.layers.iter().enumerate() {
             // 1. Batched mHC pre + input layernorm
             check(unsafe {
-                glm5_kernels::glm5_mhc_pre(
+                breadgin_kernels::breadgin_mhc_pre(
                     sc.streams_a.as_ptr(), lw.attn_hc.as_ref().unwrap().fn_w.as_ptr(),
                     lw.attn_hc.as_ref().unwrap().base.as_f32_ptr(), lw.attn_hc.as_ref().unwrap().scale.as_f32_ptr(),
                     sc.mhc_flat_f32.as_f32_mut_ptr(), sc.mhc_mix_f32.as_f32_mut_ptr(),
@@ -2749,7 +2749,7 @@ impl Glm5Engine {
                     sc.collapsed.as_mut_ptr(), s_i, h_i, d_i, tc.rms_norm_eps, tc.hc_eps, tc.hc_sinkhorn_iters as i32,
                 )
             }, "b_mhc_pre_a")?;
-            check(unsafe { glm5_kernels::glm5_rmsnorm_bf16(sc.collapsed.as_ptr(), lw.input_layernorm.as_ref().unwrap().as_ptr(), sc.normed.as_mut_ptr(), s_i, d_i, tc.rms_norm_eps) }, "b_in_ln")?;
+            check(unsafe { breadgin_kernels::breadgin_rmsnorm_bf16(sc.collapsed.as_ptr(), lw.input_layernorm.as_ref().unwrap().as_ptr(), sc.normed.as_mut_ptr(), s_i, d_i, tc.rms_norm_eps) }, "b_in_ln")?;
 
             // 2. Attention: batched projections + per-slot stateful recurrence / sparse MLA
             match &lw.attn {
@@ -2760,12 +2760,12 @@ impl Glm5Engine {
                     ));
                 }
                 AttnWeights::Kda(kda) => {
-                    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.normed.as_ptr(), kda.qkv_proj.as_ptr(), sc.qkv_fused.as_mut_ptr(), s_i, 3 * qkv_i, d_i) }, "b_kda_qkv")?;
-                    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.normed.as_ptr(), kda.fgb_proj.as_ptr(), sc.fgb_fused.as_mut_ptr(), s_i, fgb_i, d_i) }, "b_kda_fgb")?;
-                    check(unsafe { glm5_kernels::glm5_split_fgb_bf16(sc.fgb_fused.as_ptr(), sc.f_mid.as_mut_ptr(), sc.g_mid.as_mut_ptr(), sc.b_raw.as_mut_ptr(), s_i, lin_hd, lin_h) }, "b_kda_sfgb")?;
-                    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.f_mid.as_ptr(), kda.f_b_proj.as_ptr(), sc.qkv_a.as_mut_ptr(), s_i, qkv_i, lin_hd) }, "b_kda_fb")?;
+                    check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, sc.normed.as_ptr(), kda.qkv_proj.as_ptr(), sc.qkv_fused.as_mut_ptr(), s_i, 3 * qkv_i, d_i) }, "b_kda_qkv")?;
+                    check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, sc.normed.as_ptr(), kda.fgb_proj.as_ptr(), sc.fgb_fused.as_mut_ptr(), s_i, fgb_i, d_i) }, "b_kda_fgb")?;
+                    check(unsafe { breadgin_kernels::breadgin_split_fgb_bf16(sc.fgb_fused.as_ptr(), sc.f_mid.as_mut_ptr(), sc.g_mid.as_mut_ptr(), sc.b_raw.as_mut_ptr(), s_i, lin_hd, lin_h) }, "b_kda_sfgb")?;
+                    check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, sc.f_mid.as_ptr(), kda.f_b_proj.as_ptr(), sc.qkv_a.as_mut_ptr(), s_i, qkv_i, lin_hd) }, "b_kda_fb")?;
                     check(unsafe {
-                        glm5_kernels::glm5_kda_forget_beta(
+                        breadgin_kernels::breadgin_kda_forget_beta(
                             sc.qkv_a.as_ptr(), kda.dt_bias.as_f32_ptr(), kda.a_log.as_f32_ptr(),
                             sc.b_raw.as_ptr(), sc.g_f32.as_f32_mut_ptr(), sc.beta_f32.as_f32_mut_ptr(),
                             s_i, lin_h, lin_hd, tc.linear_lower_bound,
@@ -2788,7 +2788,7 @@ impl Glm5Engine {
                         let b_u = unsafe { sc.beta_f32.as_f32_ptr().add(tok_off * (lin_h as usize)) };
 
                         check(unsafe {
-                            glm5_kernels::glm5_causal_conv1d_silu_qkv_spec_d_bf16(
+                            breadgin_kernels::breadgin_causal_conv1d_silu_qkv_spec_d_bf16(
                                 qkv_u, kda.q_conv1d.as_ptr(), kda.k_conv1d.as_ptr(), kda.v_conv1d.as_ptr(),
                                 kst.conv_q.as_mut_ptr(), kst.conv_k.as_mut_ptr(), kst.conv_v.as_mut_ptr(),
                                 kst.conv_hist_q.as_mut_ptr(), kst.conv_hist_k.as_mut_ptr(), kst.conv_hist_v.as_mut_ptr(),
@@ -2796,7 +2796,7 @@ impl Glm5Engine {
                             )
                         }, "b_kda_conv")?;
                         check(unsafe {
-                            glm5_kernels::glm5_kda_recurrent_spec_d(
+                            breadgin_kernels::breadgin_kda_recurrent_spec_d(
                                 kst.pend_q.as_ptr(), kst.pend_k.as_ptr(), kst.pend_v.as_ptr(),
                                 kst.pend_g.as_f32_ptr(), kst.pend_beta.as_f32_ptr(), d_prev,
                                 qd_u, qe_u, qf_u, g_u, b_u, su_i,
@@ -2804,7 +2804,7 @@ impl Glm5Engine {
                             )
                         }, "b_kda_rec")?;
                         check(unsafe {
-                            glm5_kernels::glm5_kda_save_pending(
+                            breadgin_kernels::breadgin_kda_save_pending(
                                 qd_u, qe_u, qf_u, g_u, b_u,
                                 kst.pend_q.as_mut_ptr(), kst.pend_k.as_mut_ptr(), kst.pend_v.as_mut_ptr(),
                                 kst.pend_g.as_f32_mut_ptr(), kst.pend_beta.as_f32_mut_ptr(),
@@ -2814,23 +2814,23 @@ impl Glm5Engine {
                         tok_off += sl.s;
                     }
 
-                    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.g_mid.as_ptr(), kda.g_b_proj.as_ptr(), sc.qkv_b.as_mut_ptr(), s_i, qkv_i, lin_hd) }, "b_kda_gb")?;
-                    check(unsafe { glm5_kernels::glm5_rmsnorm_gated_bf16(sc.qkv_c.as_ptr(), sc.qkv_b.as_ptr(), kda.o_norm.as_ptr(), sc.qkv_d.as_mut_ptr(), s_i, lin_h, lin_hd, tc.rms_norm_eps) }, "b_kda_onorm")?;
-                    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.qkv_d.as_ptr(), kda.o_proj.as_ptr(), sc.sublayer_out.as_mut_ptr(), s_i, d_i, qkv_i) }, "b_kda_o")?;
+                    check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, sc.g_mid.as_ptr(), kda.g_b_proj.as_ptr(), sc.qkv_b.as_mut_ptr(), s_i, qkv_i, lin_hd) }, "b_kda_gb")?;
+                    check(unsafe { breadgin_kernels::breadgin_rmsnorm_gated_bf16(sc.qkv_c.as_ptr(), sc.qkv_b.as_ptr(), kda.o_norm.as_ptr(), sc.qkv_d.as_mut_ptr(), s_i, lin_h, lin_hd, tc.rms_norm_eps) }, "b_kda_onorm")?;
+                    check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, sc.qkv_d.as_ptr(), kda.o_proj.as_ptr(), sc.sublayer_out.as_mut_ptr(), s_i, d_i, qkv_i) }, "b_kda_o")?;
                 }
                 AttnWeights::Dsa(dsa) => {
-                    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.normed.as_ptr(), dsa.in_proj.as_ptr(), sc.dsa_in_fused.as_mut_ptr(), s_i, in_dim, d_i) }, "b_dsa_in")?;
+                    check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, sc.normed.as_ptr(), dsa.in_proj.as_ptr(), sc.dsa_in_fused.as_mut_ptr(), s_i, in_dim, d_i) }, "b_dsa_in")?;
                     check(unsafe {
-                        glm5_kernels::glm5_dsa_split_norm_bf16(
+                        breadgin_kernels::breadgin_dsa_split_norm_bf16(
                             sc.dsa_in_fused.as_ptr(), dsa.q_a_layernorm.as_ptr(), dsa.kv_a_layernorm.as_ptr(),
                             dsa.idx_k_norm_w.as_ptr(), dsa.idx_k_norm_b.as_ptr(),
                             sc.q_resid.as_mut_ptr(), sc.kv_a_norm.as_mut_ptr(), sc.idx_k.as_mut_ptr(), sc.idx_gate.as_mut_ptr(), sc.idx_w.as_mut_ptr(),
                             s_i, q_rank, kv_rank, id, ih, tc.rms_norm_eps, 1e-6,
                         )
                     }, "b_dsa_sn")?;
-                    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.q_resid.as_ptr(), dsa.qb_idxq_proj.as_ptr(), sc.dsa_qb_idxq.as_mut_ptr(), s_i, qb_dim + idxq_dim, q_rank) }, "b_dsa_qb")?;
-                    check(unsafe { glm5_kernels::glm5_split_2d_bf16(sc.dsa_qb_idxq.as_ptr(), sc.q_b.as_mut_ptr(), sc.idx_q.as_mut_ptr(), s_i, qb_dim, idxq_dim) }, "b_dsa_s2")?;
-                    check(unsafe { glm5_kernels::glm5_mla_absorb_q(cublas.raw, sc.q_b.as_ptr(), dsa.kv_b_proj.as_ptr(), sc.q_abs.as_mut_ptr(), s_i, dsa_h, qk_dim, v_dim, kv_rank) }, "b_dsa_abs")?;
+                    check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, sc.q_resid.as_ptr(), dsa.qb_idxq_proj.as_ptr(), sc.dsa_qb_idxq.as_mut_ptr(), s_i, qb_dim + idxq_dim, q_rank) }, "b_dsa_qb")?;
+                    check(unsafe { breadgin_kernels::breadgin_split_2d_bf16(sc.dsa_qb_idxq.as_ptr(), sc.q_b.as_mut_ptr(), sc.idx_q.as_mut_ptr(), s_i, qb_dim, idxq_dim) }, "b_dsa_s2")?;
+                    check(unsafe { breadgin_kernels::breadgin_mla_absorb_q(cublas.raw, sc.q_b.as_ptr(), dsa.kv_b_proj.as_ptr(), sc.q_abs.as_mut_ptr(), s_i, dsa_h, qk_dim, v_dim, kv_rank) }, "b_dsa_abs")?;
 
                     let mut tok_off = 0usize;
                     for (ui, sl) in slices.iter().enumerate() {
@@ -2848,22 +2848,22 @@ impl Glm5Engine {
                         let qa_u = unsafe { (sc.q_abs.as_ptr() as *const u8).add(tok_off * (dsa_h as usize) * (kv_rank as usize) * 2) as *const c_void };
                         let lo_u = unsafe { (sc.latent_out.as_mut_ptr() as *mut u8).add(tok_off * (dsa_h as usize) * (kv_rank as usize) * 2) as *mut c_void };
 
-                        check(unsafe { glm5_kernels::glm5_dsa_append_caches_d(dst.kv_cache.as_mut_ptr(), dst.idx_k_cache.as_mut_ptr(), dst.idx_gate_cache.as_mut_ptr(), kva_u, ik_u, ig_u, d_past, su_i, kv_rank, id) }, "b_dsa_app")?;
-                        check(unsafe { glm5_kernels::glm5_dsa_compress_pools_d(dst.idx_k_cache.as_ptr(), dst.idx_gate_cache.as_ptr(), dsa.idx_compress_ape.as_ptr(), dst.pool_keys_cache.as_mut_ptr(), d_past, su_i, kpool, id) }, "b_dsa_cmp")?;
-                        check(unsafe { glm5_kernels::glm5_dsa_indexer_topk_d(iq_u, iw_u, dst.pool_keys_cache.as_ptr(), tk_u, su_i, d_past, ih, id, kpool, tc.index_topk as i32) }, "b_dsa_idx")?;
-                        check(unsafe { glm5_kernels::glm5_mla_sparse_attn(qa_u, dst.kv_cache.as_ptr(), tk_u, lo_u, su_i, dsa_h, kv_rank, topk_w, dsa_scale) }, "b_dsa_mla")?;
+                        check(unsafe { breadgin_kernels::breadgin_dsa_append_caches_d(dst.kv_cache.as_mut_ptr(), dst.idx_k_cache.as_mut_ptr(), dst.idx_gate_cache.as_mut_ptr(), kva_u, ik_u, ig_u, d_past, su_i, kv_rank, id) }, "b_dsa_app")?;
+                        check(unsafe { breadgin_kernels::breadgin_dsa_compress_pools_d(dst.idx_k_cache.as_ptr(), dst.idx_gate_cache.as_ptr(), dsa.idx_compress_ape.as_ptr(), dst.pool_keys_cache.as_mut_ptr(), d_past, su_i, kpool, id) }, "b_dsa_cmp")?;
+                        check(unsafe { breadgin_kernels::breadgin_dsa_indexer_topk_d(iq_u, iw_u, dst.pool_keys_cache.as_ptr(), tk_u, su_i, d_past, ih, id, kpool, tc.index_topk as i32) }, "b_dsa_idx")?;
+                        check(unsafe { breadgin_kernels::breadgin_mla_sparse_attn(qa_u, dst.kv_cache.as_ptr(), tk_u, lo_u, su_i, dsa_h, kv_rank, topk_w, dsa_scale) }, "b_dsa_mla")?;
                         tok_off += sl.s;
                     }
 
-                    check(unsafe { glm5_kernels::glm5_mla_unabsorb_v(cublas.raw, sc.latent_out.as_ptr(), dsa.kv_b_proj.as_ptr(), sc.dsa_attn_out.as_mut_ptr(), s_i, dsa_h, qk_dim, v_dim, kv_rank) }, "b_dsa_unabs")?;
-                    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.dsa_attn_out.as_ptr(), dsa.o_proj.as_ptr(), sc.sublayer_out.as_mut_ptr(), s_i, d_i, dsa_h * v_dim) }, "b_dsa_o")?;
+                    check(unsafe { breadgin_kernels::breadgin_mla_unabsorb_v(cublas.raw, sc.latent_out.as_ptr(), dsa.kv_b_proj.as_ptr(), sc.dsa_attn_out.as_mut_ptr(), s_i, dsa_h, qk_dim, v_dim, kv_rank) }, "b_dsa_unabs")?;
+                    check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, sc.dsa_attn_out.as_ptr(), dsa.o_proj.as_ptr(), sc.sublayer_out.as_mut_ptr(), s_i, d_i, dsa_h * v_dim) }, "b_dsa_o")?;
                 }
             }
 
             // 3. Batched mHC combine + FFN mHC pre + post-attn layernorm
-            check(unsafe { glm5_kernels::glm5_mhc_combine(sc.streams_a.as_ptr(), sc.sublayer_out.as_ptr(), sc.mhc_post_f32.as_f32_ptr(), sc.mhc_comb_f32.as_f32_ptr(), sc.streams_b.as_mut_ptr(), s_i, h_i, d_i) }, "b_mhc_ca")?;
+            check(unsafe { breadgin_kernels::breadgin_mhc_combine(sc.streams_a.as_ptr(), sc.sublayer_out.as_ptr(), sc.mhc_post_f32.as_f32_ptr(), sc.mhc_comb_f32.as_f32_ptr(), sc.streams_b.as_mut_ptr(), s_i, h_i, d_i) }, "b_mhc_ca")?;
             check(unsafe {
-                glm5_kernels::glm5_mhc_pre(
+                breadgin_kernels::breadgin_mhc_pre(
                     sc.streams_b.as_ptr(), lw.ffn_hc.as_ref().unwrap().fn_w.as_ptr(),
                     lw.ffn_hc.as_ref().unwrap().base.as_f32_ptr(), lw.ffn_hc.as_ref().unwrap().scale.as_f32_ptr(),
                     sc.mhc_flat_f32.as_f32_mut_ptr(), sc.mhc_mix_f32.as_f32_mut_ptr(),
@@ -2871,7 +2871,7 @@ impl Glm5Engine {
                     sc.collapsed.as_mut_ptr(), s_i, h_i, d_i, tc.rms_norm_eps, tc.hc_eps, tc.hc_sinkhorn_iters as i32,
                 )
             }, "b_mhc_pre_f")?;
-            check(unsafe { glm5_kernels::glm5_rmsnorm_bf16(sc.collapsed.as_ptr(), lw.post_attention_layernorm.as_ref().unwrap().as_ptr(), sc.normed.as_mut_ptr(), s_i, d_i, tc.rms_norm_eps) }, "b_post_ln")?;
+            check(unsafe { breadgin_kernels::breadgin_rmsnorm_bf16(sc.collapsed.as_ptr(), lw.post_attention_layernorm.as_ref().unwrap().as_ptr(), sc.normed.as_mut_ptr(), s_i, d_i, tc.rms_norm_eps) }, "b_post_ln")?;
 
             // 4. Batched Dense MLP or Routed+Overlapped-Shared MoE (100% shared weights across users!)
             match &lw.mlp {
@@ -2886,12 +2886,12 @@ impl Glm5Engine {
                 }
             }
 
-            check(unsafe { glm5_kernels::glm5_mhc_combine(sc.streams_b.as_ptr(), sc.sublayer_out.as_ptr(), sc.mhc_post_f32.as_f32_ptr(), sc.mhc_comb_f32.as_f32_ptr(), sc.streams_a.as_mut_ptr(), s_i, h_i, d_i) }, "b_mhc_cf")?;
+            check(unsafe { breadgin_kernels::breadgin_mhc_combine(sc.streams_b.as_ptr(), sc.sublayer_out.as_ptr(), sc.mhc_post_f32.as_f32_ptr(), sc.mhc_comb_f32.as_f32_ptr(), sc.streams_a.as_mut_ptr(), s_i, h_i, d_i) }, "b_mhc_cf")?;
             if capture_aux {
                 if let Some(taps) = tap_layers_0based {
                     if taps.contains(&lw.layer_idx) {
                         check(unsafe {
-                            glm5_kernels::glm5_mhc_head_mean_bf16(
+                            breadgin_kernels::breadgin_mhc_head_mean_bf16(
                                 sc.streams_a.as_ptr(),
                                 sc.aux_slots[local_tap_slot].as_mut_ptr(),
                                 s_i, h_i, d_i,
@@ -2904,18 +2904,18 @@ impl Glm5Engine {
         }
 
         if is_last_stage {
-            check(unsafe { glm5_kernels::glm5_mhc_head_mean_bf16(sc.streams_a.as_ptr(), sc.collapsed.as_mut_ptr(), s_i, h_i, d_i) }, "b_head_mean")?;
-            check(unsafe { glm5_kernels::glm5_rmsnorm_bf16(sc.collapsed.as_ptr(), st.final_norm.as_ref().unwrap().as_ptr(), sc.normed.as_mut_ptr(), s_i, d_i, tc.rms_norm_eps) }, "b_final_norm")?;
+            check(unsafe { breadgin_kernels::breadgin_mhc_head_mean_bf16(sc.streams_a.as_ptr(), sc.collapsed.as_mut_ptr(), s_i, h_i, d_i) }, "b_head_mean")?;
+            check(unsafe { breadgin_kernels::breadgin_rmsnorm_bf16(sc.collapsed.as_ptr(), st.final_norm.as_ref().unwrap().as_ptr(), sc.normed.as_mut_ptr(), s_i, d_i, tc.rms_norm_eps) }, "b_final_norm")?;
             let d_logits = st.d_logits.as_ref().unwrap();
             let d_argmax = st.d_argmax_ids.as_ref().unwrap();
             check(unsafe {
-                glm5_kernels::glm5_linear_bf16_to_f32(
+                breadgin_kernels::breadgin_linear_bf16_to_f32(
                     cublas.raw, sc.normed.as_ptr(), st.lm_head.as_ref().unwrap().as_ptr(),
                     d_logits.as_f32_mut_ptr(), s_i, tc.vocab_size as i32, d_i,
                 )
             }, "b_lm_head")?;
             check(unsafe {
-                glm5_kernels::glm5_argmax_batch_f32_dev(
+                breadgin_kernels::breadgin_argmax_batch_f32_dev(
                     d_logits.as_f32_ptr(), s_i, tc.vocab_size as i32, d_argmax.as_i32_mut_ptr(),
                 )
             }, "b_argmax")?;
@@ -3016,18 +3016,18 @@ impl Glm5Engine {
         }
 
         let prof_on = profiler.as_ref().map(|p| p.is_enabled()).unwrap_or(false);
-        // GLM5_SPEC_PARITY_DBG: force eager execution (no graph capture/replay)
+        // BREADGIN_SPEC_PARITY_DBG: force eager execution (no graph capture/replay)
         // so the parity checker's temp DeviceBuf allocs are legal and every
         // M in 2..8 op is checked on the exact dispatch the spec path uses.
-        let parity_dbg = std::env::var("GLM5_SPEC_PARITY_DBG").is_ok() || std::env::var("GLM5_SPEC_TRACE").is_ok();
-        // GLM5_DECODE_PROFILE=2 records CUDA events inside the stage body —
+        let parity_dbg = std::env::var("BREADGIN_SPEC_PARITY_DBG").is_ok() || std::env::var("BREADGIN_SPEC_TRACE").is_ok();
+        // BREADGIN_DECODE_PROFILE=2 records CUDA events inside the stage body —
         // event-record nodes must never be captured into the replayed graph,
         // so level 2 forces eager (profiling-only; default path unaffected).
-        let dprof_level = std::env::var("GLM5_DECODE_PROFILE")
+        let dprof_level = std::env::var("BREADGIN_DECODE_PROFILE")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(0);
-        let use_graph_s1 = !prof_on && !speculative_mode && !capture_aux && s == 1 && include_head_argmax == Some(1) && std::env::var("GLM5_NO_GRAPH").is_err() && !parity_dbg && dprof_level < 2;
+        let use_graph_s1 = !prof_on && !speculative_mode && !capture_aux && s == 1 && include_head_argmax == Some(1) && std::env::var("BREADGIN_NO_GRAPH").is_err() && !parity_dbg && dprof_level < 2;
         // Doorbell mode requires: explicit request + qwen4 (single-GPU
         // single-stage single-stream — cross-stage syncs stay mandatory for
         // GLM) + profiler off. The doorbell kernel is launched EAGERLY after
@@ -3082,11 +3082,11 @@ impl Glm5Engine {
             }
         }
 
-        let dprof_on = std::env::var("GLM5_DECODE_PROFILE").is_ok();
+        let dprof_on = std::env::var("BREADGIN_DECODE_PROFILE").is_ok();
         for stage_idx in 0..self.stages.len() {
             let st = &self.stages[stage_idx];
             st.stream.activate()?;
-            // GLM5_DECODE_PROFILE: per-phase wall-time decomposition of the
+            // BREADGIN_DECODE_PROFILE: per-phase wall-time decomposition of the
             // decode step (staging H2D / graph-or-eager launch / stream sync /
             // GPU-side forward via CUDA events). Env-gated; behavior unchanged.
             let dprof = dprof_on && s == 1 && !speculative_mode;
@@ -3117,7 +3117,7 @@ impl Glm5Engine {
                             p.toks_since_eos,
                             eos,
                         );
-                        if std::env::var("GLM5_Q4_DEBUG_PLE").is_ok() {
+                        if std::env::var("BREADGIN_Q4_DEBUG_PLE").is_ok() {
                             eprintln!("[ple-debug] past={past_len} prev_host={:?} since_eos={} tokens={:?} staging={:?}",
                                 p.prev_host, p.toks_since_eos, tokens, staging);
                         }
@@ -3201,7 +3201,7 @@ impl Glm5Engine {
                         let d_toks = st.d_tokens.as_ref().unwrap();
                         check(
                             unsafe {
-                                glm5_kernels::glm5_doorbell_write(
+                                breadgin_kernels::breadgin_doorbell_write(
                                     d_argmax.as_ptr(),
                                     d_toks.as_i32_mut_ptr() as *mut c_void,
                                     db.eos_id,
@@ -3214,7 +3214,7 @@ impl Glm5Engine {
                     } else {
                         check(
                             unsafe {
-                                glm5_kernels::glm5_doorbell_write_b(
+                                breadgin_kernels::breadgin_doorbell_write_b(
                                     d_argmax.as_ptr(),
                                     rows as i32,
                                     d_ctr,
@@ -3284,7 +3284,7 @@ impl Glm5Engine {
                 let last_tok_ptr = unsafe { (last_st.scratch.normed.as_ptr() as *const u8).add((s - 1) * tc.hidden_size * 2) as *const c_void };
                 let d_logits = last_st.d_logits.as_ref().unwrap();
                 check(unsafe {
-                    glm5_kernels::glm5_linear_bf16_to_f32(
+                    breadgin_kernels::breadgin_linear_bf16_to_f32(
                         last_st.cublas.raw, last_tok_ptr, last_st.lm_head.as_ref().unwrap().as_ptr(),
                         d_logits.as_f32_mut_ptr(), 1, tc.vocab_size as i32, tc.hidden_size as i32,
                     )
@@ -3340,7 +3340,7 @@ impl Glm5Engine {
             if is_last {
                 let last_st = self.stages.last().unwrap();
                 last_st.stream.activate()?;
-                let dprof = std::env::var("GLM5_DECODE_PROFILE").is_ok();
+                let dprof = std::env::var("BREADGIN_DECODE_PROFILE").is_ok();
                 let t_ro = if dprof && tokens.len() == 1 { Some(Instant::now()) } else { None };
                 let out_b = unsafe { std::slice::from_raw_parts_mut(&mut next_tok as *mut i32 as *mut u8, 4) };
                 last_st.d_argmax_ids.as_ref().unwrap().copy_to_host_async(out_b)?;
@@ -3348,11 +3348,11 @@ impl Glm5Engine {
                 if let Some(t0) = t_ro {
                     eprintln!("[decodeprof] step={} readout_ms={:.3}", step_id, t0.elapsed().as_secs_f64() * 1e3);
                 }
-                // GLM5_DUMP_LOGITS debug env: on the FIRST forward, dump the
+                // BREADGIN_DUMP_LOGITS debug env: on the FIRST forward, dump the
                 // last-position logits (f32 LE, [vocab_size]) plus the input
                 // token ids (i32 LE sidecar `<path>.tokens`) for offline logit
                 // comparison (e.g. M4 transformers CPU-reference parity).
-                if let Ok(dump_path) = std::env::var("GLM5_DUMP_LOGITS") {
+                if let Ok(dump_path) = std::env::var("BREADGIN_DUMP_LOGITS") {
                     if !dump_path.is_empty() {
                         static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                         if !DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -3361,7 +3361,7 @@ impl Glm5Engine {
                             let last_tok_ptr = unsafe { (last_st.scratch.normed.as_ptr() as *const u8).add((s - 1) * tc.hidden_size * 2) as *const c_void };
                             let d_logits = last_st.d_logits.as_ref().unwrap();
                             check(unsafe {
-                                glm5_kernels::glm5_linear_bf16_to_f32(
+                                breadgin_kernels::breadgin_linear_bf16_to_f32(
                                     last_st.cublas.raw, last_tok_ptr, last_st.lm_head.as_ref().unwrap().as_ptr(),
                                     d_logits.as_f32_mut_ptr(), 1, tc.vocab_size as i32, tc.hidden_size as i32,
                                 )
@@ -3374,7 +3374,7 @@ impl Glm5Engine {
                             let _ = std::fs::write(&dump_path, &bytes);
                             let tb: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
                             let _ = std::fs::write(format!("{dump_path}.tokens"), &tb);
-                            eprintln!("[glm5-engine] GLM5_DUMP_LOGITS: wrote {} logits + {} tokens to {}", lg.len(), tokens.len(), dump_path);
+                            eprintln!("[breadgin-engine] BREADGIN_DUMP_LOGITS: wrote {} logits + {} tokens to {}", lg.len(), tokens.len(), dump_path);
                         }
                     }
                 }
@@ -3431,9 +3431,9 @@ impl Glm5Engine {
             db.host.spin_until(expected)?;
             (db.host.token(), db.host.eos() != 0)
         };
-        // GLM5_DUMP_LOGITS_DECODE (qwen4-only diagnostic; value = output path):
+        // BREADGIN_DUMP_LOGITS_DECODE (qwen4-only diagnostic; value = output path):
         // on the FIRST s=1 decode step that follows a prefill, dump the step's
-        // pre-sampling logits — SAME binary format as GLM5_DUMP_LOGITS (f32 LE
+        // pre-sampling logits — SAME binary format as BREADGIN_DUMP_LOGITS (f32 LE
         // [vocab_size] + i32 LE `.tokens` sidecar holding the decode input
         // token). The seq_len >= 2 guard excludes the degenerate single-token-
         // prompt position-0 forward (HF is self-inconsistent there; see
@@ -3441,7 +3441,7 @@ impl Glm5Engine {
         // GLM never reaches this branch (doorbell path is qwen4 single-stage
         // only); the decode-step logits predict position cache.seq_len (0-
         // indexed), i.e. HF's last-position logits on prompt + first_tok.
-        if let Ok(ddump) = std::env::var("GLM5_DUMP_LOGITS_DECODE") {
+        if let Ok(ddump) = std::env::var("BREADGIN_DUMP_LOGITS_DECODE") {
             if !ddump.is_empty() {
                 static DUMPED_DECODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if !DUMPED_DECODE.swap(true, std::sync::atomic::Ordering::Relaxed) && cache.seq_len >= 2 {
@@ -3451,7 +3451,7 @@ impl Glm5Engine {
                     let last_tok_ptr = dst.scratch.normed.as_ptr() as *const u8 as *const c_void;
                     let d_logits = dst.d_logits.as_ref().unwrap();
                     check(unsafe {
-                        glm5_kernels::glm5_linear_bf16_to_f32(
+                        breadgin_kernels::breadgin_linear_bf16_to_f32(
                             dst.cublas.raw, last_tok_ptr, dst.lm_head.as_ref().unwrap().as_ptr(),
                             d_logits.as_f32_mut_ptr(), 1, tc.vocab_size as i32, tc.hidden_size as i32,
                         )
@@ -3464,7 +3464,7 @@ impl Glm5Engine {
                     let _ = std::fs::write(&ddump, &bytes);
                     let tb: Vec<u8> = tok.to_le_bytes().to_vec();
                     let _ = std::fs::write(format!("{ddump}.tokens"), &tb);
-                    eprintln!("[glm5-engine] GLM5_DUMP_LOGITS_DECODE: wrote {} logits (predicts position {}) + 1 token to {}", lg.len(), cache.seq_len, ddump);
+                    eprintln!("[breadgin-engine] BREADGIN_DUMP_LOGITS_DECODE: wrote {} logits (predicts position {}) + 1 token to {}", lg.len(), cache.seq_len, ddump);
                 }
             }
         }
@@ -3480,7 +3480,7 @@ impl Glm5Engine {
         }
         let st = self.stages.last().unwrap();
         st.stream.activate()?;
-        let host = std::sync::Arc::new(glm5_kernels::DoorbellBuf::alloc(0)?);
+        let host = std::sync::Arc::new(breadgin_kernels::DoorbellBuf::alloc(0)?);
         let d_ctr = DeviceBuf::alloc_zeroed(st.dev, 8)?;
         let eos_id = self.config.text_config.eos_token_id.first().copied().unwrap_or(0);
         cache.doorbell = Some(Qwen4Doorbell { host, d_ctr, eos_id, execs: 0, self_fed: false });
@@ -3516,7 +3516,7 @@ impl Glm5Engine {
         Ok(db.host.tokens(b))
     }
 
-    /// Run one s=1 plain-decode pass with argmax readout (GLM5_SPEC_ROWTEST
+    /// Run one s=1 plain-decode pass with argmax readout (BREADGIN_SPEC_ROWTEST
     /// helper). speculative_mode=false so seq_len advances (normal decode
     /// commit); the pass's aux tap is ingested immediately (normal decode
     /// drafter-feeding discipline).
@@ -3561,10 +3561,10 @@ impl Glm5Engine {
         // pass runs (the pass publishes the rows only if the state exists).
         self.ensure_doorbell(cache)?;
 
-        // GLM5_SPEC_PROFILE: per-phase wall-time instrumentation (drafter
+        // BREADGIN_SPEC_PROFILE: per-phase wall-time instrumentation (drafter
         // forward / verify pass / repair / commit+ingest). Env-gated; behavior
         // is unchanged when unset.
-        let prof_on = std::env::var("GLM5_SPEC_PROFILE").is_ok();
+        let prof_on = std::env::var("BREADGIN_SPEC_PROFILE").is_ok();
         let t_step = std::time::Instant::now();
         // 1. Draft 7 candidate tokens on GPU 3 (1 CUDA Graph launch!)
         let t_draft = std::time::Instant::now();
@@ -3572,17 +3572,17 @@ impl Glm5Engine {
         let draft_ms = t_draft.elapsed().as_secs_f64() * 1e3;
         // Adaptive lossless verification depth S in {4, 6, 8} based on EMA acceptance!
         // Cuts unique active MoE experts in half on low-acceptance prose while staying at S=8 on code/structured!
-        // GLM5_DFLASH2_K (qwen4 K sweep): fixed verify depth K, bypassing the
+        // BREADGIN_DFLASH2_K (qwen4 K sweep): fixed verify depth K, bypassing the
         // EMA heuristic. Lossless: truncating K only changes how many drafts
         // are proposed, never the emitted tokens (verify still checks every
         // draft against the target argmax).
-        let forced_k = std::env::var("GLM5_DFLASH2_K")
+        let forced_k = std::env::var("BREADGIN_DFLASH2_K")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|k| (1..=7).contains(k));
         let k_ver = if let Some(k) = forced_k {
             k.min(drafts.len())
-        } else if std::env::var("GLM5_SPEC_K1").is_ok() { 1usize } else if cache.ema_accept < 1.6 {
+        } else if std::env::var("BREADGIN_SPEC_K1").is_ok() { 1usize } else if cache.ema_accept < 1.6 {
             3usize
         } else if cache.ema_accept < 3.0 {
             5usize
@@ -3590,7 +3590,7 @@ impl Glm5Engine {
             drafts.len().min(7)
         };
         let b = k_ver + 1;
-        if std::env::var("GLM5_SPEC_REJECT_ALL").is_ok() { for d in drafts.iter_mut() { *d = -1; } }
+        if std::env::var("BREADGIN_SPEC_REJECT_ALL").is_ok() { for d in drafts.iter_mut() { *d = -1; } }
         let mut verify_block = Vec::with_capacity(b);
         verify_block.push(anchor_token);
         verify_block.extend_from_slice(&drafts[..k_ver]);
@@ -3603,7 +3603,7 @@ impl Glm5Engine {
         // commit and capture before the verify pass.
         let is_q4 = self.family.id() == "qwen4";
         let rowtest = is_q4
-            .then(|| std::env::var("GLM5_SPEC_ROWTEST").ok())
+            .then(|| std::env::var("BREADGIN_SPEC_ROWTEST").ok())
             .flatten()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|n| (2..=8).contains(n));
@@ -3641,7 +3641,7 @@ impl Glm5Engine {
         // Debug hook: cap the accepted-draft count so every step takes the
         // repair path with a controlled block size (accept_len = cap + 1).
         // Bisects S-dependence of the repair re-run (0 = reject-all).
-        if let Ok(cap) = std::env::var("GLM5_SPEC_ACCEPT_MAX") {
+        if let Ok(cap) = std::env::var("BREADGIN_SPEC_ACCEPT_MAX") {
             if let Ok(cap) = cap.parse::<usize>() {
                 if accepted_drafts > cap {
                     accepted_drafts = cap;
@@ -3652,7 +3652,7 @@ impl Glm5Engine {
             }
         }
         // Update adaptive depth EMA (fast step-up when hitting full block acceptance!)
-        let dbg = std::env::var("GLM5_SPEC_DEBUG").is_ok();
+        let dbg = std::env::var("BREADGIN_SPEC_DEBUG").is_ok();
         if dbg { eprintln!("[specdbg] step={} k_ver={} acc={} accept_len={} repair={} drafts={:?} preds={:?} emitted={:?}", step_id, k_ver, accepted_drafts, accepted_drafts + 1, accepted_drafts < k_ver, &drafts[..k_ver], &target_preds, emitted); }
         if accepted_drafts == k_ver && k_ver < 7 {
             cache.ema_accept = (cache.ema_accept + 2.5).min(7.0);
@@ -3662,7 +3662,7 @@ impl Glm5Engine {
 
         // 5. Commit exact state with ZERO KDA GPU copies! (KDA conv+recurrent commits lazily inside next step's CUDA Graph!)
         let accept_len = accepted_drafts + 1;
-        // Row-exactness measurement mode (GLM5_SPEC_ROWTEST=N, qwen4 only):
+        // Row-exactness measurement mode (BREADGIN_SPEC_ROWTEST=N, qwen4 only):
         // (1) restore the pre-verify snapshot, (2) collect N true continuation
         // tokens via proven-exact s=1 decode passes, (3) restore again, (4) run
         // ONE body pass at s=N on [anchor, true_0..true_{N-2}] and log every
@@ -3854,7 +3854,7 @@ impl Glm5Engine {
         // pass runs (see step_dflash2_greedy).
         self.ensure_doorbell(cache)?;
         let is_q4 = self.family.id() == "qwen4";
-        let prof_on = std::env::var("GLM5_SPEC_PROFILE").is_ok();
+        let prof_on = std::env::var("BREADGIN_SPEC_PROFILE").is_ok();
         let t_step = std::time::Instant::now();
 
         // 1. Pre-draft QSA snapshot for K>=2 rollback (~1.5 KiB D2D).
@@ -3868,7 +3868,7 @@ impl Glm5Engine {
         // force every draft to be rejected so every step takes the
         // restore/replay realignment path. Token ids are >= 0, so -1 never
         // matches the target argmax; acceptance stays target-side (lossless).
-        if std::env::var("GLM5_SPEC_REJECT_ALL").is_ok() {
+        if std::env::var("BREADGIN_SPEC_REJECT_ALL").is_ok() {
             for d in drafts.iter_mut() {
                 *d = -1;
             }
@@ -3913,7 +3913,7 @@ impl Glm5Engine {
         if accepted_drafts == k_draft {
             emitted.push(target_preds[k_draft]);
         }
-        let dbg = std::env::var("GLM5_SPEC_DEBUG").is_ok();
+        let dbg = std::env::var("BREADGIN_SPEC_DEBUG").is_ok();
         if dbg {
             eprintln!(
                 "[mtpdbg] step={} k={} acc={} accept_len={} drafts={:?} preds={:?} emitted={:?}",

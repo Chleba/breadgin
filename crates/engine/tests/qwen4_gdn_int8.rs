@@ -1,23 +1,23 @@
-//! GLM5_GDN_INT8=1 parity gates (decode-perf lever 4 phase 1): int8 W8A16
+//! BREADGIN_GDN_INT8=1 parity gates (decode-perf lever 4 phase 1): int8 W8A16
 //! group-128 GDN decode projections.
 //!
-//! - `glm5_qgdn_quant_i8`: load-time BF16 [N, K] -> int8 [N, K] + bf16 scales
+//! - `breadgin_qgdn_quant_i8`: load-time BF16 [N, K] -> int8 [N, K] + bf16 scales
 //!   [N, K/128] (symmetric max-abs per 128-group, scale = max/127). Gate: the
 //!   quantization error bound (|deq - w| <= scale/2 + bf16 slack) and the
 //!   observed OUTPUT-level relative error vs the BF16 weights.
-//! - `glm5_qgdn_proj_grouped_int8`: mixed-group decode projection (int8 qkv/z
+//! - `breadgin_qgdn_proj_grouped_int8`: mixed-group decode projection (int8 qkv/z
 //!   dequantized to bf16 IN-REGISTER, BF16 a/b) — CPU reference decodes the
 //!   quantized buffers independently and computes the GEMV in f32 (pattern
 //!   after qwen4_moe_gemv.rs). Tolerance covers the quantization error
 //!   (max_rel <= 5e-3) + argmax agreement.
-//! - `glm5_qgdn_out_i8`: int8 out_proj decode GEMM, same framework.
+//! - `breadgin_qgdn_out_i8`: int8 out_proj decode GEMM, same framework.
 //! - Run-to-run determinism (bitwise) and S-invariance (S=1 vs S=8 same-token
 //!   rows bitwise — the mma path's per-row accumulation is M-invariant).
 //!
-//! Run: cargo test --release -p glm5-engine --test qwen4_gdn_int8
+//! Run: cargo test --release -p breadgin-engine --test qwen4_gdn_int8
 
-use glm5_engine::safetensors::round_bf16;
-use glm5_kernels::{device_count, set_device, sync_device, DeviceBuf};
+use breadgin_engine::safetensors::round_bf16;
+use breadgin_kernels::{device_count, set_device, sync_device, DeviceBuf};
 use std::os::raw::c_void;
 
 fn check_rc(rc: i32) {
@@ -119,7 +119,7 @@ fn rel_err(a: f32, b: f32) -> f32 {
 }
 
 // ===========================================================================
-// 1. Quantization error bound (glm5_qgdn_quant_i8)
+// 1. Quantization error bound (breadgin_qgdn_quant_i8)
 // ===========================================================================
 
 #[test]
@@ -135,7 +135,7 @@ fn quant_error_bound() {
     let q_dev = DeviceBuf::alloc(dev, N * K).unwrap();
     let s_dev = DeviceBuf::alloc(dev, N * groups * 2).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_qgdn_quant_i8(
+        breadgin_kernels::breadgin_qgdn_quant_i8(
             w_dev.as_ptr(), q_dev.as_mut_ptr(), s_dev.as_mut_ptr(),
             N as i32, K as i32,
         )
@@ -235,7 +235,7 @@ fn grouped_proj_int8_parity() {
         let q = DeviceBuf::alloc(dev, n * K).unwrap();
         let s = DeviceBuf::alloc(dev, n * gq * 2).unwrap();
         check_rc(unsafe {
-            glm5_kernels::glm5_qgdn_quant_i8(
+            breadgin_kernels::breadgin_qgdn_quant_i8(
                 w_dev.as_ptr(), q.as_mut_ptr(), s.as_mut_ptr(), n as i32, K as i32,
             )
         });
@@ -256,7 +256,7 @@ fn grouped_proj_int8_parity() {
     let y_z = DeviceBuf::alloc(dev, S * N_Z * 2).unwrap();
 
     check_rc(unsafe {
-        glm5_kernels::glm5_qgdn_proj_grouped_int8(
+        breadgin_kernels::breadgin_qgdn_proj_grouped_int8(
             x_dev.as_ptr(),
             q_qkv.as_ptr(), s_qkv.as_ptr(), y_qkv.as_mut_ptr(), N_QKV as i32,
             a_dev.as_ptr(), y_a.as_mut_ptr(), N_A as i32,
@@ -348,7 +348,7 @@ fn out_proj_int8_parity() {
     let q = DeviceBuf::alloc(dev, N * K).unwrap();
     let s = DeviceBuf::alloc(dev, N * gq * 2).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_qgdn_quant_i8(
+        breadgin_kernels::breadgin_qgdn_quant_i8(
             w_dev.as_ptr(), q.as_mut_ptr(), s.as_mut_ptr(), N as i32, K as i32,
         )
     });
@@ -359,7 +359,7 @@ fn out_proj_int8_parity() {
     let x_dev = upload_bf16(dev, &x);
     let y = DeviceBuf::alloc(dev, S * N * 2).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_qgdn_out_i8(
+        breadgin_kernels::breadgin_qgdn_out_i8(
             x_dev.as_ptr(), q.as_ptr(), s.as_ptr(), y.as_mut_ptr(),
             S as i32, N as i32, K as i32,
         )
@@ -403,7 +403,7 @@ fn out_proj_int8_splitk_parity() {
     let q = DeviceBuf::alloc(dev, N * K).unwrap();
     let s = DeviceBuf::alloc(dev, N * gq * 2).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_qgdn_quant_i8(
+        breadgin_kernels::breadgin_qgdn_quant_i8(
             w_dev.as_ptr(), q.as_mut_ptr(), s.as_mut_ptr(),
             N as i32, K as i32,
         )
@@ -417,7 +417,7 @@ fn out_proj_int8_splitk_parity() {
     let y = DeviceBuf::alloc(dev, S * N * 2).unwrap();
     let run = |out: &DeviceBuf| {
         check_rc(unsafe {
-            glm5_kernels::glm5_qgdn_out_i8_splitk(
+            breadgin_kernels::breadgin_qgdn_out_i8_splitk(
                 x_dev.as_ptr(), q.as_ptr(), s.as_ptr(),
                 part.as_mut_ptr(), out.as_mut_ptr(),
                 S as i32, N as i32, K as i32,
@@ -461,7 +461,7 @@ fn out_proj_int8_splitk_parity() {
     let part1 = DeviceBuf::alloc(dev, KS * N * 4).unwrap();
     let y1 = DeviceBuf::alloc(dev, N * 2).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_qgdn_out_i8_splitk(
+        breadgin_kernels::breadgin_qgdn_out_i8_splitk(
             x1_dev.as_ptr(), q.as_ptr(), s.as_ptr(),
             part1.as_mut_ptr(), y1.as_mut_ptr(),
             1, N as i32, K as i32,
@@ -495,7 +495,7 @@ fn determinism_and_s_invariance() {
     let q = DeviceBuf::alloc(dev, N * K).unwrap();
     let s = DeviceBuf::alloc(dev, N * gq * 2).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_qgdn_quant_i8(
+        breadgin_kernels::breadgin_qgdn_quant_i8(
             w_dev.as_ptr(), q.as_mut_ptr(), s.as_mut_ptr(), N as i32, K as i32,
         )
     });
@@ -503,7 +503,7 @@ fn determinism_and_s_invariance() {
 
     let run = |x_dev: &DeviceBuf, s_rows: usize, out: &mut DeviceBuf| {
         check_rc(unsafe {
-            glm5_kernels::glm5_qgdn_out_i8(
+            breadgin_kernels::breadgin_qgdn_out_i8(
                 x_dev.as_ptr(), q.as_ptr(), s.as_ptr(), out.as_mut_ptr(),
                 s_rows as i32, N as i32, K as i32,
             )
@@ -525,7 +525,7 @@ fn determinism_and_s_invariance() {
     let x1_dev = upload_bf16(dev, &x[..K]);
     let y1 = DeviceBuf::alloc(dev, N * 2).unwrap();
     check_rc(unsafe {
-        glm5_kernels::glm5_qgdn_out_i8(
+        breadgin_kernels::breadgin_qgdn_out_i8(
             x1_dev.as_ptr(), q.as_ptr(), s.as_ptr(), y1.as_mut_ptr(),
             1, N as i32, K as i32,
         )

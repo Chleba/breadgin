@@ -8,7 +8,7 @@ use crate::nemochonk::lora::{merge_lora_bf16_slice, LoraAdapter, LoraTarget};
 use crate::nemochonk::vision::NemoChonkVision;
 use crate::nemochonk::weights::SlotPlan;
 use crate::safetensors::TensorMeta;
-use glm5_kernels::*;
+use breadgin_kernels::*;
 use memmap2::Mmap;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -1255,7 +1255,7 @@ fn run_block_forward_inner(
 
         check(
             unsafe {
-                glm5_linear_bf16_to_f32(
+                breadgin_linear_bf16_to_f32(
                     sx.side_cublas.raw,
                     sc.shortcut_in.ptr,
                     moe.gate.ptr,
@@ -1269,7 +1269,7 @@ fn run_block_forward_inner(
         )?;
         check(
             unsafe {
-                glm5_moe_router_topk_hist(
+                breadgin_moe_router_topk_hist(
                     sc.router_logits.ptr as *const f32,
                     moe.router_biases.ptr as *const f32,
                     sc.topk_idx.ptr as *mut i32,
@@ -1286,7 +1286,7 @@ fn run_block_forward_inner(
         )?;
         check(
             unsafe {
-                glm5_linear_bf16(
+                breadgin_linear_bf16(
                     sx.side_cublas.raw,
                     sc.shortcut_in.ptr,
                     moe.down_proj.ptr,
@@ -1323,7 +1323,7 @@ fn run_block_forward_inner(
         )?;
         check(
             unsafe {
-                glm5_rmsnorm_bf16(
+                breadgin_rmsnorm_bf16(
                     sc.moe_z_out.ptr,
                     moe.latent_norm.ptr,
                     sc.moe_z_norm.ptr,
@@ -1336,7 +1336,7 @@ fn run_block_forward_inner(
         )?;
         check(
             unsafe {
-                glm5_linear_bf16(
+                breadgin_linear_bf16(
                     sx.side_cublas.raw,
                     sc.moe_z_norm.ptr,
                     moe.up_proj.ptr,
@@ -1410,7 +1410,7 @@ fn run_block_forward_inner(
             )?;
             check(
                 unsafe {
-                    glm5_linear_bf16(
+                    breadgin_linear_bf16(
                         cublas.raw,
                         sc.ffn_in.ptr,
                         dense.w1.ptr,
@@ -1435,7 +1435,7 @@ fn run_block_forward_inner(
             )?;
             check(
                 unsafe {
-                    glm5_linear_bf16(
+                    breadgin_linear_bf16(
                         cublas.raw,
                         sc.dense_inter.ptr,
                         dense.w2.ptr,
@@ -1494,7 +1494,7 @@ fn run_block_forward_inner(
                 // Run shared expert on `main_stream` -> sc.extra_out, then join & write both.
                 check(
                     unsafe {
-                        glm5_linear_bf16(
+                        breadgin_linear_bf16(
                             cublas.raw,
                             sc.ffn_in.ptr,
                             moe.shared_w1.ptr,
@@ -1519,7 +1519,7 @@ fn run_block_forward_inner(
                 )?;
                 check(
                     unsafe {
-                        glm5_linear_bf16(
+                        breadgin_linear_bf16(
                             cublas.raw,
                             sc.shared_inter.ptr,
                             moe.shared_w2.ptr,
@@ -1557,7 +1557,7 @@ fn run_block_forward_inner(
                 sx.side_stream.activate()?;
                 check(
                     unsafe {
-                        glm5_linear_bf16(
+                        breadgin_linear_bf16(
                             sx.side_cublas.raw,
                             sc.ffn_in.ptr,
                             moe.shared_w1.ptr,
@@ -1582,7 +1582,7 @@ fn run_block_forward_inner(
                 )?;
                 check(
                     unsafe {
-                        glm5_linear_bf16(
+                        breadgin_linear_bf16(
                             sx.side_cublas.raw,
                             sc.shared_inter.ptr,
                             moe.shared_w2.ptr,
@@ -1601,7 +1601,7 @@ fn run_block_forward_inner(
             // Router logits [S, 512] FP32 from pre-mixer sc.shortcut_in
             check(
                 unsafe {
-                    glm5_linear_bf16_to_f32(
+                    breadgin_linear_bf16_to_f32(
                         cublas.raw,
                         sc.shortcut_in.ptr,
                         moe.gate.ptr,
@@ -1616,7 +1616,7 @@ fn run_block_forward_inner(
             // Reuse GLM's 512-expert sigmoid + score_bias top-k router kernel + histogram!
             check(
                 unsafe {
-                    glm5_moe_router_topk_hist(
+                    breadgin_moe_router_topk_hist(
                         sc.router_logits.ptr as *const f32,
                         moe.router_biases.ptr as *const f32,
                         sc.topk_idx.ptr as *mut i32,
@@ -1635,7 +1635,7 @@ fn run_block_forward_inner(
             // Latent down_proj: shortcut_in [S, 3072] -> z_in [S, 768]
             check(
                 unsafe {
-                    glm5_linear_bf16(
+                    breadgin_linear_bf16(
                         cublas.raw,
                         sc.shortcut_in.ptr,
                         moe.down_proj.ptr,
@@ -1674,7 +1674,7 @@ fn run_block_forward_inner(
             // routed_expert_norm (RMSNorm on 768) -> up_proj [S, 768] -> [S, 3072]
             check(
                 unsafe {
-                    glm5_rmsnorm_bf16(
+                    breadgin_rmsnorm_bf16(
                         sc.moe_z_out.ptr,
                         moe.latent_norm.ptr,
                         sc.moe_z_norm.ptr,
@@ -1687,7 +1687,7 @@ fn run_block_forward_inner(
             )?;
             check(
                 unsafe {
-                    glm5_linear_bf16(
+                    breadgin_linear_bf16(
                         cublas.raw,
                         sc.moe_z_norm.ptr,
                         moe.up_proj.ptr,
@@ -1706,7 +1706,7 @@ fn run_block_forward_inner(
                 // Fallback single-stream shared expert (used in unit tests without SideExec)
                 check(
                     unsafe {
-                        glm5_linear_bf16(
+                        breadgin_linear_bf16(
                             cublas.raw,
                             sc.ffn_in.ptr,
                             moe.shared_w1.ptr,
@@ -1731,7 +1731,7 @@ fn run_block_forward_inner(
                 )?;
                 check(
                     unsafe {
-                        glm5_linear_bf16(
+                        breadgin_linear_bf16(
                             cublas.raw,
                             sc.shared_inter.ptr,
                             moe.shared_w2.ptr,
@@ -1799,7 +1799,7 @@ fn run_gdp_forward(
     // 1 single fused GEMM for [wq; wk; wv; wo_gate; w_decay; w_beta] (18528 x 3072) + vectorized split!
     check(
         unsafe {
-            glm5_linear_bf16(
+            breadgin_linear_bf16(
                 cublas.raw,
                 sc.mixer_in.ptr,
                 w.w_in_fused.ptr,
@@ -1876,7 +1876,7 @@ fn run_gdp_forward(
             let d_pa_b = unsafe { (d_pa.ptr as *const i32).add(b) };
             check(
                 unsafe {
-                    glm5_causal_conv1d_silu_spec_d_bf16(
+                    breadgin_causal_conv1d_silu_spec_d_bf16(
                         q_raw_p, w.q_conv1d.ptr, st.conv_q.ptr, st.conv_q_hist.ptr,
                         d_pa_b, q_p, s_each_i, q_dim, kconv_i,
                     )
@@ -1885,7 +1885,7 @@ fn run_gdp_forward(
             )?;
             check(
                 unsafe {
-                    glm5_causal_conv1d_silu_spec_d_bf16(
+                    breadgin_causal_conv1d_silu_spec_d_bf16(
                         k_raw_p, w.k_conv1d.ptr, st.conv_k.ptr, st.conv_k_hist.ptr,
                         d_pa_b, k_p, s_each_i, k_dim, kconv_i,
                     )
@@ -1894,7 +1894,7 @@ fn run_gdp_forward(
             )?;
             check(
                 unsafe {
-                    glm5_causal_conv1d_silu_spec_d_bf16(
+                    breadgin_causal_conv1d_silu_spec_d_bf16(
                         v_raw_p, w.v_conv1d.ptr, st.conv_v.ptr, st.conv_v_hist.ptr,
                         d_pa_b, v_p, s_each_i, v_dim, kconv_i,
                     )
@@ -1934,19 +1934,19 @@ fn run_gdp_forward(
             } else {
                 check(
                     unsafe {
-                        glm5_causal_conv1d_silu_bf16(q_raw_p, w.q_conv1d.ptr, st.conv_q.ptr, q_p, s_each_i, q_dim, kconv_i)
+                        breadgin_causal_conv1d_silu_bf16(q_raw_p, w.q_conv1d.ptr, st.conv_q.ptr, q_p, s_each_i, q_dim, kconv_i)
                     },
                     "nc_gdp_conv_q",
                 )?;
                 check(
                     unsafe {
-                        glm5_causal_conv1d_silu_bf16(k_raw_p, w.k_conv1d.ptr, st.conv_k.ptr, k_p, s_each_i, k_dim, kconv_i)
+                        breadgin_causal_conv1d_silu_bf16(k_raw_p, w.k_conv1d.ptr, st.conv_k.ptr, k_p, s_each_i, k_dim, kconv_i)
                     },
                     "nc_gdp_conv_k",
                 )?;
                 check(
                     unsafe {
-                        glm5_causal_conv1d_silu_bf16(v_raw_p, w.v_conv1d.ptr, st.conv_v.ptr, v_p, s_each_i, v_dim, kconv_i)
+                        breadgin_causal_conv1d_silu_bf16(v_raw_p, w.v_conv1d.ptr, st.conv_v.ptr, v_p, s_each_i, v_dim, kconv_i)
                     },
                     "nc_gdp_conv_v",
                 )?;
@@ -1984,7 +1984,7 @@ fn run_gdp_forward(
     )?;
     check(
         unsafe {
-            glm5_linear_bf16(cublas.raw, sc.gdp_normed.ptr, w.wo.ptr, sc.sublayer_out.ptr, s_tot_i, d_i, o_dim)
+            breadgin_linear_bf16(cublas.raw, sc.gdp_normed.ptr, w.wo.ptr, sc.sublayer_out.ptr, s_tot_i, d_i, o_dim)
         },
         "nc_gdp_wo",
     )?;
@@ -2028,7 +2028,7 @@ fn run_dsa_mqa_forward(
     // 1 single fused GEMM for [wq; wk; wv; idx_wk; idx_weights_proj] + vectorized split!
     check(
         unsafe {
-            glm5_linear_bf16(
+            breadgin_linear_bf16(
                 cublas.raw,
                 sc.mixer_in.ptr,
                 w.w_in_fused.ptr,
@@ -2063,7 +2063,7 @@ fn run_dsa_mqa_forward(
     // Lightning Indexer Q (with input LayerNorm+bias) & K LayerNorm across all s_total tokens
     check(
         unsafe {
-            glm5_layernorm_bf16(
+            breadgin_layernorm_bf16(
                 sc.mixer_in.ptr,
                 w.idx_q_norm_w.ptr,
                 w.idx_q_norm_b.ptr,
@@ -2077,13 +2077,13 @@ fn run_dsa_mqa_forward(
     )?;
     check(
         unsafe {
-            glm5_linear_bf16(cublas.raw, sc.dsa_idx_q_in.ptr, w.idx_wq_b.ptr, sc.dsa_idx_q.ptr, s_tot_i, idx_q_dim, d_i)
+            breadgin_linear_bf16(cublas.raw, sc.dsa_idx_q_in.ptr, w.idx_wq_b.ptr, sc.dsa_idx_q.ptr, s_tot_i, idx_q_dim, d_i)
         },
         "nc_dsa_idx_wq_b",
     )?;
     check(
         unsafe {
-            glm5_layernorm_bf16(
+            breadgin_layernorm_bf16(
                 sc.dsa_idx_k_raw.ptr,
                 w.idx_k_norm_w.ptr,
                 w.idx_k_norm_b.ptr,
@@ -2183,7 +2183,7 @@ fn run_dsa_mqa_forward(
     // Output projection for all s_total tokens in 1 fat GEMM!
     check(
         unsafe {
-            glm5_linear_bf16(cublas.raw, sc.dsa_attn_out.ptr, w.wo.ptr, sc.sublayer_out.ptr, s_tot_i, d_i, q_dim)
+            breadgin_linear_bf16(cublas.raw, sc.dsa_attn_out.ptr, w.wo.ptr, sc.sublayer_out.ptr, s_tot_i, d_i, q_dim)
         },
         "nc_dsa_wo",
     )?;
@@ -2223,15 +2223,15 @@ pub fn run_mtp_forward(
 
     // 1. Embed tokens, RMSNorm both e and h, concat [e, h] -> mtp_linear -> residual [S, 3072]
     check(
-        unsafe { glm5_embedding_bf16(mtp.tok_embeddings.ptr, d_tok_ids, mtp_sc.emb_raw.ptr, s_i, d_i) },
+        unsafe { breadgin_embedding_bf16(mtp.tok_embeddings.ptr, d_tok_ids, mtp_sc.emb_raw.ptr, s_i, d_i) },
         "nc_mtp_emb",
     )?;
     check(
-        unsafe { glm5_rmsnorm_bf16(mtp_sc.emb_raw.ptr, mtp.norm_e.ptr, mtp_sc.emb_norm.ptr, s_i, d_i, rms_eps) },
+        unsafe { breadgin_rmsnorm_bf16(mtp_sc.emb_raw.ptr, mtp.norm_e.ptr, mtp_sc.emb_norm.ptr, s_i, d_i, rms_eps) },
         "nc_mtp_norm_e",
     )?;
     check(
-        unsafe { glm5_rmsnorm_bf16(h_in_bf16, mtp.norm_h.ptr, mtp_sc.h_norm.ptr, s_i, d_i, rms_eps) },
+        unsafe { breadgin_rmsnorm_bf16(h_in_bf16, mtp.norm_h.ptr, mtp_sc.h_norm.ptr, s_i, d_i, rms_eps) },
         "nc_mtp_norm_h",
     )?;
     check(
@@ -2239,30 +2239,30 @@ pub fn run_mtp_forward(
         "nc_mtp_concat",
     )?;
     check(
-        unsafe { glm5_linear_bf16(cublas.raw, mtp_sc.cat_eh.ptr, mtp.linear.ptr, mtp_sc.residual.ptr, s_i, d_i, 2 * d_i) },
+        unsafe { breadgin_linear_bf16(cublas.raw, mtp_sc.cat_eh.ptr, mtp.linear.ptr, mtp_sc.residual.ptr, s_i, d_i, 2 * d_i) },
         "nc_mtp_linear",
     )?;
 
     // 2. Pre-attention norms: attention_norm(x) AND shortcut_moe_pre_norm(x)
     check(
-        unsafe { glm5_rmsnorm_bf16(mtp_sc.residual.ptr, mtp.attn_norm.ptr, sc.mixer_in.ptr, s_i, d_i, rms_eps) },
+        unsafe { breadgin_rmsnorm_bf16(mtp_sc.residual.ptr, mtp.attn_norm.ptr, sc.mixer_in.ptr, s_i, d_i, rms_eps) },
         "nc_mtp_attn_norm",
     )?;
     check(
-        unsafe { glm5_rmsnorm_bf16(mtp_sc.residual.ptr, mtp.shortcut_norm.ptr, sc.shortcut_in.ptr, s_i, d_i, rms_eps) },
+        unsafe { breadgin_rmsnorm_bf16(mtp_sc.residual.ptr, mtp.shortcut_norm.ptr, sc.shortcut_in.ptr, s_i, d_i, rms_eps) },
         "nc_mtp_shortcut_norm",
     )?;
 
     // 3. Sparse MQA attention -> residual += attn_out
     run_dsa_mqa_forward(cublas, &mtp.dsa, &mtp_st.dsa, None, sc, s, past_len, d_past_len, cfg)?;
     check(
-        unsafe { glm5_add_bf16(mtp_sc.residual.ptr, sc.sublayer_out.ptr, mtp_sc.residual.ptr, s_i * d_i) },
+        unsafe { breadgin_add_bf16(mtp_sc.residual.ptr, sc.sublayer_out.ptr, mtp_sc.residual.ptr, s_i * d_i) },
         "nc_mtp_attn_res",
     )?;
 
     // 4. Post-attention norm for shared expert + Shortcut Latent MXFP4 MoE
     check(
-        unsafe { glm5_rmsnorm_bf16(mtp_sc.residual.ptr, mtp.ffn_norm.ptr, sc.ffn_in.ptr, s_i, d_i, rms_eps) },
+        unsafe { breadgin_rmsnorm_bf16(mtp_sc.residual.ptr, mtp.ffn_norm.ptr, sc.ffn_in.ptr, s_i, d_i, rms_eps) },
         "nc_mtp_ffn_norm",
     )?;
     if let Some(sx) = side {
@@ -2270,7 +2270,7 @@ pub fn run_mtp_forward(
         sx.ev_main_to_side.wait_on(sx.side_stream)?;
         sx.side_stream.activate()?;
         check(
-            unsafe { glm5_linear_bf16(sx.side_cublas.raw, sc.ffn_in.ptr, mtp.shared_w1.ptr, sc.shared_inter.ptr, s_i, inter_i, d_i) },
+            unsafe { breadgin_linear_bf16(sx.side_cublas.raw, sc.ffn_in.ptr, mtp.shared_w1.ptr, sc.shared_inter.ptr, s_i, inter_i, d_i) },
             "nc_mtp_shared_w1",
         )?;
         check(
@@ -2278,7 +2278,7 @@ pub fn run_mtp_forward(
             "nc_mtp_shared_relu2",
         )?;
         check(
-            unsafe { glm5_linear_bf16(sx.side_cublas.raw, sc.shared_inter.ptr, mtp.shared_w2.ptr, sc.extra_out.ptr, s_i, d_i, inter_i) },
+            unsafe { breadgin_linear_bf16(sx.side_cublas.raw, sc.shared_inter.ptr, mtp.shared_w2.ptr, sc.extra_out.ptr, s_i, d_i, inter_i) },
             "nc_mtp_shared_w2",
         )?;
         sx.ev_side_to_main.record(sx.side_stream)?;
@@ -2286,7 +2286,7 @@ pub fn run_mtp_forward(
     }
     check(
         unsafe {
-            glm5_linear_bf16_to_f32(
+            breadgin_linear_bf16_to_f32(
                 cublas.raw,
                 sc.shortcut_in.ptr,
                 mtp.gate.ptr,
@@ -2300,7 +2300,7 @@ pub fn run_mtp_forward(
     )?;
     check(
         unsafe {
-            glm5_moe_router_topk_hist(
+            breadgin_moe_router_topk_hist(
                 sc.router_logits.ptr as *const f32,
                 mtp.router_biases.ptr as *const f32,
                 sc.topk_idx.ptr as *mut i32,
@@ -2316,7 +2316,7 @@ pub fn run_mtp_forward(
         "nc_mtp_router",
     )?;
     check(
-        unsafe { glm5_linear_bf16(cublas.raw, sc.shortcut_in.ptr, mtp.down_proj.ptr, sc.moe_z_in.ptr, s_i, lat_i, d_i) },
+        unsafe { breadgin_linear_bf16(cublas.raw, sc.shortcut_in.ptr, mtp.down_proj.ptr, sc.moe_z_in.ptr, s_i, lat_i, d_i) },
         "nc_mtp_down_proj",
     )?;
     check(
@@ -2343,11 +2343,11 @@ pub fn run_mtp_forward(
         "nc_mtp_mxfp4_moe",
     )?;
     check(
-        unsafe { glm5_rmsnorm_bf16(sc.moe_z_out.ptr, mtp.latent_norm.ptr, sc.moe_z_norm.ptr, s_i, lat_i, rms_eps) },
+        unsafe { breadgin_rmsnorm_bf16(sc.moe_z_out.ptr, mtp.latent_norm.ptr, sc.moe_z_norm.ptr, s_i, lat_i, rms_eps) },
         "nc_mtp_latent_norm",
     )?;
     check(
-        unsafe { glm5_linear_bf16(cublas.raw, sc.moe_z_norm.ptr, mtp.up_proj.ptr, sc.sublayer_out.ptr, s_i, d_i, lat_i) },
+        unsafe { breadgin_linear_bf16(cublas.raw, sc.moe_z_norm.ptr, mtp.up_proj.ptr, sc.sublayer_out.ptr, s_i, d_i, lat_i) },
         "nc_mtp_up_proj",
     )?;
 
@@ -2355,7 +2355,7 @@ pub fn run_mtp_forward(
         sx.ev_side_to_main.wait_on(sx.main_stream)?;
     } else {
         check(
-            unsafe { glm5_linear_bf16(cublas.raw, sc.ffn_in.ptr, mtp.shared_w1.ptr, sc.shared_inter.ptr, s_i, inter_i, d_i) },
+            unsafe { breadgin_linear_bf16(cublas.raw, sc.ffn_in.ptr, mtp.shared_w1.ptr, sc.shared_inter.ptr, s_i, inter_i, d_i) },
             "nc_mtp_shared_w1",
         )?;
         check(
@@ -2363,22 +2363,22 @@ pub fn run_mtp_forward(
             "nc_mtp_shared_relu2",
         )?;
         check(
-            unsafe { glm5_linear_bf16(cublas.raw, sc.shared_inter.ptr, mtp.shared_w2.ptr, sc.extra_out.ptr, s_i, d_i, inter_i) },
+            unsafe { breadgin_linear_bf16(cublas.raw, sc.shared_inter.ptr, mtp.shared_w2.ptr, sc.extra_out.ptr, s_i, d_i, inter_i) },
             "nc_mtp_shared_w2",
         )?;
     }
 
     // 5. Residual add (routed + shared) + final mtp_norm
     check(
-        unsafe { glm5_add_bf16(mtp_sc.residual.ptr, sc.sublayer_out.ptr, mtp_sc.residual.ptr, s_i * d_i) },
+        unsafe { breadgin_add_bf16(mtp_sc.residual.ptr, sc.sublayer_out.ptr, mtp_sc.residual.ptr, s_i * d_i) },
         "nc_mtp_ffn_res1",
     )?;
     check(
-        unsafe { glm5_add_bf16(mtp_sc.residual.ptr, sc.extra_out.ptr, mtp_sc.residual.ptr, s_i * d_i) },
+        unsafe { breadgin_add_bf16(mtp_sc.residual.ptr, sc.extra_out.ptr, mtp_sc.residual.ptr, s_i * d_i) },
         "nc_mtp_ffn_res2",
     )?;
     check(
-        unsafe { glm5_rmsnorm_bf16(mtp_sc.residual.ptr, mtp.final_norm.ptr, out_h_bf16, s_i, d_i, rms_eps) },
+        unsafe { breadgin_rmsnorm_bf16(mtp_sc.residual.ptr, mtp.final_norm.ptr, out_h_bf16, s_i, d_i, rms_eps) },
         "nc_mtp_final_norm",
     )?;
     Ok(())
@@ -3071,7 +3071,7 @@ mod tests {
     /// agreement against `cpu_oracle.rs` (cosine > 0.9999).
     ///
     /// ONLY run during a GPU maintenance window (requires ~2 GiB free on GPU 0):
-    /// `cargo test --release -p glm5-engine nemochonk::model::tests::gpu_block0_and_slot5_parity_vs_cpu_oracle -- --ignored --nocapture`
+    /// `cargo test --release -p breadgin-engine nemochonk::model::tests::gpu_block0_and_slot5_parity_vs_cpu_oracle -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn gpu_block0_and_slot5_parity_vs_cpu_oracle() {
@@ -3493,23 +3493,23 @@ mod tests {
             // GDP sub-ops
             if let (MixerWeights::Gdp(w), BlockState::Gdp(st)) = (&b0.mixer, &st0) {
                 let g_in = time_op("GDP w_in_fused (18528x3072)", it, &mut || unsafe {
-                    glm5_linear_bf16(cublas.raw, sc.mixer_in.ptr, w.w_in_fused.ptr, sc.gdp_fused_in.ptr, s_i, w.fused_out_dim as i32, d_i);
+                    breadgin_linear_bf16(cublas.raw, sc.mixer_in.ptr, w.w_in_fused.ptr, sc.gdp_fused_in.ptr, s_i, w.fused_out_dim as i32, d_i);
                 });
                 let g_sp = time_op("GDP split + gates", it, &mut || unsafe {
                     nemochonk_split_gdp_in_bf16(sc.gdp_fused_in.ptr, sc.gdp_q_raw.ptr, sc.gdp_k_raw.ptr, sc.gdp_v_raw.ptr, sc.gdp_gate.ptr, sc.gdp_decay_raw.ptr, sc.gdp_beta_raw.ptr, s_i, q_dim, k_dim, v_dim, o_dim, h_i, h_i * hh_i);
                     nemochonk_gdp_gates_f32(sc.gdp_decay_raw.ptr, sc.gdp_beta_raw.ptr, w.a_log.ptr, w.dt_bias.ptr, sc.gdp_g_f32.ptr as *mut f32, sc.gdp_beta_f32.ptr as *mut f32, s_i, h_i, hh_i, 0, 0.0);
                 });
                 let g_cv = time_op("GDP 3x conv1d_spec_d", it, &mut || unsafe {
-                    glm5_causal_conv1d_silu_spec_d_bf16(sc.gdp_q_raw.ptr, w.q_conv1d.ptr, st.conv_q.ptr, st.conv_q_hist.ptr, d_pa.ptr as *const i32, sc.gdp_q.ptr, s_i, q_dim, 4);
-                    glm5_causal_conv1d_silu_spec_d_bf16(sc.gdp_k_raw.ptr, w.k_conv1d.ptr, st.conv_k.ptr, st.conv_k_hist.ptr, d_pa.ptr as *const i32, sc.gdp_k.ptr, s_i, k_dim, 4);
-                    glm5_causal_conv1d_silu_spec_d_bf16(sc.gdp_v_raw.ptr, w.v_conv1d.ptr, st.conv_v.ptr, st.conv_v_hist.ptr, d_pa.ptr as *const i32, sc.gdp_v.ptr, s_i, v_dim, 4);
+                    breadgin_causal_conv1d_silu_spec_d_bf16(sc.gdp_q_raw.ptr, w.q_conv1d.ptr, st.conv_q.ptr, st.conv_q_hist.ptr, d_pa.ptr as *const i32, sc.gdp_q.ptr, s_i, q_dim, 4);
+                    breadgin_causal_conv1d_silu_spec_d_bf16(sc.gdp_k_raw.ptr, w.k_conv1d.ptr, st.conv_k.ptr, st.conv_k_hist.ptr, d_pa.ptr as *const i32, sc.gdp_k.ptr, s_i, k_dim, 4);
+                    breadgin_causal_conv1d_silu_spec_d_bf16(sc.gdp_v_raw.ptr, w.v_conv1d.ptr, st.conv_v.ptr, st.conv_v_hist.ptr, d_pa.ptr as *const i32, sc.gdp_v.ptr, s_i, v_dim, 4);
                 });
                 let g_rc = time_op("GDP recurrent_spec_d", it, &mut || unsafe {
                     nemochonk_gdp_recurrent_spec_d_bf16(sc.gdp_q.ptr, sc.gdp_k.ptr, sc.gdp_v.ptr, sc.gdp_g_f32.ptr as *const f32, sc.gdp_beta_f32.ptr as *const f32, st.ssm_state.ptr as *mut f32, st.ssm_hist.ptr as *mut f32, d_pa.ptr as *const i32, sc.gdp_out.ptr, s_i, h_i, dk_i, dv_i, hh_i);
                 });
                 let g_on = time_op("GDP o_norm + wo (3072x1536)", it, &mut || unsafe {
                     nemochonk_rmsnorm_gated_mamba2_bf16(sc.gdp_out.ptr, sc.gdp_gate.ptr, w.o_norm.ptr, sc.gdp_normed.ptr, s_i, h_i, dv_i, 1e-5);
-                    glm5_linear_bf16(cublas.raw, sc.gdp_normed.ptr, w.wo.ptr, sc.sublayer_out.ptr, s_i, d_i, o_dim);
+                    breadgin_linear_bf16(cublas.raw, sc.gdp_normed.ptr, w.wo.ptr, sc.sublayer_out.ptr, s_i, d_i, o_dim);
                 });
                 println!("  => GDP sum                  : {:7.1} us (x8 = {:.2} ms)", g_in + g_sp + g_cv + g_rc + g_on, (g_in + g_sp + g_cv + g_rc + g_on) * 8.0 / 1e3);
             }
@@ -3517,9 +3517,9 @@ mod tests {
             // Dense FFN sub-ops
             if let FfnWeights::Dense(dense) = &b0.ffn {
                 let d_ffn = time_op("Dense FFN (w1+relu2+w2)", it, &mut || unsafe {
-                    glm5_linear_bf16(cublas.raw, sc.ffn_in.ptr, dense.w1.ptr, sc.dense_inter.ptr, s_i, 12288, d_i);
+                    breadgin_linear_bf16(cublas.raw, sc.ffn_in.ptr, dense.w1.ptr, sc.dense_inter.ptr, s_i, 12288, d_i);
                     nemochonk_clamped_relu2_bf16(sc.dense_inter.ptr, sc.dense_inter.ptr, s_i * 12288, 16.0);
-                    glm5_linear_bf16(cublas.raw, sc.dense_inter.ptr, dense.w2.ptr, sc.sublayer_out.ptr, s_i, d_i, 12288);
+                    breadgin_linear_bf16(cublas.raw, sc.dense_inter.ptr, dense.w2.ptr, sc.sublayer_out.ptr, s_i, d_i, 12288);
                 });
                 println!("  => Dense FFN (x2 on S0/S3)  : {:.2} ms", d_ffn * 2.0 / 1e3);
             }
@@ -3538,21 +3538,21 @@ mod tests {
             // Shortcut MoE sub-ops
             if let FfnWeights::ShortcutMoe(moe) = &b3.ffn {
                 let m_rt = time_op("MoE gate+router+down_proj", it, &mut || unsafe {
-                    glm5_linear_bf16_to_f32(cublas.raw, sc.shortcut_in.ptr, moe.gate.ptr, sc.router_logits.ptr as *mut f32, s_i, 512, d_i);
-                    glm5_moe_router_topk_hist(sc.router_logits.ptr as *const f32, moe.router_biases.ptr as *const f32, sc.topk_idx.ptr as *mut i32, sc.topk_w.ptr as *mut f32, moe.d_expert_hist.ptr as *mut u32, s_i, 512, 10, 1, 3.16);
-                    glm5_linear_bf16(cublas.raw, sc.shortcut_in.ptr, moe.down_proj.ptr, sc.moe_z_in.ptr, s_i, 768, d_i);
+                    breadgin_linear_bf16_to_f32(cublas.raw, sc.shortcut_in.ptr, moe.gate.ptr, sc.router_logits.ptr as *mut f32, s_i, 512, d_i);
+                    breadgin_moe_router_topk_hist(sc.router_logits.ptr as *const f32, moe.router_biases.ptr as *const f32, sc.topk_idx.ptr as *mut i32, sc.topk_w.ptr as *mut f32, moe.d_expert_hist.ptr as *mut u32, s_i, 512, 10, 1, 3.16);
+                    breadgin_linear_bf16(cublas.raw, sc.shortcut_in.ptr, moe.down_proj.ptr, sc.moe_z_in.ptr, s_i, 768, d_i);
                 });
                 let m_mx = time_op("MoE MXFP4 kernel TOTAL", it, &mut || unsafe {
                     nemochonk_moe_mxfp4_clamped_relu2_bf16(sc.moe_z_in.ptr, sc.topk_idx.ptr as *const i32, sc.topk_w.ptr as *const f32, moe.d_w1_p_ptrs.ptr as *const *const u8, moe.d_w1_s_ptrs.ptr as *const *const u8, moe.d_w2_p_ptrs.ptr as *const *const u8, moe.d_w2_s_ptrs.ptr as *const *const u8, sc.moe_inter.ptr, sc.moe_partials_f32.ptr as *mut f32, sc.moe_meta_i32.ptr as *mut i32, sc.moe_z_out.ptr, s_i, 10, 768, 4096, 16.0);
                 });
                 let m_up = time_op("MoE latent_norm + up_proj", it, &mut || unsafe {
-                    glm5_rmsnorm_bf16(sc.moe_z_out.ptr, moe.latent_norm.ptr, sc.moe_z_norm.ptr, s_i, 768, 1e-5);
-                    glm5_linear_bf16(cublas.raw, sc.moe_z_norm.ptr, moe.up_proj.ptr, sc.sublayer_out.ptr, s_i, d_i, 768);
+                    breadgin_rmsnorm_bf16(sc.moe_z_out.ptr, moe.latent_norm.ptr, sc.moe_z_norm.ptr, s_i, 768, 1e-5);
+                    breadgin_linear_bf16(cublas.raw, sc.moe_z_norm.ptr, moe.up_proj.ptr, sc.sublayer_out.ptr, s_i, d_i, 768);
                 });
                 let m_sh = time_op("MoE shared (w1+relu2+w2)", it, &mut || unsafe {
-                    glm5_linear_bf16(cublas.raw, sc.ffn_in.ptr, moe.shared_w1.ptr, sc.shared_inter.ptr, s_i, 4096, d_i);
+                    breadgin_linear_bf16(cublas.raw, sc.ffn_in.ptr, moe.shared_w1.ptr, sc.shared_inter.ptr, s_i, 4096, d_i);
                     nemochonk_clamped_relu2_bf16(sc.shared_inter.ptr, sc.shared_inter.ptr, s_i * 4096, 16.0);
-                    glm5_linear_bf16(cublas.raw, sc.shared_inter.ptr, moe.shared_w2.ptr, sc.extra_out.ptr, s_i, d_i, 4096);
+                    breadgin_linear_bf16(cublas.raw, sc.shared_inter.ptr, moe.shared_w2.ptr, sc.extra_out.ptr, s_i, d_i, 4096);
                 });
                 let moe_crit = m_rt + m_mx + m_up;
                 println!("  => MoE crit (excl shared)   : {:7.1} us (x8 = {:.2} ms) | shared={:.1}us", moe_crit, moe_crit * 8.0 / 1e3, m_sh);
@@ -3560,8 +3560,8 @@ mod tests {
 
             // LM Head BF16 & INT8
             let _lm_bf16 = time_op("LM head BF16 + argmax_dev", 40, &mut || unsafe {
-                glm5_linear_bf16_to_f32(cublas.raw, sc.mixer_in.ptr, out_w.ptr, d_logits.ptr as *mut f32, s_i, cfg.vocab_size as i32, d_i);
-                glm5_argmax_batch_f32_dev(d_logits.ptr as *const f32, s_i, cfg.vocab_size as i32, d_argmax.ptr as *mut i32);
+                breadgin_linear_bf16_to_f32(cublas.raw, sc.mixer_in.ptr, out_w.ptr, d_logits.ptr as *mut f32, s_i, cfg.vocab_size as i32, d_i);
+                breadgin_argmax_batch_f32_dev(d_logits.ptr as *const f32, s_i, cfg.vocab_size as i32, d_argmax.ptr as *mut i32);
             });
             if s == 1 {
                 let _lm_i8 = time_op("LM head INT8 dp4a argmax", 40, &mut || unsafe {
@@ -3650,7 +3650,7 @@ mod tests {
         let d_am1 = DeviceBuf::alloc(dev, 4).unwrap();
 
         unsafe {
-            glm5_linear_bf16_to_f32(
+            breadgin_linear_bf16_to_f32(
                 cublas.raw,
                 d_x.ptr,
                 out_w.ptr,
@@ -4111,8 +4111,8 @@ mod tests {
         let mut h_sc0 = vec![0u8; (past + 1) * 4];
         let mut h_tk0 = vec![0u8; topk * 4];
         unsafe {
-            glm5_memcpy_d2h_async(h_sc0.as_mut_ptr() as *mut _, d_scores.ptr, h_sc0.len());
-            glm5_memcpy_d2h_async(h_tk0.as_mut_ptr() as *mut _, d_topk.ptr, h_tk0.len());
+            breadgin_memcpy_d2h_async(h_sc0.as_mut_ptr() as *mut _, d_scores.ptr, h_sc0.len());
+            breadgin_memcpy_d2h_async(h_tk0.as_mut_ptr() as *mut _, d_topk.ptr, h_tk0.len());
         }
         stream.sync().unwrap();
         let sc0: &[f32] = unsafe { std::slice::from_raw_parts(h_sc0.as_ptr() as *const f32, past + 1) };
@@ -4176,7 +4176,7 @@ mod tests {
 
         // Verify prefill WMMA top-K row 0 too
         unsafe {
-            glm5_memcpy_d2h_async(h_tk0.as_mut_ptr() as *mut _, d_topk.ptr, h_tk0.len());
+            breadgin_memcpy_d2h_async(h_tk0.as_mut_ptr() as *mut _, d_topk.ptr, h_tk0.len());
         }
         stream.sync().unwrap();
         let mut seen_p = std::collections::HashSet::with_capacity(topk);

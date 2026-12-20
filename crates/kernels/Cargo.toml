@@ -1,5 +1,5 @@
 [package]
-name = "glm5-kernels"
+name = "breadgin-kernels"
 version.workspace = true
 edition.workspace = true
 

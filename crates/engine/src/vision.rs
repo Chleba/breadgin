@@ -9,7 +9,7 @@
 use crate::config::VisionConfig;
 use crate::safetensors::ModelShards;
 use base64::Engine as _;
-use glm5_kernels::{check, set_device, CublasHandle, CudaStream, DeviceBuf};
+use breadgin_kernels::{check, set_device, CublasHandle, CudaStream, DeviceBuf};
 use image::imageops::FilterType;
 use std::ffi::c_void;
 use std::fs;
@@ -420,44 +420,44 @@ impl VisionEncoder {
         let d_up = DeviceBuf::alloc(self.dev, n * inter * 2)?;
 
         // 1. Patch embedding: [N, 1176] @ [1024, 1176]^T + bias
-        check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, d_patches.as_ptr(), self.patch_embed_w.as_ptr(), d_x.as_mut_ptr(), n_i, d_i, patch_dim as i32) }, "vis_patch_embed")?;
-        check(unsafe { glm5_kernels::glm5_add_bias_bf16(d_x.as_mut_ptr(), self.patch_embed_b.as_ptr(), n_i, d_i) }, "vis_patch_bias")?;
+        check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, d_patches.as_ptr(), self.patch_embed_w.as_ptr(), d_x.as_mut_ptr(), n_i, d_i, patch_dim as i32) }, "vis_patch_embed")?;
+        check(unsafe { breadgin_kernels::breadgin_add_bias_bf16(d_x.as_mut_ptr(), self.patch_embed_b.as_ptr(), n_i, d_i) }, "vis_patch_bias")?;
 
         // 2. 24 Vision Transformer blocks
         for blk in &self.blocks {
-            check(unsafe { glm5_kernels::glm5_rmsnorm_bf16(d_x.as_ptr(), blk.norm1.as_ptr(), d_norm.as_mut_ptr(), n_i, d_i, eps) }, "vis_norm1")?;
-            check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, d_norm.as_ptr(), blk.qkv_w.as_ptr(), d_qkv.as_mut_ptr(), n_i, 3 * d_i, d_i) }, "vis_qkv")?;
-            check(unsafe { glm5_kernels::glm5_add_bias_bf16(d_qkv.as_mut_ptr(), blk.qkv_b.as_ptr(), n_i, 3 * d_i) }, "vis_qkv_b")?;
+            check(unsafe { breadgin_kernels::breadgin_rmsnorm_bf16(d_x.as_ptr(), blk.norm1.as_ptr(), d_norm.as_mut_ptr(), n_i, d_i, eps) }, "vis_norm1")?;
+            check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, d_norm.as_ptr(), blk.qkv_w.as_ptr(), d_qkv.as_mut_ptr(), n_i, 3 * d_i, d_i) }, "vis_qkv")?;
+            check(unsafe { breadgin_kernels::breadgin_add_bias_bf16(d_qkv.as_mut_ptr(), blk.qkv_b.as_ptr(), n_i, 3 * d_i) }, "vis_qkv_b")?;
             check(unsafe {
-                glm5_kernels::glm5_vision_qkv_norm_rope_bf16(
+                breadgin_kernels::breadgin_vision_qkv_norm_rope_bf16(
                     d_qkv.as_ptr(), blk.q_norm.as_ptr(), blk.k_norm.as_ptr(), d_pos.as_i32_ptr(),
                     d_q.as_mut_ptr(), d_k.as_mut_ptr(), d_v.as_mut_ptr(),
                     n_i, h_i, hd_i, eps, 10000.0,
                 )
             }, "vis_qkv_rope")?;
             check(unsafe {
-                glm5_kernels::glm5_vision_flash_attn_d64_bf16(
+                breadgin_kernels::breadgin_vision_flash_attn_d64_bf16(
                     d_q.as_ptr(), d_k.as_ptr(), d_v.as_ptr(), d_attn_out.as_mut_ptr(),
                     n_i, h_i, hd_i, scale,
                 )
             }, "vis_flash_attn")?;
-            check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, d_attn_out.as_ptr(), blk.proj_w.as_ptr(), d_proj_out.as_mut_ptr(), n_i, d_i, d_i) }, "vis_proj")?;
-            check(unsafe { glm5_kernels::glm5_add_bias_bf16(d_proj_out.as_mut_ptr(), blk.proj_b.as_ptr(), n_i, d_i) }, "vis_proj_b")?;
-            check(unsafe { glm5_kernels::glm5_add_bf16(d_x.as_ptr(), d_proj_out.as_ptr(), d_x.as_mut_ptr(), n_i * d_i) }, "vis_res1")?;
+            check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, d_attn_out.as_ptr(), blk.proj_w.as_ptr(), d_proj_out.as_mut_ptr(), n_i, d_i, d_i) }, "vis_proj")?;
+            check(unsafe { breadgin_kernels::breadgin_add_bias_bf16(d_proj_out.as_mut_ptr(), blk.proj_b.as_ptr(), n_i, d_i) }, "vis_proj_b")?;
+            check(unsafe { breadgin_kernels::breadgin_add_bf16(d_x.as_ptr(), d_proj_out.as_ptr(), d_x.as_mut_ptr(), n_i * d_i) }, "vis_res1")?;
 
-            check(unsafe { glm5_kernels::glm5_rmsnorm_bf16(d_x.as_ptr(), blk.norm2.as_ptr(), d_norm.as_mut_ptr(), n_i, d_i, eps) }, "vis_norm2")?;
-            check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, d_norm.as_ptr(), blk.gate_w.as_ptr(), d_gate.as_mut_ptr(), n_i, inter_i, d_i) }, "vis_gate")?;
-            check(unsafe { glm5_kernels::glm5_add_bias_bf16(d_gate.as_mut_ptr(), blk.gate_b.as_ptr(), n_i, inter_i) }, "vis_gate_b")?;
-            check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, d_norm.as_ptr(), blk.up_w.as_ptr(), d_up.as_mut_ptr(), n_i, inter_i, d_i) }, "vis_up")?;
-            check(unsafe { glm5_kernels::glm5_add_bias_bf16(d_up.as_mut_ptr(), blk.up_b.as_ptr(), n_i, inter_i) }, "vis_up_b")?;
-            check(unsafe { glm5_kernels::glm5_clamped_swiglu_bf16(d_gate.as_ptr(), d_up.as_ptr(), d_gate.as_mut_ptr(), n_i * inter_i, limit) }, "vis_swiglu")?;
-            check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, d_gate.as_ptr(), blk.down_w.as_ptr(), d_proj_out.as_mut_ptr(), n_i, d_i, inter_i) }, "vis_down")?;
-            check(unsafe { glm5_kernels::glm5_add_bias_bf16(d_proj_out.as_mut_ptr(), blk.down_b.as_ptr(), n_i, d_i) }, "vis_down_b")?;
-            check(unsafe { glm5_kernels::glm5_add_bf16(d_x.as_ptr(), d_proj_out.as_ptr(), d_x.as_mut_ptr(), n_i * d_i) }, "vis_res2")?;
+            check(unsafe { breadgin_kernels::breadgin_rmsnorm_bf16(d_x.as_ptr(), blk.norm2.as_ptr(), d_norm.as_mut_ptr(), n_i, d_i, eps) }, "vis_norm2")?;
+            check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, d_norm.as_ptr(), blk.gate_w.as_ptr(), d_gate.as_mut_ptr(), n_i, inter_i, d_i) }, "vis_gate")?;
+            check(unsafe { breadgin_kernels::breadgin_add_bias_bf16(d_gate.as_mut_ptr(), blk.gate_b.as_ptr(), n_i, inter_i) }, "vis_gate_b")?;
+            check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, d_norm.as_ptr(), blk.up_w.as_ptr(), d_up.as_mut_ptr(), n_i, inter_i, d_i) }, "vis_up")?;
+            check(unsafe { breadgin_kernels::breadgin_add_bias_bf16(d_up.as_mut_ptr(), blk.up_b.as_ptr(), n_i, inter_i) }, "vis_up_b")?;
+            check(unsafe { breadgin_kernels::breadgin_clamped_swiglu_bf16(d_gate.as_ptr(), d_up.as_ptr(), d_gate.as_mut_ptr(), n_i * inter_i, limit) }, "vis_swiglu")?;
+            check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, d_gate.as_ptr(), blk.down_w.as_ptr(), d_proj_out.as_mut_ptr(), n_i, d_i, inter_i) }, "vis_down")?;
+            check(unsafe { breadgin_kernels::breadgin_add_bias_bf16(d_proj_out.as_mut_ptr(), blk.down_b.as_ptr(), n_i, d_i) }, "vis_down_b")?;
+            check(unsafe { breadgin_kernels::breadgin_add_bf16(d_x.as_ptr(), d_proj_out.as_ptr(), d_x.as_mut_ptr(), n_i * d_i) }, "vis_res2")?;
         }
 
         // 3. Post-LayerNorm (RMSNorm) -> 2x2 spatial downsample Conv2d (via permuted GEMM!)
-        check(unsafe { glm5_kernels::glm5_rmsnorm_bf16(d_x.as_ptr(), self.post_layernorm.as_ptr(), d_norm.as_mut_ptr(), n_i, d_i, eps) }, "vis_post_ln")?;
+        check(unsafe { breadgin_kernels::breadgin_rmsnorm_bf16(d_x.as_ptr(), self.post_layernorm.as_ptr(), d_norm.as_mut_ptr(), n_i, d_i, eps) }, "vis_post_ln")?;
 
         let d_ds = DeviceBuf::alloc(self.dev, n_tok * out_d * 2)?;
         let d_mproj = DeviceBuf::alloc(self.dev, n_tok * out_d * 2)?;
@@ -466,17 +466,17 @@ impl VisionEncoder {
         let d_out = DeviceBuf::alloc(self.dev, n_tok * out_d * 2)?;
 
         let ds_in_dim = (self.cfg.spatial_merge_size * self.cfg.spatial_merge_size * d) as i32;
-        check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, d_norm.as_ptr(), self.downsample_w.as_ptr(), d_ds.as_mut_ptr(), nt_i, out_d_i, ds_in_dim) }, "vis_downsample")?;
-        check(unsafe { glm5_kernels::glm5_add_bias_bf16(d_ds.as_mut_ptr(), self.downsample_b.as_ptr(), nt_i, out_d_i) }, "vis_downsample_b")?;
+        check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, d_norm.as_ptr(), self.downsample_w.as_ptr(), d_ds.as_mut_ptr(), nt_i, out_d_i, ds_in_dim) }, "vis_downsample")?;
+        check(unsafe { breadgin_kernels::breadgin_add_bias_bf16(d_ds.as_mut_ptr(), self.downsample_b.as_ptr(), nt_i, out_d_i) }, "vis_downsample_b")?;
 
         // 4. PatchMerger: proj -> LayerNorm -> GELU -> clamped SwiGLU -> down_proj
-        check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, d_ds.as_ptr(), self.merger_proj_w.as_ptr(), d_mproj.as_mut_ptr(), nt_i, out_d_i, out_d_i) }, "vis_mproj")?;
-        check(unsafe { glm5_kernels::glm5_layernorm_bf16(d_mproj.as_ptr(), self.merger_norm_w.as_ptr(), self.merger_norm_b.as_ptr(), d_ds.as_mut_ptr(), nt_i, out_d_i, 1e-5) }, "vis_mnorm")?;
-        check(unsafe { glm5_kernels::glm5_gelu_exact_bf16(d_ds.as_mut_ptr(), nt_i * out_d_i) }, "vis_mgelu")?;
-        check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, d_ds.as_ptr(), self.merger_gate_w.as_ptr(), d_mgate.as_mut_ptr(), nt_i, proj_inter_i, out_d_i) }, "vis_mgate")?;
-        check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, d_ds.as_ptr(), self.merger_up_w.as_ptr(), d_mup.as_mut_ptr(), nt_i, proj_inter_i, out_d_i) }, "vis_mup")?;
-        check(unsafe { glm5_kernels::glm5_clamped_swiglu_bf16(d_mgate.as_ptr(), d_mup.as_ptr(), d_mgate.as_mut_ptr(), nt_i * proj_inter_i, limit) }, "vis_mswiglu")?;
-        check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, d_mgate.as_ptr(), self.merger_down_w.as_ptr(), d_out.as_mut_ptr(), nt_i, out_d_i, proj_inter_i) }, "vis_mdown")?;
+        check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, d_ds.as_ptr(), self.merger_proj_w.as_ptr(), d_mproj.as_mut_ptr(), nt_i, out_d_i, out_d_i) }, "vis_mproj")?;
+        check(unsafe { breadgin_kernels::breadgin_layernorm_bf16(d_mproj.as_ptr(), self.merger_norm_w.as_ptr(), self.merger_norm_b.as_ptr(), d_ds.as_mut_ptr(), nt_i, out_d_i, 1e-5) }, "vis_mnorm")?;
+        check(unsafe { breadgin_kernels::breadgin_gelu_exact_bf16(d_ds.as_mut_ptr(), nt_i * out_d_i) }, "vis_mgelu")?;
+        check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, d_ds.as_ptr(), self.merger_gate_w.as_ptr(), d_mgate.as_mut_ptr(), nt_i, proj_inter_i, out_d_i) }, "vis_mgate")?;
+        check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, d_ds.as_ptr(), self.merger_up_w.as_ptr(), d_mup.as_mut_ptr(), nt_i, proj_inter_i, out_d_i) }, "vis_mup")?;
+        check(unsafe { breadgin_kernels::breadgin_clamped_swiglu_bf16(d_mgate.as_ptr(), d_mup.as_ptr(), d_mgate.as_mut_ptr(), nt_i * proj_inter_i, limit) }, "vis_mswiglu")?;
+        check(unsafe { breadgin_kernels::breadgin_linear_bf16(cublas.raw, d_mgate.as_ptr(), self.merger_down_w.as_ptr(), d_out.as_mut_ptr(), nt_i, out_d_i, proj_inter_i) }, "vis_mdown")?;
 
         // Sync before freeing temporary scratch buffers owned by this function!
         stream.sync()?;
@@ -504,7 +504,7 @@ impl VisionEncoder {
             let single = self.encode_image(stream, cublas, im)?;
             stream.activate()?;
             let dst = unsafe { (out.as_mut_ptr() as *mut u8).add(off_bytes) as *mut c_void };
-            check(unsafe { glm5_kernels::glm5_memcpy_d2d_async(dst, single.as_ptr(), single.bytes) }, "vis_concat_d2d")?;
+            check(unsafe { breadgin_kernels::breadgin_memcpy_d2d_async(dst, single.as_ptr(), single.bytes) }, "vis_concat_d2d")?;
             stream.sync()?;
             off_bytes += single.bytes;
         }

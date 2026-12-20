@@ -1,11 +1,11 @@
 [package]
-name = "glm5-engine"
+name = "breadgin-engine"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
-glm5-kernels = { path = "../kernels" }
-glm5-profiler = { path = "../profiler" }
+breadgin-kernels = { path = "../kernels" }
+breadgin-profiler = { path = "../profiler" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 memmap2 = "0.9"

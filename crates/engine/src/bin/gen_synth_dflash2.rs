@@ -14,7 +14,7 @@
 //!   random BF16 weights (norm weights = 1.0), shrunk intermediate (1024) to keep it tiny.
 //!
 //! Usage: gen_synth_dflash2 --out <dir> [--seed 42]
-use glm5_engine::safetensors::f32_to_bf16_u16;
+use breadgin_engine::safetensors::f32_to_bf16_u16;
 use serde_json::json;
 use std::fs::File;
 use std::io::{BufWriter, Write};

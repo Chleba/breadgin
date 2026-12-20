@@ -1,4 +1,4 @@
-# NemoChonk-Nano-95B Port Plan — `glm53f-sm80` engine
+# NemoChonk-Nano-95B Port Plan — `breadgin` engine
 
 Status: **Phase 1 + Phase 2 Performance, Pixtral Vision & Live Web `/dashboard` COMPLETE & GPU-VERIFIED** · Created 2026-12-18 · Updated 2026-12-18 · Branch: `nemochonk-port`
 
@@ -50,7 +50,7 @@ Source: `~/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Prev
    - Routed experts use `shortcut_in` (pre-mixer); shared expert uses `ffn_in` (post-mixer).
    - Write `routed_out + shared_out` via `ffn_connection.writer`.
 3. **Clamped squared ReLU (`scale=16.0`):** `y = relu(16.0 * tanh(x_f32 / 16.0))^2`.
-4. **GDP `o_norm` (`norm_before_gate=False`, `silu`):** per head `h` (`group_size=64`), `y = RMSNorm(x * silu(gate)) * w[h*64..(h+1)*64]`. (**Different from GLM's `glm5_rmsnorm_gated_bf16`, which is `RMSNorm(x) * w * sigmoid(gate)` with shared `[head_dim]` weight!**)
+4. **GDP `o_norm` (`norm_before_gate=False`, `silu`):** per head `h` (`group_size=64`), `y = RMSNorm(x * silu(gate)) * w[h*64..(h+1)*64]`. (**Different from GLM's `breadgin_rmsnorm_gated_bf16`, which is `RMSNorm(x) * w * sigmoid(gate)` with shared `[head_dim]` weight!**)
 
 ---
 
@@ -60,7 +60,7 @@ Source: `~/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Prev
 - **PCIe Gen2 ×4 active** (`pcie_gen_current=2`, `pcie_width_current=4`, ~2 GB/s; link max ×16), all PHB, P2P disabled → PP4 with XferLink is optimal. Cross-stage payload is `S × 3 × 3072 × 2 = 18 KiB/token` (~9 µs/hop at decode, smaller than GLM's 32 KiB/token).
 - 6c/12t i7-5930K, 62 GiB RAM — fine for mmap'd streaming shard loads (avoid `std::fs::read` on full 18.6 GiB shards).
 - Disk: **34 GiB free** on `/` (97% full). Keep build artifacts lean (`cargo clean -p ...` / avoid duplicate weight copies).
-- **Production constraint:** `glm53f-sm80` serves GLM-5.3-Flash on port 8000, occupying ~60 GiB/GPU. Never kill it from agent work; all port work stays on branch `nemochonk-port`; GPU testing only during an agreed maintenance window.
+- **Production constraint:** `breadgin` serves GLM-5.3-Flash on port 8000, occupying ~60 GiB/GPU. Never kill it from agent work; all port work stays on branch `nemochonk-port`; GPU testing only during an agreed maintenance window.
 
 ---
 
@@ -71,7 +71,7 @@ Source: `~/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Prev
   - `MistralLarge5QuantConfig.get_min_capability() == 90` (Hopper+)
   - `MistralSparseMQABackend.supports_compute_capability()` requires `major in (9, 10)`
   - cuDNN Frost GDP prefill requires SM100; FlashInfer CutEDSL MXFP4 tactics only cover B200/B300.
-- Conclusion: native `glm53f-sm80` is the right SM 8.0 serving path, and PR #75326 serves as our exact mathematical reference for parity verification.
+- Conclusion: native `breadgin` is the right SM 8.0 serving path, and PR #75326 serves as our exact mathematical reference for parity verification.
 
 ---
 
@@ -79,15 +79,15 @@ Source: `~/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Prev
 
 | Component | Existing code | Reuse / Work needed for NemoChonk |
 |---|---|---|
-| Linear projections & embeddings | `glm5_embedding_bf16`, `glm5_linear_bf16` (cuBLAS + `bf16_v2` GEMV), `glm5_linear_bf16_to_f32` | **Reuse as-is.** All non-expert weights are already BF16 on disk. |
-| Norms & misc | `glm5_rmsnorm_bf16`, `glm5_layernorm_bf16`, `glm5_add_bf16`, `glm5_argmax_*` | **Reuse as-is.** Add tiny `nemochonk_clamped_relu2_bf16` kernel (~15 LoC). |
-| Wide residual (3-stream) | `glm5_mhc_*` (`H=4`, Sinkhorn) | **New lightweight kernel** (~40 LoC): fused write+read+RMSNorm with 3 scalar logits (much simpler than Sinkhorn mHC); reuse `glm5_mhc_expand_bf16(..., H=3, D=3072)` for initial stream repeat! |
-| MoE Router | `moe_router_topk_kernel` (`glm5_kernels.cu` L9993) | **Reuse almost as-is!** Shared mem already sized `512` experts / `16` top-k, already implements `sigmoid + bias` + renorm × `routed_scale`. Verify `fast_sigmoid` precision & optional `expert_hist`. |
-| MoE Experts (512 × MXFP4, latent 768→4096→768) | `glm5_moe_w4a16_marlin_gpu` (INT4 3-matrix SwiGLU) | **New kernel required** — **there is NO grouped BF16 MoE kernel in-tree.** Build native **packed-MXFP4 2-matrix clamped-ReLU² MoE kernel** (in-register FP4 E2M1 LUT + UE8M0 scale decode; reuse GPU expert-dedup pattern). |
-| GDP linear attention (32 layers) | `glm5_causal_conv1d_silu_bf16`, `glm5_kda_*` | **Reuse `glm5_causal_conv1d_silu_bf16`** per Q/K/V (widths differ: 3072/9216/4608). **New kernels**: (1) `nemochonk_gdp_gates` (FP32 softplus log-decay + beta sigmoid), (2) `nemochonk_gdp_recurrent` (decode + prefill, 3 Householder steps, scalar decay, `H=24, d_k=128, d_v=64`, FP32 state `32 KiB/head` fits in smem!), (3) `nemochonk_rmsnorm_gated_mamba2_bf16` (`norm_before_gate=False`, SiLU, per-channel `[1536]` weight). |
-| DSA Sparse MQA (8 layers) | `glm5_dsa_*`, `glm5_mla_sparse_attn` | **New kernels** (simpler than GLM MLA — no absorb/unabsorb, no kpool/APE): (1) token-level NoPE lightning indexer (`4×128`, top-2048), (2) Sparse MQA attention (`16 Q × 256`, `1 KV × 256`, top-2048, BF16 KV cache). |
+| Linear projections & embeddings | `breadgin_embedding_bf16`, `breadgin_linear_bf16` (cuBLAS + `bf16_v2` GEMV), `breadgin_linear_bf16_to_f32` | **Reuse as-is.** All non-expert weights are already BF16 on disk. |
+| Norms & misc | `breadgin_rmsnorm_bf16`, `breadgin_layernorm_bf16`, `breadgin_add_bf16`, `breadgin_argmax_*` | **Reuse as-is.** Add tiny `nemochonk_clamped_relu2_bf16` kernel (~15 LoC). |
+| Wide residual (3-stream) | `breadgin_mhc_*` (`H=4`, Sinkhorn) | **New lightweight kernel** (~40 LoC): fused write+read+RMSNorm with 3 scalar logits (much simpler than Sinkhorn mHC); reuse `breadgin_mhc_expand_bf16(..., H=3, D=3072)` for initial stream repeat! |
+| MoE Router | `moe_router_topk_kernel` (`breadgin_kernels.cu` L9993) | **Reuse almost as-is!** Shared mem already sized `512` experts / `16` top-k, already implements `sigmoid + bias` + renorm × `routed_scale`. Verify `fast_sigmoid` precision & optional `expert_hist`. |
+| MoE Experts (512 × MXFP4, latent 768→4096→768) | `breadgin_moe_w4a16_marlin_gpu` (INT4 3-matrix SwiGLU) | **New kernel required** — **there is NO grouped BF16 MoE kernel in-tree.** Build native **packed-MXFP4 2-matrix clamped-ReLU² MoE kernel** (in-register FP4 E2M1 LUT + UE8M0 scale decode; reuse GPU expert-dedup pattern). |
+| GDP linear attention (32 layers) | `breadgin_causal_conv1d_silu_bf16`, `breadgin_kda_*` | **Reuse `breadgin_causal_conv1d_silu_bf16`** per Q/K/V (widths differ: 3072/9216/4608). **New kernels**: (1) `nemochonk_gdp_gates` (FP32 softplus log-decay + beta sigmoid), (2) `nemochonk_gdp_recurrent` (decode + prefill, 3 Householder steps, scalar decay, `H=24, d_k=128, d_v=64`, FP32 state `32 KiB/head` fits in smem!), (3) `nemochonk_rmsnorm_gated_mamba2_bf16` (`norm_before_gate=False`, SiLU, per-channel `[1536]` weight). |
+| DSA Sparse MQA (8 layers) | `breadgin_dsa_*`, `breadgin_mla_sparse_attn` | **New kernels** (simpler than GLM MLA — no absorb/unabsorb, no kpool/APE): (1) token-level NoPE lightning indexer (`4×128`, top-2048), (2) Sparse MQA attention (`16 Q × 256`, `1 KV × 256`, top-2048, BF16 KV cache). |
 | PP4 Pipeline & KV Pool | `crates/engine/src/pipeline.rs` (3.4k LoC) | **Parameterize / parallel NemoChonk runner**: 40 blocks across 4 stages (balanced `20/16/16/20` slots), `hc_mult=3`, `hidden=3072`, GDP state + BF16 Sparse-MQA KV cache. |
-| Server / CLI / Profiler | `crates/server/src/main.rs`, `backend_adapter.rs`, `crates/profiler` | **Moderate refactor (not zero-touch)**: `main.rs` holds `Arc<PipelineEngine>` and `Arc<Glm5Tokenizer>` directly in `AppState` (only `infer-kit` uses `InferenceBackend`), and `glm5-profiler` hardcodes `NUM_ROUTED_LAYERS=42, NUM_EXPERTS=288`. Add a clean `EngineKind` enum dispatch in `server` and parameterize profiler dims. |
+| Server / CLI / Profiler | `crates/server/src/main.rs`, `backend_adapter.rs`, `crates/profiler` | **Moderate refactor (not zero-touch)**: `main.rs` holds `Arc<PipelineEngine>` and `Arc<Glm5Tokenizer>` directly in `AppState` (only `infer-kit` uses `InferenceBackend`), and `breadgin-profiler` hardcodes `NUM_ROUTED_LAYERS=42, NUM_EXPERTS=288`. Add a clean `EngineKind` enum dispatch in `server` and parameterize profiler dims. |
 | Tokenizer & Chat Template | `tools/tekken_to_tokenizer.py`, `nemochonk/chat.rs` | Tokenizer conversion **done & verified (20/20 round-trip)**. Chat template **needs v15 update** (`[MODEL_SETTINGS]`, `[THINK]`/`[/THINK]`, `[TOOL_CALLS]`/`[CALL_ID]`/`[ARGS]`/`[TOOL_CONTENT]`). |
 
 ---
@@ -118,7 +118,7 @@ Source: `~/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Prev
    - With ~48 GiB/GPU free under native MXFP4, even 4 concurrent 1M-context slots use only ~10.3 GiB/GPU in BF16. FP8 KV/indexer is strictly an optional Phase 2 bandwidth optimization.
 
 4. **Strict isolation from GLM-5.3-Flash.**
-   - All NemoChonk Rust code stays in `crates/engine/src/nemochonk/`, CUDA kernels in `cuda/nemochonk_kernels.cu` (or dedicated section linked into `libglm5_sm80.a`), and server dispatch via an `EngineKind` enum. GLM-5.3-Flash path remains byte-identical.
+   - All NemoChonk Rust code stays in `crates/engine/src/nemochonk/`, CUDA kernels in `cuda/nemochonk_kernels.cu` (or dedicated section linked into `libbreadgin_sm80.a`), and server dispatch via an `EngineKind` enum. GLM-5.3-Flash path remains byte-identical.
 
 5. **Validation strategy (CPU oracle first → short GPU maintenance window).**
    - Build a CPU-only single-layer / full-block reference oracle (`nemochonk/cpu_oracle.rs`) implementing the exact equations from §1 and verify against real weights (layers 0, 1, 5, 7) on CPU before touching GPUs.
@@ -134,7 +134,7 @@ Source: `~/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Prev
 - [x] `nemochonk/weights.rs`: 72-slot classification (`CANONICAL_SLOT_KINDS`) + real 60,861-tensor index verification
 - [x] `tools/tekken_to_tokenizer.py` + `metadata/nemochonk/tokenizer.json`: tekken → HF `tokenizer.json` (262,144 vocab, 20/20 round-trip)
 - [x] `nemochonk/chat.rs`: initial Mistral chat template + golden tests
-- [x] `cargo test -p glm5-engine nemochonk` green (36 unit + 3 real-snapshot ignored tests)
+- [x] `cargo test -p breadgin-engine nemochonk` green (36 unit + 3 real-snapshot ignored tests)
 
 ### Phase 0.5 — Audit fixes & CPU oracle (done, CPU-only, 49/49 tests passing)
 - [x] **Fixed `nemochonk/chat.rs` for tekken v15:** verified byte-for-byte against `mistral-common` `InstructTokenizerV15` + `test_v15.py` (`[MODEL_SETTINGS]{"reasoning_effort": "..."}[/MODEL_SETTINGS]`, `[THINK]`/`[/THINK]` splitter, `[TOOL_CALLS]{name}[ARGS]{json}` & raw `[TOOL_RESULTS]` serializer/parser, all 16 special-token IDs verified against `metadata/nemochonk/tokenizer.json`).
@@ -153,11 +153,11 @@ Source: `~/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Prev
   - `nemochonk_dsa_append_caches_bf16` + `nemochonk_dsa_indexer_topk_bf16` (NoPE `4×128`, 4-pass radix top-2048) + `nemochonk_sparse_mqa_attn_bf16` (16×256 Q, 1×256 KV, online softmax)
   - `nemochonk_moe_mxfp4_clamped_relu2_bf16` (native packed MXFP4 E2M1 + IEEE UE8M0 in-register decode, 512 experts, top-10, `768→4096→768`, deterministic zero-atomic W2 reduction)
 - [x] **PP4 runner (`nemochonk/model.rs` + `nemochonk/pipeline.rs`):** 40-block 4-stage pipeline (`20/16/16/20`), zero-copy mmap H2D loader (direct MXFP4 + BF16, ignoring `qscale_weight`), auto-sized BF16 KV up to 1M ctx, per-slot GDP + DSA caches, live prefix matching, expert histogram telemetry, clean worker-join `Drop`.
-- [x] **Server/CLI/Profiler wiring:** auto-detect `params.json` + `consolidated.safetensors.index.json` in `crates/server/src/main.rs` → isolated `crates/server/src/nemochonk_server.rs` (OpenAI SSE + non-streaming `/v1/chat/completions`, `/v1/completions`, `reasoning_effort`, `[THINK]`, v15 tool calls, `/api/telemetry`, plus `NemoChonkBackend` for `infer-kit`) + parameterized `glm5-profiler` (`new_with_moe_shape`).
+- [x] **Server/CLI/Profiler wiring:** auto-detect `params.json` + `consolidated.safetensors.index.json` in `crates/server/src/main.rs` → isolated `crates/server/src/nemochonk_server.rs` (OpenAI SSE + non-streaming `/v1/chat/completions`, `/v1/completions`, `reasoning_effort`, `[THINK]`, v15 tool calls, `/api/telemetry`, plus `NemoChonkBackend` for `infer-kit`) + parameterized `breadgin-profiler` (`new_with_moe_shape`).
 - [x] **GPU kernel parity gate (`gpu_block0_and_slot5_parity_vs_cpu_oracle`):**
   - Prefill (`S=2`): Block 0 (GDP + Dense) `cos=1.000000, rel_l2=0.00009, max_abs=0.00391`; Block 3 (DSA + Shortcut MXFP4 MoE) `cos=1.000000, rel_l2=0.00028, max_abs=0.00391`
   - Decode (`S=1`): Block 0 `cos=0.999999, rel_l2=0.00119, max_abs=0.00781`; Block 3 `cos=1.000000, rel_l2=0.00033, max_abs=0.00391`
-  - Caught & fixed `GdpLayerState` conv state sizing (`[C, K]` = 4 for `glm5_causal_conv1d_silu_bf16` vs `[C, K-1]`).
+  - Caught & fixed `GdpLayerState` conv state sizing (`[C, K]` = 4 for `breadgin_causal_conv1d_silu_bf16` vs `[C, K-1]`).
 - [x] **4-GPU end-to-end CLI & OpenAI HTTP/SSE validation (4× CMP 170HX, PCIe Gen2 ×4):**
   - **Load time:** `14.10s–14.60s` warm page-cache (`132.7s` cold disk) for 53.94 GiB native MXFP4+BF16 across 4 GPUs.
   - **VRAM (2× 1,048,576-token BF16 KV slots):** `23.9 / 21.8 / 21.8 / 23.9 GiB` used (**>41 GiB free per GPU**); CLI 1× 4K slot: `18.3 / 16.3 / 16.3 / 18.3 GiB`.
@@ -170,7 +170,7 @@ Source: `~/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Prev
   - Decode (`S < 16`): 128-bit `uint4` vectorized W1 + parallel split-expert zero-skip W2 (`815 µs → 109 µs`, **7.5× faster**).
   - Prefill (`S >= 16`): single-launch GPU-bucketed BF16 WMMA `16×16×16` Tensor Core MXFP4 MoE (`212,045 µs → 4,409 µs` at `S=512`, **48.1× faster**; **1.000000 cosine parity** vs CPU oracle).
   - Split-K (`splits=8`) Sparse MQA attention for `S <= 4` (`688 µs → 204 µs` at `past=3000`, **3.4× faster**).
-- [x] **Per-slot CUDA Graphs (`S=1` decode & `S=4` MTP verify):** device-scalar `d_past_len` DSA kernels (`0..1M` ctx without re-capture) + device-scalar `d_prev_accept` speculative GDP rollback/commit (`nemochonk_gdp_recurrent_spec_d_bf16` + `glm5_causal_conv1d_silu_spec_d_bf16`). Non-spec decode jumped **`26.05 → 59.99 tok/s`** (**2.3×**).
+- [x] **Per-slot CUDA Graphs (`S=1` decode & `S=4` MTP verify):** device-scalar `d_past_len` DSA kernels (`0..1M` ctx without re-capture) + device-scalar `d_prev_accept` speculative GDP rollback/commit (`nemochonk_gdp_recurrent_spec_d_bf16` + `breadgin_causal_conv1d_silu_spec_d_bf16`). Non-spec decode jumped **`26.05 → 59.99 tok/s`** (**2.3×**).
 - [x] **MTP depth-3 speculative decoding (`mtp_layers.0.*`, 1.75 GiB MXFP4+BF16 on GPU 3):** single-stream Sparse-MQA + Shortcut Latent MXFP4 MoE + `mtp_norm_{e,h}` / `mtp_linear` / `mtp_norm`, 1-graph combined draft steps 1&2 (zero inter-step sync), exact greedy & unbiased stochastic verification, and clean `CommitSpec` GDP/MTP sync.
   - **Measured end-to-end (4× CMP 170HX, 2× 1M-ctx slots, VRAM `24.0 / 21.9 / 21.9 / 30.4 GiB`):**
     - **3,038-token prefill:** `43.89 s (71 tok/s)` → **`2.34 s (1,295.7 tok/s)`** (**18.2× faster**), `CHONK-4291` retrieved.

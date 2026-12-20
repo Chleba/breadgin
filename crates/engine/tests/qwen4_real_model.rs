@@ -2,7 +2,7 @@
 //!
 //! Loads ./models/Qwen4-35B-A3B-GPTQ-Int4 (43G: 6 W4A16 shards with
 //! per-expert packed experts + BF16 core, 10+1 FP8 E4M3 PLE n-gram shards
-//! ~19GiB) via Glm5Engine::load_1gpu_with_options with vision/dflash2
+//! ~19GiB) via BreadginEngine::load_1gpu_with_options with vision/dflash2
 //! disabled, then runs a fixed-token-id prefill + 8-token greedy decode.
 //!
 //! The PLE n-gram table (~19 GiB) must live in PINNED HOST RAM (zero-copy
@@ -15,9 +15,9 @@
 //! SKIPPED cleanly when the checkpoint is absent (CI without the 43G download
 //! still passes) or when no CUDA device is present.
 
-use glm5_engine::model::Glm5Engine;
-use glm5_kernels::{device_count, mem_get_info};
-use glm5_profiler::Phase;
+use breadgin_engine::model::BreadginEngine;
+use breadgin_kernels::{device_count, mem_get_info};
+use breadgin_profiler::Phase;
 use std::path::Path;
 use std::time::Instant;
 
@@ -43,7 +43,7 @@ fn qwen4_real_model_load_and_smoke() {
     let (free0, total0) = mem_get_info(0).expect("mem_get_info before load");
     let _ = total0;
     let t0 = Instant::now();
-    let engine = Glm5Engine::load_1gpu_with_options(&dir, None, false, 2048, 4096)
+    let engine = BreadginEngine::load_1gpu_with_options(&dir, None, false, 2048, 4096)
         .expect("real Qwen4-35B-A3B-GPTQ-Int4 must load on 1 GPU");
     let load_secs = t0.elapsed().as_secs_f64();
     let (free1, total1) = mem_get_info(0).expect("mem_get_info after load");

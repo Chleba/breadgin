@@ -9,8 +9,8 @@ use crate::model::{
     DsaLayerState, KdaLayerState, MlpWeights,
 };
 use crate::safetensors::{bf16_bytes_to_f32_vec, f32_slice_to_bf16_bytes, round_bf16, ModelShards};
-use glm5_kernels::{check, set_device, sync_device, CublasHandle, DeviceBuf};
-use glm5_profiler::{run_synthetic_fixture_gate, Phase};
+use breadgin_kernels::{check, set_device, sync_device, CublasHandle, DeviceBuf};
+use breadgin_profiler::{run_synthetic_fixture_gate, Phase};
 use serde::Serialize;
 use std::path::Path;
 
@@ -113,7 +113,7 @@ pub fn run_all_kernel_gates(model_dir: &Path, dev: i32) -> Result<serde_json::Va
 
         check(
             unsafe {
-                glm5_kernels::glm5_mhc_pre(
+                breadgin_kernels::breadgin_mhc_pre(
                     d_streams.as_ptr(),
                     l0.attn_hc.as_ref().unwrap().fn_w.as_ptr(),
                     l0.attn_hc.as_ref().unwrap().base.as_f32_ptr(),
@@ -135,7 +135,7 @@ pub fn run_all_kernel_gates(model_dir: &Path, dev: i32) -> Result<serde_json::Va
         )?;
         check(
             unsafe {
-                glm5_kernels::glm5_mhc_combine(
+                breadgin_kernels::breadgin_mhc_combine(
                     d_streams.as_ptr(),
                     d_sub.as_ptr(),
                     sc.mhc_post_f32.as_f32_ptr(),

@@ -1,8 +1,8 @@
 //! TEMP bisect: qwen4 MoE Marlin decode-path fault isolation.
-//! Run: cargo test --release -p glm5-engine --test qwen4_moe_debug -- --nocapture
+//! Run: cargo test --release -p breadgin-engine --test qwen4_moe_debug -- --nocapture
 
-use glm5_engine::models::load_family_config;
-use glm5_kernels::{check, set_device, CublasHandle, DeviceBuf};
+use breadgin_engine::models::load_family_config;
+use breadgin_kernels::{check, set_device, CublasHandle, DeviceBuf};
 use std::path::Path;
 
 fn bf16_vec(n: usize, seed: u64) -> Vec<u8> {
@@ -43,10 +43,10 @@ fn qwen4_marlin_prefill_sweep() {
     cfg.text_config = family.engine_text_config(&cfg).unwrap();
     let tc = &cfg.text_config;
     let plan = family.layer_plan(&cfg).unwrap();
-    let shards = glm5_engine::safetensors::ModelShards::open_for_layers(&model_dir, &[3], false, false).unwrap();
+    let shards = breadgin_engine::safetensors::ModelShards::open_for_layers(&model_dir, &[3], false, false).unwrap();
     let lw = family.load_layer_weights(&shards, dev, &cfg, tc, plan[3], 3).unwrap();
     let moe = match &lw.mlp {
-        glm5_engine::model::MlpWeights::Moe(m) => m,
+        breadgin_engine::model::MlpWeights::Moe(m) => m,
         _ => panic!("expected MoE"),
     };
     let d = tc.hidden_size;
@@ -84,7 +84,7 @@ fn qwen4_marlin_prefill_sweep() {
         println!("--- marlin S={} ...", s);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             check(unsafe {
-                glm5_kernels::glm5_moe_w4a16_marlin_gpu(
+                breadgin_kernels::breadgin_moe_w4a16_marlin_gpu(
                     x.as_ptr(),
                     topk_idx.as_i32_ptr(),
                     topk_w.as_f32_ptr(),
@@ -107,7 +107,7 @@ fn qwen4_marlin_prefill_sweep() {
         }));
         match r {
             Ok(Ok(())) => {
-                glm5_kernels::sync_device().unwrap();
+                breadgin_kernels::sync_device().unwrap();
                 println!("--- marlin S={} OK", s);
             }
             Ok(Err(e)) => panic!("marlin S={} FAULTED: {}", s, e),
@@ -126,10 +126,10 @@ fn qwen4_marlin_decode_bisect() {
     cfg.text_config = family.engine_text_config(&cfg).unwrap();
     let tc = &cfg.text_config;
     let plan = family.layer_plan(&cfg).unwrap();
-    let shards = glm5_engine::safetensors::ModelShards::open_for_layers(&model_dir, &[3], false, false).unwrap();
+    let shards = breadgin_engine::safetensors::ModelShards::open_for_layers(&model_dir, &[3], false, false).unwrap();
     let lw = family.load_layer_weights(&shards, dev, &cfg, tc, plan[3], 3).unwrap();
     let moe = match &lw.mlp {
-        glm5_engine::model::MlpWeights::Moe(m) => m,
+        breadgin_engine::model::MlpWeights::Moe(m) => m,
         _ => panic!("expected MoE"),
     };
     let d = tc.hidden_size;
@@ -147,12 +147,12 @@ fn qwen4_marlin_decode_bisect() {
     // Router logits GEMM (same as wiring)
     let logits = DeviceBuf::alloc(dev, s * e * 4).unwrap();
     check(unsafe {
-        glm5_kernels::glm5_linear_bf16_to_f32(
+        breadgin_kernels::breadgin_linear_bf16_to_f32(
             cublas.raw, x.as_ptr(), moe.router_weight.as_ptr(),
             logits.as_f32_mut_ptr(), s as i32, e as i32, d as i32,
         )
     }, "router_logits").unwrap();
-    glm5_kernels::sync_device().unwrap();
+    breadgin_kernels::sync_device().unwrap();
     let mut lg_raw = vec![0u8; s * e * 4];
     logits.copy_to_host(&mut lg_raw).unwrap();
     let lg: Vec<f32> = lg_raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
@@ -166,12 +166,12 @@ fn qwen4_marlin_decode_bisect() {
     let r_idx = DeviceBuf::alloc(dev, s * k * 4).unwrap();
     let r_w = DeviceBuf::alloc(dev, s * k * 4).unwrap();
     check(unsafe {
-        glm5_kernels::glm5_qwen4_router_topk_hist(
+        breadgin_kernels::breadgin_qwen4_router_topk_hist(
             logits.as_f32_ptr(), r_idx.as_i32_mut_ptr(), r_w.as_f32_mut_ptr(),
             hist.as_mut_ptr() as *mut u32, s as i32, e as i32, k as i32,
         )
     }, "router_topk").unwrap();
-    glm5_kernels::sync_device().unwrap();
+    breadgin_kernels::sync_device().unwrap();
     let mut idx_raw = vec![0u8; s * k * 4];
     let mut w_raw = vec![0u8; s * k * 4];
     r_idx.copy_to_host(&mut idx_raw).unwrap();
@@ -218,7 +218,7 @@ fn qwen4_marlin_decode_bisect() {
     println!("running marlin decode S={}...", s);
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         check(unsafe {
-            glm5_kernels::glm5_moe_w4a16_marlin_gpu(
+            breadgin_kernels::breadgin_moe_w4a16_marlin_gpu(
                 x.as_ptr(),
                 topk_idx.as_i32_ptr(),
                 topk_w.as_f32_ptr(),
@@ -241,7 +241,7 @@ fn qwen4_marlin_decode_bisect() {
     }));
     match r {
         Ok(Ok(())) => {
-            glm5_kernels::sync_device().unwrap();
+            breadgin_kernels::sync_device().unwrap();
             println!("MARLIN OK with hand-valid indices -> router output is the suspect");
         }
         Ok(Err(e)) => panic!("MARLIN FAULTED with valid indices -> weights/kernel bug: {}", e),
@@ -250,7 +250,7 @@ fn qwen4_marlin_decode_bisect() {
 }
 
 // ---- MoE Marlin parity at qwen4 dims vs CPU reference ----
-// GPU: glm5_moe_w4a16_marlin_gpu_deterministic (the path qwen4 forward uses)
+// GPU: breadgin_moe_w4a16_marlin_gpu_deterministic (the path qwen4 forward uses)
 // on REAL synth-qwen4 layer-3 expert weights. CPU: unpack the raw
 // compressed-tensors W4A16 payload (8 nibbles/i32, value = nibble - 8,
 // per-(row, k/128) BF16 scales) and evaluate the grouped GEMM in f32.
@@ -297,10 +297,10 @@ fn qwen4_moe_marlin_parity_cpu_ref() {
     cfg.text_config = family.engine_text_config(&cfg).unwrap();
     let tc = &cfg.text_config;
     let plan = family.layer_plan(&cfg).unwrap();
-    let shards = glm5_engine::safetensors::ModelShards::open_for_layers(&model_dir, &[3], false, false).unwrap();
+    let shards = breadgin_engine::safetensors::ModelShards::open_for_layers(&model_dir, &[3], false, false).unwrap();
     let lw = family.load_layer_weights(&shards, dev, &cfg, tc, plan[3], 3).unwrap();
     let moe = match &lw.mlp {
-        glm5_engine::model::MlpWeights::Moe(m) => m,
+        breadgin_engine::model::MlpWeights::Moe(m) => m,
         _ => panic!("expected MoE"),
     };
     let d = tc.hidden_size;
@@ -351,7 +351,7 @@ fn qwen4_moe_marlin_parity_cpu_ref() {
         let y_f32 = DeviceBuf::alloc(dev, t * d * 4).unwrap();
 
         check(unsafe {
-            glm5_kernels::glm5_moe_w4a16_marlin_gpu_deterministic(
+            breadgin_kernels::breadgin_moe_w4a16_marlin_gpu_deterministic(
                 x.as_ptr(),
                 topk_idx.as_i32_ptr(),
                 topk_w.as_f32_ptr(),
@@ -371,7 +371,7 @@ fn qwen4_moe_marlin_parity_cpu_ref() {
                 tc.swiglu_limit,
             )
         }, "marlin_parity").unwrap();
-        glm5_kernels::sync_device().unwrap();
+        breadgin_kernels::sync_device().unwrap();
 
         let mut gpu_raw = vec![0u8; s * d * 4];
         y_f32.copy_to_host(&mut gpu_raw).unwrap();
@@ -428,7 +428,7 @@ fn qwen4_moe_marlin_parity_cpu_ref() {
 
 // ---- S-invariance microtest (decisive bisect experiment) ----
 // The SAME token row (identical x, topk_idx, topk_w) through
-// glm5_moe_w4a16_marlin_gpu_deterministic at S in {1,2,4,8}; all rows are
+// breadgin_moe_w4a16_marlin_gpu_deterministic at S in {1,2,4,8}; all rows are
 // duplicates of row 0 to maximize dedup-tile collisions. Row 0's f32 output
 // must be BITWISE identical across batch sizes.
 #[test]
@@ -440,10 +440,10 @@ fn qwen4_moe_s_invariance() {
     cfg.text_config = family.engine_text_config(&cfg).unwrap();
     let tc = &cfg.text_config;
     let plan = family.layer_plan(&cfg).unwrap();
-    let shards = glm5_engine::safetensors::ModelShards::open_for_layers(&model_dir, &[3], false, false).unwrap();
+    let shards = breadgin_engine::safetensors::ModelShards::open_for_layers(&model_dir, &[3], false, false).unwrap();
     let lw = family.load_layer_weights(&shards, dev, &cfg, tc, plan[3], 3).unwrap();
     let moe = match &lw.mlp {
-        glm5_engine::model::MlpWeights::Moe(m) => m,
+        breadgin_engine::model::MlpWeights::Moe(m) => m,
         _ => panic!("expected MoE"),
     };
     let d = tc.hidden_size;
@@ -490,7 +490,7 @@ fn qwen4_moe_s_invariance() {
         }).unwrap();
 
         check(unsafe {
-            glm5_kernels::glm5_moe_w4a16_marlin_gpu_deterministic(
+            breadgin_kernels::breadgin_moe_w4a16_marlin_gpu_deterministic(
                 x.as_ptr(),
                 topk_idx.as_i32_ptr(),
                 topk_w.as_f32_ptr(),
@@ -510,7 +510,7 @@ fn qwen4_moe_s_invariance() {
                 tc.swiglu_limit,
             )
         }, "moe_s_inv").unwrap();
-        glm5_kernels::sync_device().unwrap();
+        breadgin_kernels::sync_device().unwrap();
 
         let mut row = vec![0u8; d * 4];
         y_f32.copy_to_host(&mut row).unwrap(); // row 0 = first d f32
@@ -543,8 +543,8 @@ fn qwen4_moe_s_invariance() {
 }
 
 // ---- cuBLAS GEMM S-invariance microtest ----
-// The HC mix chain (glm5_linear_bf16) and router/lm_head
-// (glm5_linear_bf16_to_f32) run at M=s. If cuBLAS picks a different kernel
+// The HC mix chain (breadgin_linear_bf16) and router/lm_head
+// (breadgin_linear_bf16_to_f32) run at M=s. If cuBLAS picks a different kernel
 // for M=1 (GEMV) vs M>=2 (GEMM), the SAME row gets a different K-reduction
 // order -> bitwise-different output. This is the classic S-dependence.
 #[test]
@@ -573,20 +573,20 @@ fn qwen4_gemm_s_invariance() {
                 // sinv variant: the qwen4 router/lm_head path (M==1 takes the
                 // same splitk kernel as M>=2).
                 check(unsafe {
-                    glm5_kernels::glm5_linear_bf16_to_f32_sinv(
+                    breadgin_kernels::breadgin_linear_bf16_to_f32_sinv(
                         cublas.raw, x8.as_ptr(), w.as_ptr(), out.as_f32_mut_ptr(),
                         m as i32, n as i32, k as i32,
                     )
                 }, "gemm_f32").unwrap();
             } else {
                 check(unsafe {
-                    glm5_kernels::glm5_linear_bf16(
+                    breadgin_kernels::breadgin_linear_bf16(
                         cublas.raw, x8.as_ptr(), w.as_ptr(), out.as_mut_ptr(),
                         m as i32, n as i32, k as i32,
                     )
                 }, "gemm_bf16").unwrap();
             }
-            glm5_kernels::sync_device().unwrap();
+            breadgin_kernels::sync_device().unwrap();
             let row_bytes = n * if to_f32 { 4 } else { 2 };
             let mut row = vec![0u8; row_bytes];
             out.copy_to_host(&mut row).unwrap();
@@ -632,20 +632,20 @@ fn qwen4_gemm_row_exactness() {
         for &m in &[1usize, 2, 4, 8] {
             if to_f32 {
                 check(unsafe {
-                    glm5_kernels::glm5_linear_bf16_to_f32_sinv(
+                    breadgin_kernels::breadgin_linear_bf16_to_f32_sinv(
                         cublas.raw, x8.as_ptr(), w.as_ptr(), out.as_f32_mut_ptr(),
                         m as i32, n as i32, k as i32,
                     )
                 }, "gemm_f32").unwrap();
             } else {
                 check(unsafe {
-                    glm5_kernels::glm5_linear_bf16(
+                    breadgin_kernels::breadgin_linear_bf16(
                         cublas.raw, x8.as_ptr(), w.as_ptr(), out.as_mut_ptr(),
                         m as i32, n as i32, k as i32,
                     )
                 }, "gemm_bf16").unwrap();
             }
-            glm5_kernels::sync_device().unwrap();
+            breadgin_kernels::sync_device().unwrap();
             let mut full = vec![0u8; m * row_bytes];
             out.copy_to_host(&mut full).unwrap();
             for row in 0..m {
@@ -673,9 +673,9 @@ fn qwen4_gemm_row_exactness() {
 const REAL_MODEL: &str = "models/Qwen4-35B-A3B-GPTQ-Int4";
 
 fn load_real_layer3() -> (
-    glm5_engine::config::RootConfig,
-    glm5_engine::model::LayerWeights,
-    glm5_engine::safetensors::ModelShards,
+    breadgin_engine::config::RootConfig,
+    breadgin_engine::model::LayerWeights,
+    breadgin_engine::safetensors::ModelShards,
 ) {
     let model_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../").join(REAL_MODEL).canonicalize().unwrap();
     let dev = 0;
@@ -684,7 +684,7 @@ fn load_real_layer3() -> (
     cfg.text_config = family.engine_text_config(&cfg).unwrap();
     let tc = cfg.text_config.clone();
     let plan = family.layer_plan(&cfg).unwrap();
-    let shards = glm5_engine::safetensors::ModelShards::open_for_layers(&model_dir, &[3], false, false).unwrap();
+    let shards = breadgin_engine::safetensors::ModelShards::open_for_layers(&model_dir, &[3], false, false).unwrap();
     let lw = family.load_layer_weights(&shards, dev, &cfg, &tc, plan[3], 3).unwrap();
     (cfg, lw, shards)
 }
@@ -693,7 +693,7 @@ fn load_real_layer3() -> (
 fn qwen4_moe_s_invariance_real() {
     let (cfg, lw, _shards) = load_real_layer3();
     let moe = match &lw.mlp {
-        glm5_engine::model::MlpWeights::Moe(m) => m,
+        breadgin_engine::model::MlpWeights::Moe(m) => m,
         _ => panic!("expected MoE"),
     };
     let dev = 0;
@@ -743,7 +743,7 @@ fn qwen4_moe_s_invariance_real() {
         }).unwrap();
 
         check(unsafe {
-            glm5_kernels::glm5_moe_w4a16_marlin_gpu_deterministic(
+            breadgin_kernels::breadgin_moe_w4a16_marlin_gpu_deterministic(
                 x.as_ptr(),
                 topk_idx.as_i32_ptr(),
                 topk_w.as_f32_ptr(),
@@ -763,7 +763,7 @@ fn qwen4_moe_s_invariance_real() {
                 tc.swiglu_limit,
             )
         }, "moe_s_inv_real").unwrap();
-        glm5_kernels::sync_device().unwrap();
+        breadgin_kernels::sync_device().unwrap();
 
         let mut row = vec![0u8; d * 4];
         y_f32.copy_to_host(&mut row).unwrap();
@@ -799,7 +799,7 @@ fn qwen4_moe_s_invariance_real() {
 fn qwen4_moe_parity_real() {
     let (cfg, lw, shards) = load_real_layer3();
     let moe = match &lw.mlp {
-        glm5_engine::model::MlpWeights::Moe(m) => m,
+        breadgin_engine::model::MlpWeights::Moe(m) => m,
         _ => panic!("expected MoE"),
     };
     let dev = 0;
@@ -848,7 +848,7 @@ fn qwen4_moe_parity_real() {
         let y_f32 = DeviceBuf::alloc(dev, t * d * 4).unwrap();
 
         check(unsafe {
-            glm5_kernels::glm5_moe_w4a16_marlin_gpu_deterministic(
+            breadgin_kernels::breadgin_moe_w4a16_marlin_gpu_deterministic(
                 x.as_ptr(),
                 topk_idx.as_i32_ptr(),
                 topk_w.as_f32_ptr(),
@@ -868,7 +868,7 @@ fn qwen4_moe_parity_real() {
                 tc.swiglu_limit,
             )
         }, "marlin_parity_real").unwrap();
-        glm5_kernels::sync_device().unwrap();
+        breadgin_kernels::sync_device().unwrap();
 
         let mut gpu_raw = vec![0u8; s * d * 4];
         y_f32.copy_to_host(&mut gpu_raw).unwrap();
@@ -930,7 +930,7 @@ fn qwen4_moe_parity_real() {
 fn qwen4_moe_distinct_rows_s_invariance() {
     let (cfg, lw, _shards) = load_real_layer3();
     let moe = match &lw.mlp {
-        glm5_engine::model::MlpWeights::Moe(m) => m,
+        breadgin_engine::model::MlpWeights::Moe(m) => m,
         _ => panic!("expected MoE"),
     };
     let dev = 0;
@@ -984,7 +984,7 @@ fn qwen4_moe_distinct_rows_s_invariance() {
         }).unwrap();
 
         check(unsafe {
-            glm5_kernels::glm5_moe_w4a16_marlin_gpu_deterministic(
+            breadgin_kernels::breadgin_moe_w4a16_marlin_gpu_deterministic(
                 x.as_ptr(),
                 topk_idx.as_i32_ptr(),
                 topk_w.as_f32_ptr(),
@@ -1004,7 +1004,7 @@ fn qwen4_moe_distinct_rows_s_invariance() {
                 tc.swiglu_limit,
             )
         }, "moe_distinct_s_inv").unwrap();
-        glm5_kernels::sync_device().unwrap();
+        breadgin_kernels::sync_device().unwrap();
 
         let mut row = vec![0u8; d * 4];
         y_f32.copy_to_host(&mut row).unwrap();

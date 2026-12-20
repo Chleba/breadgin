@@ -15,9 +15,9 @@
 //! moe_intermediate_size and the Marlin constraints N%16==0/K%128==0 hold).
 //! Generate the real-dim variant manually with:
 //!   cargo run --release --bin gen_synth_qwen4 -- --out ./synth-qwen4
-use glm5_engine::model::{AttnWeights, Glm5Engine, LayerState, MlpWeights};
-use glm5_engine::pipeline::PipelineEngine;
-use glm5_kernels::device_count;
+use breadgin_engine::model::{AttnWeights, BreadginEngine, LayerState, MlpWeights};
+use breadgin_engine::pipeline::PipelineEngine;
+use breadgin_kernels::device_count;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
@@ -112,7 +112,7 @@ fn qwen4_synth_loads_and_forward_runs() {
         "synth top-level tensor set must EXACTLY equal the real checkpoint's"
     );
 
-    let engine = Glm5Engine::load_1gpu_with_options(&dir, None, false, 2048, 4096)
+    let engine = BreadginEngine::load_1gpu_with_options(&dir, None, false, 2048, 4096)
         .expect("qwen4 synth model must load completely");
 
     // Family + config mapping.
@@ -126,7 +126,7 @@ fn qwen4_synth_loads_and_forward_runs() {
     assert_eq!(engine.config.text_config.index_kpool, 512);
     assert_eq!(engine.config.text_config.index_compress_ratio, 4);
     // Router kind must be explicit (WS-D2 dispatch branches on it).
-    assert_eq!(engine.family.router_kind(), glm5_engine::models::RouterKind::Qwen4SoftmaxTopKRenorm);
+    assert_eq!(engine.family.router_kind(), breadgin_engine::models::RouterKind::Qwen4SoftmaxTopKRenorm);
     // No dedicated final-norm tensor in qwen4 (hc_norm plays that role).
     assert_eq!(engine.family.final_norm_name(), None);
 
@@ -216,7 +216,7 @@ fn qwen4_synth_loads_and_forward_runs() {
     // cleanly end-to-end and return vocab-sized last logits.
     let mut cache = cache;
     let logits = engine
-        .forward_tokens(&[1, 2, 3], &mut cache, 0, glm5_profiler::Phase::Prefill, None)
+        .forward_tokens(&[1, 2, 3], &mut cache, 0, breadgin_profiler::Phase::Prefill, None)
         .expect("qwen4 forward must be wired");
     assert_eq!(logits.len(), engine.config.text_config.vocab_size);
     assert!(logits.iter().all(|v| v.is_finite()), "logits must be finite");

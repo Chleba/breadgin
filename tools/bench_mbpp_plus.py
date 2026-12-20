@@ -31,7 +31,7 @@ SYSTEM_PROMPT = (
 
 def load_dataset() -> list[dict]:
     if not os.path.exists(CACHE_PATH):
-        req = urllib.request.Request(MBPP_PLUS_URL, headers={"User-Agent": "glm53f-sm80-bench"})
+        req = urllib.request.Request(MBPP_PLUS_URL, headers={"User-Agent": "breadgin-bench"})
         with urllib.request.urlopen(req, timeout=60) as r:
             with open(CACHE_PATH, "wb") as f:
                 f.write(r.read())

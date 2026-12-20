@@ -12,7 +12,7 @@
 # completions to be BYTE-IDENTICAL.
 #
 # Modes:
-#   k3       - fixed verify depth K=3 (GLM5_DFLASH2_K=3)
+#   k3       - fixed verify depth K=3 (BREADGIN_DFLASH2_K=3)
 #   adaptive - EMA-driven adaptive depth (default heuristic)
 #   mtp1|mtp2|mtp3 - qwen4 native MTP drafter, fixed draft depth K (1..3);
 #                    baseline side uses --drafter none
@@ -26,7 +26,7 @@ set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$DIR"
 
-BIN="${BIN:-$DIR/target/release/glm53f-sm80}"
+BIN="${BIN:-$DIR/target/release/breadgin}"
 MODEL_DIR="${MODEL_DIR:-./models/Qwen4-35B-A3B-GPTQ-Int4}"
 DFLASH2_DIR="${DFLASH2_DIR:-./models/Qwen4-35B-A3B-Dflash2}"
 PORT="${PORT:-8931}"
@@ -103,7 +103,7 @@ run_mode() { # $1 = mode name
   local base_out="$TMPDIR_G/base_${mode}.txt"
   echo "=== [$mode] starting server WITH drafter (port $PORT) ==="
   case "$mode" in
-    k3)       GLM5_DFLASH2_K=3 start_server "$TMPDIR_G/serve_spec_${mode}.log" --dflash2-dir "$DFLASH2_DIR" ;;
+    k3)       BREADGIN_DFLASH2_K=3 start_server "$TMPDIR_G/serve_spec_${mode}.log" --dflash2-dir "$DFLASH2_DIR" ;;
     adaptive) start_server "$TMPDIR_G/serve_spec_${mode}.log" --dflash2-dir "$DFLASH2_DIR" ;;
     mtp*)
       local k="${mode#mtp}"
