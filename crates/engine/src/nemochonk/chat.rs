@@ -329,6 +329,288 @@ pub fn parse_tool_calls_v15(visible: &str) -> (String, Vec<ParsedV15ToolCall>) {
     (clean_content, calls)
 }
 
+/// Incremental SSE delta emitted by [`V15StreamParser`] while streaming Mistral Tekken v15
+/// assistant output (`[THINK]...[/THINK]content[TOOL_CALLS]name[ARGS]json...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum V15StreamDelta {
+    Reasoning(String),
+    Content(String),
+    ToolCallStart {
+        index: usize,
+        id: String,
+        name: String,
+    },
+    ToolCallArgs {
+        index: usize,
+        arguments: String,
+    },
+}
+
+/// Length (in bytes) of the longest non-empty proper suffix of `s` that is a prefix of ASCII `tag`.
+fn partial_tag_suffix_len(s: &str, tag: &str) -> usize {
+    let sb = s.as_bytes();
+    let tb = tag.as_bytes();
+    let max_k = sb.len().min(tb.len().saturating_sub(1));
+    for k in (1..=max_k).rev() {
+        if &sb[sb.len() - k..] == &tb[..k] {
+            return k;
+        }
+    }
+    0
+}
+
+#[derive(Debug)]
+enum V15StreamState {
+    Start {
+        buf: String,
+    },
+    InThink {
+        buf: String,
+    },
+    InContent {
+        buf: String,
+    },
+    InToolName {
+        buf: String,
+    },
+    InToolArgs {
+        index: usize,
+        buf: String,
+        started_non_ws: bool,
+    },
+    InToolArgsDiscard {
+        buf: String,
+    },
+}
+
+/// O(1)-amortized incremental parser for Tekken v15 `[THINK]`, visible content, and
+/// `[TOOL_CALLS]<name>[ARGS]<json>` streams. Streams tool-call headers and JSON argument
+/// deltas live without waiting for EOS.
+#[derive(Debug)]
+pub struct V15StreamParser {
+    state: V15StreamState,
+    tool_call_count: usize,
+}
+
+impl Default for V15StreamParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl V15StreamParser {
+    pub fn new() -> Self {
+        Self {
+            state: V15StreamState::Start { buf: String::new() },
+            tool_call_count: 0,
+        }
+    }
+
+    pub fn tool_call_count(&self) -> usize {
+        self.tool_call_count
+    }
+
+    pub fn push(&mut self, chunk: &str, flush_final: bool) -> Vec<V15StreamDelta> {
+        let mut out = Vec::new();
+        let mut incoming = chunk;
+        loop {
+            match &mut self.state {
+                V15StreamState::Start { buf } => {
+                    if !incoming.is_empty() {
+                        buf.push_str(incoming);
+                        incoming = "";
+                    }
+                    let trimmed = buf.trim_start_matches('\n');
+                    if let Some(rest) = trimmed.strip_prefix(THINK_START) {
+                        let rest = rest.to_string();
+                        self.state = V15StreamState::InThink { buf: rest };
+                        continue;
+                    }
+                    if !flush_final && (trimmed.is_empty() || THINK_START.starts_with(trimmed)) {
+                        break;
+                    }
+                    let taken = std::mem::take(buf);
+                    self.state = V15StreamState::InContent { buf: taken };
+                    continue;
+                }
+                V15StreamState::InThink { buf } => {
+                    if !incoming.is_empty() {
+                        buf.push_str(incoming);
+                        incoming = "";
+                    }
+                    if let Some(end_idx) = buf.find(THINK_END) {
+                        if end_idx > 0 {
+                            out.push(V15StreamDelta::Reasoning(buf[..end_idx].to_string()));
+                        }
+                        let rest = buf[end_idx + THINK_END.len()..].to_string();
+                        self.state = V15StreamState::InContent { buf: rest };
+                        continue;
+                    }
+                    let hold = if flush_final {
+                        0
+                    } else {
+                        partial_tag_suffix_len(buf, THINK_END)
+                    };
+                    let emit_len = buf.len() - hold;
+                    if emit_len > 0 {
+                        out.push(V15StreamDelta::Reasoning(buf[..emit_len].to_string()));
+                        buf.drain(..emit_len);
+                    }
+                    break;
+                }
+                V15StreamState::InContent { buf } => {
+                    if !incoming.is_empty() {
+                        buf.push_str(incoming);
+                        incoming = "";
+                    }
+                    if let Some(tc_idx) = buf.find(TOOL_CALLS_TAG) {
+                        if tc_idx > 0 {
+                            out.push(V15StreamDelta::Content(buf[..tc_idx].to_string()));
+                        }
+                        let rest = buf[tc_idx + TOOL_CALLS_TAG.len()..].to_string();
+                        self.state = V15StreamState::InToolName { buf: rest };
+                        continue;
+                    }
+                    let hold = if flush_final {
+                        0
+                    } else {
+                        partial_tag_suffix_len(buf, TOOL_CALLS_TAG)
+                    };
+                    let emit_len = buf.len() - hold;
+                    if emit_len > 0 {
+                        out.push(V15StreamDelta::Content(buf[..emit_len].to_string()));
+                        buf.drain(..emit_len);
+                    }
+                    break;
+                }
+                V15StreamState::InToolName { buf } => {
+                    if !incoming.is_empty() {
+                        buf.push_str(incoming);
+                        incoming = "";
+                    }
+                    let args_pos = buf.find(ARGS_TAG);
+                    let next_tc = buf.find(TOOL_CALLS_TAG);
+                    if let Some(ntc) = next_tc {
+                        if args_pos.map_or(true, |ap| ntc < ap) {
+                            buf.drain(..ntc + TOOL_CALLS_TAG.len());
+                            continue;
+                        }
+                    }
+                    if let Some(ap) = args_pos {
+                        let name = buf[..ap].trim().to_string();
+                        let rest = buf[ap + ARGS_TAG.len()..].to_string();
+                        if !name.is_empty() {
+                            let index = self.tool_call_count;
+                            self.tool_call_count += 1;
+                            out.push(V15StreamDelta::ToolCallStart {
+                                index,
+                                id: format!("callnc{:03}", index),
+                                name,
+                            });
+                            self.state = V15StreamState::InToolArgs {
+                                index,
+                                buf: rest,
+                                started_non_ws: false,
+                            };
+                        } else {
+                            self.state = V15StreamState::InToolArgsDiscard { buf: rest };
+                        }
+                        continue;
+                    }
+                    if flush_final {
+                        buf.clear();
+                    }
+                    break;
+                }
+                V15StreamState::InToolArgsDiscard { buf } => {
+                    if !incoming.is_empty() {
+                        buf.push_str(incoming);
+                        incoming = "";
+                    }
+                    if let Some(ntc) = buf.find(TOOL_CALLS_TAG) {
+                        let rest = buf[ntc + TOOL_CALLS_TAG.len()..].to_string();
+                        self.state = V15StreamState::InToolName { buf: rest };
+                        continue;
+                    }
+                    let hold = if flush_final {
+                        0
+                    } else {
+                        partial_tag_suffix_len(buf, TOOL_CALLS_TAG)
+                    };
+                    let drop_len = buf.len() - hold;
+                    if drop_len > 0 {
+                        buf.drain(..drop_len);
+                    }
+                    break;
+                }
+                V15StreamState::InToolArgs {
+                    index,
+                    buf,
+                    started_non_ws,
+                } => {
+                    if !incoming.is_empty() {
+                        buf.push_str(incoming);
+                        incoming = "";
+                    }
+                    if let Some(ntc) = buf.find(TOOL_CALLS_TAG) {
+                        let mut arg = &buf[..ntc];
+                        if !*started_non_ws {
+                            arg = arg.trim_start();
+                        }
+                        arg = arg.trim_end();
+                        if !arg.is_empty() {
+                            out.push(V15StreamDelta::ToolCallArgs {
+                                index: *index,
+                                arguments: arg.to_string(),
+                            });
+                        }
+                        let rest = buf[ntc + TOOL_CALLS_TAG.len()..].to_string();
+                        self.state = V15StreamState::InToolName { buf: rest };
+                        continue;
+                    }
+                    if flush_final {
+                        let mut arg = buf.as_str();
+                        if !*started_non_ws {
+                            arg = arg.trim_start();
+                        }
+                        arg = arg.trim_end();
+                        if !arg.is_empty() {
+                            out.push(V15StreamDelta::ToolCallArgs {
+                                index: *index,
+                                arguments: arg.to_string(),
+                            });
+                        }
+                        buf.clear();
+                        break;
+                    }
+                    if !*started_non_ws {
+                        let ws = buf.len() - buf.trim_start().len();
+                        if ws > 0 {
+                            buf.drain(..ws);
+                        }
+                    }
+                    let hold_tag = partial_tag_suffix_len(buf, TOOL_CALLS_TAG);
+                    let mut emit_len = buf.len() - hold_tag;
+                    let trimmed_len = buf[..emit_len].trim_end().len();
+                    if emit_len - trimmed_len <= 8 {
+                        emit_len = trimmed_len;
+                    }
+                    if emit_len > 0 {
+                        *started_non_ws = true;
+                        out.push(V15StreamDelta::ToolCallArgs {
+                            index: *index,
+                            arguments: buf[..emit_len].to_string(),
+                        });
+                        buf.drain(..emit_len);
+                    }
+                    break;
+                }
+            }
+        }
+        out
+    }
+}
+
 /// Extract plain text from an OpenAI content field (string or multimodal array).
 /// Image parts are rejected: the vision encoder is deferred to Phase 2.
 fn extract_text(content: &serde_json::Value) -> Result<String, String> {
@@ -629,6 +911,94 @@ mod tests {
         assert_eq!(ReasoningEffort::parse("high").unwrap(), ReasoningEffort::High);
         assert_eq!(ReasoningEffort::parse("max").unwrap(), ReasoningEffort::Max);
         assert!(ReasoningEffort::parse("medium").is_err());
+    }
+
+    #[test]
+    fn v15_stream_parser_matches_batch_parser_and_streams_tool_args_incrementally() {
+        let cases = [
+            "plain answer without thinking or tools",
+            "[THINK]step 1\nstep 2[/THINK]final answer",
+            "\n\n[THINK]leading newlines[/THINK]hello [TOOL_CALLS]write_file[ARGS]{\"path\":\"a.rs\",\"content\":\"fn main() {}\"}",
+            "[THINK]plan[/THINK][TOOL_CALLS]read[ARGS]{\"p\":\"x\"}[TOOL_CALLS]write[ARGS]{\"p\":\"y\",\"emoji\":\"🐔🌙\",\"body\":\"line1\\n  line2\"}",
+            "[TOOL_CALLS]tool_a[ARGS]  {\"k\": 1}  [TOOL_CALLS]tool_b[ARGS]{\"k\": 2}\n",
+            "[THINK]truncated thinking without closing tag",
+            "prefix [TOOL_CALLS]bad_no_args[TOOL_CALLS]good[ARGS]{\"ok\":true}",
+        ];
+
+        for raw in cases {
+            let (exp_r, exp_vis) = split_reasoning_v15(raw);
+            let (exp_content, exp_calls) = parse_tool_calls_v15(&exp_vis);
+
+            // Feed 1 UTF-8 scalar at a time to exercise every possible tag-split boundary.
+            let mut parser = V15StreamParser::new();
+            let mut got_r = String::new();
+            let mut got_c = String::new();
+            let mut got_calls: Vec<ParsedV15ToolCall> = Vec::new();
+            let mut saw_midstream_arg_delta = false;
+            let chars: Vec<char> = raw.chars().collect();
+            for (ci, ch) in chars.iter().enumerate() {
+                let mut tmp = [0u8; 4];
+                let s = ch.encode_utf8(&mut tmp);
+                for d in parser.push(s, false) {
+                    match d {
+                        V15StreamDelta::Reasoning(r) => got_r.push_str(&r),
+                        V15StreamDelta::Content(c) => got_c.push_str(&c),
+                        V15StreamDelta::ToolCallStart { index, id, name } => {
+                            assert_eq!(index, got_calls.len());
+                            assert_eq!(id, format!("callnc{:03}", index));
+                            got_calls.push(ParsedV15ToolCall {
+                                name,
+                                arguments: String::new(),
+                            });
+                        }
+                        V15StreamDelta::ToolCallArgs { index, arguments } => {
+                            if ci + 1 < chars.len() {
+                                saw_midstream_arg_delta = true;
+                            }
+                            got_calls[index].arguments.push_str(&arguments);
+                        }
+                    }
+                }
+            }
+            for d in parser.push("", true) {
+                match d {
+                    V15StreamDelta::Reasoning(r) => got_r.push_str(&r),
+                    V15StreamDelta::Content(c) => got_c.push_str(&c),
+                    V15StreamDelta::ToolCallStart { index, id, name } => {
+                        assert_eq!(index, got_calls.len());
+                        assert_eq!(id, format!("callnc{:03}", index));
+                        got_calls.push(ParsedV15ToolCall {
+                            name,
+                            arguments: String::new(),
+                        });
+                    }
+                    V15StreamDelta::ToolCallArgs { index, arguments } => {
+                        got_calls[index].arguments.push_str(&arguments);
+                    }
+                }
+            }
+
+            assert_eq!(
+                if got_r.is_empty() && exp_r.is_none() {
+                    None
+                } else {
+                    Some(got_r)
+                },
+                exp_r,
+                "reasoning mismatch on {:?}",
+                raw
+            );
+            assert_eq!(got_c, exp_content, "content mismatch on {:?}", raw);
+            assert_eq!(got_calls, exp_calls, "tool_calls mismatch on {:?}", raw);
+            assert_eq!(parser.tool_call_count(), exp_calls.len());
+            if !exp_calls.is_empty() {
+                assert!(
+                    saw_midstream_arg_delta,
+                    "expected live incremental ToolCallArgs before EOS on {:?}",
+                    raw
+                );
+            }
+        }
     }
 
     /// Verify the converted tekken tokenizer (metadata/nemochonk/tokenizer.json)

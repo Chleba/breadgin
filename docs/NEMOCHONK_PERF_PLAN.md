@@ -200,6 +200,21 @@ Active bytes per verify step across all 4 GPUs (at `1,524 GB/s` per GPU):
 
 ---
 
-## 7. Next: Phase 2 — Multi-User Throughput (`2× PP2` / `4× DP1` + `B=4/8`)
+## 7. Phase 2A + Long-Context Prefill & Engine Audit Results (Verified 2026-12-20)
 
-Single-stream Phase 1 is complete and verified (`62.8 → 116.8–121.3 tok/s` greedy, `34.4–45.8 → 89.6–102.5 tok/s` sampled, `142–216 → 298–330 tok/s` 4-concurrent on PP4). The full step-by-step Phase 2 engineering plan (`2× PP2` / `4× DP1` replica pool, `B=4/8` generalized micro-batching, opt-in `--w8-dense` / `--fp8-kv`, and long-context parallel DSA top-K) is documented in **[NEMOCHONK_PHASE2_PLAN.md](./NEMOCHONK_PHASE2_PLAN.md)**.
+Workstreams A (`2× PP2` / `4× DP1` replica pool, `--parallel auto|pp4|dp2-pp2|dp4`), D (long-context DSA WMMA indexer + multi-block parallel Top-K), chunkwise parallel WY Tensor-Core GDP prefill, PRMT FP16-WMMA MXFP4 prefill, and the 4 long-session engine audit fixes are implemented, unit-tested, and live-verified on `breadchonk-nano-95b` (`2× PP2`, GPUs `[0,1]` + `[2,3]`, `max_seq = 1,048,576`, `4` slots, `[50.6, 49.8, 50.6, 49.8] GiB` VRAM):
+
+| Case (`tools/bench_nemochonk_perf.py`) | Baseline `PP4` | Phase 1 `PP4` | **Phase 2A `2× PP2` (LIVE)** | Total Speedup vs Baseline | Notes |
+|---|---:|---:|---:|---:|---|
+| `greedy_code` (`256 tok, temp=0`) | 62.79 | 116.78 | **126.85 tok/s** | **2.02×** | Stage latency `14.1–14.8 ms` (1 PCIe hop) |
+| `greedy_reason` (`256 tok, temp=0`) | 66.09 | 121.26 | **141.66 tok/s** | **2.14×** | **Byte-identical MD5** (`18ff132d40b5`) |
+| `sampled_t06` (`256 tok, temp=0.6`) | 45.84 | 89.59 | **110.83 tok/s** | **2.42×** | Exact GPU Leviathan rejection sampling |
+| `sampled_t10` (`256 tok, temp=1.0`) | 39.70 | 90.73 | **111.14 tok/s** | **2.80×** | Zero PCIe logits D2H |
+| `sampled_rep` (`256 tok, rep=1.08`) | 34.41 | 102.47 | **118.58 tok/s** | **3.45×** | GPU `O(64)` rep penalty |
+| `conc_4u_t0` (4× concurrent greedy) | 215.54 agg | 298.24 agg | **396.36 tok/s agg** | **1.84×** | Per-stream `[122.5, 114.2, 109.5, 111.2]` |
+| `conc_4u_t6` (4× concurrent `temp=0.6`) | 142.00 agg | 329.90 agg | **435.12 tok/s agg** | **3.06×** | Per-stream `[123.9, 118.5, 123.4, 127.9]` |
+| `prefill_16k` (`22,439` cold toks) | — | — | **3,424.5 tok/s** (`6.55s`) | — | `dec@16K = 161–170 tok/s`, `1024`-tok chunks |
+| `prefill_64k` (`89,639` cold toks) | — | — | **3,214.1 tok/s** (`27.89s`) | **~2× per-replica** | `~6,428 tok/s` agg on 2 replicas; `dec@64K = 136.1 tok/s` |
+| `prefill_128k` (`179,239` cold toks) | — | — | **2,753 tok/s** (`65.1s`, 512-tok) | **3.7× decode@128K** | `dec@128K = 122.7 tok/s` (was `~33 tok/s`!) |
+
+Full Phase 2 roadmap & completed milestone details are tracked in **[NEMOCHONK_PHASE2_PLAN.md](./NEMOCHONK_PHASE2_PLAN.md)**.

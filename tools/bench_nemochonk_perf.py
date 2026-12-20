@@ -100,6 +100,8 @@ def main():
     ap.add_argument("--model", default="breadchonk-nano-95b")
     ap.add_argument("--max-tokens", type=int, default=256)
     ap.add_argument("--skip-concurrent", action="store_true")
+    ap.add_argument("--conc-8", action="store_true")
+    ap.add_argument("--prefill-kb", type=str, default="", help="Comma-separated cold prefill sizes in K tokens (e.g. '16,64')")
     args = ap.parse_args()
 
     # Warmup (capture CUDA graphs)
@@ -130,7 +132,10 @@ def main():
         )
 
     if not args.skip_concurrent:
-        for n, temp in [(4, 0.0), (4, 0.6)]:
+        conc_grid = [(4, 0.0), (4, 0.6)]
+        if args.conc_8:
+            conc_grid += [(8, 0.0), (8, 0.6)]
+        for n, temp in conc_grid:
             reset_telemetry(args.url)
             prompts = [
                 f"Write a detailed Python function #{i} that implements merge sort with comments and unit tests."
@@ -150,6 +155,38 @@ def main():
             key = f"conc_{n}u_t{int(temp*10)}"
             results[key] = {"agg_tps": round(agg_tps, 2), "wall_s": round(wall, 3), "tot_toks": tot_toks, "per_stream": per_stream}
             print(f"{key:15s} | agg={agg_tps:6.2f} tok/s | wall={wall:.2f}s | toks={tot_toks} | per_stream={per_stream}")
+
+    if args.prefill_kb:
+        base_para = (
+            "Memory bandwidth, tensor core utilization, sparse attention indexing, and multi-GPU "
+            "pipeline scheduling determine end-to-end LLM inference speed across long contexts. "
+        )
+        for kb_str in args.prefill_kb.split(","):
+            kb_str = kb_str.strip()
+            if not kb_str:
+                continue
+            target_k = int(kb_str)
+            # ~20 tokens per para, unique prefix per target_k so it is 100% cold (zero cache hit)
+            n_rep = max(1, (target_k * 1000) // 20)
+            prompt = f"[cold-bench-{target_k}k-{int(time.time())}] " + (base_para * n_rep) + "\nSummarize the core theme in 2 sentences."
+            reset_telemetry(args.url)
+            r = req_chat(args.url, args.model, prompt, 64, 0.0, "low")
+            tel = get_telemetry(args.url)
+            pref_toks = tel.get("total_prefilled_tokens", target_k * 1000)
+            pref_tps = pref_toks / max(r["ttft_ms"] / 1000.0, 1e-6)
+            key = f"prefill_{target_k}k"
+            results[key] = {
+                "prefill_toks": pref_toks,
+                "ttft_ms": round(r["ttft_ms"], 1),
+                "prefill_tps": round(pref_tps, 1),
+                "dec_tps": round(r["dec_tps"], 2),
+                "tok_per_step": tel.get("dflash2_mean_tok_per_step", 0.0),
+            }
+            print(
+                f"{key:15s} | ptoks={pref_toks:7d} | ttft={r['ttft_ms']:7.1f}ms | "
+                f"prefill={pref_tps:7.1f} tok/s | dec@{target_k}K={r['dec_tps']:6.2f} tok/s | "
+                f"tok/step={tel.get('dflash2_mean_tok_per_step', 0.0):.2f}"
+            )
 
     print("\nJSON_SUMMARY:" + json.dumps(results))
 

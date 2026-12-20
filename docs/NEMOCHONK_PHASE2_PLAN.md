@@ -183,3 +183,36 @@ Every Phase 2 feature must ship with an instant CLI/env rollback:
 - `NEMOCHONK_MAX_BATCH=2` (reverts to proven `B=2` micro-batching)
 - `--w8-dense` and `--fp8-kv` default **OFF** (opt-in only)
 - Existing Phase 1 switches preserved: `NEMOCHONK_SHORTCUT_OVERLAP=0`, `NEMOCHONK_DRAFT_LM_I8=1`.
+
+---
+
+## 5. Completed Milestones (`2026-12-20`)
+
+### Milestone 2.1 — Workstream A (`PP1/PP2/PP4` + `NemoChonkReplicaPool` + `--parallel`) — **DONE & LIVE**
+- `crates/engine/src/nemochonk/weights.rs`: added `PP2_SPLITS = [38, 34]`, `PP1_SPLITS = [72]`, `ParallelTopology::{Pp4, Dp2Pp2, Dp4}`, `splits_for_num_stages`, `stage_of_slot_with`, `slots_for_stage_with`.
+- `crates/engine/src/nemochonk/lora.rs` & `model.rs`: generalized `LoraTarget::stage_idx_with_splits` and `deltas_for_stage_with_depth` so dynamic LoRA hot-swap patches 100% of targets across `PP1/PP2/PP4`.
+- `crates/engine/src/nemochonk/pool.rs`: added `NemoChonkReplicaPool` with prefix-cache-aware + least-loaded replica routing (`SlotPool::peek_best_prefix_match`), atomic parallel LoRA hot-swap/rollback across replicas, summed `[layer][expert]` histograms, and unified 4-GPU dashboard telemetry.
+- `crates/server/src/{main.rs, nemochonk_server.rs, dashboard.rs}`: added `--parallel <auto|pp4|dp2-pp2|dp4>` (`auto` selects `2× PP2` on 4× 64 GiB GPUs when `max_num_seqs >= 2`).
+- **Live results (`2× PP2`, 4 slots × 1M ctx, `[50.6, 49.8, 50.6, 49.8] GiB`):**
+  - Single-stream greedy: **126.9–141.7 tok/s** (byte-identical MD5 `18ff132d40b5` on `greedy_reason`)
+  - Single-stream sampled: **110.8–118.6 tok/s**
+  - 4× concurrent greedy / sampled: **396.4 / 435.1 tok/s aggregate** (**3.06×** vs baseline `142.0 tok/s`)
+
+### Milestone 2.3 — Workstream D + Fast Prefill Kernels (Long-Context 262K+ & Chunkwise WY/PRMT) — **DONE & LIVE**
+- **DSA WMMA Tensor-Core Indexer + Multi-Block 12-bit+12-bit Parallel Top-K (`cuda/nemochonk_kernels.cu`, `model.rs`):**
+  - `nc_dsa_indexer_score_d128_wmma_kernel` (`32×64` BF16 WMMA, `STACK: 0`), 2-pass 24-bit `float4` radix top-K with 16-byte aligned `stride_scores` for prefill, 32-CTA/token multi-block parallel top-K (`nc_dsa_topk_dev_p0..p3`) for decode/verify, and dynamic `dyn_tile` sizing from actual `(past_len + s)` instead of static `1M`.
+  - **Verified at `past = 262,144` (`gpu_prefill_wy_dsa_and_long_ctx_parity`):** exact `dev_min = pre_min = kth = 0.352191`; decode top-K `S=1: 410 µs` (was `~2,400 µs`), `S=4: 835 µs` (was `~9,000+ µs`); `dec@128K = 122.7 tok/s` (3.7× faster than `~33 tok/s`).
+- **Chunkwise Parallel WY Tensor-Core GDP Prefill (`HH=2` & `HH=3`) + 2D-Parallel `K=4` Conv1D:**
+  - `nc_gdp_wy_prep_kernel<HH>` & `nc_gdp_wy_scan_kernel<HH>` (`HH=3 => C=16, M=48`, `STACK: 0`, `out cos = 0.999991`, `state cos = 0.999994`): Block 0 `GDP (S=512)` dropped **`4,052 → 1,128 µs` (3.59×)**.
+- **Register-Only `PRMT` FP16-WMMA + Zero-Block-Skip MXFP4 Prefill + Eager Shortcut Overlap:**
+  - Upgraded `nc_mxfp4_grouped_w1/w2_wmma_kernel` to `PRMT` FP4→FP16 (`cos = 1.000000`, `STACK: 0`) + `__syncthreads_or` zero-K-block skip + `side_stream` Shortcut-MoE ‖ Mixer overlap during prefill + `1024`-tok idle chunks for `PP1/PP2`: `MXFP4_kern (S=512)` dropped **`4,379 → 2,574 µs` (1.70×)**; end-to-end cold prefill on 1 PP2 replica reaches **3,425 tok/s** (`16K`) / **3,214 tok/s** (`64K`, `~6.4K tok/s` rig aggregate).
+
+### Long-Session & Multimodal Engine Audit Fixes (#1–#4) — **DONE & LIVE**
+1. **Multimodal Live Prefix-Cache Reuse (`pipeline.rs`):** deterministic FNV-1a negative sentinel token IDs per `(image_hash, patch_offset)` (`build_multimodal_cache_key`) allow `SlotPool::acquire_best(&key_ids, false, i32::MIN)` to reuse cached KV/GDP state across multi-turn image conversations and encode ONLY uncached suffix images via ViT (verified live: 0 ViT re-encodes on Turn 2, full cache hit on identical image, clean cache miss on 1-byte modified image).
+2. **Multimodal MTP-3 Speculative Decoding (`pipeline.rs`):** `prefill_only_multimodal_cancellable` enables `sync_mtp = self.has_mtp` and returns `has_dflash: self.has_mtp`, keeping MTP-3 active after multimodal prefills (~3× faster decode).
+3. **Prefill Cancellation on HTTP/SSE Disconnect (`pipeline.rs`, `pool.rs`, `nemochonk_server.rs`):** checks `tx.is_closed()` (SSE) and `CancelOnDrop` `AtomicBool` (non-streaming) between prefill chunks & after `acquire_prefill_permit()`, draining only in-flight chunks and preserving cleanly completed non-mid-image prefixes in `live_tokens` (verified live: 25K-token prefill released slot in `1.69s` after client drop).
+4. **Incremental `[TOOL_CALLS]` SSE Streaming & `O(1)` Incremental Tekken Decode (`chat.rs`, `nemochonk_server.rs`):** added `V15StreamParser` streaming `reasoning_content`, `content`, and live `delta.tool_calls` (header + argument deltas token-by-token instead of buffering until EOS), paired with `O(1)` tail-only decoding (`dec_cursor`) on Tekken's stateless `ByteLevel` BPE (verified live: 40 incremental tool-call argument chunks streamed cleanly).
+
+### Remaining Future Phase 2 Workstreams
+- **Workstream B:** `B=4/8` continuous micro-batching (`RunVerifyBatchN` + `S<=4` W4 draft LM head).
+- **Workstream C:** Opt-in `--w8-dense` non-expert W8A16 quantization and `--fp8-kv` DSA KV cache.

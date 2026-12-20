@@ -1019,6 +1019,16 @@ int nemochonk_gdp_recurrent_bf16(
     float* state_f32, void* out_bf16,
     int S, int H, int d_k, int d_v, int num_hh);
 
+int nemochonk_causal_conv1d_silu_k4_prefill_bf16(
+    const void* x_in_bf16, const void* weight_bf16, void* conv_state_bf16,
+    void* x_out_bf16, int S, int C);
+
+int nemochonk_gdp_recurrent_wy_bf16(
+    const void* q_bf16, const void* k_bf16, const void* v_bf16,
+    const float* g_f32, const float* beta_f32,
+    float* state_f32, void* wy_scratch, int wy_max_chunks, void* out_bf16,
+    int S, int H, int d_k, int d_v, int num_hh);
+
 // Graph-safe speculative GDP recurrence with GPU-resident prev_accept scalar:
 // If *d_prev_accept > 0, commits state_hist[*d_prev_accept - 1] -> state_f32 first,
 // then steps S new tokens writing snapshots into state_hist[0..S-1].
@@ -1082,7 +1092,7 @@ int nemochonk_dsa_indexer_topk_bf16(
 // Graph-safe device-scalar past_len variant of nemochonk_dsa_indexer_topk_bf16 (fixed grid, 0..1M ctx)
 int nemochonk_dsa_indexer_topk_dev_bf16(
     const void* q_idx_bf16, const void* weights_raw_bf16, const void* k_idx_cache_bf16,
-    int32_t* topk_indices_out, float* scratch_scores_f32,
+    int32_t* topk_indices_out, float* scratch_scores_f32, int32_t* scratch_work_i32,
     int S, const int32_t* d_past_len, int stride_scores, int n_heads, int head_dim, int topk);
 
 // DSA Sparse MQA attention (16 Q heads x 256, 1 KV head x 256, top-2048, BF16 KV)

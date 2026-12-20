@@ -102,8 +102,8 @@ pub enum LoraTarget {
 }
 
 impl LoraTarget {
-    /// Pipeline stage (0..=3) owning this target tensor.
-    pub fn stage_idx(self) -> usize {
+    /// Pipeline stage (0..num_stages) owning this target tensor under arbitrary stage splits.
+    pub fn stage_idx_with_splits(self, splits: &[usize]) -> usize {
         match self {
             LoraTarget::GdpWq(s)
             | LoraTarget::GdpWk(s)
@@ -125,7 +125,7 @@ impl LoraTarget {
             | LoraTarget::MoeSharedW2(s)
             | LoraTarget::MoeDownProj(s)
             | LoraTarget::MoeUpProj(s)
-            | LoraTarget::MoeGate(s) => SlotPlan::stage_of_slot(s),
+            | LoraTarget::MoeGate(s) => SlotPlan::stage_of_slot_with(splits, s),
             LoraTarget::MtpLinear
             | LoraTarget::MtpDsaWq
             | LoraTarget::MtpDsaWk
@@ -139,8 +139,13 @@ impl LoraTarget {
             | LoraTarget::MtpDownProj
             | LoraTarget::MtpUpProj
             | LoraTarget::MtpGate
-            | LoraTarget::OutputHead => 3,
+            | LoraTarget::OutputHead => splits.len() - 1,
         }
+    }
+
+    /// Pipeline stage (0..=3) owning this target tensor under PP4.
+    pub fn stage_idx(self) -> usize {
+        self.stage_idx_with_splits(&crate::nemochonk::weights::PP4_SPLITS)
     }
 
     /// Exact tensor name in `consolidated.safetensors.index.json` holding the base BF16 weights.
@@ -480,7 +485,21 @@ impl LoraAdapter {
         }
     }
 
-    /// Return all LoRA deltas owned by pipeline stage `stage_idx`.
+    /// Return all LoRA deltas owned by pipeline stage `stage_idx` under `num_stages` ∈ {1, 2, 4}.
+    pub fn deltas_for_stage_with_depth(
+        &self,
+        stage_idx: usize,
+        num_stages: usize,
+    ) -> Result<Vec<&LoraModuleDelta>, String> {
+        let splits = crate::nemochonk::weights::splits_for_num_stages(num_stages)?;
+        Ok(self
+            .modules
+            .iter()
+            .filter(|m| m.target.stage_idx_with_splits(splits) == stage_idx)
+            .collect())
+    }
+
+    /// Return all LoRA deltas owned by pipeline stage `stage_idx` (PP4).
     pub fn deltas_for_stage(&self, stage_idx: usize) -> Vec<&LoraModuleDelta> {
         self.modules
             .iter()

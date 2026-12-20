@@ -4,7 +4,7 @@
 //! Zero hot-path decode overhead: GPU expert histograms are only read (~8 us/GPU) when a dashboard
 //! client has actively polled within the last 5 seconds, and `nvidia-smi` runs on a 1.5s background timer.
 
-use glm5_engine::nemochonk::pipeline::NemoChonkPipeline;
+use glm5_engine::nemochonk::pool::NemoChonkReplicaPool;
 use glm5_engine::pipeline::{now_epoch_ms, LayerMeta, LiveTelemetry, PipelineEngine, StageStaticMeta};
 use infer_kit::orchestrator::{OrchestrationSnapshot, OrchestrationTracker};
 use infer_kit::sandbox::{detect_sandbox_status, SandboxMode, SandboxStatus};
@@ -153,7 +153,7 @@ struct SamplerState {
 #[derive(Clone)]
 enum DashboardSource {
     Glm(Arc<PipelineEngine>),
-    NemoChonk(Arc<NemoChonkPipeline>),
+    NemoChonk(Arc<NemoChonkReplicaPool>),
 }
 
 impl DashboardSource {
@@ -267,7 +267,7 @@ impl DashboardHub {
     }
 
     pub fn start_nemochonk(
-        pipeline: Arc<NemoChonkPipeline>,
+        pipeline: Arc<NemoChonkReplicaPool>,
         served_model_name: String,
         max_seq_len: usize,
         sandbox_mode: SandboxMode,

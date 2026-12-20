@@ -9,6 +9,7 @@ pub mod cpu_oracle;
 pub mod lora;
 pub mod model;
 pub mod pipeline;
+pub mod pool;
 pub mod safetensors_ext;
 pub mod vision;
 pub mod weights;

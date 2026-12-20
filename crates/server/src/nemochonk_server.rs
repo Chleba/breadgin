@@ -15,9 +15,11 @@ use glm5_engine::chat::ChatMessage;
 use glm5_engine::model::SamplingParams;
 use glm5_engine::nemochonk::chat::{
     parse_tool_calls_v15, split_reasoning_v15, NemoChonkChatTemplate, ReasoningEffort,
+    V15StreamDelta, V15StreamParser,
 };
 use glm5_engine::nemochonk::pipeline::{NemoChonkPipeline, NemoChonkTokenizer};
-use glm5_engine::pipeline::{PrefillReady, SlotLease};
+use glm5_engine::nemochonk::pool::{NemoChonkReplicaPool, PoolSlotLease};
+use glm5_engine::pipeline::PrefillReady;
 use infer_kit::backend::{
     BackendMessage, GenOutput, GenParams, InferenceBackend, ParsedToolCalls, PrefillMeta,
     ToolCallInfo,
@@ -26,7 +28,7 @@ use infer_kit::sandbox::SandboxMode;
 use serde::Deserialize;
 use std::convert::Infallible;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
@@ -46,6 +48,56 @@ fn unix_ts() -> u64 {
         .unwrap_or(0)
 }
 
+/// RAII drop guard that sets a shared cancellation flag if Axum drops an in-flight
+/// non-streaming HTTP request handler when the client disconnects.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+fn emit_v15_stream_deltas(
+    deltas: Vec<V15StreamDelta>,
+    req_id: &str,
+    created: u64,
+    model: &str,
+    tx: &tokio::sync::mpsc::UnboundedSender<String>,
+) -> bool {
+    for d in deltas {
+        let delta_obj = match d {
+            V15StreamDelta::Reasoning(s) => serde_json::json!({"reasoning_content": s}),
+            V15StreamDelta::Content(s) => serde_json::json!({"content": s}),
+            V15StreamDelta::ToolCallStart { index, id, name } => serde_json::json!({
+                "tool_calls": [{
+                    "index": index,
+                    "id": id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": ""}
+                }]
+            }),
+            V15StreamDelta::ToolCallArgs { index, arguments } => serde_json::json!({
+                "tool_calls": [{
+                    "index": index,
+                    "function": {"arguments": arguments}
+                }]
+            }),
+        };
+        let chunk = serde_json::json!({
+            "id": req_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{"index": 0, "delta": delta_obj, "finish_reason": null}]
+        });
+        if tx.send(chunk.to_string()).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 // ---------------------------------------------------------------------------
 // `infer-kit` InferenceBackend adapter for NemoChonk-Nano-95B
 // ---------------------------------------------------------------------------
@@ -57,7 +109,7 @@ pub struct PreparedNemoChonkPrompt {
 
 #[allow(dead_code)]
 pub struct NemoChonkBackend<'a> {
-    pub pipeline: &'a Arc<NemoChonkPipeline>,
+    pub pipeline: &'a Arc<NemoChonkReplicaPool>,
     pub tokenizer: &'a Arc<NemoChonkTokenizer>,
     pub tools: Option<&'a [serde_json::Value]>,
 }
@@ -91,7 +143,7 @@ fn to_sampling_params(p: &GenParams) -> SamplingParams {
 }
 
 impl<'a> InferenceBackend for NemoChonkBackend<'a> {
-    type Slot = SlotLease;
+    type Slot = PoolSlotLease;
     type PreparedPrompt = PreparedNemoChonkPrompt;
     type PrefillState = PrefillReady;
 
@@ -170,7 +222,7 @@ impl<'a> InferenceBackend for NemoChonkBackend<'a> {
     }
 
     fn slot_id(&self, slot: &Self::Slot) -> usize {
-        slot.meta.slot_id
+        slot.global_slot_id
     }
 
     fn prefill_only(
@@ -285,7 +337,7 @@ impl<'a> InferenceBackend for NemoChonkBackend<'a> {
 
 #[derive(Clone)]
 struct NcServerState {
-    pipeline: Arc<NemoChonkPipeline>,
+    pipeline: Arc<NemoChonkReplicaPool>,
     tokenizer: Arc<NemoChonkTokenizer>,
     dashboard: Arc<DashboardHub>,
     admission: Arc<Semaphore>,
@@ -668,12 +720,12 @@ async fn nc_chat_completions_handler(
 
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let mut lease = pipe.acquire_slot_for_prompt(&prompt_ids);
+            let mut lease = pipe.acquire_slot_for_multimodal(&prompt_ids, &images);
             let mut acc_ids: Vec<i32> = Vec::new();
-            let mut emitted_reason_len = 0usize;
-            let mut emitted_vis_len = 0usize;
+            let mut dec_cursor = 0usize;
+            let mut parser = V15StreamParser::new();
 
-            let res = pipe.generate_slot_multimodal(
+            let res = pipe.generate_slot_multimodal_cancellable(
                 &mut lease,
                 &prompt_ids,
                 &images,
@@ -681,108 +733,50 @@ async fn nc_chat_completions_handler(
                 &sp,
                 |t| tok.is_eos(t),
                 |new_toks| {
+                    if tx.is_closed() {
+                        return false;
+                    }
                     acc_ids.extend_from_slice(new_toks);
-                    if let Ok(full) = tok.decode(&acc_ids) {
-                        let (r_opt, vis) = split_reasoning_v15(&full);
-                        if let Some(r) = r_opt {
-                            if let Some(delta) = safe_stream_delta(&r, &mut emitted_reason_len, false) {
-                                let chunk = serde_json::json!({
-                                    "id": req_id_c,
-                                    "object": "chat.completion.chunk",
-                                    "created": created,
-                                    "model": model_c,
-                                    "choices": [{"index": 0, "delta": {"reasoning_content": delta}, "finish_reason": null}]
-                                });
-                                if tx.send(chunk.to_string()).is_err() {
-                                    return false;
-                                }
-                            }
-                        }
-                        if !vis.contains("[TOOL_CALLS]") {
-                            if let Some(delta) = safe_stream_delta(&vis, &mut emitted_vis_len, false) {
-                                let chunk = serde_json::json!({
-                                    "id": req_id_c,
-                                    "object": "chat.completion.chunk",
-                                    "created": created,
-                                    "model": model_c,
-                                    "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": null}]
-                                });
-                                if tx.send(chunk.to_string()).is_err() {
-                                    return false;
-                                }
+                    // O(1) amortized incremental decode on Tekken's stateless ByteLevel BPE:
+                    // only decode the newly appended tail since the last clean UTF-8 boundary.
+                    if let Ok(piece) = tok.decode(&acc_ids[dec_cursor..]) {
+                        let pending_toks = acc_ids.len() - dec_cursor;
+                        if !piece.contains('\u{FFFD}') || pending_toks >= 8 {
+                            dec_cursor = acc_ids.len();
+                            let deltas = parser.push(&piece, false);
+                            if !emit_v15_stream_deltas(deltas, &req_id_c, created, &model_c, &tx) {
+                                return false;
                             }
                         }
                     }
-                    true
+                    !tx.is_closed()
                 },
+                || tx.is_closed(),
             );
 
-            let (finish_reason, completion_tokens, tool_calls_json) = match res {
+            // If client already disconnected (during prefill or decode), exit silently.
+            if tx.is_closed() {
+                return;
+            }
+
+            let (finish_reason, completion_tokens) = match res {
                 Ok(out) => {
-                    let full = tok.decode(&out.gen_ids).unwrap_or_default();
-                    let (r_opt, vis) = split_reasoning_v15(&full);
-                    if let Some(r) = r_opt {
-                        if let Some(delta) = safe_stream_delta(&r, &mut emitted_reason_len, true) {
-                            let chunk = serde_json::json!({
-                                "id": req_id_c,
-                                "object": "chat.completion.chunk",
-                                "created": created,
-                                "model": model_c,
-                                "choices": [{"index": 0, "delta": {"reasoning_content": delta}, "finish_reason": null}]
-                            });
-                            let _ = tx.send(chunk.to_string());
-                        }
-                    }
-                    if !vis.contains("[TOOL_CALLS]") {
-                        if let Some(delta) = safe_stream_delta(&vis, &mut emitted_vis_len, true) {
-                            let chunk = serde_json::json!({
-                                "id": req_id_c,
-                                "object": "chat.completion.chunk",
-                                "created": created,
-                                "model": model_c,
-                                "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": null}]
-                            });
-                            let _ = tx.send(chunk.to_string());
-                        }
-                    }
-                    let (_clean, calls) = parse_tool_calls_v15(&vis);
-                    let tc_json = if calls.is_empty() {
-                        None
+                    let tail = if dec_cursor < out.gen_ids.len() {
+                        tok.decode(&out.gen_ids[dec_cursor..]).unwrap_or_default()
                     } else {
-                        Some(
-                            calls
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, c)| {
-                                    serde_json::json!({
-                                        "index": i,
-                                        "id": format!("callnc{:03}", i),
-                                        "type": "function",
-                                        "function": {"name": c.name, "arguments": c.arguments}
-                                    })
-                                })
-                                .collect::<Vec<_>>(),
-                        )
+                        String::new()
                     };
-                    let fr = if tc_json.is_some() {
+                    let deltas = parser.push(&tail, true);
+                    let _ = emit_v15_stream_deltas(deltas, &req_id_c, created, &model_c, &tx);
+                    let fr = if parser.tool_call_count() > 0 {
                         "tool_calls"
                     } else {
                         out.finish_reason
                     };
-                    (fr, out.gen_ids.len(), tc_json)
+                    (fr, out.gen_ids.len())
                 }
-                Err(_) => ("stop", acc_ids.len(), None),
+                Err(_) => ("stop", acc_ids.len()),
             };
-            if let Some(tcs) = tool_calls_json {
-                let chunk = serde_json::json!({
-                    "id": req_id_c,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model_c,
-                    "choices": [{"index": 0, "delta": {"tool_calls": tcs}, "finish_reason": null}]
-                });
-                let _ = tx.send(chunk.to_string());
-            }
             let done_chunk = serde_json::json!({
                 "id": req_id_c,
                 "object": "chat.completion.chunk",
@@ -806,19 +800,23 @@ async fn nc_chat_completions_handler(
             .into_response();
     }
 
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel_flag));
+    let cancel_c = Arc::clone(&cancel_flag);
     let pipe = Arc::clone(&st.pipeline);
     let tok = Arc::clone(&st.tokenizer);
     let gen_res = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let mut lease = pipe.acquire_slot_for_prompt(&prompt_ids);
-        pipe.generate_slot_multimodal(
+        let mut lease = pipe.acquire_slot_for_multimodal(&prompt_ids, &images);
+        pipe.generate_slot_multimodal_cancellable(
             &mut lease,
             &prompt_ids,
             &images,
             max_new,
             &sp,
             |t| tok.is_eos(t),
-            |_| true,
+            |_| !cancel_c.load(Ordering::Relaxed),
+            || cancel_c.load(Ordering::Relaxed),
         )
     })
     .await;
@@ -926,12 +924,24 @@ async fn nc_completions_handler(
                 .into_response();
         }
     };
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel_flag));
+    let cancel_c = Arc::clone(&cancel_flag);
     let pipe = Arc::clone(&st.pipeline);
     let tok = Arc::clone(&st.tokenizer);
     let res = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let mut lease = pipe.acquire_slot_for_prompt(&prompt_ids);
-        pipe.generate_slot(&mut lease, &prompt_ids, max_new, &sp, |t| tok.is_eos(t), |_| true)
+        pipe.generate_slot_multimodal_cancellable(
+            &mut lease,
+            &prompt_ids,
+            &[],
+            max_new,
+            &sp,
+            |t| tok.is_eos(t),
+            |_| !cancel_c.load(Ordering::Relaxed),
+            || cancel_c.load(Ordering::Relaxed),
+        )
     })
     .await;
 
@@ -974,6 +984,7 @@ async fn nc_completions_handler(
 pub async fn run_nemochonk_server(
     model_dir: &Path,
     lora_dir: Option<&Path>,
+    parallel: &str,
     host: &str,
     port: u16,
     served_model_name: String,
@@ -987,17 +998,20 @@ pub async fn run_nemochonk_server(
     } else {
         served_model_name
     };
-    let num_slots = max_num_seqs.max(1);
     let tokenizer = Arc::new(NemoChonkTokenizer::load(model_dir)?);
-    let pipeline = Arc::new(NemoChonkPipeline::load_with_lora(
+    let pipeline = Arc::new(NemoChonkReplicaPool::load_with_lora(
         model_dir,
         lora_dir,
-        num_slots,
+        Some(parallel),
+        max_num_seqs.max(1),
         max_seq_len,
         max_chunk_tokens,
         gpu_memory_utilization,
     )?);
+    let num_slots = pipeline.num_slots;
     let eff_max_seq = pipeline.max_seq_per_slot;
+    let topo_label = pipeline.topology.label();
+    let n_replicas = pipeline.replicas.len();
     let dashboard = DashboardHub::start_nemochonk(
         Arc::clone(&pipeline),
         served_model_name.clone(),
@@ -1036,9 +1050,9 @@ pub async fn run_nemochonk_server(
         .await
         .map_err(|e| format!("bind {}: {}", addr, e))?;
     eprintln!(
-        "[nemochonk-sm80] OpenAI-compatible native SM80 PP4 server listening on http://{} \
-         (dashboard: http://{}/dashboard, max_seq_len={}, slots={}, native MXFP4+BF16)",
-        addr, addr, eff_max_seq, num_slots
+        "[nemochonk-sm80] OpenAI-compatible native SM80 server listening on http://{} \
+         (dashboard: http://{}/dashboard, topology={}, replicas={}, max_seq_len={}, slots={}, native MXFP4+BF16)",
+        addr, addr, topo_label, n_replicas, eff_max_seq, num_slots
     );
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
@@ -1120,7 +1134,7 @@ pub fn run_nemochonk_generate(
         seed: None,
         think_budget: None,
     };
-    let mut lease = pipe.acquire_slot_for_prompt(&prompt_ids);
+    let mut lease = pipe.acquire_slot_for_multimodal(&prompt_ids, &prep_images);
     let t_all = std::time::Instant::now();
     let out = pipe.generate_slot_multimodal(
         &mut lease,
@@ -1157,6 +1171,7 @@ pub fn run_nemochonk_generate(
 /// replacement characters emitted when a multi-byte UTF-8 sequence (e.g. 4-byte emoji
 /// like `🐔`/`🌙` or accented characters) is split across BPE tokens, and clamping
 /// `emitted_len` onto a valid UTF-8 char boundary so slicing can never panic.
+#[allow(dead_code)]
 fn safe_stream_delta<'a>(
     s: &'a str,
     emitted_len: &mut usize,

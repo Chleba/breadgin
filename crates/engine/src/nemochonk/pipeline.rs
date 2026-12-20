@@ -9,7 +9,7 @@ use crate::model::{sample_token_with_params, SamplingParams};
 use crate::nemochonk::config::{BlockFfnKind, BlockMixerKind, NemoChonkConfig};
 use crate::nemochonk::lora::{LoraAdapter, LoraStatus};
 use crate::nemochonk::model::{
-    run_block_forward, run_block_forward_batch2_spec_dev, run_block_forward_dev,
+    run_block_forward_with_side, run_block_forward_batch2_spec_dev, run_block_forward_dev,
     run_block_forward_spec_dev, run_mtp_forward, ConsolidatedShards, NemoChonkStage,
     MTP_DEFAULT_DEPTH, MTP_MAX_DEPTH, MTP_MAX_VERIFY,
 };
@@ -409,15 +409,16 @@ enum StageMsg {
     RunChunk {
         slot_id: usize,
         buf_idx: usize,
-        tokens: Option<Vec<i32>>,     // Some on stage 0 (and stage 3 for MTP prefill sync)
+        tokens: Option<Vec<i32>>,     // Some on stage 0 (and last stage for MTP prefill sync)
         img_idx: Option<Vec<i32>>,    // Stage 0 multimodal scatter indices (-1 for text, >=0 for image row)
         s: usize,
         past_len: usize,
         want_output: WantOutput,
+        sync_mtp: bool,
         reply: Option<mpsc::SyncSender<Result<StepOutput, String>>>,
         next_ready: Option<mpsc::SyncSender<Result<(), String>>>,
         prev_ready: Option<mpsc::Receiver<Result<(), String>>>,
-        prefill_permit: Option<PrefillPermit>, // Stage 3 only: released on chunk completion
+        prefill_permit: Option<PrefillPermit>, // Last stage only: released on chunk completion
     },
     EncodeImages {
         slot_id: usize,
@@ -518,18 +519,22 @@ impl WantOutput {
 
 pub struct NemoChonkPipeline {
     pub config: NemoChonkConfig,
+    pub num_stages: usize,
+    pub device_ids: Vec<i32>,
     pub num_slots: usize,
     pub max_seq_per_slot: usize,
     pub max_chunk_tokens: usize,
     pub has_mtp: bool,
     pub has_vision: bool,
     pub telemetry: Arc<LiveTelemetry>,
+    tel_stage_offset: usize,
+    tel_slot_offset: usize,
     pool: Arc<SlotPool>,
     active_requests: Arc<AtomicUsize>,
-    /// Serializes the 4 nanosecond stage channel pushes + alternates double-buffer index (0/1)
-    /// so all 4 stages process concurrent requests in identical FIFO order with zero deadlocks.
+    /// Serializes stage channel pushes + alternates double-buffer index (0/1)
+    /// so all stages process concurrent requests in identical FIFO order with zero deadlocks.
     enqueue_mu: Mutex<usize>,
-    /// Opportunistic 2-user micro-batcher for concurrent greedy MTP verify (zero B=1 overhead!)
+    /// Opportunistic 2-user micro-batcher for concurrent MTP verify (zero B=1 overhead!)
     batch_mu: Mutex<Option<PendingVerify>>,
     batch_cv: Condvar,
     /// Decode-priority prefill scheduler (prevents long prefills from starving active decoders)
@@ -539,8 +544,8 @@ pub struct NemoChonkPipeline {
     active_lora: Mutex<LoraStatus>,
     /// Shared read-only shard mmaps (used to drop page-cache RSS after loads & LoRA swaps)
     base_shards: Arc<ConsolidatedShards>,
-    stage_txs: [mpsc::Sender<StageMsg>; 4],
-    _links: [Arc<XferLink>; 3],
+    stage_txs: Vec<mpsc::Sender<StageMsg>>,
+    _links: Vec<Arc<XferLink>>,
     _workers: Vec<JoinHandle<()>>,
 }
 
@@ -564,9 +569,7 @@ impl NemoChonkPipeline {
         )
     }
 
-    /// Load NemoChonk-Nano-95B across 4 GPUs, optionally applying a HuggingFace PEFT LoRA
-    /// adapter directory (`adapter_config.json` + `adapter_model.safetensors`) in-place
-    /// onto BF16 weights before serving.
+    /// Load NemoChonk-Nano-95B across 4 GPUs (`[0,1,2,3]`), optionally applying a PEFT LoRA.
     pub fn load_with_lora(
         model_dir: &Path,
         lora_dir: Option<&Path>,
@@ -575,70 +578,140 @@ impl NemoChonkPipeline {
         max_chunk_tokens: usize,
         gpu_mem_util: f64,
     ) -> Result<Self, String> {
+        Self::load_on_devices(
+            model_dir,
+            lora_dir,
+            &[0, 1, 2, 3],
+            num_slots,
+            max_seq_len,
+            max_chunk_tokens,
+            gpu_mem_util,
+            None,
+            None,
+            0,
+            0,
+        )
+    }
+
+    /// Generalized loader supporting `PP1` (`devs.len()==1`), `PP2` (`devs.len()==2`), or
+    /// `PP4` (`devs.len()==4`) on explicit CUDA device IDs (e.g. `[0,1]` and `[2,3]` for `2x PP2`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_on_devices(
+        model_dir: &Path,
+        lora_dir: Option<&Path>,
+        devs: &[i32],
+        num_slots: usize,
+        max_seq_len: usize,
+        max_chunk_tokens: usize,
+        gpu_mem_util: f64,
+        shared_shards: Option<Arc<ConsolidatedShards>>,
+        shared_telemetry: Option<Arc<LiveTelemetry>>,
+        tel_stage_offset: usize,
+        tel_slot_offset: usize,
+    ) -> Result<Self, String> {
         let t0 = Instant::now();
         let cfg = NemoChonkConfig::load(model_dir)?;
+        let num_stages = devs.len();
+        let splits = crate::nemochonk::weights::splits_for_num_stages(num_stages)?;
         let n_dev = device_count()?;
-        if n_dev < 4 {
-            return Err(format!("NemoChonkPipeline requires 4 GPUs, found {}", n_dev));
+        for &d in devs {
+            if d < 0 || d >= n_dev {
+                return Err(format!(
+                    "NemoChonkPipeline requested GPU {} but only {} GPU(s) detected",
+                    d, n_dev
+                ));
+            }
         }
         let num_slots = num_slots.max(1);
         let max_chunk_tokens = max_chunk_tokens.clamp(16, 4096);
 
-        // Open consolidated shards mmap once (shared across 4 parallel loader threads).
-        let shards = Arc::new(ConsolidatedShards::open(model_dir, None)?);
+        let own_shards = shared_shards.is_none();
+        let shards = match shared_shards {
+            Some(s) => s,
+            None => Arc::new(ConsolidatedShards::open(model_dir, None)?),
+        };
 
-        // Per-GPU exact VRAM auto-sizing for the balanced `[20, 18, 18, 16]` split:
-        // Stage 0: 2 DSA + 7 MoE + ViT + embed (~23 GiB fixed)
-        // Stage 1: 2 DSA + 8 MoE (~18 GiB fixed)
-        // Stage 2: 2 DSA + 8 MoE (~18 GiB fixed)
-        // Stage 3: 2 target DSA + 1 MTP DSA + 6 MoE + BF16/INT8 LM head (~21 GiB fixed w/ MTP)
         let will_load_mtp = cfg.mtp.is_some()
             && std::env::var("NEMOCHONK_NO_MTP").ok().as_deref() != Some("1");
+        let will_load_vision = cfg.vision_encoder.is_some()
+            && std::env::var("NEMOCHONK_NO_VISION").ok().as_deref() != Some("1");
         let per_tok_1_dsa = (2 * cfg.n_kv_heads * cfg.head_dim + cfg.dsa.head_dim) * 2;
-        let stage_dsa = [2usize, 2, 2, if will_load_mtp { 3 } else { 2 }];
-        let stage_fixed_gib = [23usize, 18, 18, if will_load_mtp { 21 } else { 15 }];
+        let all_blocks = cfg.decoder_blocks()?;
+
+        // Compute per-stage DSA counts & fixed weight estimates dynamically from `splits`
+        let mut stage_dsa = Vec::with_capacity(num_stages);
+        let mut stage_fixed_gib = Vec::with_capacity(num_stages);
+        for st_idx in 0..num_stages {
+            let (lo, hi) = SlotPlan::slots_for_stage_with(splits, st_idx);
+            let mut n_dsa = 0usize;
+            let mut n_moe = 0usize;
+            for b in &all_blocks {
+                if b.mixer_slot >= lo && b.mixer_slot < hi {
+                    if b.mixer == BlockMixerKind::FullDsa {
+                        n_dsa += 1;
+                    }
+                    if b.ffn == BlockFfnKind::ShortcutMoe {
+                        n_moe += 1;
+                    }
+                }
+            }
+            if st_idx + 1 == num_stages && will_load_mtp {
+                n_dsa += 1;
+            }
+            // Fixed GiB: ~1.9 GiB per MoE block + ~0.4 GiB other blocks + embed/ViT/LM/MTP + scratch
+            let mut fixed = ((n_moe as f64) * 1.90 + 2.5) as usize;
+            if st_idx == 0 {
+                fixed += 2 + if will_load_vision { 3 } else { 0 };
+            }
+            if st_idx + 1 == num_stages {
+                fixed += 2 + if will_load_mtp { 3 } else { 0 };
+            }
+            stage_dsa.push(n_dsa);
+            stage_fixed_gib.push(fixed);
+        }
+
         let eff_max_seq = if max_seq_len > 0 {
             max_seq_len.min(cfg.max_position_embeddings)
         } else {
             let mut min_per_slot = usize::MAX;
-            let gdp_state_reserve = num_slots * 56 * 1024 * 1024;
-            for dev in 0..4 {
-                let (free, _tot) = mem_get_info(dev as i32)?;
+            let gdp_state_reserve = num_slots * (56 / num_stages.max(1)).max(16) * 1024 * 1024;
+            for (st_idx, &dev) in devs.iter().enumerate() {
+                let (free, _tot) = mem_get_info(dev)?;
                 let budget = ((free as f64) * gpu_mem_util) as usize;
-                let fixed = stage_fixed_gib[dev] * 1024 * 1024 * 1024;
+                let fixed = stage_fixed_gib[st_idx] * 1024 * 1024 * 1024;
                 let kv_budget = budget.saturating_sub(fixed + gdp_state_reserve);
-                let per_slot_toks = kv_budget / (num_slots * stage_dsa[dev] * per_tok_1_dsa).max(1);
+                let per_slot_toks =
+                    kv_budget / (num_slots * stage_dsa[st_idx] * per_tok_1_dsa).max(1);
                 min_per_slot = min_per_slot.min(per_slot_toks);
             }
             min_per_slot.clamp(4096, cfg.max_position_embeddings)
         };
 
         eprintln!(
-            "[nemochonk] Loading 40 blocks (72 slots, balanced 20/18/18/16, native MXFP4+BF16) \
-             across 4 GPUs: num_slots={}, max_seq_per_slot={}, max_chunk_tokens={}",
-            num_slots, eff_max_seq, max_chunk_tokens
+            "[nemochonk] Loading 40 blocks (72 slots, PP{} splits {:?}, GPUs {:?}, native MXFP4+BF16): \
+             num_slots={}, max_seq_per_slot={}, max_chunk_tokens={}",
+            num_stages, splits, devs, num_slots, eff_max_seq, max_chunk_tokens
         );
 
-        // Pre-validate optional PEFT LoRA adapter BEFORE loading 54 GiB of weights onto GPUs
         let initial_lora = match lora_dir {
             Some(dir) => Some(Arc::new(LoraAdapter::load(dir, &cfg)?)),
             None => None,
         };
 
-        // Load all 4 stages in parallel across GPUs 0..3
-        let mut loaded_stages: Vec<Option<NemoChonkStage>> = vec![None, None, None, None];
+        let mut loaded_stages: Vec<Option<NemoChonkStage>> = (0..num_stages).map(|_| None).collect();
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
-            for st_idx in 0..4 {
+            for (st_idx, &dev) in devs.iter().enumerate() {
                 let shards_c = Arc::clone(&shards);
                 let cfg_c = cfg.clone();
                 let lora_c = initial_lora.as_ref().map(Arc::clone);
                 handles.push(scope.spawn(move || {
-                    let mut st = NemoChonkStage::load_stage(
+                    let mut st = NemoChonkStage::load_stage_with_depth(
                         shards_c,
                         &cfg_c,
                         st_idx,
-                        st_idx as i32,
+                        num_stages,
+                        dev,
                         max_chunk_tokens,
                         eff_max_seq,
                         num_slots,
@@ -658,79 +731,82 @@ impl NemoChonkPipeline {
             Ok::<(), String>(())
         })?;
 
-        let stages: [NemoChonkStage; 4] = [
-            loaded_stages[0].take().unwrap(),
-            loaded_stages[1].take().unwrap(),
-            loaded_stages[2].take().unwrap(),
-            loaded_stages[3].take().unwrap(),
-        ];
-
-        // Drop clean file-backed mmap pages from process RSS now that all weights are in GPU HBM.
-        shards.release_page_cache();
-
-        // Build telemetry metadata
-        let all_blocks = cfg.decoder_blocks()?;
-        let mut layers_meta = Vec::with_capacity(all_blocks.len());
-        for b in &all_blocks {
-            let stage = SlotPlan::stage_of_slot(b.mixer_slot);
-            layers_meta.push(LayerMeta {
-                layer_idx: b.mixer_slot,
-                gpu_id: stage as i32,
-                attn_type: match b.mixer {
-                    BlockMixerKind::Gdp => "gdp",
-                    BlockMixerKind::FullDsa => "dsa",
-                },
-                mlp_type: match b.ffn {
-                    BlockFfnKind::None => "none",
-                    BlockFfnKind::Dense => "dense",
-                    BlockFfnKind::ShortcutMoe => "moe",
-                },
-                n_experts: if b.ffn == BlockFfnKind::ShortcutMoe {
-                    cfg.moe.num_experts
-                } else {
-                    0
-                },
-            });
+        let mut stages: Vec<NemoChonkStage> = loaded_stages
+            .into_iter()
+            .map(|s| s.unwrap())
+            .collect();
+        for (st_idx, st) in stages.iter_mut().enumerate() {
+            st.tel_stage_idx = tel_stage_offset + st_idx;
         }
-        let mut stages_meta = Vec::with_capacity(4);
-        for st_idx in 0..4 {
-            let (lo, hi) = SlotPlan::slots_for_stage(st_idx);
-            let (free, tot) = mem_get_info(st_idx as i32).unwrap_or((0, 0));
-            let n_moe = stages[st_idx]
-                .blocks
-                .iter()
-                .filter(|b| b.spec.ffn == BlockFfnKind::ShortcutMoe)
-                .count();
-            let experts_gib = (n_moe as f64) * 1.594; // 512 MXFP4 experts + scales per MoE layer
-            let used_gib = (tot.saturating_sub(free) as f64) / (1024.0 * 1024.0 * 1024.0);
-            let total_gib = (tot as f64) / (1024.0 * 1024.0 * 1024.0);
-            stages_meta.push(StageStaticMeta {
-                gpu_id: st_idx as i32,
-                layer_start: lo,
-                layer_end: hi,
-                fixed_gib: (used_gib - experts_gib).max(0.0),
-                experts_gib,
-                total_hbm_gib: total_gib,
-                has_vision: stages[st_idx].vision.is_some(),
-                has_dflash2: stages[st_idx].mtp.is_some(),
-            });
-        }
-        let telemetry = Arc::new(LiveTelemetry::new(num_slots, layers_meta, stages_meta));
 
-        // 3 double-buffered pinned host transfer links for wide-residual streams [max_chunk_tokens, 3, 3072] BF16
+        if own_shards {
+            shards.release_page_cache();
+        }
+
+        // Build telemetry metadata (or attach to caller-supplied multi-replica shared telemetry)
+        let telemetry = if let Some(shared) = shared_telemetry {
+            shared
+        } else {
+            let mut layers_meta = Vec::with_capacity(all_blocks.len());
+            for b in &all_blocks {
+                let st_idx = SlotPlan::stage_of_slot_with(splits, b.mixer_slot);
+                layers_meta.push(LayerMeta {
+                    layer_idx: b.mixer_slot,
+                    gpu_id: devs[st_idx],
+                    attn_type: match b.mixer {
+                        BlockMixerKind::Gdp => "gdp",
+                        BlockMixerKind::FullDsa => "dsa",
+                    },
+                    mlp_type: match b.ffn {
+                        BlockFfnKind::None => "none",
+                        BlockFfnKind::Dense => "dense",
+                        BlockFfnKind::ShortcutMoe => "moe",
+                    },
+                    n_experts: if b.ffn == BlockFfnKind::ShortcutMoe {
+                        cfg.moe.num_experts
+                    } else {
+                        0
+                    },
+                });
+            }
+            let mut stages_meta = Vec::with_capacity(num_stages);
+            for st_idx in 0..num_stages {
+                let (lo, hi) = SlotPlan::slots_for_stage_with(splits, st_idx);
+                let dev = devs[st_idx];
+                let (free, tot) = mem_get_info(dev).unwrap_or((0, 0));
+                let n_moe = stages[st_idx]
+                    .blocks
+                    .iter()
+                    .filter(|b| b.spec.ffn == BlockFfnKind::ShortcutMoe)
+                    .count();
+                let experts_gib = (n_moe as f64) * 1.594;
+                let used_gib = (tot.saturating_sub(free) as f64) / (1024.0 * 1024.0 * 1024.0);
+                let total_gib = (tot as f64) / (1024.0 * 1024.0 * 1024.0);
+                stages_meta.push(StageStaticMeta {
+                    gpu_id: dev,
+                    layer_start: lo,
+                    layer_end: hi,
+                    fixed_gib: (used_gib - experts_gib).max(0.0),
+                    experts_gib,
+                    total_hbm_gib: total_gib,
+                    has_vision: stages[st_idx].vision.is_some(),
+                    has_dflash2: stages[st_idx].mtp.is_some(),
+                });
+            }
+            Arc::new(LiveTelemetry::new(num_slots, layers_meta, stages_meta))
+        };
+
         let stream_bytes = max_chunk_tokens * cfg.residual.wide_residual.num_residuals * cfg.dim * 2;
-        let links: [Arc<XferLink>; 3] = [
-            Arc::new(XferLink::alloc(stream_bytes)?),
-            Arc::new(XferLink::alloc(stream_bytes)?),
-            Arc::new(XferLink::alloc(stream_bytes)?),
-        ];
+        let mut links = Vec::with_capacity(num_stages.saturating_sub(1));
+        for _ in 0..num_stages.saturating_sub(1) {
+            links.push(Arc::new(XferLink::alloc(stream_bytes)?));
+        }
 
         let has_vision = stages[0].vision.is_some();
-        let has_mtp = stages[3].mtp.is_some();
+        let has_mtp = stages[num_stages - 1].mtp.is_some();
 
-        // Spawn 4 dedicated stage worker threads
-        let mut txs = Vec::with_capacity(4);
-        let mut workers = Vec::with_capacity(4);
+        let mut txs = Vec::with_capacity(num_stages);
+        let mut workers = Vec::with_capacity(num_stages);
         for (st_idx, stage) in stages.into_iter().enumerate() {
             let (tx, rx) = mpsc::channel::<StageMsg>();
             txs.push(tx);
@@ -739,15 +815,16 @@ impl NemoChonkPipeline {
             } else {
                 None
             };
-            let next_link = if st_idx < 3 {
+            let next_link = if st_idx + 1 < num_stages {
                 Some(Arc::clone(&links[st_idx]))
             } else {
                 None
             };
             let cfg_c = cfg.clone();
             let telem_c = Arc::clone(&telemetry);
+            let dev_tag = stage.dev;
             let h = std::thread::Builder::new()
-                .name(format!("nemochonk-stage-{}", st_idx))
+                .name(format!("nemochonk-g{}-st{}", dev_tag, st_idx))
                 .spawn(move || {
                     stage_worker_loop(stage, rx, prev_link, next_link, cfg_c, telem_c);
                 })
@@ -779,12 +856,13 @@ impl NemoChonkPipeline {
             String::new()
         };
 
-        let stage_txs: [mpsc::Sender<StageMsg>; 4] = txs.try_into().unwrap();
         eprintln!(
-            "[nemochonk] Ready in {:.2}s (4 stages, 53.94 GiB{}{}{} native MXFP4+BF16, max_seq={}, decode-prio prefill={}x{})",
+            "[nemochonk] Ready in {:.2}s (PP{} GPUs {:?}, 53.94 GiB{}{}{} native MXFP4+BF16, max_seq={}, decode-prio prefill={}x{})",
             t0.elapsed().as_secs_f64(),
-            if has_vision { " + ViT(3.1G)" } else { "" },
-            if has_mtp { " + MTP-7/INT8(4.1G)" } else { "" },
+            num_stages,
+            devs,
+            if has_vision { " + ViT" } else { "" },
+            if has_mtp { " + MTP/W4" } else { "" },
             lora_banner,
             eff_max_seq,
             prefill_inflight_with_decode,
@@ -793,12 +871,16 @@ impl NemoChonkPipeline {
 
         Ok(Self {
             config: cfg,
+            num_stages,
+            device_ids: devs.to_vec(),
             num_slots,
             max_seq_per_slot: eff_max_seq,
             max_chunk_tokens,
             has_mtp,
             has_vision,
             telemetry,
+            tel_stage_offset,
+            tel_slot_offset,
             pool: Arc::new(SlotPool::new(num_slots)),
             active_requests: Arc::new(AtomicUsize::new(0)),
             enqueue_mu: Mutex::new(0),
@@ -808,7 +890,7 @@ impl NemoChonkPipeline {
             prefill_chunk_with_decode,
             active_lora: Mutex::new(initial_lora_status),
             base_shards: shards,
-            stage_txs,
+            stage_txs: txs,
             _links: links,
             _workers: workers,
         })
@@ -827,9 +909,9 @@ impl NemoChonkPipeline {
         let adapter = Arc::new(LoraAdapter::load(lora_dir, &self.config)?);
         let status = adapter.status();
 
-        // Dispatch ApplyLora to all 4 stage workers in parallel and collect replies.
-        let mut rxs = Vec::with_capacity(4);
-        for st in 0..4 {
+        // Dispatch ApplyLora to all stage workers in parallel and collect replies.
+        let mut rxs = Vec::with_capacity(self.num_stages);
+        for st in 0..self.num_stages {
             let (tx, rx) = mpsc::sync_channel(1);
             self.stage_txs[st]
                 .send(StageMsg::ApplyLora {
@@ -882,8 +964,8 @@ impl NemoChonkPipeline {
     /// base BF16 weights from mmap) and invalidate all KV prefix caches.
     pub fn unload_lora(&self) -> Result<LoraStatus, String> {
         let t0 = Instant::now();
-        let mut rxs = Vec::with_capacity(4);
-        for st in 0..4 {
+        let mut rxs = Vec::with_capacity(self.num_stages);
+        for st in 0..self.num_stages {
             let (tx, rx) = mpsc::sync_channel(1);
             self.stage_txs[st]
                 .send(StageMsg::UnloadLora { reply: tx })
@@ -914,7 +996,7 @@ impl NemoChonkPipeline {
     fn invalidate_all_slots(&self) -> Result<(), String> {
         self.pool.invalidate_all_caches();
         for slot_id in 0..self.num_slots {
-            for st in 0..4 {
+            for st in 0..self.num_stages {
                 let (tx, rx) = mpsc::sync_channel(1);
                 self.stage_txs[st]
                     .send(StageMsg::ResetSlot { slot_id, reply: tx })
@@ -934,9 +1016,169 @@ impl NemoChonkPipeline {
         self.pool.cache_lengths()
     }
 
+    pub fn peek_prefix_match(&self, key_ids: &[i32], image_token_id: i32) -> (usize, usize) {
+        self.pool.peek_best_prefix_match(key_ids, image_token_id)
+    }
+
+    /// Fast deterministic FNV-1a 64-bit hash of a preprocessed Pixtral image, used to build
+    /// collision-free negative sentinel token IDs for live prefix-cache matching on multimodal prompts.
+    fn hash_pixtral_image(im: &PreparedPixtralImage) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &v in &[
+            im.ph as u64,
+            im.pw as u64,
+            im.ht as u64,
+            im.wt as u64,
+            im.patches_bf16.len() as u64,
+        ] {
+            h ^= v;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        let bytes = &im.patches_bf16;
+        let mut i = 0usize;
+        while i + 8 <= bytes.len() {
+            let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+            h ^= w;
+            h = h.wrapping_mul(0x100000001b3);
+            i += 8;
+        }
+        for &b in &bytes[i..] {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+
+    /// Locate contiguous `[start, end)` token spans in `prompt_ids` for each image in `images`,
+    /// validating that the total number of `PIXTRAL_IMG_TOKEN_ID` placeholders matches.
+    pub fn compute_multimodal_image_spans(
+        prompt_ids: &[i32],
+        images: &[PreparedPixtralImage],
+    ) -> Result<Vec<(usize, usize)>, String> {
+        let expected_img_toks: usize = images.iter().map(|im| im.num_img_embeds()).sum();
+        let mut img_spans: Vec<(usize, usize)> = Vec::with_capacity(images.len());
+        let mut cur_img = 0usize;
+        let mut cur_img_seen = 0usize;
+        let mut cur_img_start = 0usize;
+        let mut total_img_toks = 0usize;
+        for (pos, &id) in prompt_ids.iter().enumerate() {
+            if id == PIXTRAL_IMG_TOKEN_ID {
+                total_img_toks += 1;
+                if cur_img < images.len() {
+                    if cur_img_seen == 0 {
+                        cur_img_start = pos;
+                    }
+                    cur_img_seen += 1;
+                    if cur_img_seen == images[cur_img].num_img_embeds() {
+                        img_spans.push((cur_img_start, pos + 1));
+                        cur_img += 1;
+                        cur_img_seen = 0;
+                    }
+                }
+            }
+        }
+        if total_img_toks != expected_img_toks || img_spans.len() != images.len() {
+            return Err(format!(
+                "vision token mismatch: prompt has {} [IMG] tokens, images produce {} embeddings",
+                total_img_toks, expected_img_toks
+            ));
+        }
+        Ok(img_spans)
+    }
+
+    /// Decide which completed prefix of `cache_key` can be safely committed to `live_tokens`
+    /// when a prefill is cancelled after `done_seq` tokens. Returns `None` when `done_seq == 0`
+    /// or when `done_seq` lands strictly inside an image placeholder span.
+    pub fn select_cancelled_prefix(
+        cache_key: &[i32],
+        img_spans: &[(usize, usize)],
+        done_seq: usize,
+    ) -> Option<Vec<i32>> {
+        let done = done_seq.min(cache_key.len());
+        let splits_image = img_spans.iter().any(|&(s, e)| s < done && done < e);
+        if done > 0 && !splits_image {
+            Some(cache_key[..done].to_vec())
+        } else {
+            None
+        }
+    }
+
+    /// Build a prefix-cache key vector for a multimodal prompt: text tokens keep their real
+    /// non-negative vocab IDs while each `[IMG]` token position is replaced by a deterministic
+    /// negative hash `(img_hash, patch_offset)` so identical image prefixes hit the live KV/SSM
+    /// cache and distinct images never collide.
+    pub fn build_multimodal_cache_key(
+        prompt_ids: &[i32],
+        images: &[PreparedPixtralImage],
+    ) -> Vec<i32> {
+        if images.is_empty() {
+            return prompt_ids.to_vec();
+        }
+        let img_hashes: Vec<u64> = images.iter().map(Self::hash_pixtral_image).collect();
+        let img_counts: Vec<usize> = images.iter().map(|im| im.num_img_embeds()).collect();
+        let mut key = Vec::with_capacity(prompt_ids.len());
+        let mut img_i = 0usize;
+        let mut patch_in_img = 0usize;
+        for &id in prompt_ids {
+            if id == PIXTRAL_IMG_TOKEN_ID && img_i < img_hashes.len() {
+                let mut x =
+                    img_hashes[img_i] ^ (patch_in_img as u64).wrapping_mul(0x9E3779B97F4A7C15);
+                x ^= x >> 33;
+                x = x.wrapping_mul(0xff51afd7ed558ccd);
+                x ^= x >> 33;
+                let neg = -((x & 0x7FFF_FFFE) as i32) - 1;
+                key.push(neg);
+                patch_in_img += 1;
+                if patch_in_img >= img_counts[img_i] {
+                    img_i += 1;
+                    patch_in_img = 0;
+                }
+            } else {
+                key.push(id);
+            }
+        }
+        key
+    }
+
     pub fn acquire_slot_for_prompt(&self, prompt_ids: &[i32]) -> SlotLease {
         // Vision image_token_id = 10 in NemoChonk tekken.json
         let (slot_id, prefix_match, cache_state) = self.pool.acquire_best(prompt_ids, false, 10);
+        self.active_requests.fetch_add(1, Ordering::Relaxed);
+        let seq_len = match prefix_match {
+            PrefixMatch::Live(n) => n,
+            _ => 0,
+        };
+        SlotLease::new(
+            Arc::clone(&self.pool),
+            Arc::clone(&self.active_requests),
+            SlotMeta {
+                slot_id,
+                max_seq: self.max_seq_per_slot,
+                seq_len,
+                pending_accept: 0,
+                ema_acc: 0.0,
+                ema_rej: 0.0,
+                cur_k: 0,
+                aux_seq: 0,
+            },
+            prefix_match,
+            cache_state,
+        )
+    }
+
+    pub fn acquire_slot_for_multimodal(
+        &self,
+        prompt_ids: &[i32],
+        images: &[PreparedPixtralImage],
+    ) -> SlotLease {
+        if images.is_empty() {
+            return self.acquire_slot_for_prompt(prompt_ids);
+        }
+        let key_ids = Self::build_multimodal_cache_key(prompt_ids, images);
+        // Sentinel `i32::MIN` never appears in `key_ids`, enabling exact live-prefix matching
+        // across hashed image spans while preventing false hits across distinct images.
+        let (slot_id, prefix_match, cache_state) =
+            self.pool.acquire_best(&key_ids, false, i32::MIN);
         self.active_requests.fetch_add(1, Ordering::Relaxed);
         let seq_len = match prefix_match {
             PrefixMatch::Live(n) => n,
@@ -982,7 +1224,7 @@ impl NemoChonkPipeline {
     }
 
     pub fn reset_slot(&self, slot: &mut SlotMeta) -> Result<(), String> {
-        for st in 0..4 {
+        for st in 0..self.num_stages {
             let (tx, rx) = mpsc::sync_channel(1);
             self.stage_txs[st]
                 .send(StageMsg::ResetSlot {
@@ -997,7 +1239,7 @@ impl NemoChonkPipeline {
     }
 
     pub fn clone_slot_prefix(&self, src: &SlotLease, dst: &mut SlotLease) -> Result<(), String> {
-        for st in 0..4 {
+        for st in 0..self.num_stages {
             let (tx, rx) = mpsc::sync_channel(1);
             self.stage_txs[st]
                 .send(StageMsg::CloneSlot {
@@ -1027,13 +1269,14 @@ impl NemoChonkPipeline {
         prefill_permit: Option<PrefillPermit>,
     ) -> Result<mpsc::Receiver<Result<StepOutput, String>>, String> {
         let s = tokens.len();
-        let (r01_tx, r01_rx) = mpsc::sync_channel(1);
-        let (r12_tx, r12_rx) = mpsc::sync_channel(1);
-        let (r23_tx, r23_rx) = mpsc::sync_channel(1);
         let (out_tx, out_rx) = mpsc::sync_channel(1);
+        let last = self.num_stages - 1;
+        let mut permit = prefill_permit;
+        let mut out_tx_opt = Some(out_tx);
+        let mut want_opt = Some(want_output);
 
         {
-            let _decode_prio = if prefill_permit.is_none() {
+            let _decode_prio = if permit.is_none() {
                 Some(self.sched.begin_decode_enqueue())
             } else {
                 None
@@ -1042,66 +1285,54 @@ impl NemoChonkPipeline {
             let buf_idx = *parity;
             *parity ^= 1;
 
-            self.stage_txs[0]
-                .send(StageMsg::RunChunk {
-                    slot_id,
-                    buf_idx,
-                    tokens: Some(tokens.to_vec()),
-                    img_idx: img_idx.map(|sl| sl.to_vec()),
-                    s,
-                    past_len,
-                    want_output: WantOutput::None,
-                    reply: None,
-                    next_ready: Some(r01_tx),
-                    prev_ready: None,
-                    prefill_permit: None,
-                })
-                .map_err(|_| "stage 0 closed".to_string())?;
-            self.stage_txs[1]
-                .send(StageMsg::RunChunk {
-                    slot_id,
-                    buf_idx,
-                    tokens: None,
-                    img_idx: None,
-                    s,
-                    past_len,
-                    want_output: WantOutput::None,
-                    reply: None,
-                    next_ready: Some(r12_tx),
-                    prev_ready: Some(r01_rx),
-                    prefill_permit: None,
-                })
-                .map_err(|_| "stage 1 closed".to_string())?;
-            self.stage_txs[2]
-                .send(StageMsg::RunChunk {
-                    slot_id,
-                    buf_idx,
-                    tokens: None,
-                    img_idx: None,
-                    s,
-                    past_len,
-                    want_output: WantOutput::None,
-                    reply: None,
-                    next_ready: Some(r23_tx),
-                    prev_ready: Some(r12_rx),
-                    prefill_permit: None,
-                })
-                .map_err(|_| "stage 2 closed".to_string())?;
-            self.stage_txs[3]
-                .send(StageMsg::RunChunk {
-                    slot_id,
-                    buf_idx,
-                    tokens: if self.has_mtp && sync_mtp { Some(tokens.to_vec()) } else { None },
-                    img_idx: None,
-                    s,
-                    past_len,
-                    want_output,
-                    reply: Some(out_tx),
-                    next_ready: None,
-                    prev_ready: Some(r23_rx),
-                    prefill_permit,
-                })
-                .map_err(|_| "stage 3 closed".to_string())?;
+            let mut prev_rx: Option<mpsc::Receiver<Result<(), String>>> = None;
+            for st in 0..self.num_stages {
+                let is_first = st == 0;
+                let is_last = st == last;
+                let next_tx = if !is_last {
+                    let (ntx, nrx) = mpsc::sync_channel(1);
+                    let cur_prev = prev_rx.replace(nrx);
+                    self.stage_txs[st]
+                        .send(StageMsg::RunChunk {
+                            slot_id,
+                            buf_idx,
+                            tokens: if is_first { Some(tokens.to_vec()) } else { None },
+                            img_idx: if is_first { img_idx.map(|sl| sl.to_vec()) } else { None },
+                            s,
+                            past_len,
+                            want_output: WantOutput::None,
+                            sync_mtp: false,
+                            reply: None,
+                            next_ready: Some(ntx),
+                            prev_ready: cur_prev,
+                            prefill_permit: None,
+                        })
+                        .map_err(|_| format!("stage {} closed", st))?;
+                    continue;
+                } else {
+                    None
+                };
+                self.stage_txs[st]
+                    .send(StageMsg::RunChunk {
+                        slot_id,
+                        buf_idx,
+                        tokens: if is_first || (self.has_mtp && sync_mtp) {
+                            Some(tokens.to_vec())
+                        } else {
+                            None
+                        },
+                        img_idx: if is_first { img_idx.map(|sl| sl.to_vec()) } else { None },
+                        s,
+                        past_len,
+                        want_output: want_opt.take().unwrap(),
+                        sync_mtp: self.has_mtp && sync_mtp,
+                        reply: out_tx_opt.take(),
+                        next_ready: next_tx,
+                        prev_ready: prev_rx.take(),
+                        prefill_permit: permit.take(),
+                    })
+                    .map_err(|_| format!("stage {} closed", st))?;
+            }
         }
 
         Ok(out_rx)
@@ -1118,7 +1349,7 @@ impl NemoChonkPipeline {
     ) -> Result<StepOutput, String> {
         let out_rx =
             self.enqueue_chunk(slot_id, tokens, img_idx, past_len, want_output, sync_mtp, None)?;
-        out_rx.recv().map_err(|_| "stage 3 reply dropped".to_string())?
+        out_rx.recv().map_err(|_| "last stage reply dropped".to_string())?
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1132,10 +1363,11 @@ impl NemoChonkPipeline {
         want_output: WantOutput,
         fused_draft: Option<FusedDraftPlan>,
     ) -> Result<StepOutput, String> {
-        let (r01_tx, r01_rx) = mpsc::sync_channel(1);
-        let (r12_tx, r12_rx) = mpsc::sync_channel(1);
-        let (r23_tx, r23_rx) = mpsc::sync_channel(1);
         let (out_tx, out_rx) = mpsc::sync_channel(1);
+        let last = self.num_stages - 1;
+        let mut out_tx_opt = Some(out_tx);
+        let mut want_opt = Some(want_output);
+        let mut fused_opt = fused_draft;
 
         {
             let _decode_prio = self.sched.begin_decode_enqueue();
@@ -1143,73 +1375,52 @@ impl NemoChonkPipeline {
             let buf_idx = *parity;
             *parity ^= 1;
 
-            self.stage_txs[0]
-                .send(StageMsg::RunVerify {
-                    slot_id,
-                    buf_idx,
-                    s,
-                    tokens: Some(tokens),
-                    past_len,
-                    prev_accept,
-                    want_output: WantOutput::None,
-                    fused_draft: None,
-                    reply: None,
-                    next_ready: Some(r01_tx),
-                    prev_ready: None,
-                })
-                .map_err(|_| "stage 0 closed".to_string())?;
-            self.stage_txs[1]
-                .send(StageMsg::RunVerify {
-                    slot_id,
-                    buf_idx,
-                    s,
-                    tokens: None,
-                    past_len,
-                    prev_accept,
-                    want_output: WantOutput::None,
-                    fused_draft: None,
-                    reply: None,
-                    next_ready: Some(r12_tx),
-                    prev_ready: Some(r01_rx),
-                })
-                .map_err(|_| "stage 1 closed".to_string())?;
-            self.stage_txs[2]
-                .send(StageMsg::RunVerify {
-                    slot_id,
-                    buf_idx,
-                    s,
-                    tokens: None,
-                    past_len,
-                    prev_accept,
-                    want_output: WantOutput::None,
-                    fused_draft: None,
-                    reply: None,
-                    next_ready: Some(r23_tx),
-                    prev_ready: Some(r12_rx),
-                })
-                .map_err(|_| "stage 2 closed".to_string())?;
-            self.stage_txs[3]
-                .send(StageMsg::RunVerify {
-                    slot_id,
-                    buf_idx,
-                    s,
-                    tokens: None,
-                    past_len,
-                    prev_accept,
-                    want_output,
-                    fused_draft,
-                    reply: Some(out_tx),
-                    next_ready: None,
-                    prev_ready: Some(r23_rx),
-                })
-                .map_err(|_| "stage 3 closed".to_string())?;
+            let mut prev_rx: Option<mpsc::Receiver<Result<(), String>>> = None;
+            for st in 0..self.num_stages {
+                let is_first = st == 0;
+                let is_last = st == last;
+                if !is_last {
+                    let (ntx, nrx) = mpsc::sync_channel(1);
+                    let cur_prev = prev_rx.replace(nrx);
+                    self.stage_txs[st]
+                        .send(StageMsg::RunVerify {
+                            slot_id,
+                            buf_idx,
+                            s,
+                            tokens: if is_first { Some(tokens) } else { None },
+                            past_len,
+                            prev_accept,
+                            want_output: WantOutput::None,
+                            fused_draft: None,
+                            reply: None,
+                            next_ready: Some(ntx),
+                            prev_ready: cur_prev,
+                        })
+                        .map_err(|_| format!("stage {} closed", st))?;
+                } else {
+                    self.stage_txs[st]
+                        .send(StageMsg::RunVerify {
+                            slot_id,
+                            buf_idx,
+                            s,
+                            tokens: if is_first { Some(tokens) } else { None },
+                            past_len,
+                            prev_accept,
+                            want_output: want_opt.take().unwrap(),
+                            fused_draft: fused_opt.take(),
+                            reply: out_tx_opt.take(),
+                            next_ready: None,
+                            prev_ready: prev_rx.take(),
+                        })
+                        .map_err(|_| format!("stage {} closed", st))?;
+                }
+            }
         }
 
-        out_rx.recv().map_err(|_| "stage 3 verify reply dropped".to_string())?
+        out_rx.recv().map_err(|_| "last stage verify reply dropped".to_string())?
     }
 
     fn enqueue_verify_batch2(&self, mut a: PendingVerify, mut b: PendingVerify) -> Result<(), String> {
-        // Canonicalize slot_ids[0] < slot_ids[1] to halve B=2 CUDA Graph cache footprint!
         if a.slot_id > b.slot_id {
             std::mem::swap(&mut a, &mut b);
         }
@@ -1218,74 +1429,53 @@ impl NemoChonkPipeline {
         let past_lens = [a.past_len, b.past_len];
         let prev_accepts = [a.prev_accept, b.prev_accept];
         let tokens = [a.tokens, b.tokens];
-        let fused_drafts = [a.fused, b.fused];
-        let replies = [a.reply_tx, b.reply_tx];
-
-        let (r01_tx, r01_rx) = mpsc::sync_channel(1);
-        let (r12_tx, r12_rx) = mpsc::sync_channel(1);
-        let (r23_tx, r23_rx) = mpsc::sync_channel(1);
+        let mut fused_drafts = Some([a.fused, b.fused]);
+        let mut replies = Some([a.reply_tx, b.reply_tx]);
+        let last = self.num_stages - 1;
 
         let _decode_prio = self.sched.begin_decode_enqueue();
         let mut parity = self.enqueue_mu.lock().unwrap();
         let buf_idx = *parity;
         *parity ^= 1;
 
-        self.stage_txs[0]
-            .send(StageMsg::RunVerifyBatch2 {
-                slot_ids,
-                buf_idx,
-                s_each,
-                tokens: Some(tokens),
-                past_lens,
-                prev_accepts,
-                fused_drafts: None,
-                replies: None,
-                next_ready: Some(r01_tx),
-                prev_ready: None,
-            })
-            .map_err(|_| "stage 0 closed".to_string())?;
-        self.stage_txs[1]
-            .send(StageMsg::RunVerifyBatch2 {
-                slot_ids,
-                buf_idx,
-                s_each,
-                tokens: None,
-                past_lens,
-                prev_accepts,
-                fused_drafts: None,
-                replies: None,
-                next_ready: Some(r12_tx),
-                prev_ready: Some(r01_rx),
-            })
-            .map_err(|_| "stage 1 closed".to_string())?;
-        self.stage_txs[2]
-            .send(StageMsg::RunVerifyBatch2 {
-                slot_ids,
-                buf_idx,
-                s_each,
-                tokens: None,
-                past_lens,
-                prev_accepts,
-                fused_drafts: None,
-                replies: None,
-                next_ready: Some(r23_tx),
-                prev_ready: Some(r12_rx),
-            })
-            .map_err(|_| "stage 2 closed".to_string())?;
-        self.stage_txs[3]
-            .send(StageMsg::RunVerifyBatch2 {
-                slot_ids,
-                buf_idx,
-                s_each,
-                tokens: None,
-                past_lens,
-                prev_accepts,
-                fused_drafts: Some(fused_drafts),
-                replies: Some(replies),
-                next_ready: None,
-                prev_ready: Some(r23_rx),
-            })
-            .map_err(|_| "stage 3 closed".to_string())?;
+        let mut prev_rx: Option<mpsc::Receiver<Result<(), String>>> = None;
+        for st in 0..self.num_stages {
+            let is_first = st == 0;
+            let is_last = st == last;
+            if !is_last {
+                let (ntx, nrx) = mpsc::sync_channel(1);
+                let cur_prev = prev_rx.replace(nrx);
+                self.stage_txs[st]
+                    .send(StageMsg::RunVerifyBatch2 {
+                        slot_ids,
+                        buf_idx,
+                        s_each,
+                        tokens: if is_first { Some(tokens) } else { None },
+                        past_lens,
+                        prev_accepts,
+                        fused_drafts: None,
+                        replies: None,
+                        next_ready: Some(ntx),
+                        prev_ready: cur_prev,
+                    })
+                    .map_err(|_| format!("stage {} closed", st))?;
+            } else {
+                self.stage_txs[st]
+                    .send(StageMsg::RunVerifyBatch2 {
+                        slot_ids,
+                        buf_idx,
+                        s_each,
+                        tokens: if is_first { Some(tokens) } else { None },
+                        past_lens,
+                        prev_accepts,
+                        fused_drafts: fused_drafts.take(),
+                        replies: replies.take(),
+                        next_ready: None,
+                        prev_ready: prev_rx.take(),
+                    })
+                    .map_err(|_| format!("stage {} closed", st))?;
+            }
+        }
         Ok(())
     }
 
@@ -1390,7 +1580,7 @@ impl NemoChonkPipeline {
         stochastic: Option<GpuSampleCfg>,
     ) -> Result<[i32; MTP_MAX_DEPTH], String> {
         let (tx, rx) = mpsc::sync_channel(1);
-        self.stage_txs[3]
+        self.stage_txs[self.num_stages - 1]
             .send(StageMsg::MtpDraft {
                 slot_id,
                 feed_tokens: feed_tokens.to_vec(),
@@ -1399,8 +1589,8 @@ impl NemoChonkPipeline {
                 stochastic,
                 reply: tx,
             })
-            .map_err(|_| "stage 3 closed".to_string())?;
-        match rx.recv().map_err(|_| "stage 3 mtp draft dropped".to_string())?? {
+            .map_err(|_| "last stage closed".to_string())?;
+        match rx.recv().map_err(|_| "last stage mtp draft dropped".to_string())?? {
             StepOutput::Drafts(d) => Ok(d),
             _ => Err("unexpected mtp_draft output".to_string()),
         }
@@ -1413,14 +1603,15 @@ impl NemoChonkPipeline {
         new_past_len: usize,
         mtp_tail_tokens: Vec<i32>,
     ) -> Result<(), String> {
-        for st in 0..4 {
+        let last = self.num_stages - 1;
+        for st in 0..self.num_stages {
             let (tx, rx) = mpsc::sync_channel(1);
             self.stage_txs[st]
                 .send(StageMsg::CommitSpec {
                     slot_id,
                     step_idx,
                     new_past_len,
-                    mtp_tail_tokens: if st == 3 {
+                    mtp_tail_tokens: if st == last {
                         Some(mtp_tail_tokens.clone())
                     } else {
                         None
@@ -1440,6 +1631,23 @@ impl NemoChonkPipeline {
         prompt_ids: &[i32],
         want_logits: bool,
     ) -> Result<PrefillReady, String> {
+        self.prefill_only_cancellable(slot, prompt_ids, want_logits, || false)
+    }
+
+    /// Chunked text prefill with live cancellation check (`is_cancelled`) between chunks.
+    /// When the HTTP/SSE client disconnects mid-prefill, stops enqueuing new chunks immediately,
+    /// drains only the already-in-flight chunks cleanly, and preserves the completed prefix in
+    /// `slot.cache_state.live_tokens` so an immediate client retry resumes where it left off!
+    pub fn prefill_only_cancellable<CancelF>(
+        &self,
+        slot: &mut SlotLease,
+        prompt_ids: &[i32],
+        want_logits: bool,
+        mut is_cancelled: CancelF,
+    ) -> Result<PrefillReady, String>
+    where
+        CancelF: FnMut() -> bool,
+    {
         if prompt_ids.is_empty() {
             return Err("empty prompt".to_string());
         }
@@ -1453,7 +1661,7 @@ impl NemoChonkPipeline {
 
         let t0 = Instant::now();
         let sid = slot.meta.slot_id;
-        let sl_tel = &self.telemetry.slots[sid];
+        let sl_tel = &self.telemetry.slots[self.tel_slot_offset + sid];
         sl_tel.phase.store(1, Ordering::Relaxed);
         self.telemetry.total_requests.fetch_add(1, Ordering::Relaxed);
         self.telemetry
@@ -1482,20 +1690,14 @@ impl NemoChonkPipeline {
         sl_tel.cached_tokens.store(cached_tokens, Ordering::Relaxed);
 
         let to_prefill = &prompt_ids[cached_tokens..];
-        self.telemetry
-            .total_prefilled_tokens
-            .fetch_add(to_prefill.len() as u64, Ordering::Relaxed);
-
-        // Pipelined multi-chunk prefill with decode-priority admission:
-        // - When no decoders are active: up to 6x512-token chunks in flight (~3,700 tok/s).
-        // - When >=1 decoder is active: dynamically shrinks chunk size (default 128) and caps
-        //   global in-flight prefill chunks (default 2) so active decoders never stall behind a
-        //   800ms FIFO backlog of 6x512 prefill chunks.
         let mut offset = 0usize;
         let mut final_out = StepOutput::None;
         let mut pending: VecDeque<(usize, mpsc::Receiver<Result<StepOutput, String>>)> =
             VecDeque::new();
         let mut enq_seq = slot.meta.seq_len;
+        let mut cancelled = false;
+        let idle_large_chunk = if self.num_stages <= 2 { 1024 } else { 512 };
+
         while offset < to_prefill.len() {
             // Non-blocking drain of already-completed chunks so live seq_len stays fresh
             while let Some((_, prx)) = pending.front() {
@@ -1508,16 +1710,25 @@ impl NemoChonkPipeline {
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        return Err("stage 3 prefill reply dropped".to_string());
+                        return Err("last stage prefill reply dropped".to_string());
                     }
                 }
             }
+            if is_cancelled() {
+                cancelled = true;
+                break;
+            }
 
             let (permit, decoders_active) = self.sched.acquire_prefill_permit();
+            if is_cancelled() {
+                drop(permit);
+                cancelled = true;
+                break;
+            }
             let pipe_chunk = if decoders_active {
                 self.prefill_chunk_with_decode
             } else if to_prefill.len() >= 4096 {
-                self.max_chunk_tokens.min(512)
+                self.max_chunk_tokens.min(idle_large_chunk)
             } else if to_prefill.len() >= 768 {
                 self.max_chunk_tokens.min(256)
             } else {
@@ -1548,11 +1759,27 @@ impl NemoChonkPipeline {
             pending.push_back((enq_seq, rx));
         }
         while let Some((done_seq, prx)) = pending.pop_front() {
-            final_out = prx.recv().map_err(|_| "stage 3 prefill reply dropped".to_string())??;
+            final_out = prx.recv().map_err(|_| "last stage prefill reply dropped".to_string())??;
             slot.meta.seq_len = done_seq;
             sl_tel.seq_len.store(done_seq, Ordering::Relaxed);
         }
         sl_tel.phase.store(0, Ordering::Relaxed);
+
+        let actual_prefilled = slot.meta.seq_len.saturating_sub(cached_tokens);
+        self.telemetry
+            .total_prefilled_tokens
+            .fetch_add(actual_prefilled as u64, Ordering::Relaxed);
+
+        if cancelled {
+            if let Some(prefix) = Self::select_cancelled_prefix(prompt_ids, &[], slot.meta.seq_len) {
+                slot.cache_state.live_tokens = prefix;
+                slot.committed = true;
+            } else {
+                slot.cache_state.live_tokens.clear();
+                slot.committed = false;
+            }
+            return Err("prefill cancelled: client disconnected".to_string());
+        }
 
         slot.cache_state.live_tokens = prompt_ids.to_vec();
         slot.committed = true;
@@ -1595,8 +1822,24 @@ impl NemoChonkPipeline {
         images: &[PreparedPixtralImage],
         want_logits: bool,
     ) -> Result<PrefillReady, String> {
+        self.prefill_only_multimodal_cancellable(slot, prompt_ids, images, want_logits, || false)
+    }
+
+    /// Multimodal prefill with live prefix-cache reuse, delta ViT encoding, MTP-3 sync, and
+    /// live cancellation check between chunks!
+    pub fn prefill_only_multimodal_cancellable<CancelF>(
+        &self,
+        slot: &mut SlotLease,
+        prompt_ids: &[i32],
+        images: &[PreparedPixtralImage],
+        want_logits: bool,
+        mut is_cancelled: CancelF,
+    ) -> Result<PrefillReady, String>
+    where
+        CancelF: FnMut() -> bool,
+    {
         if images.is_empty() {
-            return self.prefill_only(slot, prompt_ids, want_logits);
+            return self.prefill_only_cancellable(slot, prompt_ids, want_logits, is_cancelled);
         }
         if !self.has_vision {
             return Err("vision encoder is not loaded on this server".to_string());
@@ -1612,55 +1855,87 @@ impl NemoChonkPipeline {
             ));
         }
 
-        // Build exact per-token scatter index map (-1 for text/break/end, 0..total_img_embeds for [IMG])
-        let expected_img_toks: usize = images.iter().map(|im| im.num_img_embeds()).sum();
-        let mut img_idx_map = Vec::with_capacity(prompt_ids.len());
-        let mut cursor = 0i32;
-        for &id in prompt_ids {
-            if id == PIXTRAL_IMG_TOKEN_ID {
-                img_idx_map.push(cursor);
-                cursor += 1;
-            } else {
-                img_idx_map.push(-1);
-            }
-        }
-        if cursor as usize != expected_img_toks {
-            return Err(format!(
-                "vision token mismatch: prompt has {} [IMG] tokens, images produce {} embeddings",
-                cursor, expected_img_toks
-            ));
-        }
+        // Build exact per-image token spans and prefix-cache key vector.
+        let img_spans = Self::compute_multimodal_image_spans(prompt_ids, images)?;
+        let cache_key = Self::build_multimodal_cache_key(prompt_ids, images);
 
         let t0 = Instant::now();
         let sid = slot.meta.slot_id;
-        let sl_tel = &self.telemetry.slots[sid];
+        let sl_tel = &self.telemetry.slots[self.tel_slot_offset + sid];
         sl_tel.phase.store(1, Ordering::Relaxed);
-        sl_tel.last_hit_kind.store(0, Ordering::Relaxed);
-        sl_tel.cached_tokens.store(0, Ordering::Relaxed);
         self.telemetry.total_requests.fetch_add(1, Ordering::Relaxed);
         self.telemetry
             .total_prompt_tokens
             .fetch_add(prompt_ids.len() as u64, Ordering::Relaxed);
-        self.telemetry.cache_misses.fetch_add(1, Ordering::Relaxed);
-        self.telemetry
-            .total_prefilled_tokens
-            .fetch_add(prompt_ids.len() as u64, Ordering::Relaxed);
 
-        // Encode all images on GPU 0 via Pixtral ViT
-        {
+        // Live prefix-cache reuse for multimodal prompts (skips BOTH ViT re-encoding of cached
+        // images AND re-prefilling cached KV/SSM tokens!).
+        let mut cached_tokens = 0usize;
+        if let PrefixMatch::Live(matched) = slot.prefix_match {
+            if matched > 0
+                && matched < cache_key.len()
+                && matched == slot.cache_state.live_tokens.len()
+                && slot.cache_state.live_tokens[..matched] == cache_key[..matched]
+            {
+                let splits_image = img_spans.iter().any(|&(s, e)| s < matched && matched < e);
+                if !splits_image {
+                    cached_tokens = matched;
+                    slot.meta.seq_len = matched;
+                    self.telemetry.cache_hits_live.fetch_add(1, Ordering::Relaxed);
+                    self.telemetry
+                        .total_cached_tokens
+                        .fetch_add(matched as u64, Ordering::Relaxed);
+                    sl_tel.last_hit_kind.store(1, Ordering::Relaxed);
+                }
+            }
+        }
+        if cached_tokens == 0 {
+            self.reset_slot(&mut slot.meta)?;
+            slot.cache_state.live_tokens.clear();
+            self.telemetry.cache_misses.fetch_add(1, Ordering::Relaxed);
+            sl_tel.last_hit_kind.store(0, Ordering::Relaxed);
+        }
+        sl_tel.cached_tokens.store(cached_tokens, Ordering::Relaxed);
+
+        let to_prefill = &prompt_ids[cached_tokens..];
+        let idle_large_chunk = if self.num_stages <= 2 { 1024 } else { 512 };
+
+        // Encode ONLY images whose [IMG] span lies in the uncached suffix `prompt_ids[cached_tokens..]`.
+        let new_images: Vec<PreparedPixtralImage> = images
+            .iter()
+            .zip(img_spans.iter())
+            .filter(|&(_, &(s, _))| s >= cached_tokens)
+            .map(|(im, _)| im.clone())
+            .collect();
+        let has_new_images = !new_images.is_empty();
+        let mut suffix_img_idx_map: Option<Vec<i32>> = None;
+        if has_new_images {
+            let mut map = Vec::with_capacity(to_prefill.len());
+            let mut cursor = 0i32;
+            for &id in to_prefill {
+                if id == PIXTRAL_IMG_TOKEN_ID {
+                    map.push(cursor);
+                    cursor += 1;
+                } else {
+                    map.push(-1);
+                }
+            }
+            suffix_img_idx_map = Some(map);
+
             let tv = Instant::now();
-            self.telemetry.stages[0].phase.store(3, Ordering::Relaxed);
-            self.telemetry.stages[0]
+            self.telemetry.stages[self.tel_stage_offset].phase.store(3, Ordering::Relaxed);
+            self.telemetry.stages[self.tel_stage_offset]
                 .last_active_ms
                 .store(now_epoch_ms(), Ordering::Relaxed);
             self.telemetry
                 .vision_last_active_ms
                 .store(now_epoch_ms(), Ordering::Relaxed);
+            let n_new_imgs = new_images.len() as u64;
             let (tx, rx) = mpsc::sync_channel(1);
             self.stage_txs[0]
                 .send(StageMsg::EncodeImages {
                     slot_id: sid,
-                    images: images.to_vec(),
+                    images: new_images,
                     reply: tx,
                 })
                 .map_err(|_| "stage 0 closed".to_string())?;
@@ -1668,7 +1943,7 @@ impl NemoChonkPipeline {
             let vis_ms = tv.elapsed().as_secs_f64() * 1000.0;
             self.telemetry
                 .vision_images_encoded
-                .fetch_add(images.len() as u64, Ordering::Relaxed);
+                .fetch_add(n_new_imgs, Ordering::Relaxed);
             self.telemetry
                 .vision_last_ms_x10
                 .store((vis_ms * 10.0) as u64, Ordering::Relaxed);
@@ -1677,42 +1952,49 @@ impl NemoChonkPipeline {
                 .store(now_epoch_ms(), Ordering::Relaxed);
         }
 
-        // Reset slot (no live prefix cache reuse for multimodal prompts)
-        self.reset_slot(&mut slot.meta)?;
-        slot.cache_state.live_tokens.clear();
-
         let mut offset = 0usize;
         let mut final_out = StepOutput::None;
+        let mut cancelled = false;
         let run_res: Result<(), String> = (|| {
             let mut pending: VecDeque<(usize, mpsc::Receiver<Result<StepOutput, String>>)> =
                 VecDeque::new();
             let mut enq_seq = slot.meta.seq_len;
-            while offset < prompt_ids.len() {
+            while offset < to_prefill.len() {
                 while let Some((_, prx)) = pending.front() {
                     match prx.try_recv() {
                         Ok(res) => {
                             let (done_seq, _) = pending.pop_front().unwrap();
                             final_out = res?;
                             slot.meta.seq_len = done_seq;
+                            sl_tel.seq_len.store(done_seq, Ordering::Relaxed);
                         }
                         Err(mpsc::TryRecvError::Empty) => break,
                         Err(mpsc::TryRecvError::Disconnected) => {
-                            return Err("stage 3 mm prefill dropped".to_string());
+                            return Err("last stage mm prefill dropped".to_string());
                         }
                     }
                 }
+                if is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
                 let (permit, decoders_active) = self.sched.acquire_prefill_permit();
+                if is_cancelled() {
+                    drop(permit);
+                    cancelled = true;
+                    break;
+                }
                 let pipe_chunk = if decoders_active {
                     self.prefill_chunk_with_decode
-                } else if prompt_ids.len() >= 4096 {
-                    self.max_chunk_tokens.min(512)
-                } else if prompt_ids.len() >= 768 {
+                } else if to_prefill.len() >= 4096 {
+                    self.max_chunk_tokens.min(idle_large_chunk)
+                } else if to_prefill.len() >= 768 {
                     self.max_chunk_tokens.min(256)
                 } else {
                     self.max_chunk_tokens
                 };
-                let chunk_len = (prompt_ids.len() - offset).min(pipe_chunk);
-                let is_last = offset + chunk_len == prompt_ids.len();
+                let chunk_len = (to_prefill.len() - offset).min(pipe_chunk);
+                let is_last = offset + chunk_len == to_prefill.len();
                 let want = if is_last {
                     if want_logits {
                         WantOutput::Logits
@@ -1722,13 +2004,16 @@ impl NemoChonkPipeline {
                 } else {
                     WantOutput::None
                 };
+                let map_slice = suffix_img_idx_map
+                    .as_ref()
+                    .map(|m| &m[offset..offset + chunk_len]);
                 let rx = self.enqueue_chunk(
                     slot.meta.slot_id,
-                    &prompt_ids[offset..offset + chunk_len],
-                    Some(&img_idx_map[offset..offset + chunk_len]),
+                    &to_prefill[offset..offset + chunk_len],
+                    map_slice,
                     enq_seq,
                     want,
-                    false, // skip MTP sync for multimodal prompt (uses fast S=1 CUDA Graph decode)
+                    self.has_mtp, // Sync MTP on multimodal prompts too so MTP-3 works!
                     Some(permit),
                 )?;
                 enq_seq += chunk_len;
@@ -1736,22 +2021,44 @@ impl NemoChonkPipeline {
                 pending.push_back((enq_seq, rx));
             }
             while let Some((done_seq, prx)) = pending.pop_front() {
-                final_out = prx.recv().map_err(|_| "stage 3 mm prefill dropped".to_string())??;
+                final_out = prx.recv().map_err(|_| "last stage mm prefill dropped".to_string())??;
                 slot.meta.seq_len = done_seq;
+                sl_tel.seq_len.store(done_seq, Ordering::Relaxed);
             }
             Ok(())
         })();
 
-        // Always free transient encoded image embeddings for this slot on GPU 0
-        let (ctx, crx) = mpsc::sync_channel(1);
-        let _ = self.stage_txs[0].send(StageMsg::ClearImages {
-            slot_id: sid,
-            reply: ctx,
-        });
-        let _ = crx.recv();
+        // Free transient encoded image embeddings on GPU 0 if we encoded any new images
+        if has_new_images {
+            let (ctx, crx) = mpsc::sync_channel(1);
+            let _ = self.stage_txs[0].send(StageMsg::ClearImages {
+                slot_id: sid,
+                reply: ctx,
+            });
+            let _ = crx.recv();
+        }
         run_res?;
+        sl_tel.phase.store(0, Ordering::Relaxed);
 
-        slot.cache_state.live_tokens.clear();
+        let actual_prefilled = slot.meta.seq_len.saturating_sub(cached_tokens);
+        self.telemetry
+            .total_prefilled_tokens
+            .fetch_add(actual_prefilled as u64, Ordering::Relaxed);
+
+        if cancelled {
+            if let Some(prefix) =
+                Self::select_cancelled_prefix(&cache_key, &img_spans, slot.meta.seq_len)
+            {
+                slot.cache_state.live_tokens = prefix;
+                slot.committed = true;
+            } else {
+                slot.cache_state.live_tokens.clear();
+                slot.committed = false;
+            }
+            return Err("prefill cancelled: client disconnected".to_string());
+        }
+
+        slot.cache_state.live_tokens = cache_key;
         slot.committed = true;
 
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1759,7 +2066,7 @@ impl NemoChonkPipeline {
             .last_ttft_ms_x10
             .store((prefill_ms * 10.0) as u64, Ordering::Relaxed);
         if prefill_ms > 0.0 {
-            let tps = (prompt_ids.len() as f64) / (prefill_ms / 1000.0);
+            let tps = (to_prefill.len() as f64) / (prefill_ms / 1000.0);
             self.telemetry
                 .last_prefill_tps_x10
                 .store((tps * 10.0) as u64, Ordering::Relaxed);
@@ -1775,9 +2082,9 @@ impl NemoChonkPipeline {
             first_argmax,
             first_logits,
             prefill_ms,
-            cached_tokens: 0,
+            cached_tokens,
             has_images: true,
-            has_dflash: false,
+            has_dflash: self.has_mtp,
             mtp_prime_row: 0,
         })
     }
@@ -1823,7 +2130,7 @@ impl NemoChonkPipeline {
         };
 
         let decode_t0 = Instant::now();
-        let sl_tel = &self.telemetry.slots[slot.meta.slot_id];
+        let sl_tel = &self.telemetry.slots[self.tel_slot_offset + slot.meta.slot_id];
         sl_tel.phase.store(2, Ordering::Relaxed);
         sl_tel.cur_k.store(
             if self.has_mtp && prefill.has_dflash {
@@ -2144,7 +2451,7 @@ impl NemoChonkPipeline {
                     None,
                     slot.meta.seq_len,
                     want_s1,
-                    !prefill.has_images,
+                    self.has_mtp,
                 )?;
                 slot.meta.seq_len += 1;
                 slot.cache_state.live_tokens.push(next_tok);
@@ -2220,14 +2527,49 @@ impl NemoChonkPipeline {
         EosF: Fn(i32) -> bool,
         TokF: FnMut(&[i32]) -> bool,
     {
+        self.generate_slot_multimodal_cancellable(
+            slot,
+            prompt_ids,
+            images,
+            max_new,
+            params,
+            is_eos,
+            on_tokens,
+            || false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_slot_multimodal_cancellable<EosF, TokF, CancelF>(
+        &self,
+        slot: &mut SlotLease,
+        prompt_ids: &[i32],
+        images: &[PreparedPixtralImage],
+        max_new: usize,
+        params: &SamplingParams,
+        is_eos: EosF,
+        on_tokens: TokF,
+        is_cancelled: CancelF,
+    ) -> Result<GenerateOutput, String>
+    where
+        EosF: Fn(i32) -> bool,
+        TokF: FnMut(&[i32]) -> bool,
+        CancelF: FnMut() -> bool,
+    {
         let want_logits = !params.is_greedy() || (params.repetition_penalty - 1.0).abs() > 1e-4;
-        let pre = self.prefill_only_multimodal(slot, prompt_ids, images, want_logits)?;
+        let pre = self.prefill_only_multimodal_cancellable(
+            slot,
+            prompt_ids,
+            images,
+            want_logits,
+            is_cancelled,
+        )?;
         self.decode_from_prefilled(slot, prompt_ids, &pre, max_new, params, is_eos, on_tokens)
     }
 
     pub fn read_expert_hist(&self) -> Result<Vec<(usize, Vec<u32>)>, String> {
         let mut all = Vec::new();
-        for st in 0..4 {
+        for st in 0..self.num_stages {
             let (tx, rx) = mpsc::sync_channel(1);
             self.stage_txs[st]
                 .send(StageMsg::ReadExpertHist { reply: tx })
@@ -2241,7 +2583,7 @@ impl NemoChonkPipeline {
 
     pub fn reset_telemetry(&self) -> Result<(), String> {
         self.telemetry.reset_counters();
-        for st in 0..4 {
+        for st in 0..self.num_stages {
             let (tx, rx) = mpsc::sync_channel(1);
             self.stage_txs[st]
                 .send(StageMsg::ResetExpertHist { reply: tx })
@@ -2276,6 +2618,7 @@ fn stage_worker_loop(
     let h_res = cfg.residual.wide_residual.num_residuals;
     let d = cfg.dim;
     let rms_eps = cfg.norm_eps.unwrap_or(1e-5) as f32;
+    let is_last_stage = stage.stage_idx + 1 == stage.num_stages;
     // Pinned host staging buffer (256 bytes = 64 i32s):
     // [0..2]=past_len[2], [2..4]=prev_accept[2], [4..20]=tokens[16],
     // [20..36]=argmax_out[16], [36..44]=mtp_past[8]
@@ -2341,7 +2684,7 @@ fn stage_worker_loop(
                     .and_then(|_| {
                         stage.slots[slot_id].commit_spec(step_idx, &cfg)?;
                         stage.slots[slot_id].past_len = new_past_len;
-                        if stage.stage_idx == 3 {
+                        if is_last_stage {
                             if let (Some(mtp), Some(mtp_sc), Some(tail)) = (
                                 stage.mtp.as_ref(),
                                 stage.mtp_scratch.as_ref(),
@@ -2434,7 +2777,7 @@ fn stage_worker_loop(
                 let mut acquired_next = false;
                 let res: Result<StepOutput, String> = (|| {
                     let t_st = Instant::now();
-                    let sa = &telemetry.stages[stage.stage_idx];
+                    let sa = &telemetry.stages[stage.tel_stage_idx];
                     sa.phase.store(2, Ordering::Relaxed);
                     sa.last_batch_s.store(s, Ordering::Relaxed);
                     sa.last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
@@ -2495,7 +2838,7 @@ fn stage_worker_loop(
                     }
 
                     let g_idx = s - 1;
-                    let need_argmax = stage.stage_idx == 3 && want_output.is_argmax();
+                    let need_argmax = is_last_stage && want_output.is_argmax();
                     let need_capture = {
                         let sc = &stage.slots[slot_id];
                         if need_argmax {
@@ -2552,7 +2895,7 @@ fn stage_worker_loop(
                                     &cfg,
                                 )?;
                             }
-                            if stage.stage_idx == 3 {
+                            if is_last_stage {
                                 let readout = stage.readout_logit.as_ref().unwrap();
                                 let fnorm = stage.final_norm.as_ref().unwrap();
                                 let out_w = stage.output_weight.as_ref().unwrap();
@@ -2626,14 +2969,14 @@ fn stage_worker_loop(
                         graph.launch(&stage.stream)?;
                     }
 
-                    telemetry.stages[stage.stage_idx]
+                    telemetry.stages[stage.tel_stage_idx]
                         .tokens_processed
                         .fetch_add(s as u64, Ordering::Relaxed);
-                    telemetry.stages[stage.stage_idx]
+                    telemetry.stages[stage.tel_stage_idx]
                         .steps
                         .fetch_add(1, Ordering::Relaxed);
 
-                    if stage.stage_idx < 3 {
+                    if !is_last_stage {
                         let nlink = next_link.as_ref().unwrap();
                         nlink.acquire_write(buf_idx);
                         acquired_next = true;
@@ -2648,7 +2991,7 @@ fn stage_worker_loop(
                             "nc_v_d2h",
                         )?;
                         stage.stream.sync()?;
-                        telemetry.stages[stage.stage_idx]
+                        telemetry.stages[stage.tel_stage_idx]
                             .last_step_us
                             .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
                         Ok(StepOutput::None)
@@ -2670,7 +3013,7 @@ fn stage_worker_loop(
                         for i in 0..s {
                             out[i] = unsafe { *sc_ptr.add(20 + i) };
                         }
-                        telemetry.stages[stage.stage_idx]
+                        telemetry.stages[stage.tel_stage_idx]
                             .last_step_us
                             .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
                         if let Some(plan) = fused_draft {
@@ -2703,7 +3046,7 @@ fn stage_worker_loop(
                             prev_link.as_ref().unwrap().release_read(buf_idx);
                             got_prev = false;
                         }
-                        telemetry.stages[stage.stage_idx]
+                        telemetry.stages[stage.tel_stage_idx]
                             .last_step_us
                             .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
                         if let Some(plan) = fused_draft {
@@ -2727,7 +3070,7 @@ fn stage_worker_loop(
                         }
                     } else {
                         stage.stream.sync()?;
-                        telemetry.stages[stage.stage_idx]
+                        telemetry.stages[stage.tel_stage_idx]
                             .last_step_us
                             .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
                         let d_logits = stage.d_logits.as_ref().unwrap();
@@ -2780,7 +3123,7 @@ fn stage_worker_loop(
                 let s_total = 2 * s_each;
                 let res_pair: Result<(StepOutput, StepOutput), String> = (|| {
                     let t_st = Instant::now();
-                    let sa = &telemetry.stages[stage.stage_idx];
+                    let sa = &telemetry.stages[stage.tel_stage_idx];
                     sa.phase.store(2, Ordering::Relaxed);
                     sa.last_batch_s.store(s_total, Ordering::Relaxed);
                     sa.last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
@@ -2845,7 +3188,7 @@ fn stage_worker_loop(
                         )?;
                     }
 
-                    let any_sample = stage.stage_idx == 3
+                    let any_sample = is_last_stage
                         && fused_drafts
                             .as_ref()
                             .map_or(false, |p| p[0].sample_cfg.is_some() || p[1].sample_cfg.is_some());
@@ -2906,7 +3249,7 @@ fn stage_worker_loop(
                                     &cfg,
                                 )?;
                             }
-                            if stage.stage_idx == 3 {
+                            if is_last_stage {
                                 let readout = stage.readout_logit.as_ref().unwrap();
                                 let fnorm = stage.final_norm.as_ref().unwrap();
                                 let out_w = stage.output_weight.as_ref().unwrap();
@@ -2978,14 +3321,14 @@ fn stage_worker_loop(
 
                     stage.batch2_graphs.get(&g_key).unwrap().launch(&stage.stream)?;
 
-                    telemetry.stages[stage.stage_idx]
+                    telemetry.stages[stage.tel_stage_idx]
                         .tokens_processed
                         .fetch_add(s_total as u64, Ordering::Relaxed);
-                    telemetry.stages[stage.stage_idx]
+                    telemetry.stages[stage.tel_stage_idx]
                         .steps
                         .fetch_add(1, Ordering::Relaxed);
 
-                    if stage.stage_idx < 3 {
+                    if !is_last_stage {
                         let nlink = next_link.as_ref().unwrap();
                         nlink.acquire_write(buf_idx);
                         acquired_next = true;
@@ -3000,7 +3343,7 @@ fn stage_worker_loop(
                             "nc_b2_d2h",
                         )?;
                         stage.stream.sync()?;
-                        telemetry.stages[stage.stage_idx]
+                        telemetry.stages[stage.tel_stage_idx]
                             .last_step_us
                             .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
                         Ok((StepOutput::None, StepOutput::None))
@@ -3023,7 +3366,7 @@ fn stage_worker_loop(
                             out0[i] = unsafe { *sc_ptr.add(20 + i) };
                             out1[i] = unsafe { *sc_ptr.add(20 + s_each + i) };
                         }
-                        telemetry.stages[stage.stage_idx]
+                        telemetry.stages[stage.tel_stage_idx]
                             .last_step_us
                             .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
                         let plans = fused_drafts.unwrap();
@@ -3092,7 +3435,7 @@ fn stage_worker_loop(
                             prev_link.as_ref().unwrap().release_read(buf_idx);
                             got_prev = false;
                         }
-                        telemetry.stages[stage.stage_idx]
+                        telemetry.stages[stage.tel_stage_idx]
                             .last_step_us
                             .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
                         let r0 = maybe_run_fused_draft(
@@ -3191,6 +3534,7 @@ fn stage_worker_loop(
                 s,
                 past_len,
                 want_output,
+                sync_mtp,
                 reply,
                 next_ready,
                 prev_ready,
@@ -3200,7 +3544,7 @@ fn stage_worker_loop(
                 let mut acquired_next = false;
                 let res: Result<StepOutput, String> = (|| {
                     let t_st = Instant::now();
-                    let sa = &telemetry.stages[stage.stage_idx];
+                    let sa = &telemetry.stages[stage.tel_stage_idx];
                     sa.phase.store(if s > 1 { 1 } else { 2 }, Ordering::Relaxed);
                     sa.last_batch_s.store(s, Ordering::Relaxed);
                     sa.last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
@@ -3208,10 +3552,10 @@ fn stage_worker_loop(
                     stage.stream.activate()?;
                     let stream_bytes = s * h_res * d * 2;
 
-                    // Fast CUDA-Graph decode path for S == 1 (all 4 stages; 0..1M ctx!)
+                    // Fast CUDA-Graph decode path for S == 1 (all stages; 0..1M ctx!)
                     let use_graph = s == 1
                         && img_idx.is_none()
-                        && (stage.stage_idx < 3 || !want_output.is_none());
+                        && (!is_last_stage || !want_output.is_none());
                     if use_graph {
                         // Stage 0..3: stage dynamic 4-byte past_len (+ 1 token on stage 0) via pinned DMA
                         let sc_ptr = h_scalars.ptr as *mut i32;
@@ -3249,7 +3593,7 @@ fn stage_worker_loop(
                         }
 
                         // Ensure per-slot S=1 CUDA Graph is captured, then launch in 1 call!
-                        let need_argmax_graph = stage.stage_idx == 3 && want_output.is_argmax();
+                        let need_argmax_graph = is_last_stage && want_output.is_argmax();
                         let need_capture = {
                             let sc = &stage.slots[slot_id];
                             if need_argmax_graph {
@@ -3305,7 +3649,7 @@ fn stage_worker_loop(
                                         &cfg,
                                     )?;
                                 }
-                                if stage.stage_idx == 3 {
+                                if is_last_stage {
                                     let readout = stage.readout_logit.as_ref().unwrap();
                                     let fnorm = stage.final_norm.as_ref().unwrap();
                                     let out_w = stage.output_weight.as_ref().unwrap();
@@ -3375,17 +3719,17 @@ fn stage_worker_loop(
                         }
                         stage.slots[slot_id].past_len = past_len + 1;
 
-                        telemetry.stages[stage.stage_idx]
+                        telemetry.stages[stage.tel_stage_idx]
                             .tokens_processed
                             .fetch_add(1, Ordering::Relaxed);
-                        telemetry.stages[stage.stage_idx]
+                        telemetry.stages[stage.tel_stage_idx]
                             .steps
                             .fetch_add(1, Ordering::Relaxed);
-                        telemetry.stages[stage.stage_idx]
+                        telemetry.stages[stage.tel_stage_idx]
                             .last_step_us
                             .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
 
-                        if stage.stage_idx < 3 {
+                        if !is_last_stage {
                             let nlink = next_link.as_ref().unwrap();
                             nlink.acquire_write(buf_idx);
                             acquired_next = true;
@@ -3402,8 +3746,10 @@ fn stage_worker_loop(
                             stage.stream.sync()?;
                             return Ok(StepOutput::None);
                         } else if need_argmax_graph {
-                            if let Some(toks) = tokens.as_ref() {
-                                sync_mtp_after_target_chunk(&mut stage, slot_id, toks, past_len, &cfg)?;
+                            if sync_mtp {
+                                if let Some(toks) = tokens.as_ref() {
+                                    sync_mtp_after_target_chunk(&mut stage, slot_id, toks, past_len, &cfg)?;
+                                }
                             }
                             let d_am = stage.d_argmax.as_ref().unwrap();
                             check(
@@ -3416,8 +3762,10 @@ fn stage_worker_loop(
                             let best_id = unsafe { *sc_ptr.add(2) };
                             return Ok(StepOutput::Argmax(best_id));
                         } else if let WantOutput::GpuSample(scfg) = want_output {
-                            if let Some(toks) = tokens.as_ref() {
-                                sync_mtp_after_target_chunk(&mut stage, slot_id, toks, past_len, &cfg)?;
+                            if sync_mtp {
+                                if let Some(toks) = tokens.as_ref() {
+                                    sync_mtp_after_target_chunk(&mut stage, slot_id, toks, past_len, &cfg)?;
+                                }
                             }
                             let (out, _) = run_gpu_sample_verify_on_stage3(
                                 &stage,
@@ -3431,8 +3779,10 @@ fn stage_worker_loop(
                             )?;
                             return Ok(StepOutput::Argmax(out[0]));
                         } else {
-                            if let Some(toks) = tokens.as_ref() {
-                                sync_mtp_after_target_chunk(&mut stage, slot_id, toks, past_len, &cfg)?;
+                            if sync_mtp {
+                                if let Some(toks) = tokens.as_ref() {
+                                    sync_mtp_after_target_chunk(&mut stage, slot_id, toks, past_len, &cfg)?;
+                                }
                             }
                             stage.stream.sync()?;
                             let d_logits = stage.d_logits.as_ref().unwrap();
@@ -3528,10 +3878,11 @@ fn stage_worker_loop(
                         )?;
                     }
 
-                    // 2. Run all blocks owned by this stage
-                    let slot_cache = &mut stage.slots[slot_id];
-                    for (blk, st) in stage.blocks.iter().zip(slot_cache.states.iter()) {
-                        run_block_forward(
+                    // 2. Run all blocks owned by this stage (with Shortcut-MoE || Mixer overlap!)
+                    let side = stage.side_exec();
+                    let slot_states = &stage.slots[slot_id].states;
+                    for (blk, st) in stage.blocks.iter().zip(slot_states.iter()) {
+                        run_block_forward_with_side(
                             &stage.cublas,
                             blk,
                             st,
@@ -3539,23 +3890,25 @@ fn stage_worker_loop(
                             &stage.d_streams,
                             s,
                             past_len,
+                            Some(&side),
                             &cfg,
                         )?;
                     }
-                    slot_cache.past_len = past_len + s;
+                    drop(side);
+                    stage.slots[slot_id].past_len = past_len + s;
 
-                    telemetry.stages[stage.stage_idx]
+                    telemetry.stages[stage.tel_stage_idx]
                         .tokens_processed
                         .fetch_add(s as u64, Ordering::Relaxed);
-                    telemetry.stages[stage.stage_idx]
+                    telemetry.stages[stage.tel_stage_idx]
                         .steps
                         .fetch_add(1, Ordering::Relaxed);
-                    telemetry.stages[stage.stage_idx]
+                    telemetry.stages[stage.tel_stage_idx]
                         .last_step_us
                         .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
 
-                    // 3. Hand off streams to next stage OR compute final logits on stage 3
-                    if stage.stage_idx < 3 {
+                    // 3. Hand off streams to next stage OR compute final logits on last stage
+                    if !is_last_stage {
                         let nlink = next_link.as_ref().unwrap();
                         nlink.acquire_write(buf_idx);
                         acquired_next = true;
@@ -3574,7 +3927,7 @@ fn stage_worker_loop(
                     } else {
                         // If MTP is enabled, read out ALL `s` tokens into d_final_h[0..s] so MTP KV
                         // stays 100% synced across chunked prefill; otherwise read only the last token.
-                        if stage.mtp.is_some() && tokens.is_some() {
+                        if stage.mtp.is_some() && sync_mtp && tokens.is_some() {
                             {
                                 let readout = stage.readout_logit.as_ref().unwrap();
                                 let fnorm = stage.final_norm.as_ref().unwrap();
@@ -4026,7 +4379,7 @@ fn run_mtp_draft_on_stage3(
     telemetry: &LiveTelemetry,
 ) -> Result<[i32; MTP_MAX_DEPTH], String> {
     let t_st = Instant::now();
-    let sa = &telemetry.stages[stage.stage_idx];
+    let sa = &telemetry.stages[stage.tel_stage_idx];
     let now_m = now_epoch_ms();
     sa.phase.store(4, Ordering::Relaxed);
     sa.last_active_ms.store(now_m, Ordering::Relaxed);
@@ -4208,7 +4561,7 @@ fn run_mtp_draft_on_stage3(
         for step in 0..k {
             drafts[step] = unsafe { *sc_ptr.add(20 + step) };
         }
-        telemetry.stages[stage.stage_idx]
+        telemetry.stages[stage.tel_stage_idx]
             .last_step_us
             .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
         return Ok(drafts);
@@ -4364,7 +4717,7 @@ fn run_mtp_draft_on_stage3(
     for step in 0..k {
         drafts[step] = unsafe { *sc_ptr.add(20 + step) };
     }
-    telemetry.stages[stage.stage_idx]
+    telemetry.stages[stage.tel_stage_idx]
         .last_step_us
         .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
     Ok(drafts)
@@ -4711,5 +5064,110 @@ mod tests {
         let _dq_hold = sched.begin_decode_enqueue();
         let (_p_fair, dec_active) = sched.acquire_prefill_permit();
         assert!(dec_active);
+    }
+
+    fn fake_pixtral_image(seed: u8, wt: usize, ht: usize) -> PreparedPixtralImage {
+        let mut patches = vec![seed; 64];
+        patches[0] = seed.wrapping_add(1);
+        PreparedPixtralImage {
+            ph: ht * 2,
+            pw: wt * 2,
+            ht,
+            wt,
+            patches_bf16: patches,
+            tokens: vec![PIXTRAL_IMG_TOKEN_ID; wt * ht],
+        }
+    }
+
+    #[test]
+    fn multimodal_cache_key_hits_identical_images_and_misses_changed_images() {
+        let img_a = fake_pixtral_image(0x2A, 2, 2); // 4 embeddings
+        let mut img_a_changed = img_a.clone();
+        img_a_changed.patches_bf16[37] ^= 0x01; // 1-bit flip, identical dimensions!
+
+        // Turn 1 prompt: [1, 100, IMG x4, 200, 201]
+        let turn1_ids = vec![1, 100, 10, 10, 10, 10, 200, 201];
+        let turn1_key = NemoChonkPipeline::build_multimodal_cache_key(&turn1_ids, &[img_a.clone()]);
+        assert_eq!(turn1_key.len(), turn1_ids.len());
+        assert!(turn1_key[2..6].iter().all(|&id| id < 0 && id != i32::MIN));
+        assert_eq!(turn1_key[0..2], [1, 100]);
+        assert_eq!(turn1_key[6..8], [200, 201]);
+
+        let pool = SlotPool::new(2);
+        let (sid, m0, mut st) = pool.acquire_best(&turn1_key, false, i32::MIN);
+        assert_eq!(m0, PrefixMatch::None);
+        // Simulate Turn 1 prefill + 2 generated assistant tokens [300, 301]
+        st.live_tokens = turn1_key.clone();
+        st.live_tokens.extend_from_slice(&[300, 301]);
+        pool.release_with_state(sid, st);
+
+        // Turn 2: SAME image in history + Turn 1 reply + new user text [400, 401] -> FULL LIVE HIT!
+        let mut turn2_same_ids = turn1_ids.clone();
+        turn2_same_ids.extend_from_slice(&[300, 301, 400, 401]);
+        let turn2_same_key =
+            NemoChonkPipeline::build_multimodal_cache_key(&turn2_same_ids, &[img_a.clone()]);
+        let (sid2, m_hit, st2) = pool.acquire_best(&turn2_same_key, false, i32::MIN);
+        assert_eq!(sid2, sid);
+        assert_eq!(m_hit, PrefixMatch::Live(10));
+        pool.release_with_state(sid2, st2);
+
+        // Turn 2 with a 1-bit modified image (same dimensions & token positions) -> MUST MISS!
+        let turn2_diff_key =
+            NemoChonkPipeline::build_multimodal_cache_key(&turn2_same_ids, &[img_a_changed]);
+        let (sid3, m_miss, st3) = pool.acquire_best(&turn2_diff_key, false, i32::MIN);
+        assert_eq!(m_miss, PrefixMatch::None);
+        pool.release_with_state(sid3, st3);
+
+        // Turn 3: same history + second image appended in suffix -> STILL HITS full cached prefix!
+        let img_b = fake_pixtral_image(0x7F, 1, 2); // 2 embeddings
+        let mut turn3_ids = turn2_same_ids.clone();
+        turn3_ids.extend_from_slice(&[10, 10, 500]);
+        let turn3_key =
+            NemoChonkPipeline::build_multimodal_cache_key(&turn3_ids, &[img_a, img_b]);
+        let (_sid4, m_hit2, st4) = pool.acquire_best(&turn3_key, false, i32::MIN);
+        assert_eq!(m_hit2, PrefixMatch::Live(10));
+        pool.release_with_state(_sid4, st4);
+    }
+
+    #[test]
+    fn prefill_cancel_preserves_clean_prefix_and_rejects_mid_image_split() {
+        let img = fake_pixtral_image(0x55, 2, 2); // 4 embeddings at positions [2..6)
+        let prompt_ids = vec![1, 100, 10, 10, 10, 10, 200, 201, 202];
+        let spans =
+            NemoChonkPipeline::compute_multimodal_image_spans(&prompt_ids, &[img.clone()]).unwrap();
+        assert_eq!(spans, vec![(2, 6)]);
+        let key = NemoChonkPipeline::build_multimodal_cache_key(&prompt_ids, &[img]);
+
+        // Cancel before any chunk finishes -> None
+        assert_eq!(NemoChonkPipeline::select_cancelled_prefix(&key, &spans, 0), None);
+        // Cancel cleanly before image starts (done_seq == 2) -> preserved!
+        assert_eq!(
+            NemoChonkPipeline::select_cancelled_prefix(&key, &spans, 2),
+            Some(key[..2].to_vec())
+        );
+        // Cancel strictly inside image span (done_seq == 3, 4, 5) -> rejected cleanly!
+        for mid in 3..6 {
+            assert_eq!(
+                NemoChonkPipeline::select_cancelled_prefix(&key, &spans, mid),
+                None,
+                "mid-image done_seq={} must not commit partial image",
+                mid
+            );
+        }
+        // Cancel cleanly at or after image end (done_seq == 6, 7) -> preserved!
+        assert_eq!(
+            NemoChonkPipeline::select_cancelled_prefix(&key, &spans, 6),
+            Some(key[..6].to_vec())
+        );
+        assert_eq!(
+            NemoChonkPipeline::select_cancelled_prefix(&key, &spans, 7),
+            Some(key[..7].to_vec())
+        );
+        // Text-only prompt cancellation preserves any completed prefix > 0
+        let text_ids = vec![1, 2, 3, 4, 5];
+        assert_eq!(
+            NemoChonkPipeline::select_cancelled_prefix(&text_ids, &[], 3),
+            Some(vec![1, 2, 3])
+        );
     }
 }

@@ -643,6 +643,28 @@ impl SlotPool {
             .collect()
     }
 
+    /// Non-blocking peek used by multi-replica routers to find `(free_slots, best_live_match_len)`
+    /// without mutating slot state. Checks free slots first, then all slots (so busy cache owners
+    /// can still be identified when all replicas are saturated).
+    pub fn peek_best_prefix_match(&self, prompt_ids: &[i32], image_token_id: i32) -> (usize, usize) {
+        let g = self.inner.lock().unwrap();
+        let free_cnt = g.free.len();
+        let mut best_free = 0usize;
+        for &slot_id in &g.free {
+            let m = g.caches[slot_id].best_match(prompt_ids, false, image_token_id);
+            best_free = best_free.max(m.matched_len());
+        }
+        if free_cnt > 0 {
+            return (free_cnt, best_free);
+        }
+        let mut best_any = 0usize;
+        for st in &g.caches {
+            let m = st.best_match(prompt_ids, false, image_token_id);
+            best_any = best_any.max(m.matched_len());
+        }
+        (0, best_any)
+    }
+
     /// Clear all stored KV prefix metadata across every slot (used when live weights
     /// change via LoRA load/unload so stale KV caches are never reused).
     pub fn invalidate_all_caches(&self) {

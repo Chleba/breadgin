@@ -166,6 +166,9 @@ enum Cmd {
         /// Sandbox isolation policy for `-verify` / `/v1/code/verify`: auto (Landlock+Seccomp+rlimit), strict, or off
         #[arg(long, env = "GLM5_SANDBOX", default_value = "auto")]
         sandbox: String,
+        /// NemoChonk multi-GPU parallelism topology: auto (2x PP2 on 4x64G), pp4, dp2-pp2, or dp4
+        #[arg(long, env = "NEMOCHONK_PARALLEL", default_value = "auto")]
+        parallel: String,
     },
 }
 
@@ -2137,7 +2140,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
         Cmd::Serve {
             model_dir, lora_dir, dflash2_dir, no_dflash2, no_vision, host, port, served_model_name,
             max_seq_len, gpu_memory_utilization, max_num_seqs, max_chunk_tokens, profiler, sandbox,
-            drafter, mtp_k,
+            drafter, mtp_k, parallel,
         } => {
             if nemochonk_server::is_nemochonk_model_dir(&model_dir) {
                 if no_vision {
@@ -2149,6 +2152,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 return nemochonk_server::run_nemochonk_server(
                     &model_dir,
                     lora_dir.as_deref(),
+                    &parallel,
                     &host,
                     port,
                     served_model_name,

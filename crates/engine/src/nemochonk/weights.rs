@@ -18,6 +18,75 @@ pub const N_SLOTS: usize = 72;
 /// - Stage 2: slots 38..56 (10 blocks: 8 GDP, 2 DSA, 8 MoE, 0 dense)
 /// - Stage 3: slots 56..72 ( 9 blocks: 7 GDP, 2 DSA, 5 MoE, 2 dense) + LM head + MTP (1 DSA + 1 MoE)
 pub const PP4_SPLITS: [usize; 4] = [20, 18, 18, 16];
+/// Balanced, decoder-block-aligned PP2 split for 2-GPU replicas (`2x PP2` on 4 GPUs):
+/// - Stage 0: slots  0..38 (21 blocks: 17 GDP, 4 DSA, 15 MoE, 2 dense) + tok_embeddings + ViT (~27.5 GiB)
+/// - Stage 1: slots 38..72 (19 blocks: 15 GDP, 4 DSA, 13 MoE, 2 dense) + LM head + W4 + MTP (~27.8 GiB)
+pub const PP2_SPLITS: [usize; 2] = [38, 34];
+/// Single-GPU PP1 split (`4x DP1` on 4 GPUs, zero PCIe hops):
+/// - Stage 0: slots  0..72 (all 40 blocks + tok_embeddings + LM head + W4 + MTP; ~54.9 GiB)
+pub const PP1_SPLITS: [usize; 1] = [72];
+
+/// Parallelism topology for NemoChonk across available GPUs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParallelTopology {
+    /// 1 replica across 4 GPUs (`[20, 18, 18, 16]`).
+    Pp4,
+    /// 2 independent PP2 replicas across 4 GPUs (`[0,1]` and `[2,3]`, `[38, 34]` each).
+    Dp2Pp2,
+    /// 4 independent single-GPU replicas (`[0]`, `[1]`, `[2]`, `[3]`, `[72]` each, 0 PCIe hops).
+    Dp4,
+}
+
+impl ParallelTopology {
+    pub fn splits(self) -> &'static [usize] {
+        match self {
+            ParallelTopology::Pp4 => &PP4_SPLITS,
+            ParallelTopology::Dp2Pp2 => &PP2_SPLITS,
+            ParallelTopology::Dp4 => &PP1_SPLITS,
+        }
+    }
+
+    pub fn replica_devices(self) -> Vec<Vec<i32>> {
+        match self {
+            ParallelTopology::Pp4 => vec![vec![0, 1, 2, 3]],
+            ParallelTopology::Dp2Pp2 => vec![vec![0, 1], vec![2, 3]],
+            ParallelTopology::Dp4 => vec![vec![0], vec![1], vec![2], vec![3]],
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ParallelTopology::Pp4 => "pp4",
+            ParallelTopology::Dp2Pp2 => "dp2-pp2",
+            ParallelTopology::Dp4 => "dp4",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pp4" | "1xpp4" => Ok(ParallelTopology::Pp4),
+            "dp2-pp2" | "dp2pp2" | "2xpp2" | "pp2" => Ok(ParallelTopology::Dp2Pp2),
+            "dp4" | "4xdp1" | "dp4-pp1" | "pp1" => Ok(ParallelTopology::Dp4),
+            other => Err(format!(
+                "unsupported --parallel '{}' (expected: pp4, dp2-pp2, dp4, auto)",
+                other
+            )),
+        }
+    }
+}
+
+/// Choose canonical slot splits for `num_stages` ∈ {1, 2, 4}.
+pub fn splits_for_num_stages(num_stages: usize) -> Result<&'static [usize], String> {
+    match num_stages {
+        1 => Ok(&PP1_SPLITS),
+        2 => Ok(&PP2_SPLITS),
+        4 => Ok(&PP4_SPLITS),
+        other => Err(format!(
+            "unsupported NemoChonk pipeline depth {} (expected 1, 2, or 4)",
+            other
+        )),
+    }
+}
 
 /// Per-slot architecture kind (see `nemochonk::CANONICAL_SLOT_KINDS`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -106,11 +175,11 @@ impl SlotPlan {
         self.kinds.iter().map(|k| k.to_char()).collect()
     }
 
-    /// Pipeline stage owning `slot` under the balanced 20/16/16/20 split.
-    pub fn stage_of_slot(slot: usize) -> usize {
+    /// Pipeline stage owning `slot` under arbitrary stage splits.
+    pub fn stage_of_slot_with(splits: &[usize], slot: usize) -> usize {
         assert!(slot < N_SLOTS);
         let mut acc = 0;
-        for (stage, size) in PP4_SPLITS.iter().enumerate() {
+        for (stage, size) in splits.iter().enumerate() {
             acc += size;
             if slot < acc {
                 return stage;
@@ -119,10 +188,20 @@ impl SlotPlan {
         unreachable!()
     }
 
-    /// Slot range [start, end) owned by `stage`.
+    /// Slot range `[start, end)` owned by `stage` under arbitrary stage splits.
+    pub fn slots_for_stage_with(splits: &[usize], stage: usize) -> (usize, usize) {
+        let start: usize = splits[..stage].iter().sum();
+        (start, start + splits[stage])
+    }
+
+    /// Pipeline stage owning `slot` under the balanced PP4 split.
+    pub fn stage_of_slot(slot: usize) -> usize {
+        Self::stage_of_slot_with(&PP4_SPLITS, slot)
+    }
+
+    /// Slot range [start, end) owned by `stage` under PP4.
     pub fn slots_for_stage(stage: usize) -> (usize, usize) {
-        let start: usize = PP4_SPLITS[..stage].iter().sum();
-        (start, start + PP4_SPLITS[stage])
+        Self::slots_for_stage_with(&PP4_SPLITS, stage)
     }
 }
 
@@ -516,5 +595,41 @@ mod tests {
         // 60861 total tensors = assigned + deferred
         let assigned: usize = a.stages.iter().map(|s| s.len()).sum();
         assert_eq!(assigned + a.deferred.len(), wm.len());
+    }
+
+    #[test]
+    fn pp1_pp2_pp4_splits_and_lora_stage_mapping() {
+        use crate::nemochonk::lora::LoraTarget;
+
+        for depth in [1usize, 2, 4] {
+            let splits = splits_for_num_stages(depth).unwrap();
+            assert_eq!(splits.len(), depth);
+            let total: usize = splits.iter().sum();
+            assert_eq!(total, N_SLOTS, "PP{} splits must sum to {}", depth, N_SLOTS);
+
+            let mut covered = vec![false; N_SLOTS];
+            for st in 0..depth {
+                let (lo, hi) = SlotPlan::slots_for_stage_with(splits, st);
+                assert!(lo < hi && hi <= N_SLOTS);
+                for slot in lo..hi {
+                    assert_eq!(SlotPlan::stage_of_slot_with(splits, slot), st);
+                    assert_eq!(LoraTarget::GdpWq(slot).stage_idx_with_splits(splits), st);
+                    assert_eq!(LoraTarget::DsaWq(slot).stage_idx_with_splits(splits), st);
+                    assert!(!covered[slot]);
+                    covered[slot] = true;
+                }
+            }
+            assert!(covered.iter().all(|&c| c));
+            // MTP targets always land on the last stage (depth - 1)
+            assert_eq!(LoraTarget::MtpLinear.stage_idx_with_splits(splits), depth - 1);
+            assert_eq!(LoraTarget::MtpDsaWq.stage_idx_with_splits(splits), depth - 1);
+        }
+
+        // Topology parsing
+        assert_eq!(ParallelTopology::parse("pp4").unwrap(), ParallelTopology::Pp4);
+        assert_eq!(ParallelTopology::parse("dp2-pp2").unwrap(), ParallelTopology::Dp2Pp2);
+        assert_eq!(ParallelTopology::parse("2xpp2").unwrap(), ParallelTopology::Dp2Pp2);
+        assert_eq!(ParallelTopology::parse("dp4").unwrap(), ParallelTopology::Dp4);
+        assert!(ParallelTopology::parse("invalid").is_err());
     }
 }

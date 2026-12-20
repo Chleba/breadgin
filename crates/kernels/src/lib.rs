@@ -814,6 +814,18 @@ extern "C" {
         s: i32, h: i32, d_k: i32, d_v: i32, num_hh: i32,
     ) -> i32;
 
+    pub fn nemochonk_causal_conv1d_silu_k4_prefill_bf16(
+        x_in_bf16: *const c_void, weight_bf16: *const c_void, conv_state_bf16: *mut c_void,
+        x_out_bf16: *mut c_void, s: i32, c: i32,
+    ) -> i32;
+
+    pub fn nemochonk_gdp_recurrent_wy_bf16(
+        q_bf16: *const c_void, k_bf16: *const c_void, v_bf16: *const c_void,
+        g_f32: *const f32, beta_f32: *const f32,
+        state_f32: *mut f32, wy_scratch: *mut c_void, wy_max_chunks: i32, out_bf16: *mut c_void,
+        s: i32, h: i32, d_k: i32, d_v: i32, num_hh: i32,
+    ) -> i32;
+
     pub fn nemochonk_gdp_recurrent_spec_d_bf16(
         q_bf16: *const c_void, k_bf16: *const c_void, v_bf16: *const c_void,
         g_f32: *const f32, beta_f32: *const f32,
@@ -875,7 +887,7 @@ extern "C" {
 
     pub fn nemochonk_dsa_indexer_topk_dev_bf16(
         q_idx_bf16: *const c_void, weights_raw_bf16: *const c_void, k_idx_cache_bf16: *const c_void,
-        topk_indices_out: *mut i32, scratch_scores_f32: *mut f32,
+        topk_indices_out: *mut i32, scratch_scores_f32: *mut f32, scratch_work_i32: *mut i32,
         s: i32, d_past_len: *const i32, stride_scores: i32, n_heads: i32, head_dim: i32, topk: i32,
     ) -> i32;
 
