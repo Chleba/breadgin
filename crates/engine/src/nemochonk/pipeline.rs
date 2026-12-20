@@ -163,15 +163,85 @@ fn choose_adaptive_k(ema_acc: f64, ema_rej: f64) -> usize {
 }
 
 #[derive(Clone, Copy)]
+struct GpuSampleCfg {
+    temperature: f32,
+    min_p: f32,
+    top_k: i32,
+    top_p: f32,
+    repetition_penalty: f32,
+    recent: [i32; 64],
+    recent_len: usize,
+    seeds: [u64; MTP_MAX_VERIFY],
+    /// True when MTP drafted stochastically (MtpSlotState holds d_draft_logits/q_meta on Stage 3)
+    stochastic_reject: bool,
+    draft_ids: [i32; MTP_MAX_DEPTH],
+    /// Seed base for the next stochastic MTP draft step inside fused Stage-3 verify+draft
+    next_draft_seed: u64,
+}
+
+#[inline]
+fn next_rng_u64(state: &mut u64) -> u64 {
+    *state = state
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+    z ^ (z >> 31)
+}
+
+fn make_gpu_sample_cfg(
+    params: &SamplingParams,
+    recent: &[i32],
+    rng_state: &mut u64,
+    s: usize,
+    stochastic_reject: bool,
+    draft_ids: [i32; MTP_MAX_DEPTH],
+) -> GpuSampleCfg {
+    let mut uniq = [0i32; 64];
+    let mut n_uniq = 0usize;
+    if (params.repetition_penalty - 1.0).abs() > 1e-4 {
+        let start = recent.len().saturating_sub(64);
+        for &tok in &recent[start..] {
+            if !uniq[..n_uniq].contains(&tok) && n_uniq < 64 {
+                uniq[n_uniq] = tok;
+                n_uniq += 1;
+            }
+        }
+    }
+    let mut seeds = [0u64; MTP_MAX_VERIFY];
+    for i in 0..s.min(MTP_MAX_VERIFY) {
+        seeds[i] = next_rng_u64(rng_state);
+    }
+    let next_draft_seed = next_rng_u64(rng_state);
+    let is_greedy = params.is_greedy();
+    GpuSampleCfg {
+        temperature: if is_greedy { 1e-5 } else { params.temperature.max(1e-5) },
+        min_p: if is_greedy { 0.0 } else { params.min_p.clamp(0.0, 0.99) },
+        top_k: if is_greedy { 1 } else { params.top_k as i32 },
+        top_p: if is_greedy { 1.0 } else { params.top_p.clamp(0.01, 1.0) },
+        repetition_penalty: params.repetition_penalty,
+        recent: uniq,
+        recent_len: n_uniq,
+        seeds,
+        stochastic_reject: stochastic_reject && !is_greedy,
+        draft_ids,
+        next_draft_seed,
+    }
+}
+
+#[derive(Clone, Copy)]
 struct FusedDraftPlan {
     verify_toks: [i32; MTP_MAX_VERIFY],
-    s: usize, // k + 1 (4, 6, or 8)
+    s: usize, // k + 1 (4, 5, ...)
     ema_acc: f64,
     ema_rej: f64,
     max_emit: usize,
     eos_id: i32,
     seq_len_before: usize,
     max_seq: usize,
+    /// Some(cfg) for GPU-sampled / stochastic rejection verification; None for exact greedy argmax
+    sample_cfg: Option<GpuSampleCfg>,
 }
 
 struct PendingVerify {
@@ -190,6 +260,7 @@ enum StepOutput {
     VerifyArgmax([i32; MTP_MAX_VERIFY]),
     VerifyAndDraft {
         target_toks: [i32; MTP_MAX_VERIFY],
+        accepted_count: usize,
         next_drafts: Option<[i32; MTP_MAX_DEPTH]>,
         next_k: usize,
     },
@@ -387,6 +458,7 @@ enum StageMsg {
         feed_tokens: Vec<i32>,
         from_verify_h: bool,
         k: usize, // 2..=7
+        stochastic: Option<GpuSampleCfg>,
         reply: mpsc::SyncSender<Result<StepOutput, String>>,
     },
     CommitSpec {
@@ -421,11 +493,23 @@ enum StageMsg {
     Shutdown,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum WantOutput {
     None,
     Argmax,
     Logits,
+    GpuSample(GpuSampleCfg),
+}
+
+impl WantOutput {
+    #[inline]
+    fn is_none(&self) -> bool {
+        matches!(self, WantOutput::None)
+    }
+    #[inline]
+    fn is_argmax(&self) -> bool {
+        matches!(self, WantOutput::Argmax)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1219,7 +1303,7 @@ impl NemoChonkPipeline {
         want_output: WantOutput,
         fused_draft: Option<FusedDraftPlan>,
     ) -> Result<StepOutput, String> {
-        let can_batch = want_output == WantOutput::Argmax
+        let can_batch = (want_output.is_argmax() || matches!(want_output, WantOutput::GpuSample(_)))
             && fused_draft.is_some()
             && self.sched.active_decoders() >= 2;
         if !can_batch {
@@ -1303,6 +1387,7 @@ impl NemoChonkPipeline {
         feed_tokens: &[i32],
         from_verify_h: bool,
         k: usize,
+        stochastic: Option<GpuSampleCfg>,
     ) -> Result<[i32; MTP_MAX_DEPTH], String> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.stage_txs[3]
@@ -1311,6 +1396,7 @@ impl NemoChonkPipeline {
                 feed_tokens: feed_tokens.to_vec(),
                 from_verify_h,
                 k,
+                stochastic,
                 reply: tx,
             })
             .map_err(|_| "stage 3 closed".to_string())?;
@@ -1748,15 +1834,12 @@ impl NemoChonkPipeline {
             Ordering::Relaxed,
         );
         let finish_reason;
-        let want_decode = if params.is_greedy() && (params.repetition_penalty - 1.0).abs() <= 1e-4 {
-            WantOutput::Argmax
-        } else {
-            WantOutput::Logits
-        };
+        let is_pure_greedy =
+            params.is_greedy() && (params.repetition_penalty - 1.0).abs() <= 1e-4;
         let mut spec_steps = 0usize;
         let mut accepted_drafts = 0usize;
 
-        // Adaptive MTP speculative decoding (K ∈ {3, 5, 7}, up to 8 tokens verified per target pass!)
+        // Adaptive MTP speculative decoding (greedy OR exact Leviathan stochastic rejection on GPU!)
         let use_mtp = self.has_mtp
             && prefill.has_dflash
             && max_new >= 2
@@ -1788,7 +1871,25 @@ impl NemoChonkPipeline {
                     sl_tel.cur_k.store(cur_k, Ordering::Relaxed);
 
                     // Initial MTP draft: feed (first_tok, H_target[L-1]) -> [d1..d_k]
-                    let mut drafts = self.mtp_draft(slot.meta.slot_id, &[next_tok], false, cur_k)?;
+                    let init_stoch = if !params.is_greedy() {
+                        Some(make_gpu_sample_cfg(
+                            params,
+                            &recent,
+                            &mut rng_state,
+                            cur_k,
+                            false,
+                            [0; MTP_MAX_DEPTH],
+                        ))
+                    } else {
+                        None
+                    };
+                    let mut drafts = self.mtp_draft(
+                        slot.meta.slot_id,
+                        &[next_tok],
+                        false,
+                        cur_k,
+                        init_stoch,
+                    )?;
                     let mut cur_base = next_tok;
                     let mut prev_accept: i32 = 0;
 
@@ -1813,20 +1914,31 @@ impl NemoChonkPipeline {
                             verify_toks[1 + i] = drafts[i];
                         }
 
-                        let fused_plan = if want_decode == WantOutput::Argmax {
-                            Some(FusedDraftPlan {
-                                verify_toks,
-                                s: s_ver,
-                                ema_acc,
-                                ema_rej,
-                                max_emit: max_new - gen_ids.len(),
-                                eos_id: NEMOCHONK_EOS_ID,
-                                seq_len_before: slot.meta.seq_len,
-                                max_seq: self.max_seq_per_slot,
-                            })
+                        let (want_step, sample_cfg) = if is_pure_greedy {
+                            (WantOutput::Argmax, None)
                         } else {
-                            None
+                            let scfg = make_gpu_sample_cfg(
+                                params,
+                                &recent,
+                                &mut rng_state,
+                                s_ver,
+                                !params.is_greedy(),
+                                drafts,
+                            );
+                            (WantOutput::GpuSample(scfg), Some(scfg))
                         };
+
+                        let fused_plan = Some(FusedDraftPlan {
+                            verify_toks,
+                            s: s_ver,
+                            ema_acc,
+                            ema_rej,
+                            max_emit: max_new - gen_ids.len(),
+                            eos_id: NEMOCHONK_EOS_ID,
+                            seq_len_before: slot.meta.seq_len,
+                            max_seq: self.max_seq_per_slot,
+                            sample_cfg,
+                        });
 
                         let v_out = self.run_verify(
                             slot.meta.slot_id,
@@ -1834,24 +1946,31 @@ impl NemoChonkPipeline {
                             verify_toks,
                             slot.meta.seq_len,
                             prev_accept,
-                            want_decode,
+                            want_step,
                             fused_plan,
                         )?;
                         spec_steps += 1;
 
                         let mut precomputed_next: Option<([i32; MTP_MAX_DEPTH], usize)> = None;
-                        let target_toks: [i32; MTP_MAX_VERIFY] = match v_out {
+                        let (target_toks, a): ([i32; MTP_MAX_VERIFY], usize) = match v_out {
                             StepOutput::VerifyAndDraft {
                                 target_toks,
+                                accepted_count,
                                 next_drafts,
                                 next_k,
                             } => {
                                 if let Some(nd) = next_drafts {
                                     precomputed_next = Some((nd, next_k));
                                 }
-                                target_toks
+                                (target_toks, accepted_count)
                             }
-                            StepOutput::VerifyArgmax(arr) => arr,
+                            StepOutput::VerifyArgmax(arr) => {
+                                let mut acc = 0usize;
+                                while acc < cur_k && drafts[acc] == arr[acc] {
+                                    acc += 1;
+                                }
+                                (arr, acc)
+                            }
                             StepOutput::VerifyLogits(all_logits) => {
                                 let v_size = self.config.vocab_size;
                                 let mut arr = [0i32; MTP_MAX_VERIFY];
@@ -1874,16 +1993,15 @@ impl NemoChonkPipeline {
                                         break;
                                     }
                                 }
-                                arr
+                                let mut acc = 0usize;
+                                while acc < cur_k && drafts[acc] == arr[acc] {
+                                    acc += 1;
+                                }
+                                (arr, acc)
                             }
                             _ => return Err("unexpected run_verify output".to_string()),
                         };
 
-                        // Count contiguous accepted drafts (0..=cur_k)
-                        let mut a = 0usize;
-                        while a < cur_k && drafts[a] == target_toks[a] {
-                            a += 1;
-                        }
                         let n_adv = a + 1; // 1..=(cur_k + 1) verified tokens
                         let mut emitted = [0i32; MTP_MAX_VERIFY];
                         for i in 0..a {
@@ -1960,11 +2078,24 @@ impl NemoChonkPipeline {
                             cur_k = nk;
                         } else {
                             cur_k = choose_adaptive_k(ema_acc, ema_rej);
+                            let next_stoch = if !params.is_greedy() {
+                                Some(make_gpu_sample_cfg(
+                                    params,
+                                    &recent,
+                                    &mut rng_state,
+                                    cur_k,
+                                    false,
+                                    [0; MTP_MAX_DEPTH],
+                                ))
+                            } else {
+                                None
+                            };
                             drafts = self.mtp_draft(
                                 slot.meta.slot_id,
                                 &emitted[..n_adv],
                                 true,
                                 cur_k,
+                                next_stoch,
                             )?;
                         }
                         sl_tel.cur_k.store(cur_k, Ordering::Relaxed);
@@ -1995,12 +2126,24 @@ impl NemoChonkPipeline {
                     break;
                 }
 
+                let want_s1 = if is_pure_greedy {
+                    WantOutput::Argmax
+                } else {
+                    WantOutput::GpuSample(make_gpu_sample_cfg(
+                        params,
+                        &recent,
+                        &mut rng_state,
+                        1,
+                        false,
+                        [0; MTP_MAX_DEPTH],
+                    ))
+                };
                 let step_out = self.run_chunk(
                     slot.meta.slot_id,
                     &[next_tok],
                     None,
                     slot.meta.seq_len,
-                    want_decode,
+                    want_s1,
                     !prefill.has_images,
                 )?;
                 slot.meta.seq_len += 1;
@@ -2136,7 +2279,7 @@ fn stage_worker_loop(
     // Pinned host staging buffer (256 bytes = 64 i32s):
     // [0..2]=past_len[2], [2..4]=prev_accept[2], [4..20]=tokens[16],
     // [20..36]=argmax_out[16], [36..44]=mtp_past[8]
-    let h_scalars = HostPinnedBuf::alloc(256).expect("alloc pinned scalars");
+    let h_scalars = HostPinnedBuf::alloc(1024).expect("alloc pinned scalars");
 
     while let Ok(msg) = rx.recv() {
         match msg {
@@ -2204,8 +2347,8 @@ fn stage_worker_loop(
                                 stage.mtp_scratch.as_ref(),
                                 mtp_tail_tokens.as_ref(),
                             ) {
-                                let mtp_slot = &mut stage.mtp_slots[slot_id];
-                                let fh_ptr = mtp_slot.h_verify.ptr;
+                                let fh_ptr = stage.mtp_slots[slot_id].h_verify.ptr;
+                                let h_last_ptr = stage.mtp_slots[slot_id].h_last_target.ptr;
                                 if !tail.is_empty() {
                                     let t_bytes = unsafe {
                                         std::slice::from_raw_parts(
@@ -2214,21 +2357,24 @@ fn stage_worker_loop(
                                         )
                                     };
                                     mtp_sc.d_tok_ids.copy_from_host_async(t_bytes)?;
+                                    let side = stage.side_exec();
+                                    let cur_past = stage.mtp_slots[slot_id].past_len;
                                     run_mtp_forward(
                                         &stage.cublas,
                                         mtp,
-                                        mtp_slot,
+                                        &stage.mtp_slots[slot_id],
                                         mtp_sc,
                                         &stage.scratch,
                                         mtp_sc.d_tok_ids.ptr as *const i32,
                                         fh_ptr,
                                         mtp_sc.out_h.ptr,
                                         tail.len(),
-                                        mtp_slot.past_len,
+                                        cur_past,
                                         None,
+                                        Some(&side),
                                         &cfg,
                                     )?;
-                                    mtp_slot.past_len += tail.len();
+                                    stage.mtp_slots[slot_id].past_len += tail.len();
                                 }
                                 let src_last = unsafe {
                                     (fh_ptr as *const u8).add(step_idx * d * 2) as *const _
@@ -2236,7 +2382,7 @@ fn stage_worker_loop(
                                 check(
                                     unsafe {
                                         glm5_memcpy_d2d_async(
-                                            mtp_slot.h_last_target.ptr,
+                                            h_last_ptr,
                                             src_last,
                                             d * 2,
                                         )
@@ -2254,6 +2400,7 @@ fn stage_worker_loop(
                 feed_tokens,
                 from_verify_h,
                 k,
+                stochastic,
                 reply,
             } => {
                 let res = run_mtp_draft_on_stage3(
@@ -2262,6 +2409,7 @@ fn stage_worker_loop(
                     &feed_tokens,
                     from_verify_h,
                     k,
+                    stochastic.as_ref(),
                     &h_scalars,
                     &cfg,
                     &telemetry,
@@ -2347,7 +2495,7 @@ fn stage_worker_loop(
                     }
 
                     let g_idx = s - 1;
-                    let need_argmax = stage.stage_idx == 3 && want_output == WantOutput::Argmax;
+                    let need_argmax = stage.stage_idx == 3 && want_output.is_argmax();
                     let need_capture = {
                         let sc = &stage.slots[slot_id];
                         if need_argmax {
@@ -2530,6 +2678,7 @@ fn stage_worker_loop(
                                 &mut stage,
                                 slot_id,
                                 out,
+                                None,
                                 &plan,
                                 &h_scalars,
                                 &cfg,
@@ -2537,6 +2686,44 @@ fn stage_worker_loop(
                             )
                         } else {
                             Ok(StepOutput::VerifyArgmax(out))
+                        }
+                    } else if let WantOutput::GpuSample(scfg) = want_output {
+                        let extra_toks = fused_draft.as_ref().map(|p| &p.verify_toks[..s]);
+                        let (out, acc_cnt) = run_gpu_sample_verify_on_stage3(
+                            &stage,
+                            slot_id,
+                            s,
+                            0,
+                            &scfg,
+                            extra_toks,
+                            &h_scalars,
+                            &cfg,
+                        )?;
+                        if got_prev {
+                            prev_link.as_ref().unwrap().release_read(buf_idx);
+                            got_prev = false;
+                        }
+                        telemetry.stages[stage.stage_idx]
+                            .last_step_us
+                            .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        if let Some(plan) = fused_draft {
+                            maybe_run_fused_draft(
+                                &mut stage,
+                                slot_id,
+                                out,
+                                Some(acc_cnt),
+                                &plan,
+                                &h_scalars,
+                                &cfg,
+                                &telemetry,
+                            )
+                        } else {
+                            Ok(StepOutput::VerifyAndDraft {
+                                target_toks: out,
+                                accepted_count: acc_cnt,
+                                next_drafts: None,
+                                next_k: 0,
+                            })
                         }
                     } else {
                         stage.stream.sync()?;
@@ -2658,7 +2845,12 @@ fn stage_worker_loop(
                         )?;
                     }
 
-                    let g_key = (slot_ids[0], slot_ids[1], s_each, true);
+                    let any_sample = stage.stage_idx == 3
+                        && fused_drafts
+                            .as_ref()
+                            .map_or(false, |p| p[0].sample_cfg.is_some() || p[1].sample_cfg.is_some());
+                    let b2_argmax = !any_sample;
+                    let g_key = (slot_ids[0], slot_ids[1], s_each, b2_argmax);
                     if !stage.batch2_graphs.contains_key(&g_key) {
                         stage.stream.sync()?;
                         if stage.batch2_graphs.len() >= 16 {
@@ -2765,17 +2957,19 @@ fn stage_worker_loop(
                                     },
                                     "nc_b2_lm_head_g",
                                 )?;
-                                check(
-                                    unsafe {
-                                        glm5_argmax_batch_f32_dev(
-                                            d_logits.ptr as *const f32,
-                                            s_total as i32,
-                                            cfg.vocab_size as i32,
-                                            d_am.ptr as *mut i32,
-                                        )
-                                    },
-                                    "nc_b2_argmax_g",
-                                )?;
+                                if b2_argmax {
+                                    check(
+                                        unsafe {
+                                            glm5_argmax_batch_f32_dev(
+                                                d_logits.ptr as *const f32,
+                                                s_total as i32,
+                                                cfg.vocab_size as i32,
+                                                d_am.ptr as *mut i32,
+                                            )
+                                        },
+                                        "nc_b2_argmax_g",
+                                    )?;
+                                }
                             }
                             Ok(())
                         })?;
@@ -2810,7 +3004,7 @@ fn stage_worker_loop(
                             .last_step_us
                             .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
                         Ok((StepOutput::None, StepOutput::None))
-                    } else {
+                    } else if b2_argmax {
                         let d_am = stage.d_argmax.as_ref().unwrap();
                         check(
                             unsafe {
@@ -2833,10 +3027,79 @@ fn stage_worker_loop(
                             .last_step_us
                             .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
                         let plans = fused_drafts.unwrap();
+                        maybe_run_fused_draft_batch2_greedy(
+                            &mut stage,
+                            slot_ids,
+                            [out0, out1],
+                            &plans,
+                            &h_scalars,
+                            &cfg,
+                            &telemetry,
+                        )
+                    } else {
+                        let plans = fused_drafts.unwrap();
+                        let mut outs = [[0i32; MTP_MAX_VERIFY]; 2];
+                        let mut accs: [Option<usize>; 2] = [None, None];
+                        for bi in 0..2 {
+                            let row_off = bi * s_each;
+                            if let Some(scfg) = plans[bi].sample_cfg {
+                                let (toks_b, acc_b) = run_gpu_sample_verify_on_stage3(
+                                    &stage,
+                                    slot_ids[bi],
+                                    s_each,
+                                    row_off,
+                                    &scfg,
+                                    Some(&plans[bi].verify_toks[..s_each]),
+                                    &h_scalars,
+                                    &cfg,
+                                )?;
+                                outs[bi] = toks_b;
+                                accs[bi] = Some(acc_b);
+                            } else {
+                                let d_logits = stage.d_logits.as_ref().unwrap();
+                                let d_am = stage.d_argmax.as_ref().unwrap();
+                                let row_ptr = unsafe {
+                                    (d_logits.ptr as *const f32).add(row_off * cfg.vocab_size)
+                                };
+                                check(
+                                    unsafe {
+                                        glm5_argmax_batch_f32_dev(
+                                            row_ptr,
+                                            s_each as i32,
+                                            cfg.vocab_size as i32,
+                                            d_am.ptr as *mut i32,
+                                        )
+                                    },
+                                    "nc_b2_mixed_am",
+                                )?;
+                                check(
+                                    unsafe {
+                                        glm5_memcpy_d2h_async(
+                                            sc_ptr.add(20) as *mut _,
+                                            d_am.ptr,
+                                            s_each * 4,
+                                        )
+                                    },
+                                    "nc_b2_mixed_am_d2h",
+                                )?;
+                                stage.stream.sync()?;
+                                for i in 0..s_each {
+                                    outs[bi][i] = unsafe { *sc_ptr.add(20 + i) };
+                                }
+                            }
+                        }
+                        if got_prev {
+                            prev_link.as_ref().unwrap().release_read(buf_idx);
+                            got_prev = false;
+                        }
+                        telemetry.stages[stage.stage_idx]
+                            .last_step_us
+                            .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
                         let r0 = maybe_run_fused_draft(
                             &mut stage,
                             slot_ids[0],
-                            out0,
+                            outs[0],
+                            accs[0],
                             &plans[0],
                             &h_scalars,
                             &cfg,
@@ -2845,7 +3108,8 @@ fn stage_worker_loop(
                         let r1 = maybe_run_fused_draft(
                             &mut stage,
                             slot_ids[1],
-                            out1,
+                            outs[1],
+                            accs[1],
                             &plans[1],
                             &h_scalars,
                             &cfg,
@@ -2947,7 +3211,7 @@ fn stage_worker_loop(
                     // Fast CUDA-Graph decode path for S == 1 (all 4 stages; 0..1M ctx!)
                     let use_graph = s == 1
                         && img_idx.is_none()
-                        && (stage.stage_idx < 3 || want_output != WantOutput::None);
+                        && (stage.stage_idx < 3 || !want_output.is_none());
                     if use_graph {
                         // Stage 0..3: stage dynamic 4-byte past_len (+ 1 token on stage 0) via pinned DMA
                         let sc_ptr = h_scalars.ptr as *mut i32;
@@ -2985,7 +3249,7 @@ fn stage_worker_loop(
                         }
 
                         // Ensure per-slot S=1 CUDA Graph is captured, then launch in 1 call!
-                        let need_argmax_graph = stage.stage_idx == 3 && want_output == WantOutput::Argmax;
+                        let need_argmax_graph = stage.stage_idx == 3 && want_output.is_argmax();
                         let need_capture = {
                             let sc = &stage.slots[slot_id];
                             if need_argmax_graph {
@@ -3151,6 +3415,21 @@ fn stage_worker_loop(
                             stage.stream.sync()?;
                             let best_id = unsafe { *sc_ptr.add(2) };
                             return Ok(StepOutput::Argmax(best_id));
+                        } else if let WantOutput::GpuSample(scfg) = want_output {
+                            if let Some(toks) = tokens.as_ref() {
+                                sync_mtp_after_target_chunk(&mut stage, slot_id, toks, past_len, &cfg)?;
+                            }
+                            let (out, _) = run_gpu_sample_verify_on_stage3(
+                                &stage,
+                                slot_id,
+                                1,
+                                0,
+                                &scfg,
+                                None,
+                                &h_scalars,
+                                &cfg,
+                            )?;
+                            return Ok(StepOutput::Argmax(out[0]));
                         } else {
                             if let Some(toks) = tokens.as_ref() {
                                 sync_mtp_after_target_chunk(&mut stage, slot_id, toks, past_len, &cfg)?;
@@ -3325,7 +3604,7 @@ fn stage_worker_loop(
                                 stage.stream.sync()?;
                                 Ok(StepOutput::None)
                             }
-                            WantOutput::Argmax | WantOutput::Logits => {
+                            WantOutput::Argmax | WantOutput::Logits | WantOutput::GpuSample(_) => {
                                 let readout = stage.readout_logit.as_ref().unwrap();
                                 let fnorm = stage.final_norm.as_ref().unwrap();
                                 let fh = stage.d_final_h.as_ref().unwrap();
@@ -3373,7 +3652,7 @@ fn stage_worker_loop(
                                     "nc_lm_head",
                                 )?;
 
-                                if want_output == WantOutput::Argmax {
+                                if want_output.is_argmax() {
                                     let mut best_id = 0i32;
                                     let d_am = stage.d_argmax.as_ref().unwrap();
                                     check(
@@ -3390,6 +3669,18 @@ fn stage_worker_loop(
                                     )?;
                                     stage.stream.sync()?;
                                     Ok(StepOutput::Argmax(best_id))
+                                } else if let WantOutput::GpuSample(scfg) = want_output {
+                                    let (out, _) = run_gpu_sample_verify_on_stage3(
+                                        &stage,
+                                        slot_id,
+                                        1,
+                                        0,
+                                        &scfg,
+                                        None,
+                                        &h_scalars,
+                                        &cfg,
+                                    )?;
+                                    Ok(StepOutput::Argmax(out[0]))
                                 } else {
                                     stage.stream.sync()?;
                                     let mut host_logits = vec![0.0f32; cfg.vocab_size];
@@ -3449,63 +3740,279 @@ fn sync_mtp_after_target_chunk(
     }
     let d = cfg.dim;
     let fh = stage.d_final_h.as_ref().unwrap();
-    let mtp_slot = &mut stage.mtp_slots[slot_id];
+    let h_last_ptr = stage.mtp_slots[slot_id].h_last_target.ptr;
+    let mut cur_past = stage.mtp_slots[slot_id].past_len;
 
     // If continuing past position 0, pair carried H[past_len - 1] with toks[0]
-    if past_len > 0 {
-        let t0 = toks[0].to_le_bytes();
-        mtp_sc.d_tok_ids.copy_from_host_async(&t0)?;
-        run_mtp_forward(
-            &stage.cublas,
-            mtp,
-            mtp_slot,
-            mtp_sc,
-            &stage.scratch,
-            mtp_sc.d_tok_ids.ptr as *const i32,
-            mtp_slot.h_last_target.ptr,
-            mtp_sc.out_h.ptr,
-            1,
-            mtp_slot.past_len,
-            None,
-            cfg,
-        )?;
-        mtp_slot.past_len += 1;
-    }
+    {
+        let side = stage.side_exec();
+        if past_len > 0 {
+            let t0 = toks[0].to_le_bytes();
+            mtp_sc.d_tok_ids.copy_from_host_async(&t0)?;
+            run_mtp_forward(
+                &stage.cublas,
+                mtp,
+                &stage.mtp_slots[slot_id],
+                mtp_sc,
+                &stage.scratch,
+                mtp_sc.d_tok_ids.ptr as *const i32,
+                h_last_ptr,
+                mtp_sc.out_h.ptr,
+                1,
+                cur_past,
+                None,
+                Some(&side),
+                cfg,
+            )?;
+            cur_past += 1;
+        }
 
-    // Pair toks[1..s] with d_final_h[0..s-1]
-    if s > 1 {
-        let tail = &toks[1..s];
-        let t_bytes = unsafe {
-            std::slice::from_raw_parts(tail.as_ptr() as *const u8, tail.len() * 4)
-        };
-        mtp_sc.d_tok_ids.copy_from_host_async(t_bytes)?;
-        run_mtp_forward(
-            &stage.cublas,
-            mtp,
-            mtp_slot,
-            mtp_sc,
-            &stage.scratch,
-            mtp_sc.d_tok_ids.ptr as *const i32,
-            fh.ptr,
-            mtp_sc.out_h.ptr,
-            s - 1,
-            mtp_slot.past_len,
-            None,
-            cfg,
-        )?;
-        mtp_slot.past_len += s - 1;
+        // Pair toks[1..s] with d_final_h[0..s-1]
+        if s > 1 {
+            let tail = &toks[1..s];
+            let t_bytes = unsafe {
+                std::slice::from_raw_parts(tail.as_ptr() as *const u8, tail.len() * 4)
+            };
+            mtp_sc.d_tok_ids.copy_from_host_async(t_bytes)?;
+            run_mtp_forward(
+                &stage.cublas,
+                mtp,
+                &stage.mtp_slots[slot_id],
+                mtp_sc,
+                &stage.scratch,
+                mtp_sc.d_tok_ids.ptr as *const i32,
+                fh.ptr,
+                mtp_sc.out_h.ptr,
+                s - 1,
+                cur_past,
+                None,
+                Some(&side),
+                cfg,
+            )?;
+            cur_past += s - 1;
+        }
     }
+    stage.mtp_slots[slot_id].past_len = cur_past;
 
     // Save last token's target hidden state d_final_h[s - 1] -> mtp_slot.h_last_target
     let last_h = unsafe { (fh.ptr as *const u8).add((s - 1) * d * 2) as *const _ };
     check(
-        unsafe { glm5_memcpy_d2d_async(mtp_slot.h_last_target.ptr, last_h, d * 2) },
+        unsafe { glm5_memcpy_d2d_async(h_last_ptr, last_h, d * 2) },
         "nc_mtp_save_chunk_h",
     )
 }
 
-/// Fully CUDA-Graphed Adaptive MTP drafter (`k ∈ 2..=7`) on Stage 3 using quantized INT8
-/// `output_weight_i8` + fused `nemochonk_lm_head_i8_argmax_bf16` (~0.55 ms/draft token!).
+/// Helper: invoke the Stage-3 draft LM head argmax (W4 group-32 __dp4a by default, or INT8 opt-in).
+#[inline]
+unsafe fn launch_draft_lm_argmax(
+    stage: &NemoChonkStage,
+    x_bf16: *const std::ffi::c_void,
+    out_argmax: *mut i32,
+    s: i32,
+    vocab: i32,
+    dim: i32,
+) -> Result<(), String> {
+    let d_logits = stage.d_logits.as_ref().unwrap();
+    if stage.use_w4_draft {
+        let out_w4 = stage.output_weight_w4.as_ref().unwrap();
+        let out_w4_sc = stage.output_weight_w4_scale.as_ref().unwrap();
+        check(
+            nemochonk_lm_head_w4_argmax_bf16(
+                x_bf16,
+                out_w4.ptr as *const u8,
+                out_w4_sc.ptr,
+                d_logits.ptr,
+                out_argmax,
+                s,
+                vocab,
+                dim,
+            ),
+            "nc_mtp_lm_w4_am",
+        )
+    } else {
+        let out_i8 = stage.output_weight_i8.as_ref().unwrap();
+        let out_sc = stage.output_weight_i8_scale.as_ref().unwrap();
+        check(
+            nemochonk_lm_head_i8_argmax_bf16(
+                x_bf16,
+                out_i8.ptr as *const i8,
+                out_sc.ptr as *const f32,
+                d_logits.ptr,
+                out_argmax,
+                s,
+                vocab,
+                dim,
+            ),
+            "nc_mtp_lm_i8_am",
+        )
+    }
+}
+
+/// GPU-side repetition penalty + batch sampling (or exact Leviathan stochastic rejection sampling!)
+/// on Stage 3 `d_logits[logits_row_off .. logits_row_off + s]`. Zero 4.2 MiB PCIe D2H!
+#[allow(clippy::too_many_arguments)]
+fn run_gpu_sample_verify_on_stage3(
+    stage: &NemoChonkStage,
+    slot_id: usize,
+    s: usize,
+    logits_row_off: usize,
+    scfg: &GpuSampleCfg,
+    verify_toks: Option<&[i32]>,
+    h_scalars: &HostPinnedBuf,
+    cfg: &NemoChonkConfig,
+) -> Result<([i32; MTP_MAX_VERIFY], usize), String> {
+    let v = cfg.vocab_size;
+    let d_logits = stage.d_logits.as_ref().unwrap();
+    let d_scratch = stage.d_sample_scratch.as_ref().unwrap();
+    let d_seeds = stage.d_sample_seeds.as_ref().unwrap();
+    let d_recent = stage.d_sample_recent.as_ref().unwrap();
+    let d_extra = stage.d_sample_extra_toks.as_ref().unwrap();
+    let d_out_toks = stage.d_sample_out_toks.as_ref().unwrap();
+    let d_accepted = stage.d_sample_accepted.as_ref().unwrap();
+
+    // Stage seeds + recent + extra_toks in pinned h_scalars (bytes 256..768)
+    let h_base = h_scalars.ptr as *mut u8;
+    unsafe {
+        let seeds_h = h_base.add(256) as *mut u64;
+        for i in 0..s {
+            *seeds_h.add(i) = scfg.seeds[i];
+        }
+        check(
+            glm5_memcpy_h2d_async(d_seeds.ptr, seeds_h as *const _, s * 8),
+            "nc_samp_seeds_h2d",
+        )?;
+        let use_rep = (scfg.repetition_penalty - 1.0).abs() > 1e-4;
+        if use_rep {
+            if scfg.recent_len > 0 {
+                let rec_h = h_base.add(384) as *mut i32;
+                std::ptr::copy_nonoverlapping(scfg.recent.as_ptr(), rec_h, scfg.recent_len);
+                check(
+                    glm5_memcpy_h2d_async(d_recent.ptr, rec_h as *const _, scfg.recent_len * 4),
+                    "nc_samp_rec_h2d",
+                )?;
+            }
+            let extra_ptr = if let Some(vt) = verify_toks {
+                if vt.len() > 1 {
+                    // For verify row t > 0, tokens vt[1..=t] were emitted before row t
+                    let ext_h = h_base.add(640) as *mut i32;
+                    for i in 0..(vt.len() - 1) {
+                        *ext_h.add(i) = vt[1 + i];
+                    }
+                    check(
+                        glm5_memcpy_h2d_async(d_extra.ptr, ext_h as *const _, (vt.len() - 1) * 4),
+                        "nc_samp_ext_h2d",
+                    )?;
+                    d_extra.ptr as *const i32
+                } else {
+                    std::ptr::null()
+                }
+            } else {
+                std::ptr::null()
+            };
+            let logits_ptr = (d_logits.ptr as *mut f32).add(logits_row_off * v);
+            check(
+                nemochonk_apply_rep_penalty_f32_dev(
+                    logits_ptr,
+                    d_recent.ptr as *const i32,
+                    scfg.recent_len as i32,
+                    extra_ptr,
+                    s as i32,
+                    v as i32,
+                    scfg.repetition_penalty,
+                ),
+                "nc_samp_rep_pen",
+            )?;
+        }
+
+        let logits_ptr = (d_logits.ptr as *const f32).add(logits_row_off * v);
+        let do_reject = scfg.stochastic_reject && s > 1 && stage.mtp_slots.get(slot_id).is_some();
+        if do_reject {
+            let ms = &stage.mtp_slots[slot_id];
+            let num_drafts = (s - 1) as i32;
+            check(
+                nemochonk_spec_reject_sample_f32_dev(
+                    logits_ptr,
+                    ms.d_draft_logits.ptr as *const f32,
+                    ms.d_draft_ids.ptr as *const i32,
+                    ms.d_draft_q_meta.ptr as *const f32,
+                    ms.d_draft_q_tid.ptr as *const i32,
+                    d_scratch.ptr,
+                    s as i32,
+                    num_drafts,
+                    v as i32,
+                    scfg.temperature,
+                    scfg.min_p,
+                    scfg.top_k,
+                    scfg.top_p,
+                    d_seeds.ptr as *const u64,
+                    d_out_toks.ptr as *mut i32,
+                    d_accepted.ptr as *mut i32,
+                ),
+                "nc_samp_spec_reject",
+            )?;
+            let out_h = h_base.add(704) as *mut i32;
+            let acc_h = h_base.add(768) as *mut i32;
+            check(
+                glm5_memcpy_d2h_async(out_h as *mut _, d_out_toks.ptr, s * 4),
+                "nc_samp_out_d2h",
+            )?;
+            check(
+                glm5_memcpy_d2h_async(acc_h as *mut _, d_accepted.ptr, (s - 1) * 4),
+                "nc_samp_acc_d2h",
+            )?;
+            stage.stream.sync()?;
+            let mut out = [0i32; MTP_MAX_VERIFY];
+            for i in 0..s {
+                out[i] = *out_h.add(i);
+            }
+            let mut a = 0usize;
+            while a < s - 1 && *acc_h.add(a) != 0 {
+                a += 1;
+            }
+            Ok((out, a))
+        } else {
+            check(
+                nemochonk_sample_batch_f32_dev(
+                    logits_ptr,
+                    d_scratch.ptr,
+                    s as i32,
+                    v as i32,
+                    scfg.temperature,
+                    scfg.min_p,
+                    scfg.top_k,
+                    scfg.top_p,
+                    d_seeds.ptr as *const u64,
+                    d_out_toks.ptr as *mut i32,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+                "nc_samp_batch",
+            )?;
+            let out_h = h_base.add(704) as *mut i32;
+            check(
+                glm5_memcpy_d2h_async(out_h as *mut _, d_out_toks.ptr, s * 4),
+                "nc_samp_out_d2h",
+            )?;
+            stage.stream.sync()?;
+            let mut out = [0i32; MTP_MAX_VERIFY];
+            for i in 0..s {
+                out[i] = *out_h.add(i);
+            }
+            let mut a = 0usize;
+            if s > 1 {
+                while a < s - 1 && out[a] == scfg.draft_ids[a] {
+                    a += 1;
+                }
+            }
+            Ok((out, a))
+        }
+    }
+}
+
+/// Adaptive MTP drafter (`k ∈ 2..=7`) on Stage 3:
+/// - Greedy (`stochastic == None`): 100% CUDA-Graphed using W4 group-32 __dp4a LM head (~300 us/draft!)
+/// - Stochastic (`stochastic == Some(scfg)`): W4 __dp4a logits + GPU sampler saving exact draft
+///   distributions `d_draft_logits / q_meta` on GPU 3 for lossless Leviathan rejection sampling!
 #[allow(clippy::too_many_arguments)]
 fn run_mtp_draft_on_stage3(
     stage: &mut NemoChonkStage,
@@ -3513,6 +4020,7 @@ fn run_mtp_draft_on_stage3(
     feed_tokens: &[i32],
     from_verify_h: bool,
     k: usize,
+    stochastic: Option<&GpuSampleCfg>,
     h_scalars: &HostPinnedBuf,
     cfg: &NemoChonkConfig,
     telemetry: &LiveTelemetry,
@@ -3527,13 +4035,11 @@ fn run_mtp_draft_on_stage3(
     stage.stream.activate()?;
 
     let d = cfg.dim;
+    let v = cfg.vocab_size;
     let k = k.clamp(2, MTP_MAX_DEPTH);
     let n_feed = feed_tokens.len().clamp(1, MTP_MAX_VERIFY);
     let mtp = stage.mtp.as_ref().ok_or("MTP not loaded on stage 3")?;
     let mtp_sc = stage.mtp_scratch.as_ref().unwrap();
-    let out_i8 = stage.output_weight_i8.as_ref().unwrap();
-    let out_sc = stage.output_weight_i8_scale.as_ref().unwrap();
-    let d_logits = stage.d_logits.as_ref().unwrap();
     let d_am = stage.d_argmax.as_ref().unwrap();
     let sc_ptr = h_scalars.ptr as *mut i32;
 
@@ -3557,7 +4063,159 @@ fn run_mtp_draft_on_stage3(
         "nc_mtp_past_h2d",
     )?;
 
-    // Step 0: feed (feed_tokens[0..n_feed], H) -> update committed MTP KV + predict d_0 into d_am[0]
+    // Stochastic drafting path (temperature > 0): saves exact q_j logits & q_meta into MtpSlotState!
+    if let Some(scfg) = stochastic {
+        let out_w4 = stage.output_weight_w4.as_ref().unwrap();
+        let out_w4_sc = stage.output_weight_w4_scale.as_ref().unwrap();
+        let d_scratch = stage.d_sample_scratch.as_ref().unwrap();
+        let d_seeds = stage.d_sample_seeds.as_ref().unwrap();
+        let side = stage.side_exec();
+
+        // Stage k independent draft seeds in pinned memory
+        let mut rng_s = scfg.next_draft_seed ^ (cur_mtp_past as u64).wrapping_mul(0x9E3779B97F4A7C15);
+        unsafe {
+            let seeds_h = (h_scalars.ptr as *mut u8).add(256) as *mut u64;
+            for step in 0..k {
+                *seeds_h.add(step) = next_rng_u64(&mut rng_s);
+            }
+            check(
+                glm5_memcpy_h2d_async(d_seeds.ptr, seeds_h as *const _, k * 8),
+                "nc_mtp_stoch_seeds",
+            )?;
+        }
+
+        let ms = &stage.mtp_slots[slot_id];
+        let h_in_ptr = if from_verify_h {
+            ms.h_verify.ptr as *const _
+        } else {
+            ms.h_last_target.ptr as *const _
+        };
+        // Step 0
+        run_mtp_forward(
+            &stage.cublas,
+            mtp,
+            ms,
+            mtp_sc,
+            &stage.scratch,
+            mtp_sc.d_tok_ids.ptr as *const i32,
+            h_in_ptr,
+            mtp_sc.out_h.ptr,
+            n_feed,
+            cur_mtp_past,
+            None,
+            Some(&side),
+            cfg,
+        )?;
+        let last_out_h = unsafe { (mtp_sc.out_h.ptr as *const u8).add((n_feed - 1) * d * 2) as *const _ };
+        check(
+            unsafe { glm5_memcpy_d2d_async(mtp_sc.h_carry.ptr, last_out_h, d * 2) },
+            "nc_mtp_stoch_h_carry",
+        )?;
+        unsafe {
+            check(
+                nemochonk_lm_head_w4_logits_bf16(
+                    mtp_sc.h_carry.ptr,
+                    out_w4.ptr as *const u8,
+                    out_w4_sc.ptr,
+                    ms.d_draft_logits.ptr as *mut f32,
+                    1,
+                    v as i32,
+                    d as i32,
+                ),
+                "nc_mtp_w4_log_0",
+            )?;
+            check(
+                nemochonk_sample_batch_f32_dev(
+                    ms.d_draft_logits.ptr as *const f32,
+                    d_scratch.ptr,
+                    1,
+                    v as i32,
+                    scfg.temperature,
+                    scfg.min_p,
+                    scfg.top_k,
+                    scfg.top_p,
+                    d_seeds.ptr as *const u64,
+                    ms.d_draft_ids.ptr as *mut i32,
+                    ms.d_draft_q_meta.ptr as *mut f32,
+                    ms.d_draft_q_tid.ptr as *mut i32,
+                ),
+                "nc_mtp_stoch_samp_0",
+            )?;
+        }
+
+        // Steps 1..k
+        for step in 1..k {
+            let tok_in_ptr = unsafe { (ms.d_draft_ids.ptr as *const i32).add(step - 1) };
+            let tok_out_ptr = unsafe { (ms.d_draft_ids.ptr as *mut i32).add(step) };
+            let log_out_ptr = unsafe { (ms.d_draft_logits.ptr as *mut f32).add(step * v) };
+            let qm_out_ptr = unsafe { (ms.d_draft_q_meta.ptr as *mut f32).add(step * 4) };
+            let qt_out_ptr = unsafe { (ms.d_draft_q_tid.ptr as *mut i32).add(step) };
+            let seed_ptr = unsafe { (d_seeds.ptr as *const u64).add(step) };
+            run_mtp_forward(
+                &stage.cublas,
+                mtp,
+                ms,
+                mtp_sc,
+                &stage.scratch,
+                tok_in_ptr,
+                mtp_sc.h_carry.ptr,
+                mtp_sc.h_carry.ptr,
+                1,
+                committed_mtp_past + step - 1,
+                None,
+                Some(&side),
+                cfg,
+            )?;
+            unsafe {
+                check(
+                    nemochonk_lm_head_w4_logits_bf16(
+                        mtp_sc.h_carry.ptr,
+                        out_w4.ptr as *const u8,
+                        out_w4_sc.ptr,
+                        log_out_ptr,
+                        1,
+                        v as i32,
+                        d as i32,
+                    ),
+                    "nc_mtp_w4_log_s",
+                )?;
+                check(
+                    nemochonk_sample_batch_f32_dev(
+                        log_out_ptr as *const f32,
+                        d_scratch.ptr,
+                        1,
+                        v as i32,
+                        scfg.temperature,
+                        scfg.min_p,
+                        scfg.top_k,
+                        scfg.top_p,
+                        seed_ptr,
+                        tok_out_ptr,
+                        qm_out_ptr,
+                        qt_out_ptr,
+                    ),
+                    "nc_mtp_stoch_samp_s",
+                )?;
+            }
+        }
+        stage.mtp_slots[slot_id].past_len = committed_mtp_past;
+        check(
+            unsafe { glm5_memcpy_d2h_async(sc_ptr.add(20) as *mut _, stage.mtp_slots[slot_id].d_draft_ids.ptr, k * 4) },
+            "nc_mtp_stoch_d2h",
+        )?;
+        stage.stream.sync()?;
+        let mut drafts = [0i32; MTP_MAX_DEPTH];
+        for step in 0..k {
+            drafts[step] = unsafe { *sc_ptr.add(20 + step) };
+        }
+        telemetry.stages[stage.stage_idx]
+            .last_step_us
+            .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
+        return Ok(drafts);
+    }
+
+    // Greedy path: 100% CUDA-Graphed Step 0 + Steps 1..k with W4 __dp4a LM head + SideExec!
+    let side = stage.side_exec();
     if from_verify_h {
         let g0_idx = n_feed - 1;
         if stage.mtp_slots[slot_id].graph_draft_step0[g0_idx].is_none() {
@@ -3579,27 +4237,23 @@ fn run_mtp_draft_on_stage3(
                     n_feed,
                     0,
                     Some(&mtp_sc.d_mtp_past),
+                    Some(&side),
                     cfg,
                 )?;
                 check(
                     unsafe { glm5_memcpy_d2d_async(mtp_sc.h_carry.ptr, last_out_h, d * 2) },
                     "nc_mtp_h_carry_g0",
                 )?;
-                check(
-                    unsafe {
-                        nemochonk_lm_head_i8_argmax_bf16(
-                            mtp_sc.h_carry.ptr,
-                            out_i8.ptr as *const i8,
-                            out_sc.ptr as *const f32,
-                            d_logits.ptr,
-                            d_am.ptr as *mut i32,
-                            1,
-                            cfg.vocab_size as i32,
-                            d as i32,
-                        )
-                    },
-                    "nc_mtp_lm_i8_g0",
-                )
+                unsafe {
+                    launch_draft_lm_argmax(
+                        stage,
+                        mtp_sc.h_carry.ptr,
+                        d_am.ptr as *mut i32,
+                        1,
+                        v as i32,
+                        d as i32,
+                    )
+                }
             })?;
             stage.mtp_slots[slot_id].graph_draft_step0[g0_idx] = Some(graph);
         }
@@ -3622,6 +4276,7 @@ fn run_mtp_draft_on_stage3(
             n_feed,
             cur_mtp_past,
             None,
+            Some(&side),
             cfg,
         )?;
         let last_out_h = unsafe {
@@ -3631,25 +4286,20 @@ fn run_mtp_draft_on_stage3(
             unsafe { glm5_memcpy_d2d_async(mtp_sc.h_carry.ptr, last_out_h, d * 2) },
             "nc_mtp_h_carry",
         )?;
-        check(
-            unsafe {
-                nemochonk_lm_head_i8_argmax_bf16(
-                    mtp_sc.h_carry.ptr,
-                    out_i8.ptr as *const i8,
-                    out_sc.ptr as *const f32,
-                    d_logits.ptr,
-                    d_am.ptr as *mut i32,
-                    1,
-                    cfg.vocab_size as i32,
-                    d as i32,
-                )
-            },
-            "nc_mtp_lm_i8_0",
-        )?;
+        unsafe {
+            launch_draft_lm_argmax(
+                stage,
+                mtp_sc.h_carry.ptr,
+                d_am.ptr as *mut i32,
+                1,
+                v as i32,
+                d as i32,
+            )?;
+        }
     }
     stage.mtp_slots[slot_id].past_len = committed_mtp_past;
 
-    // Steps 1..k: 100% CUDA-Graphed autoregressive draft chain using INT8 lm_head argmax!
+    // Steps 1..k: 100% CUDA-Graphed autoregressive draft chain!
     let gt_idx = k - 1;
     if stage.mtp_slots[slot_id].graph_draft_tail[gt_idx].is_none() {
         stage.stream.sync()?;
@@ -3661,6 +4311,7 @@ fn run_mtp_draft_on_stage3(
                 bytes: 4,
             });
         }
+        let side = stage.side_exec();
         let graph = capture_graph(&stage.stream, || {
             for step in 1..k {
                 let tok_in_ptr = unsafe { (d_am.ptr as *const i32).add(step - 1) };
@@ -3677,27 +4328,22 @@ fn run_mtp_draft_on_stage3(
                     1,
                     0,
                     Some(&past_views[step]),
+                    Some(&side),
                     cfg,
                 )?;
-                check(
-                    unsafe {
-                        nemochonk_lm_head_i8_argmax_bf16(
-                            mtp_sc.h_carry.ptr,
-                            out_i8.ptr as *const i8,
-                            out_sc.ptr as *const f32,
-                            d_logits.ptr,
-                            tok_out_ptr,
-                            1,
-                            cfg.vocab_size as i32,
-                            d as i32,
-                        )
-                    },
-                    "nc_mtp_lm_i8_g",
-                )?;
+                unsafe {
+                    launch_draft_lm_argmax(
+                        stage,
+                        mtp_sc.h_carry.ptr,
+                        tok_out_ptr,
+                        1,
+                        v as i32,
+                        d as i32,
+                    )?;
+                }
             }
             Ok(())
         });
-        // Prevent DeviceBuf::drop from freeing non-owning views!
         for v in past_views {
             std::mem::forget(v);
         }
@@ -3724,22 +4370,30 @@ fn run_mtp_draft_on_stage3(
     Ok(drafts)
 }
 
-/// Evaluates greedy acceptance inline on Stage 3 right after `RunVerify` / `RunVerifyBatch2`
-/// and immediately runs the next graphed MTP draft on GPU 3 (zero extra round-trip!).
+/// Evaluates acceptance inline on Stage 3 right after `RunVerify` / `RunVerifyBatch2`
+/// (supports BOTH greedy AND exact stochastic rejection sampling!) and immediately runs
+/// the next MTP draft on GPU 3 (zero extra round-trip!).
+#[allow(clippy::too_many_arguments)]
 fn maybe_run_fused_draft(
     stage: &mut NemoChonkStage,
     slot_id: usize,
     target_toks: [i32; MTP_MAX_VERIFY],
+    accepted_override: Option<usize>,
     plan: &FusedDraftPlan,
     h_scalars: &HostPinnedBuf,
     cfg: &NemoChonkConfig,
     telemetry: &LiveTelemetry,
 ) -> Result<StepOutput, String> {
     let cur_k = plan.s - 1;
-    let mut a = 0usize;
-    while a < cur_k && plan.verify_toks[1 + a] == target_toks[a] {
-        a += 1;
-    }
+    let a = if let Some(acc) = accepted_override {
+        acc.min(cur_k)
+    } else {
+        let mut c = 0usize;
+        while c < cur_k && plan.verify_toks[1 + c] == target_toks[c] {
+            c += 1;
+        }
+        c
+    };
     let n_adv = a + 1;
     let mut emitted = [0i32; MTP_MAX_VERIFY];
     for i in 0..a {
@@ -3754,6 +4408,7 @@ fn maybe_run_fused_draft(
     if hits_eos || hits_len || stage.mtp.is_none() {
         return Ok(StepOutput::VerifyAndDraft {
             target_toks,
+            accepted_count: a,
             next_drafts: None,
             next_k: 0,
         });
@@ -3762,21 +4417,219 @@ fn maybe_run_fused_draft(
     let new_ema_acc = plan.ema_acc * 0.85 + (a as f64);
     let new_ema_rej = plan.ema_rej * 0.85 + if a < cur_k { 1.0 } else { 0.0 };
     let next_k = choose_adaptive_k(new_ema_acc, new_ema_rej);
+    let stoch_draft = plan
+        .sample_cfg
+        .as_ref()
+        .filter(|sc| sc.stochastic_reject);
     let next_drafts = run_mtp_draft_on_stage3(
         stage,
         slot_id,
         &emitted[..n_adv],
         true,
         next_k,
+        stoch_draft,
         h_scalars,
         cfg,
         telemetry,
     )?;
     Ok(StepOutput::VerifyAndDraft {
         target_toks,
+        accepted_count: a,
         next_drafts: Some(next_drafts),
         next_k,
     })
+}
+
+/// Batched B=2 greedy fused MTP draft on Stage 3: when both slots continue with the same `next_k`
+/// and W4 draft LM head is active, shares `nemochonk_lm_head_w4_argmax_bf16(..., S=2)` across BOTH
+/// slots (halves Stage-3 draft LM-head HBM reads under concurrent load!).
+#[allow(clippy::too_many_arguments)]
+fn maybe_run_fused_draft_batch2_greedy(
+    stage: &mut NemoChonkStage,
+    slot_ids: [usize; 2],
+    target_toks: [[i32; MTP_MAX_VERIFY]; 2],
+    plans: &[FusedDraftPlan; 2],
+    h_scalars: &HostPinnedBuf,
+    cfg: &NemoChonkConfig,
+    telemetry: &LiveTelemetry,
+) -> Result<(StepOutput, StepOutput), String> {
+    let mut a_arr = [0usize; 2];
+    let mut n_adv = [0usize; 2];
+    let mut emitted = [[0i32; MTP_MAX_VERIFY]; 2];
+    let mut cont = [false; 2];
+    let mut next_k = [0usize; 2];
+
+    for bi in 0..2 {
+        let cur_k = plans[bi].s - 1;
+        let mut a = 0usize;
+        while a < cur_k && plans[bi].verify_toks[1 + a] == target_toks[bi][a] {
+            a += 1;
+        }
+        a_arr[bi] = a;
+        n_adv[bi] = a + 1;
+        for i in 0..a {
+            emitted[bi][i] = plans[bi].verify_toks[1 + i];
+        }
+        emitted[bi][a] = target_toks[bi][a];
+        let hits_eos = emitted[bi][..n_adv[bi]].contains(&plans[bi].eos_id);
+        let hits_len = n_adv[bi] >= plans[bi].max_emit
+            || (plans[bi].seq_len_before + n_adv[bi] + MTP_MAX_VERIFY + 2 >= plans[bi].max_seq);
+        if !hits_eos && !hits_len && stage.mtp.is_some() {
+            let new_ema_acc = plans[bi].ema_acc * 0.85 + (a as f64);
+            let new_ema_rej = plans[bi].ema_rej * 0.85 + if a < cur_k { 1.0 } else { 0.0 };
+            next_k[bi] = choose_adaptive_k(new_ema_acc, new_ema_rej);
+            cont[bi] = true;
+        }
+    }
+
+    // Fast path: both continue with same next_k and W4 draft LM head -> share S=2 W4 LM head!
+    if cont[0] && cont[1] && next_k[0] == next_k[1] && stage.use_w4_draft {
+        let k = next_k[0].clamp(2, MTP_MAX_DEPTH);
+        let d = cfg.dim;
+        let v = cfg.vocab_size;
+        let mtp = stage.mtp.as_ref().unwrap();
+        let mtp_sc = stage.mtp_scratch.as_ref().unwrap();
+        let d_am = stage.d_argmax.as_ref().unwrap();
+        let side = stage.side_exec();
+        let sc_ptr = h_scalars.ptr as *mut i32;
+
+        // Step 0 for both slots -> copy each slot's final out_h into h_carry2[0..2] -> ONE S=2 W4 LM head!
+        let mut comm_past = [0usize; 2];
+        for bi in 0..2 {
+            let sid = slot_ids[bi];
+            let nf = n_adv[bi];
+            let cur_p = stage.mtp_slots[sid].past_len;
+            comm_past[bi] = cur_p + nf;
+            for i in 0..nf {
+                unsafe { *sc_ptr.add(4 + i) = emitted[bi][i]; }
+            }
+            check(
+                unsafe { glm5_memcpy_h2d_async(mtp_sc.d_tok_ids.ptr, sc_ptr.add(4) as *const _, nf * 4) },
+                "nc_b2_mtp_t0",
+            )?;
+            let ms = &stage.mtp_slots[sid];
+            run_mtp_forward(
+                &stage.cublas,
+                mtp,
+                ms,
+                mtp_sc,
+                &stage.scratch,
+                mtp_sc.d_tok_ids.ptr as *const i32,
+                ms.h_verify.ptr,
+                mtp_sc.out_h.ptr,
+                nf,
+                cur_p,
+                None,
+                Some(&side),
+                cfg,
+            )?;
+            let src_h = unsafe { (mtp_sc.out_h.ptr as *const u8).add((nf - 1) * d * 2) as *const _ };
+            let dst_h = unsafe { (mtp_sc.h_carry2.ptr as *mut u8).add(bi * d * 2) as *mut _ };
+            check(
+                unsafe { glm5_memcpy_d2d_async(dst_h, src_h, d * 2) },
+                "nc_b2_mtp_hc0",
+            )?;
+        }
+        // Single S=2 W4 LM head writes d_am[0] (slot 0, step 0) and d_am[1] (slot 1, step 0)
+        unsafe {
+            launch_draft_lm_argmax(
+                stage,
+                mtp_sc.h_carry2.ptr,
+                d_am.ptr as *mut i32,
+                2,
+                v as i32,
+                d as i32,
+            )?;
+        }
+
+        // Steps 1..k: run MTP forward per slot using d_am[(step-1)*2 + bi], then ONE S=2 W4 LM head!
+        for step in 1..k {
+            for bi in 0..2 {
+                let sid = slot_ids[bi];
+                let tok_in = unsafe { (d_am.ptr as *const i32).add((step - 1) * 2 + bi) };
+                let hc_ptr = unsafe { (mtp_sc.h_carry2.ptr as *mut u8).add(bi * d * 2) as *mut _ };
+                run_mtp_forward(
+                    &stage.cublas,
+                    mtp,
+                    &stage.mtp_slots[sid],
+                    mtp_sc,
+                    &stage.scratch,
+                    tok_in,
+                    hc_ptr as *const _,
+                    hc_ptr,
+                    1,
+                    comm_past[bi] + step - 1,
+                    None,
+                    Some(&side),
+                    cfg,
+                )?;
+            }
+            let am_out = unsafe { (d_am.ptr as *mut i32).add(step * 2) };
+            unsafe {
+                launch_draft_lm_argmax(
+                    stage,
+                    mtp_sc.h_carry2.ptr,
+                    am_out,
+                    2,
+                    v as i32,
+                    d as i32,
+                )?;
+            }
+        }
+        drop(side);
+        for bi in 0..2 {
+            stage.mtp_slots[slot_ids[bi]].past_len = comm_past[bi];
+        }
+        check(
+            unsafe { glm5_memcpy_d2h_async(sc_ptr.add(20) as *mut _, d_am.ptr, 2 * k * 4) },
+            "nc_b2_mtp_d2h",
+        )?;
+        stage.stream.sync()?;
+
+        let mut d0 = [0i32; MTP_MAX_DEPTH];
+        let mut d1 = [0i32; MTP_MAX_DEPTH];
+        for step in 0..k {
+            d0[step] = unsafe { *sc_ptr.add(20 + step * 2) };
+            d1[step] = unsafe { *sc_ptr.add(20 + step * 2 + 1) };
+        }
+        return Ok((
+            StepOutput::VerifyAndDraft {
+                target_toks: target_toks[0],
+                accepted_count: a_arr[0],
+                next_drafts: Some(d0),
+                next_k: k,
+            },
+            StepOutput::VerifyAndDraft {
+                target_toks: target_toks[1],
+                accepted_count: a_arr[1],
+                next_drafts: Some(d1),
+                next_k: k,
+            },
+        ));
+    }
+
+    // Fallback: independent per-slot fused draft
+    let r0 = maybe_run_fused_draft(
+        stage,
+        slot_ids[0],
+        target_toks[0],
+        Some(a_arr[0]),
+        &plans[0],
+        h_scalars,
+        cfg,
+        telemetry,
+    )?;
+    let r1 = maybe_run_fused_draft(
+        stage,
+        slot_ids[1],
+        target_toks[1],
+        Some(a_arr[1]),
+        &plans[1],
+        h_scalars,
+        cfg,
+        telemetry,
+    )?;
+    Ok((r0, r1))
 }
 
 #[cfg(test)]

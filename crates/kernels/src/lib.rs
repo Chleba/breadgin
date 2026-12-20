@@ -927,6 +927,40 @@ extern "C" {
         idx_k_raw_bf16: *mut c_void, idx_w_bf16: *mut c_void,
         s: i32, q_dim: i32, kv_dim: i32, idx_d: i32, idx_h: i32, fused_stride: i32,
     ) -> i32;
+
+    pub fn nemochonk_quantize_bf16_to_w4_g32(
+        w_bf16: *const c_void, w_q4: *mut u8, scales_f16: *mut c_void, n: i32, k: i32,
+    ) -> i32;
+
+    pub fn nemochonk_lm_head_w4_argmax_bf16(
+        x_bf16: *const c_void, w_q4: *const u8, scales_f16: *const c_void,
+        scratch_buf: *mut c_void, out_argmax: *mut i32, s: i32, n: i32, k: i32,
+    ) -> i32;
+
+    pub fn nemochonk_lm_head_w4_logits_bf16(
+        x_bf16: *const c_void, w_q4: *const u8, scales_f16: *const c_void,
+        out_logits_f32: *mut f32, s: i32, n: i32, k: i32,
+    ) -> i32;
+
+    pub fn nemochonk_apply_rep_penalty_f32_dev(
+        logits_f32: *mut f32, d_recent_ids: *const i32, recent_len: i32,
+        d_extra_toks: *const i32, s: i32, v: i32, rep_penalty: f32,
+    ) -> i32;
+
+    pub fn nemochonk_sample_batch_f32_dev(
+        logits_f32: *const f32, sample_scratch_buf: *mut c_void,
+        s: i32, v: i32, temp: f32, min_p: f32, top_k: i32, top_p: f32,
+        d_seeds: *const u64, d_out_toks: *mut i32,
+        d_out_q_meta: *mut f32, d_out_q_tid: *mut i32,
+    ) -> i32;
+
+    pub fn nemochonk_spec_reject_sample_f32_dev(
+        target_logits_f32: *const f32, draft_logits_f32: *const f32,
+        d_draft_ids: *const i32, d_draft_q_meta: *const f32, d_draft_q_tid: *const i32,
+        sample_scratch_buf: *mut c_void,
+        s: i32, num_drafts: i32, v: i32, temp: f32, min_p: f32, top_k: i32, top_p: f32,
+        d_seeds: *const u64, d_out_toks: *mut i32, d_out_accepted: *mut i32,
+    ) -> i32;
 }
 
 #[inline]

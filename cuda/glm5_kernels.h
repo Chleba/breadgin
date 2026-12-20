@@ -1135,6 +1135,32 @@ int nemochonk_split_dsa_in_bf16(
     void* q_bf16, void* k_bf16, void* v_bf16, void* idx_k_raw_bf16, void* idx_w_bf16,
     int S, int q_dim, int kv_dim, int idx_d, int idx_h, int fused_stride);
 
+// W4 Group-32 hardware __dp4a draft LM head (453 MB vs 805 MB INT8; supports S=1..2!)
+int nemochonk_quantize_bf16_to_w4_g32(
+    const void* w_bf16, uint8_t* w_q4, void* scales_f16, int N, int K);
+int nemochonk_lm_head_w4_argmax_bf16(
+    const void* x_bf16, const uint8_t* w_q4, const void* scales_f16,
+    void* scratch_buf, int32_t* out_argmax, int S, int N, int K);
+int nemochonk_lm_head_w4_logits_bf16(
+    const void* x_bf16, const uint8_t* w_q4, const void* scales_f16,
+    float* out_logits_f32, int S, int N, int K);
+
+// GPU-side repetition penalty + batch sampler + exact stochastic speculative rejection sampler
+int nemochonk_apply_rep_penalty_f32_dev(
+    float* logits_f32, const int32_t* d_recent_ids, int recent_len,
+    const int32_t* d_extra_toks, int S, int V, float rep_penalty);
+int nemochonk_sample_batch_f32_dev(
+    const float* logits_f32, void* sample_scratch_buf,
+    int S, int V, float temp, float min_p, int top_k, float top_p,
+    const uint64_t* d_seeds, int32_t* d_out_toks,
+    float* d_out_q_meta, int32_t* d_out_q_tid);
+int nemochonk_spec_reject_sample_f32_dev(
+    const float* target_logits_f32, const float* draft_logits_f32,
+    const int32_t* d_draft_ids, const float* d_draft_q_meta, const int32_t* d_draft_q_tid,
+    void* sample_scratch_buf,
+    int S, int num_drafts, int V, float temp, float min_p, int top_k, float top_p,
+    const uint64_t* d_seeds, int32_t* d_out_toks, int32_t* d_out_accepted);
+
 #ifdef __cplusplus
 }
 #endif
