@@ -344,6 +344,12 @@ async fn health_handler(State(st): State<ServerState>) -> Json<serde_json::Value
 
 async fn models_handler(State(st): State<ServerState>) -> Json<serde_json::Value> {
     let ts = unix_ts();
+    let is_qwen4 = st.pipeline.family_id == "qwen4" && st.tokenizer.is_qwen4();
+    let reasoning_efforts = if is_qwen4 {
+        serde_json::json!(["none", "low", "high", "xhigh"])
+    } else {
+        serde_json::json!(["none", "low", "medium", "high", "max"])
+    };
     let make_entry = |id: String, mode: &str, desc: &str| {
         serde_json::json!({
             "id": id,
@@ -356,11 +362,25 @@ async fn models_handler(State(st): State<ServerState>) -> Json<serde_json::Value
             "max_num_seqs": st.pipeline.num_slots,
             "total_kv_tokens": st.pipeline.total_kv_tokens,
             "dflash2_enabled": st.pipeline.has_dflash2,
+            "reasoning": true,
+            "reasoning_efforts": reasoning_efforts,
             "vision_enabled": st.pipeline.vision_cfg.is_some(),
-            "tool_calling_enabled": true,
+            "tool_calling_enabled": !is_qwen4,
             "prefix_caching_enabled": true
         })
     };
+    if is_qwen4 {
+        return Json(serde_json::json!({
+            "object": "list",
+            "data": [
+                make_entry(
+                    st.served_model_name.clone(),
+                    "standard",
+                    "Qwen4-35B-A3B native SM120/SM80 server with graded reasoning effort"
+                )
+            ]
+        }));
+    }
     Json(serde_json::json!({
         "object": "list",
         "data": [

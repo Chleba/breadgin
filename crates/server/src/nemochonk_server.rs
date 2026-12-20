@@ -382,6 +382,16 @@ async fn nc_models_handler(State(st): State<NcServerState>) -> impl IntoResponse
             "created": unix_ts(),
             "owned_by": "nemochonk-sm80",
             "max_model_len": st.max_seq_len,
+            "max_num_seqs": st.pipeline.num_slots,
+            "reasoning": true,
+            "reasoning_efforts": ["none", "low", "high", "max"],
+            "vision_enabled": st.pipeline.config.vision_encoder.is_some(),
+            "tool_calling_enabled": true,
+            "recommended_sampling": {
+                "temperature": 1.0,
+                "top_p": 1.0,
+                "min_p": 0.005
+            },
             "lora": st.pipeline.lora_status(),
         }]
     }))

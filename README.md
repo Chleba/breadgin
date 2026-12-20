@@ -229,6 +229,7 @@ glm53f-sm80 serve \
 >   - `glm-5.3-flash-verify` — execution-in-the-loop verified Python/Rust solver (auto-runs sample tests & compiles, repairs failures via Live-KV self-debug; also available as `POST /v1/code/verify`)
 > - **Live Animated Dashboard:** Open `http://<host>:8000/dashboard` to watch real-time decode/prefill `tok/s`, 4-GPU 45-layer activation waves, live `42×288` MoE expert heatmap, prefix-cache hits, and Deep-Synthesis metrics.
 > - **Vision:** `model.visual.*` is loaded automatically on GPU 0 when present in the checkpoint. Send images via standard OpenAI `image_url` blocks (`data:image/png;base64,...`, local paths, or `http(s)://` URLs) to `/v1/chat/completions` (up to 64 MiB request payload).
+> - **`GET /v1/models` capability metadata:** Both `main.rs` (GLM-5.3-Flash / Qwen4) and `nemochonk_server.rs` (NemoChonk-Nano-95B) advertise live per-model capabilities (`reasoning: true`, `reasoning_efforts` per family: `["none","low","medium","high","max"]` for GLM-5.3, `["none","low","high","xhigh"]` for Qwen4, `["none","low","high","max"]` for NemoChonk; `vision_enabled`, `max_model_len`, `tool_calling_enabled`, and `recommended_sampling` on NemoChonk) so gateways and clients like `pi` discover thinking levels and vision automatically regardless of `--served-model-name`.
 > - **DFlash2 auto-discovery:** If `GLM-5.3-Flash-DFlash2` sits next to your target model directory (same parent folder), `glm53f-sm80` automatically discovers it even if `--dflash2-dir` is omitted.
 
 Or use the wrapper script:
