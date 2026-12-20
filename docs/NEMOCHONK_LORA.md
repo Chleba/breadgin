@@ -10,7 +10,7 @@ Implemented on branch `feat/nemochonk-lora` for zero-overhead inference and sub-
   - Computes `W_merged = round_bf16(f32(W_base) + scale * (B @ A))` in parallel across CPU cores (`rayon`) and all 4 PP4 GPU stages.
   - Patches GPU `DeviceBuf` buffers **in-place** (including exact row-slice offsets inside vertically fused `GdpWeights::w_in_fused` and `DsaMqaWeights::w_in_fused`).
 - **Zero Runtime Overhead & Full CUDA Graph Preservation:**
-  - Every `DeviceBuf` device pointer stays unchanged, so captured `S=1`, `verify S=2..8`, and `B=2` CUDA Graphs remain 100% valid and decode stays at **301 tok/s** with adaptive MTP-3.
+  - Every `DeviceBuf` device pointer stays unchanged, so captured `S=1`, `verify S=2..8`, and `B=2` CUDA Graphs remain 100% valid and decode stays at full native speed (`60–95 tok/s` single-stream greedy / `~49 tok/s` sampled, up to `301 tok/s` 8-concurrent aggregate) with adaptive MTP-3.
 - **Zero Extra Disk Space:**
   - Never copies or rewrites the 58.94 GiB base checkpoint — operates directly over the read-only `ConsolidatedShards` mmap plus the ~30–70 MB PEFT adapter directory.
 - **Reversible Live Hot-Swap + KV Prefix Safety:**

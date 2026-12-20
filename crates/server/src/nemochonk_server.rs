@@ -661,9 +661,7 @@ async fn nc_chat_completions_handler(
                     if let Ok(full) = tok.decode(&acc_ids) {
                         let (r_opt, vis) = split_reasoning_v15(&full);
                         if let Some(r) = r_opt {
-                            if r.len() > emitted_reason_len {
-                                let delta = &r[emitted_reason_len..];
-                                emitted_reason_len = r.len();
+                            if let Some(delta) = safe_stream_delta(&r, &mut emitted_reason_len, false) {
                                 let chunk = serde_json::json!({
                                     "id": req_id_c,
                                     "object": "chat.completion.chunk",
@@ -676,18 +674,18 @@ async fn nc_chat_completions_handler(
                                 }
                             }
                         }
-                        if !vis.contains("[TOOL_CALLS]") && vis.len() > emitted_vis_len {
-                            let delta = &vis[emitted_vis_len..];
-                            emitted_vis_len = vis.len();
-                            let chunk = serde_json::json!({
-                                "id": req_id_c,
-                                "object": "chat.completion.chunk",
-                                "created": created,
-                                "model": model_c,
-                                "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": null}]
-                            });
-                            if tx.send(chunk.to_string()).is_err() {
-                                return false;
+                        if !vis.contains("[TOOL_CALLS]") {
+                            if let Some(delta) = safe_stream_delta(&vis, &mut emitted_vis_len, false) {
+                                let chunk = serde_json::json!({
+                                    "id": req_id_c,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": model_c,
+                                    "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": null}]
+                                });
+                                if tx.send(chunk.to_string()).is_err() {
+                                    return false;
+                                }
                             }
                         }
                     }
@@ -698,7 +696,31 @@ async fn nc_chat_completions_handler(
             let (finish_reason, completion_tokens, tool_calls_json) = match res {
                 Ok(out) => {
                     let full = tok.decode(&out.gen_ids).unwrap_or_default();
-                    let (_r, vis) = split_reasoning_v15(&full);
+                    let (r_opt, vis) = split_reasoning_v15(&full);
+                    if let Some(r) = r_opt {
+                        if let Some(delta) = safe_stream_delta(&r, &mut emitted_reason_len, true) {
+                            let chunk = serde_json::json!({
+                                "id": req_id_c,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_c,
+                                "choices": [{"index": 0, "delta": {"reasoning_content": delta}, "finish_reason": null}]
+                            });
+                            let _ = tx.send(chunk.to_string());
+                        }
+                    }
+                    if !vis.contains("[TOOL_CALLS]") {
+                        if let Some(delta) = safe_stream_delta(&vis, &mut emitted_vis_len, true) {
+                            let chunk = serde_json::json!({
+                                "id": req_id_c,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_c,
+                                "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": null}]
+                            });
+                            let _ = tx.send(chunk.to_string());
+                        }
+                    }
                     let (_clean, calls) = parse_tool_calls_v15(&vis);
                     let tc_json = if calls.is_empty() {
                         None
@@ -1105,4 +1127,74 @@ pub fn run_nemochonk_generate(
         spec_str
     );
     Ok(())
+}
+
+/// Extract a UTF-8-safe streaming delta from `s`, holding back trailing `\u{FFFD}`
+/// replacement characters emitted when a multi-byte UTF-8 sequence (e.g. 4-byte emoji
+/// like `🐔`/`🌙` or accented characters) is split across BPE tokens, and clamping
+/// `emitted_len` onto a valid UTF-8 char boundary so slicing can never panic.
+fn safe_stream_delta<'a>(
+    s: &'a str,
+    emitted_len: &mut usize,
+    flush_final: bool,
+) -> Option<&'a str> {
+    let stable = if flush_final {
+        s
+    } else {
+        s.trim_end_matches('\u{FFFD}')
+    };
+    if stable.len() <= *emitted_len {
+        return None;
+    }
+    let mut start = *emitted_len;
+    while start < stable.len() && !stable.is_char_boundary(start) {
+        start += 1;
+    }
+    if start >= stable.len() {
+        return None;
+    }
+    *emitted_len = stable.len();
+    Some(&stable[start..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_stream_delta;
+
+    #[test]
+    fn test_safe_stream_delta_split_emoji_no_panic_no_replacement_leak() {
+        let mut emitted = 0usize;
+        // Normal ASCII prefix
+        assert_eq!(safe_stream_delta("hello ", &mut emitted, false), Some("hello "));
+        assert_eq!(emitted, 6);
+        // First half of 4-byte emoji decodes as trailing U+FFFD (3 bytes) -> held back!
+        assert_eq!(safe_stream_delta("hello \u{FFFD}", &mut emitted, false), None);
+        assert_eq!(emitted, 6);
+        // Second half arrives -> full 4-byte emoji emitted cleanly!
+        assert_eq!(safe_stream_delta("hello 🐔", &mut emitted, false), Some("🐔"));
+        assert_eq!(emitted, 10);
+        // Second split emoji followed by text
+        assert_eq!(
+            safe_stream_delta("hello 🐔 \u{FFFD}", &mut emitted, false),
+            Some(" ")
+        );
+        assert_eq!(
+            safe_stream_delta("hello 🐔 🌙!", &mut emitted, false),
+            Some("🌙!")
+        );
+    }
+
+    #[test]
+    fn test_safe_stream_delta_clamps_non_char_boundary_safely() {
+        // Simulate emitted_len landing mid-character (inside 4-byte '🐔' at bytes 0..4)
+        let mut emitted = 3usize;
+        assert_eq!(safe_stream_delta("🐔ok", &mut emitted, false), Some("ok"));
+        assert_eq!(emitted, 6);
+        // Final flush emits literal U+FFFD if generation truly ends on one
+        let mut emitted2 = 2usize;
+        assert_eq!(
+            safe_stream_delta("hi\u{FFFD}", &mut emitted2, true),
+            Some("\u{FFFD}")
+        );
+    }
 }

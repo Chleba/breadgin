@@ -123,6 +123,17 @@ impl ConsolidatedShards {
         Ok((&shard.mmap[s..e], meta))
     }
 
+    /// Advise the OS to release clean file-backed mmap pages from process RSS
+    /// (`MADV_DONTNEED`). Safe on read-only file-backed mappings: Linux drops only
+    /// clean PTEs so future `/v1/lora/load` & `/v1/lora/unload` calls fault in only
+    /// the touched BF16 tensors on demand.
+    pub fn release_page_cache(&self) {
+        #[cfg(unix)]
+        for shard in self.shards.values() {
+            let _ = unsafe { shard.mmap.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+        }
+    }
+
     /// Direct zero-copy H2D upload of a BF16 tensor (verifying dtype == BF16).
     pub fn upload_bf16(&self, dev: i32, name: &str) -> Result<DeviceBuf, String> {
         let (bytes, meta) = self.get_bytes(name)?;

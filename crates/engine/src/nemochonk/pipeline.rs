@@ -453,6 +453,8 @@ pub struct NemoChonkPipeline {
     prefill_chunk_with_decode: usize,
     /// Metadata for the currently active PEFT LoRA adapter (if any)
     active_lora: Mutex<LoraStatus>,
+    /// Shared read-only shard mmaps (used to drop page-cache RSS after loads & LoRA swaps)
+    base_shards: Arc<ConsolidatedShards>,
     stage_txs: [mpsc::Sender<StageMsg>; 4],
     _links: [Arc<XferLink>; 3],
     _workers: Vec<JoinHandle<()>>,
@@ -578,6 +580,9 @@ impl NemoChonkPipeline {
             loaded_stages[2].take().unwrap(),
             loaded_stages[3].take().unwrap(),
         ];
+
+        // Drop clean file-backed mmap pages from process RSS now that all weights are in GPU HBM.
+        shards.release_page_cache();
 
         // Build telemetry metadata
         let all_blocks = cfg.decoder_blocks()?;
@@ -718,6 +723,7 @@ impl NemoChonkPipeline {
             sched: PrefillScheduler::new(prefill_inflight_with_decode),
             prefill_chunk_with_decode,
             active_lora: Mutex::new(initial_lora_status),
+            base_shards: shards,
             stage_txs,
             _links: links,
             _workers: workers,
@@ -773,6 +779,7 @@ impl NemoChonkPipeline {
         }
 
         // Invalidate KV prefix metadata & reset every slot's GPU state (weights changed!).
+        self.base_shards.release_page_cache();
         self.invalidate_all_slots()?;
         let mut status = status;
         status.load_ms = (t0.elapsed().as_secs_f64() * 1e3 * 10.0).round() / 10.0;
@@ -806,6 +813,7 @@ impl NemoChonkPipeline {
                 .map_err(|_| format!("stage {} UnloadLora reply dropped", st))??;
             total_restored += n;
         }
+        self.base_shards.release_page_cache();
         self.invalidate_all_slots()?;
         let empty = LoraStatus::empty();
         *self.active_lora.lock().unwrap() = empty.clone();
