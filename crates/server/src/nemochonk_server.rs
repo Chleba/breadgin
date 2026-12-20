@@ -374,6 +374,14 @@ async fn nc_health_handler(State(st): State<NcServerState>) -> impl IntoResponse
 }
 
 async fn nc_models_handler(State(st): State<NcServerState>) -> impl IntoResponse {
+    let vision = st.pipeline.config.vision_encoder.is_some();
+    let efforts = serde_json::json!(["none", "low", "high", "max"]);
+    let sampling = serde_json::json!({
+        "temperature": default_temp(),
+        "top_p": default_top_p(),
+        "min_p": default_min_p()
+    });
+    let max_output_tokens = st.max_seq_len.min(32_768);
     Json(serde_json::json!({
         "object": "list",
         "data": [{
@@ -384,13 +392,19 @@ async fn nc_models_handler(State(st): State<NcServerState>) -> impl IntoResponse
             "max_model_len": st.max_seq_len,
             "max_num_seqs": st.pipeline.num_slots,
             "reasoning": true,
-            "reasoning_efforts": ["none", "low", "high", "max"],
-            "vision_enabled": st.pipeline.config.vision_encoder.is_some(),
+            "reasoning_efforts": efforts,
+            "vision_enabled": vision,
             "tool_calling_enabled": true,
-            "recommended_sampling": {
-                "temperature": 1.0,
-                "top_p": 1.0,
-                "min_p": 0.005
+            "recommended_sampling": sampling,
+            "capabilities": {
+                "context_window": st.max_seq_len,
+                "max_output_tokens": max_output_tokens,
+                "reasoning": true,
+                "reasoning_efforts": efforts,
+                "thinking_format": "openai",
+                "vision": vision,
+                "tools": true,
+                "recommended_sampling": sampling,
             },
             "lora": st.pipeline.lora_status(),
         }]

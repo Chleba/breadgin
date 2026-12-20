@@ -345,6 +345,9 @@ async fn health_handler(State(st): State<ServerState>) -> Json<serde_json::Value
 async fn models_handler(State(st): State<ServerState>) -> Json<serde_json::Value> {
     let ts = unix_ts();
     let is_qwen4 = st.pipeline.family_id == "qwen4" && st.tokenizer.is_qwen4();
+    let vision = st.pipeline.vision_cfg.is_some();
+    let tools = !is_qwen4;
+    let max_output_tokens = st.max_seq_len.min(32_768);
     let reasoning_efforts = if is_qwen4 {
         serde_json::json!(["none", "low", "high", "xhigh"])
     } else {
@@ -364,9 +367,18 @@ async fn models_handler(State(st): State<ServerState>) -> Json<serde_json::Value
             "dflash2_enabled": st.pipeline.has_dflash2,
             "reasoning": true,
             "reasoning_efforts": reasoning_efforts,
-            "vision_enabled": st.pipeline.vision_cfg.is_some(),
-            "tool_calling_enabled": !is_qwen4,
-            "prefix_caching_enabled": true
+            "vision_enabled": vision,
+            "tool_calling_enabled": tools,
+            "prefix_caching_enabled": true,
+            "capabilities": {
+                "context_window": st.max_seq_len,
+                "max_output_tokens": max_output_tokens,
+                "reasoning": true,
+                "reasoning_efforts": reasoning_efforts,
+                "thinking_format": "openai",
+                "vision": vision,
+                "tools": tools,
+            }
         })
     };
     if is_qwen4 {
