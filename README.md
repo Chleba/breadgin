@@ -33,7 +33,10 @@ Open `http://<host>:8000/dashboard` (or `http://<host>:8000/`) on any running Br
 - **Live MoE Expert Matrix, Throughput History, KV Slots & Request Orchestrator:** Polls `/api/telemetry` every 500 ms (all in-memory, zero hot-path overhead when idle).
 
 <p align="center">
-  <a href="docs/dashboard.gif"><img src="docs/dashboard.gif" alt="BreadGin Live Neural Engine Dashboard" width="680"></a>
+  <video controls width="680" aria-label="BreadGin Live Neural Engine Dashboard demo video">
+    <source src="docs/breadgin.mp4" type="video/mp4">
+    <a href="docs/breadgin.mp4">BreadGin Live Neural Engine Dashboard demo video (MP4)</a>
+  </video>
 </p>
 
 ---
@@ -332,7 +335,7 @@ breadgine/
 │   ├── engine/                # breadgin-engine — loaders, pipelines, replica pool, CUDA Graphs, drafters, vision, CPU oracles
 │   ├── profiler/              # breadgin-profiler — zero-overhead op profiler & HTML exporter
 │   └── server/                # breadgin — CLI + Axum OpenAI servers + live /dashboard & 3D Atlas
-├── docs/                      # NemoChonk specs/plans/LoRA + intelligence roadmap + dashboard.gif
+├── docs/                      # NemoChonk specs/plans/LoRA + intelligence roadmap + breadgin.mp4
 ├── notes/qwen4/               # Qwen4 design docs (GDN/QSA/PLE/MTP math, parity recipes, perf roadmap)
 ├── tools/                     # benchmark suites (compare_engines.py, bench_nemochonk_perf.py, k_sweep.sh, losslessness)
 └── evidence/                  # verified benchmark JSONs, sweep summaries & kernel gate reports
