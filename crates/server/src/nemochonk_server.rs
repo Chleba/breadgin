@@ -24,6 +24,7 @@ use infer_kit::backend::{
     BackendMessage, GenOutput, GenParams, InferenceBackend, ParsedToolCalls, PrefillMeta,
     ToolCallInfo,
 };
+use infer_kit::orchestrator::extract_prompt_preview;
 use infer_kit::sandbox::SandboxMode;
 use serde::Deserialize;
 use std::convert::Infallible;
@@ -417,7 +418,9 @@ struct NcCompletionReq {
 async fn nc_health_handler(State(st): State<NcServerState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "status": "ok",
-        "engine": "nemochonk-sm80",
+        "engine": "breadgin-nemochonk",
+        "topology": st.pipeline.topology.label(),
+        "replicas": st.pipeline.replicas.len(),
         "model": st.served_model_name,
         "max_seq_len": st.max_seq_len,
         "active_requests": st.pipeline.active_requests(),
@@ -440,9 +443,11 @@ async fn nc_models_handler(State(st): State<NcServerState>) -> impl IntoResponse
             "id": st.served_model_name,
             "object": "model",
             "created": unix_ts(),
-            "owned_by": "nemochonk-sm80",
+            "owned_by": "breadgin",
             "max_model_len": st.max_seq_len,
             "max_num_seqs": st.pipeline.num_slots,
+            "topology": st.pipeline.topology.label(),
+            "replicas": st.pipeline.replicas.len(),
             "reasoning": true,
             "reasoning_efforts": efforts,
             "vision_enabled": vision,
@@ -699,6 +704,21 @@ async fn nc_chat_completions_handler(
     let req_id = format!("chatcmpl-nc-{}", unix_ts());
     let created = unix_ts();
     let prompt_tokens = prompt_ids.len();
+    let has_tools = req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
+    let effort_str = match effort {
+        None => "none",
+        Some(ReasoningEffort::Low) => "low",
+        Some(ReasoningEffort::High) => "high",
+        Some(ReasoningEffort::Max) => "max",
+    };
+    let preview_msgs = crate::backend_adapter::chat_to_backend_messages(&req.messages);
+    let prompt_preview = extract_prompt_preview(&preview_msgs);
+    let sampling_desc = if sp.temperature <= 0.0 {
+        "Greedy · MTP-3".to_string()
+    } else {
+        format!("T={:.2} · min_p={:.3} · MTP-3", sp.temperature, sp.min_p)
+    };
+    let num_images = images.len();
 
     let permit = match st.admission.clone().acquire_owned().await {
         Ok(p) => p,
@@ -711,6 +731,23 @@ async fn nc_chat_completions_handler(
         }
     };
 
+    let run_guard = st.dashboard.orchestrator().begin_run(
+        &model_name,
+        "standard",
+        "STANDARD",
+        has_tools,
+        effort_str,
+        None,
+        prompt_tokens,
+        prompt_preview,
+        &format!("Routing across {} replica pool…", st.pipeline.topology.label()),
+        vec![
+            ("route", "Replica Route"),
+            ("prefill", "Prefill & Cache"),
+            ("decode", "MTP-3 Decode"),
+        ],
+    );
+
     if req.stream {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let pipe = Arc::clone(&st.pipeline);
@@ -720,10 +757,47 @@ async fn nc_chat_completions_handler(
 
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let t_req = std::time::Instant::now();
             let mut lease = pipe.acquire_slot_for_multimodal(&prompt_ids, &images);
+            let rep_idx = lease.replica_idx;
+            let gslot = lease.global_slot_id;
+            let rep_gpus = pipe
+                .replica_devs
+                .get(rep_idx)
+                .map(|g| format!("{:?}", g))
+                .unwrap_or_default();
+            run_guard.update_stage(
+                "route",
+                "pass",
+                format!("Replica {} (GPUs {}) · Slot {}", rep_idx, rep_gpus, gslot),
+                Some(t_req.elapsed().as_millis() as u64),
+            );
+            run_guard.update_stage(
+                "prefill",
+                "active",
+                if num_images > 0 {
+                    format!("{} tok + {} img (Pixtral ViT)", prompt_tokens, num_images)
+                } else {
+                    format!("{} prompt tok", prompt_tokens)
+                },
+                None,
+            );
+            run_guard.set_phase(format!(
+                "Replica {} · Slot {} · Prefill + MTP-3 decode",
+                rep_idx, gslot
+            ));
+            let tok_ctr = run_guard.start_path(
+                "p0",
+                &format!("Replica {} · Slot {}", rep_idx, gslot),
+                "primary",
+                Some(gslot),
+                sampling_desc,
+                None,
+            );
             let mut acc_ids: Vec<i32> = Vec::new();
             let mut dec_cursor = 0usize;
             let mut parser = V15StreamParser::new();
+            let mut started_decode = false;
 
             let res = pipe.generate_slot_multimodal_cancellable(
                 &mut lease,
@@ -736,6 +810,17 @@ async fn nc_chat_completions_handler(
                     if tx.is_closed() {
                         return false;
                     }
+                    if !started_decode {
+                        started_decode = true;
+                        run_guard.update_stage(
+                            "prefill",
+                            "done",
+                            format!("TTFT {:.0}ms", t_req.elapsed().as_secs_f64() * 1000.0),
+                            Some(t_req.elapsed().as_millis() as u64),
+                        );
+                        run_guard.update_stage("decode", "active", "Streaming MTP-3 tokens", None);
+                    }
+                    tok_ctr.add(new_toks.len());
                     acc_ids.extend_from_slice(new_toks);
                     // O(1) amortized incremental decode on Tekken's stateless ByteLevel BPE:
                     // only decode the newly appended tail since the last clean UTF-8 boundary.
@@ -754,12 +839,16 @@ async fn nc_chat_completions_handler(
                 || tx.is_closed(),
             );
 
-            // If client already disconnected (during prefill or decode), exit silently.
+            // If client already disconnected (during prefill or decode), exit cleanly.
             if tx.is_closed() {
+                let elapsed_ms = t_req.elapsed().as_millis() as u64;
+                run_guard.finish_path("p0", "done", acc_ids.len(), elapsed_ms, "Client disconnected");
+                run_guard.complete("Client cancelled (slot freed)", acc_ids.len(), 0);
                 return;
             }
 
-            let (finish_reason, completion_tokens) = match res {
+            let elapsed_ms = t_req.elapsed().as_millis() as u64;
+            let (finish_reason, completion_tokens, cached_tokens) = match res {
                 Ok(out) => {
                     let tail = if dec_cursor < out.gen_ids.len() {
                         tok.decode(&out.gen_ids[dec_cursor..]).unwrap_or_default()
@@ -773,9 +862,57 @@ async fn nc_chat_completions_handler(
                     } else {
                         out.finish_reason
                     };
-                    (fr, out.gen_ids.len())
+                    let mtp_avg = if out.spec_steps > 0 {
+                        1.0 + (out.accepted_drafts as f64 / out.spec_steps as f64)
+                    } else {
+                        1.0
+                    };
+                    run_guard.set_prompt_info(prompt_tokens, out.cached_tokens, None);
+                    run_guard.update_stage(
+                        "prefill",
+                        "pass",
+                        format!(
+                            "{} cached / {} tok · {:.0}ms",
+                            out.cached_tokens, prompt_tokens, out.prefill_ms
+                        ),
+                        Some(out.prefill_ms as u64),
+                    );
+                    run_guard.update_stage(
+                        "decode",
+                        "pass",
+                        format!(
+                            "{} tok · {:.2} tok/step ({})",
+                            out.gen_ids.len(),
+                            mtp_avg,
+                            fr
+                        ),
+                        Some(elapsed_ms.saturating_sub(out.prefill_ms as u64)),
+                    );
+                    run_guard.finish_path(
+                        "p0",
+                        "winner",
+                        out.gen_ids.len(),
+                        elapsed_ms,
+                        format!("Replica {} · MTP {:.2} tok/step · {}", rep_idx, mtp_avg, fr),
+                    );
+                    run_guard.complete(
+                        format!(
+                            "Replica {} · Slot {} · {} tok ({:.2} tok/step)",
+                            rep_idx,
+                            gslot,
+                            out.gen_ids.len(),
+                            mtp_avg
+                        ),
+                        out.gen_ids.len(),
+                        out.cached_tokens,
+                    );
+                    (fr, out.gen_ids.len(), out.cached_tokens)
                 }
-                Err(_) => ("stop", acc_ids.len()),
+                Err(e) => {
+                    run_guard.finish_path("p0", "failed", acc_ids.len(), elapsed_ms, &e);
+                    run_guard.fail(e);
+                    ("stop", acc_ids.len(), 0)
+                }
             };
             let done_chunk = serde_json::json!({
                 "id": req_id_c,
@@ -787,6 +924,9 @@ async fn nc_chat_completions_handler(
                     "prompt_tokens": prompt_tokens,
                     "completion_tokens": completion_tokens,
                     "total_tokens": prompt_tokens + completion_tokens,
+                    "prompt_tokens_details": {
+                        "cached_tokens": cached_tokens,
+                    }
                 }
             });
             let _ = tx.send(done_chunk.to_string());
@@ -807,17 +947,89 @@ async fn nc_chat_completions_handler(
     let tok = Arc::clone(&st.tokenizer);
     let gen_res = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let t_req = std::time::Instant::now();
         let mut lease = pipe.acquire_slot_for_multimodal(&prompt_ids, &images);
-        pipe.generate_slot_multimodal_cancellable(
+        let rep_idx = lease.replica_idx;
+        let gslot = lease.global_slot_id;
+        let rep_gpus = pipe
+            .replica_devs
+            .get(rep_idx)
+            .map(|g| format!("{:?}", g))
+            .unwrap_or_default();
+        run_guard.update_stage(
+            "route",
+            "pass",
+            format!("Replica {} (GPUs {}) · Slot {}", rep_idx, rep_gpus, gslot),
+            Some(t_req.elapsed().as_millis() as u64),
+        );
+        run_guard.update_stage("prefill", "active", format!("{} prompt tok", prompt_tokens), None);
+        let tok_ctr = run_guard.start_path(
+            "p0",
+            &format!("Replica {} · Slot {}", rep_idx, gslot),
+            "primary",
+            Some(gslot),
+            sampling_desc,
+            None,
+        );
+        let mut started_decode = false;
+        let out = pipe.generate_slot_multimodal_cancellable(
             &mut lease,
             &prompt_ids,
             &images,
             max_new,
             &sp,
             |t| tok.is_eos(t),
-            |_| !cancel_c.load(Ordering::Relaxed),
+            |new_toks| {
+                if !started_decode {
+                    started_decode = true;
+                    run_guard.update_stage("prefill", "done", "Prefill complete", None);
+                    run_guard.update_stage("decode", "active", "Decoding MTP-3 tokens", None);
+                }
+                tok_ctr.add(new_toks.len());
+                !cancel_c.load(Ordering::Relaxed)
+            },
             || cancel_c.load(Ordering::Relaxed),
-        )
+        );
+        let elapsed_ms = t_req.elapsed().as_millis() as u64;
+        match &out {
+            Ok(o) => {
+                let mtp_avg = if o.spec_steps > 0 {
+                    1.0 + (o.accepted_drafts as f64 / o.spec_steps as f64)
+                } else {
+                    1.0
+                };
+                run_guard.set_prompt_info(prompt_tokens, o.cached_tokens, None);
+                run_guard.update_stage(
+                    "prefill",
+                    "pass",
+                    format!("{} cached / {} tok · {:.0}ms", o.cached_tokens, prompt_tokens, o.prefill_ms),
+                    Some(o.prefill_ms as u64),
+                );
+                run_guard.update_stage(
+                    "decode",
+                    "pass",
+                    format!("{} tok · {:.2} tok/step", o.gen_ids.len(), mtp_avg),
+                    Some(elapsed_ms.saturating_sub(o.prefill_ms as u64)),
+                );
+                run_guard.finish_path(
+                    "p0",
+                    "winner",
+                    o.gen_ids.len(),
+                    elapsed_ms,
+                    format!("Replica {} · MTP {:.2} tok/step", rep_idx, mtp_avg),
+                );
+                run_guard.complete(
+                    format!("Replica {} · Slot {} · {} tok ({:.2} tok/step)", rep_idx, gslot, o.gen_ids.len(), mtp_avg),
+                    o.gen_ids.len(),
+                    o.cached_tokens,
+                );
+            }
+            Err(e) => {
+                run_guard.finish_path("p0", "failed", 0, elapsed_ms, e);
+                run_guard.fail(e.clone());
+            }
+        }
+        out
     })
     .await;
 
@@ -871,6 +1083,9 @@ async fn nc_chat_completions_handler(
                     "prompt_tokens": prompt_tokens,
                     "completion_tokens": out.gen_ids.len(),
                     "total_tokens": prompt_tokens + out.gen_ids.len(),
+                    "prompt_tokens_details": {
+                        "cached_tokens": out.cached_tokens,
+                    }
                 }
             }))
             .into_response()
@@ -1050,14 +1265,14 @@ pub async fn run_nemochonk_server(
         .await
         .map_err(|e| format!("bind {}: {}", addr, e))?;
     eprintln!(
-        "[nemochonk-sm80] OpenAI-compatible native SM80 server listening on http://{} \
+        "[breadgin:nemochonk] OpenAI-compatible native SM80 server listening on http://{} \
          (dashboard: http://{}/dashboard, topology={}, replicas={}, max_seq_len={}, slots={}, native MXFP4+BF16)",
         addr, addr, topo_label, n_replicas, eff_max_seq, num_slots
     );
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
-            eprintln!("[nemochonk-sm80] Shutdown signal received...");
+            eprintln!("[breadgin:nemochonk] Shutdown signal received...");
         })
         .await
         .map_err(|e| format!("nemochonk server error: {}", e))

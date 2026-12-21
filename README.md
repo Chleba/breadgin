@@ -1,165 +1,339 @@
 # BreadGin
 
-**Inference engine for Ampere architecture.** A zero-Python, native **Rust + CUDA** multimodal
-inference engine for three model families — one binary, auto-detected from `--model-dir`:
+**Native Rust + CUDA inference engine for Ampere (`sm_80`) & Blackwell (`sm_120`).**
+Zero-Python, single compiled `breadgin` binary with native SASS kernels (no PTX fallback) supporting **three model families** — auto-detected from `--model-dir` with zero configuration:
 
-| Family | Architecture | Tested hardware |
-|---|---|---|
-| **GLM-5.3-Flash** | W4A16 INT4 MoE · hybrid KDA/DSA · mHC · native vision ViT · DFlash2 block-diffusion speculative decoding | 4× NVIDIA CMP 170HX 64 GiB (`sm_80`, PCIe Gen2 ×4) |
-| **Qwen4-35B-A3B** | W4A16 INT4 MoE · GDN/QSA hybrid attention · PLE n-gram embeddings · native MTP/DFlash2 drafters | 1× RTX 5090 (`sm_120`) |
-| **NemoChonk-Nano-95B** | 95.2B/6.7B-active MXFP4 E2M1 512-expert MoE · GDP/DSA · Pixtral vision ViT · MTP-3 | 4× NVIDIA CMP 170HX 64 GiB (`sm_80`) |
+| Family | Architecture | Tested Hardware | Peak Decode / Concurrency |
+|---|---|---|---|
+| **GLM-5.3-Flash** | 45L W4A16 INT4 Marlin MoE (288E) · 34 KDA / 11 DSA · 4-stream mHC · 24L Vision ViT · DFlash2 `K=7` | 4× NVIDIA CMP 170HX 64 GiB (`sm_80`, PCIe Gen2 ×4) | **118.0 tok/s** (128K) · **266.8 tok/s** (4u agg) |
+| **NemoChonk-Nano-95B** *(Mistral 5 Nano)* | 95.2B / 6.7B active · 40-block **MXFP4 E2M1** Shortcut-MoE (512E) · 32 GDP / 8 DSA · 30L Pixtral ViT · MTP-3 + W4 Draft · **`2× PP2` / `PP4` / `4× DP1`** · Live PEFT LoRA | 4× NVIDIA CMP 170HX 64 GiB (`sm_80`, PCIe Gen2 ×4) | **126.9–141.7 tok/s** (B=1) · **435.1 tok/s** (4u agg, `2× PP2`) |
+| **Qwen4-35B-A3B** | 35B / 3B active · 40L W4A16 MoE (256E) · 30 GDN / 10 QSA · 19.07 GiB Pin-RAM UVA PLE · Native MTP / DFlash2 | 1× NVIDIA RTX 5090 32 GiB (`sm_120`) | **141.4 tok/s** (MTP `K=2`) · **141.6 tok/s** (DFlash2 `K=3`) |
 
 <p align="center">
-  <img src="assets/breadgin_banner.png" alt="BreadGin — Inference engine for Ampere architecture" width="960">
+  <img src="assets/breadgin_banner.png" alt="BreadGin — Native Rust + CUDA Inference Engine" width="960">
 </p>
 
 ## Highlights
 
-- **Zero Python runtime** — a single compiled `breadgin` binary with native SASS kernels
-  (`sm_80` / `sm_120`, no PTX fallback) serving an OpenAI-compatible HTTP/SSE API
-  (`/v1/models`, `/v1/chat/completions` with text, `image_url`, and tool calling,
-  `/v1/completions`) plus a live web dashboard at `/dashboard`.
-- **4-tier test-time intelligence** (GLM, selectable via the OpenAI `model` name):
-  `glm-5.3-flash` (fast single-pass DFlash2 `K=7`, 90–118 tok/s) ·
-  `-think` (2-pass self-verify & refine) ·
-  `-pro` (2-path parallel differential synthesis + Live-KV cross-examining judge) ·
-  `-verify` (kernel-hardened Landlock/Seccomp execution-in-the-loop self-debug,
-  also `POST /v1/code/verify`). Roadmap: [docs/INTELLIGENCE_ROADMAP.md](docs/INTELLIGENCE_ROADMAP.md).
-- **Verified intelligence uplift** (raw JSONs in [evidence/](evidence/)):
-  AIME 2025 `24/30 → 28/30` with `-pro` (+13.33%);
-  MBPP `95.24% → 97.88%` and MBPP+ `81.48% → 85.98%` with `-verify` (+17 tasks).
-- **Native OpenAI tool calling** with exact multi-turn prefix caching
-  (DSA KV + KDA recurrent + DFlash2 ring-buffer, 3 levels per slot):
-  on a 26K-token coding-agent loop, TTFT `6,870 ms → 309 ms` (22.2×) on tool follow-ups.
-- **Native `sm_80` vision** — 24-layer BF16 ViT on GPU 0, ~15 ms per 448×336 image,
-  1.05 GiB VRAM, multi-image prompts (`--no-vision` to disable).
-- **Full-VRAM auto KV sizing** — up to a full 1,048,576-token context window
-  (3.34M KV tokens at `util=0.95` on 4× 64 GiB).
-- **Custom tensor-core kernels** — Marlin W4A16 MoE decode at 1,502 GB/s (98.6% of the
-  HBM2e ceiling), chunkwise KDA prefill, DSA sparse attention (>1M ctx), fused mHC+RMSNorm,
-  CUDA-Graphed DFlash2 drafter, and a zero-sync event-chained 4-GPU pipeline.
-- **Lossless speculative decoding** — byte-identical outputs vs plain decoding at temp 0
-  across all drafter modes (server + CLI verified).
+- **Zero Python runtime:** A single compiled `breadgin` binary with native `sm_80` / `sm_120` SASS cubins (`cuobjdump` verified) serving an OpenAI-compatible HTTP/SSE API (`/v1/models` with canonical `capabilities`, `/v1/chat/completions` with text, `image_url`, reasoning effort, and streaming tool calls, `/v1/completions`, `/v1/lora/*`, `/v1/code/verify`).
+- **Live Web Dashboard + Interactive 3D Neural Engine Atlas (`/dashboard`):** Zero-CDN self-contained real-time telemetry studio featuring an interactive 3D architecture viewer for every model family & topology (`2× PP2`, `PP4`, `4× DP1`, `1× GPU`), live GPU stage activation waves, MoE routed-expert heatmaps (256E / 288E / 512E), live PEFT LoRA hot-swap monitor, concurrent KV & prefix-cache inspector, and request orchestrator.
+- **Lossless speculative decoding across all three families:** `DFlash2 K=7` (GLM), `MTP-3 + W4 Group-32 __dp4a Draft LM Head` with exact GPU Leviathan rejection sampling (NemoChonk), and native `MTP K=2` / `DFlash2 K=3` (Qwen4) — byte-identical greedy output vs plain decoding.
+- **Full-VRAM auto KV sizing up to 1M (`1,048,576`) context:** Auto-sizes per-slot KV capacity via `--gpu-memory-utilization` (e.g. `3.34M` KV tokens on GLM, `4× 1M` on NemoChonk `2× PP2` or `8× 1M = 8.39M` KV tokens on `PP4`).
+- **Exact multi-turn & multimodal prefix caching:** Preserves linear-attention recurrent states + sparse KV + image hash keys across turns (`22.2×–48.2×` TTFT speedup on coding-agent loops; `0` ViT re-encodes on multi-turn image chats).
+- **4-tier test-time intelligence (GLM, via `crates/infer-kit`):** Selectable via OpenAI `model` name (`glm-5.3-flash`, `-think`, `-pro`, `-verify`) with `<0.5 ms` GPU KV cloning and Linux Landlock + Seccomp-BPF execution sandboxing.
 
-## Benchmarks (4× CMP 170HX vs `vLLM PP4 + DFlash2`)
+---
 
-Identical OpenAI SSE suite ([tools/compare_engines.py](tools/compare_engines.py), greedy,
-raw JSONs in [evidence/](evidence/)):
+## Live Dashboard & 3D Neural Engine Atlas
+
+Open `http://<host>:8000/dashboard` (or `http://<host>:8000/`) on any running BreadGin server for:
+
+- **Interactive 3D Neural Engine Atlas:** Orbit, pan, zoom, spread layers, run the Guided Tour, or switch between **Live Engine** and 3D architecture previews (`NemoChonk 2×PP2`, `NemoChonk PP4`, `GLM-5.3 PP4`, `Qwen4 1×GPU`) with live glowing activation pulses, GPU stage enclosures, intra-replica PCIe photon bridges, MoE constellations, Vision ViT prisms, Host-RAM PLE bank, golden LoRA ribbons, and SVG laser-tethered hover cards.
+- **Replica-Aware Multi-GPU Pipeline:** Cleanly groups `2× PP2`, `4× DP1`, `PP4`, and `1× GPU` stages with per-GPU VRAM, utilization, temperature, power draw, step latency, and animated layer tiles.
+- **Live MoE Expert Matrix, Throughput History, KV Slots & Request Orchestrator:** Polls `/api/telemetry` every 500 ms (all in-memory, zero hot-path overhead when idle).
+
+<p align="center">
+  <a href="docs/dashboard.gif"><img src="docs/dashboard.gif" alt="BreadGin Live Neural Engine Dashboard" width="680"></a>
+</p>
+
+---
+
+## Requirements & Quick Install
+
+- Linux x86_64 + NVIDIA GPU driver (`nvidia-smi`)
+- **NVIDIA CUDA Toolkit 12.x or 13.x** (`nvcc`, `cuobjdump`, `libcudart`, `libcublas`)
+- `make`, `g++`, `curl`
+- Rust toolchain (auto-installed via `rustup` by `./install.sh`)
+- **Hardware:**
+  - **GLM-5.3-Flash / NemoChonk-Nano-95B:** 4× Ampere GPUs with ≥44 GiB VRAM (64 GiB CMP 170HX unlocks `2× PP2` & multi-slot 1M ctx)
+  - **Qwen4-35B-A3B:** 1× Blackwell (`sm_120`) GPU with ≥24 GiB VRAM (22.12 GiB VRAM on RTX 5090)
+
+```bash
+git clone https://github.com/Chleba/breadgine.git
+cd breadgine
+./install.sh                  # auto-detects CUDA_ARCH + toolkit, builds native SASS, installs ~/.local/bin/breadgin
+```
+
+For Blackwell (`sm_120` / RTX 5090):
+```bash
+CUDA_ARCH=sm_120 CUDA_HOME=/opt/cuda ./install.sh
+```
+
+Manual build & tests:
+```bash
+make -C cuda all && cargo build --release --bin breadgin
+cargo test --release -p breadgin-engine -p breadgin-kernels
+```
+
+> **Tip:** After switching git commits/branches, run `touch cuda/breadgin_kernels.cu crates/kernels/src/lib.rs` before rebuilding so Cargo re-links the static CUDA archive.
+
+---
+
+## Model 1: GLM-5.3-Flash (`sm_80` · 4× CMP 170HX)
+
+45 layers (`13/11/11/10` PP4 split: 3 dense + 42 sparse MoE; 34 KDA linear attention + 11 DSA sparse MLA), 288 routed experts (top-8 + 1 shared) in W4A16 INT4 Marlin (`1,502 GB/s`, 98.6% of HBM2e ceiling), 4-stream mHC, 24-layer BF16 Vision ViT on GPU 0 (`~15 ms`/image, `1.05 GiB`), CUDA-Graphed DFlash2 `K=7` drafter, exact 3-level prefix caching (`Live` / `Ckpt[0]` / `Ckpt[1]`), and 4-tier test-time intelligence (`glm-5.3-flash`, `-think`, `-pro`, `-verify`).
+
+### Benchmarks — GLM-5.3-Flash (4× CMP 170HX vs `vLLM PP4 + DFlash2`)
+
+Matched OpenAI SSE suite ([tools/compare_engines.py](tools/compare_engines.py), greedy `temperature=0.0`, raw JSONs in [evidence/](evidence/)):
 
 | Metric | `vLLM PP4` | **BreadGin** | Result |
 |---|---:|---:|---|
-| Cold startup | 864 s | **412.6 s** | **2.09× faster** |
-| Auto KV pool (`util=0.95`) | 1.92M tok | **3.34M tok (1M ctx × 3 slots)** | **1.74× larger** |
-| 64K prefill (needle) | 6,219 tok/s | **6,270 tok/s** | +0.8% |
-| 2-user aggregate / TTFT | 153.1 tok/s / 381 ms | **186.5 tok/s / 132.5 ms** | +21.8% / 2.88× TTFT |
-| 4-user aggregate / TTFT | 259.0 tok/s / 487 ms | **266.8 tok/s / 164.2 ms** | +3.0% / 2.97× TTFT |
+| **Cold Startup** | 864 s | **412.6 s** | **2.09× faster** |
+| **Auto KV Pool (`util=0.95`)** | 1.92M tok (`262K` ctx) | **3.34M tok (`836K`×4 / `1M`×3)** | **1.74× larger / Full 1M ctx** |
+| **64K Prefill (`needle=True`)** | 6,219 tok/s | **6,270 tok/s** | **+0.8%** |
+| **128K Prefill (`needle=True`)** | 6,742 tok/s (19.3 s) | **6,687 tok/s (19.4 s)** | Tie (`0.992×`) |
+| **2-User Aggregate / TTFT** | 153.1 tok/s / 381 ms | **186.5 tok/s / 132.5 ms** | **+21.8% agg / 2.88× TTFT** |
+| **4-User Aggregate / TTFT** | 259.0 tok/s / 487 ms | **266.8 tok/s / 164.2 ms** | **+3.0% agg / 2.97× TTFT** |
+| **Short Decode (prose / code / JSON)** | 97.6 / 93.0 / 117.0 tok/s | **81.5 / 89.0 / 104.7 tok/s** | `0.84–0.96×` |
+| **Long Decode (16K / 64K / 128K)** | 135.4 / 120.5 / 138.8 tok/s | **112.3 / 104.1 / 118.0 tok/s** | `0.83–0.86×` (`needle=True`) |
 
-## Qwen4-35B-A3B (`sm_120` / RTX 5090)
+**Verified Test-Time Intelligence & Prefix-Cache Uplift** (raw reports in [evidence/](evidence/), roadmap in [docs/INTELLIGENCE_ROADMAP.md](docs/INTELLIGENCE_ROADMAP.md)):
 
-40 layers (30 GDN + 10 QSA), 256-expert top-8 MoE, PLE n-gram embedding (19.07 GiB pinned
-host RAM, zero-copy UVA), native MTP/DFlash2 drafters. Single-GPU load ~18 s (22.12 GiB VRAM).
-Design docs: [notes/qwen4/README.md](notes/qwen4/README.md).
+| Benchmark / Workload | Base (`glm-5.3-flash`) | Upgraded Tier | Uplift |
+|---|---:|---:|---|
+| **AIME 2025** (30 Olympiad math) | `24/30` (80.00%) `@high` | **`28/30` (93.33%)** `-pro@high` | **+13.33% (+4 solved, 0 reg.)** |
+| **EvalPlus MBPP / MBPP+ v0.2.0** (378 tasks) | `95.24% / 81.48%` `@low` | **`97.88% / 85.98%`** `-verify@high` | **+4.50% MBPP+ (+17 tasks)** |
+| **Systems-Coding IQ Suite** (12 tasks) | `6/12` (50.0%) `@low` | **`8/12` (66.7%)** `-pro` | **+16.7%** *(unguarded `max`: 0/12)* |
+| **26K Coding-Agent Prefix Cache TTFT** | `6,870 ms` (cold) | **`309 ms`** (`Ckpt[0]`) / **`142.6 ms`** (`Live`) | **22.2× / 48.2× faster TTFT** |
 
-```bash
-# Build
-CUDA_ARCH=sm_120 CUDA_HOME=/opt/cuda ./install.sh
-
-# Serve — recommended: native MTP drafter (K=2), 141.4 tok/s vs 118.5 plain (1.19×)
-breadgin serve \
-  --model-dir ./models/Qwen4-35B-A3B-GPTQ-Int4 \
-  --drafter mtp --mtp-k 2 \
-  --no-vision --port 8000
-
-# Alternative: DFlash2 drafter (K=3 via BREADGIN_DFLASH2_K=3)
-breadgin serve --model-dir ./models/Qwen4-35B-A3B-GPTQ-Int4 --drafter dflash2 --no-vision
-```
-
-| Drafter mode | tok/s | vs plain |
-|---|---:|---:|
-| plain (`--drafter none`) | 118.5 | 1.00× |
-| DFlash2 K=3 | 141.6 | 1.19× |
-| MTP K=1 | 133.2 | 1.12× |
-| **MTP K=2 — recommended** | **141.4** | **1.19×** |
-| MTP K=3 | 130.5 | 1.10× |
-
-Full sweep + acceptance stats: [evidence/mtp/sweep/SUMMARY.md](evidence/mtp/sweep/SUMMARY.md).
-Verify losslessness yourself: [tools/spec_losslessness_server.sh](tools/spec_losslessness_server.sh).
-
-## NemoChonk-Nano-95B (Mistral 5 Nano)
-
-Point `breadgin serve` at a `mistralai/NemoChonk-Nano-95B-A7B-Preview` checkpoint and the
-engine auto-switches to the isolated native runtime: MXFP4 WMMA tensor-core MoE, `__dp4a`
-INT8 draft LM-head, per-slot CUDA graphs, 30-layer Pixtral ViT, and 8× 1M-context slots
-(8.39M live KV tokens). 95.1 tok/s single-stream, 301.4 tok/s at 8 concurrent users.
-Specs: [docs/NEMOCHONK_ARCH_SPEC.md](docs/NEMOCHONK_ARCH_SPEC.md).
-
-## Live dashboard
-
-Real-time decode/prefill tok/s, 4-GPU layer activation waves, MoE expert heatmap,
-prefix-cache hits, and test-time-compute orchestration at `/dashboard`
-(browser polls `/api/telemetry` every 500 ms — all in-memory, nothing persists to disk).
-
-## Requirements
-
-- Linux x86_64 + NVIDIA driver, **CUDA Toolkit 12.x/13.x**, `make`, `g++`
-- Rust toolchain (auto-installed by `./install.sh`)
-- 4× Ampere GPUs ≥44 GiB (GLM-5.3-Flash / NemoChonk) or 1× `sm_120` GPU ≥24 GiB (Qwen4)
-- Checkpoints (downloadable via `./install.sh`):
-  [`canada-quant/GLM-5.3-Flash-W4A16-MTP`](https://huggingface.co/canada-quant/GLM-5.3-Flash-W4A16-MTP)
-  (+ optional [`incoai/GLM-5.3-Flash-DFlash2`](https://huggingface.co/incoai/GLM-5.3-Flash-DFlash2)),
-  [`asf0/Qwen4-35B-A3B-GPTQ-Int4`](https://huggingface.co/asf0/Qwen4-35B-A3B-GPTQ-Int4),
-  [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
-
-## Install
+### Examples — GLM-5.3-Flash
 
 ```bash
-git clone https://github.com/Chleba/glm5.3-flash-sm80 breadgin
-cd breadgin
-./install.sh          # detects CUDA_ARCH + toolkit, builds native SASS, installs to ~/.local/bin
-```
+# 1. Download checkpoints
+hf download canada-quant/GLM-5.3-Flash-W4A16-MTP --local-dir ./models/GLM-5.3-Flash-W4A16-MTP
+hf download incoai/GLM-5.3-Flash-DFlash2          --local-dir ./models/GLM-5.3-Flash-DFlash2
 
-Manual: `make -C cuda all && cargo build --release --bin breadgin`.
-Tests: `cargo test --release` (kernel parity suites + MTP parity).
-
-## Usage
-
-```bash
-# Server — auto-size KV to fill VRAM (GLM-5.3-Flash + DFlash2 + vision)
+# 2. Serve with auto-sized VRAM KV pool (836K ctx x 4 slots) + DFlash2 + Vision
 breadgin serve \
   --model-dir ./models/GLM-5.3-Flash-W4A16-MTP \
   --dflash2-dir ./models/GLM-5.3-Flash-DFlash2 \
   --gpu-memory-utilization 0.95 --max-seq-len 0 --max-num-seqs 4 --port 8000
 
-# Full 1M context × 3 slots
-breadgin serve --model-dir ./models/GLM-5.3-Flash-W4A16-MTP --max-seq-len 1048576 --max-num-seqs 3
+# 3. Serve full 1M (1,048,576) context x 3 concurrent slots
+breadgin serve \
+  --model-dir ./models/GLM-5.3-Flash-W4A16-MTP \
+  --max-seq-len 1048576 --max-num-seqs 3 --gpu-memory-utilization 0.95 --port 8000
 
-# CLI generation (text or multimodal)
+# 4. CLI generation (text & multimodal) + real-weight kernel accuracy gates
 breadgin generate --model-dir ./models/GLM-5.3-Flash-W4A16-MTP \
   --chat --prompt "Explain how SM80 tensor cores work." --max-tokens 256
-
-# Real-weight kernel accuracy gates
+breadgin generate --model-dir ./models/GLM-5.3-Flash-W4A16-MTP \
+  --image ./photo.png --prompt "Describe this image in detail." --max-tokens 256
 breadgin verify-gates --model-dir ./models/GLM-5.3-Flash-W4A16-MTP --device 0
 ```
 
-Wrapper: `MODEL_DIR=/path/to/models ./serve.sh`. Key env vars: `BREADGIN_MODEL_DIR`,
-`BREADGIN_DFLASH2_K`, `BREADGIN_SPEC_PROFILE`, `BREADGIN_DECODE_PROFILE`.
-Point any OpenAI-compatible client at `http://<host>:8000/v1` — see
-[docs/](docs/) for architecture specs and the intelligence roadmap.
+OpenAI API examples (selectable intelligence tier via `model`):
+```bash
+# Fast single-pass DFlash2 K=7
+curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "glm-5.3-flash",
+  "messages": [{"role": "user", "content": "Write a lock-free SPSC ring buffer in Rust."}],
+  "temperature": 0.0, "max_tokens": 1024
+}'
 
-## Project layout
+# Parallel Differential Synthesis + Live-KV Cross-Examining Judge (-pro)
+curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "glm-5.3-flash-pro",
+  "reasoning_effort": "high",
+  "messages": [{"role": "user", "content": "Prove that there are infinitely many primes congruent to 3 mod 4."}]
+}'
+
+# Kernel-hardened Landlock+Seccomp Execution-in-the-Loop Verifier (-verify)
+curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "glm-5.3-flash-verify",
+  "messages": [{"role": "user", "content": "Write Python function `merge_intervals(intervals)` and pass `assert merge_intervals([[1,3],[2,6],[8,10]]) == [[1,6],[8,10]]`."}]
+}'
+```
+
+---
+
+## Model 2: NemoChonk-Nano-95B / Mistral 5 Nano (`sm_80` · 4× CMP 170HX)
+
+95.2B total / 6.7B active parameters (`53.94 GiB` native MXFP4+BF16), 40 decoder blocks across 72 slots (32 3-Householder **GDP** linear-attention + 8 Global **DSA** sparse MQA, 4 dense FFNs + 28 **512-expert MXFP4 E2M1 + UE8M0 Shortcut-MoE** overlapped on `side_stream` with mixers), 30-layer **Pixtral Vision ViT**, built-in **MTP-3 + W4 Group-32 `__dp4a` Draft LM Head** (`1,500 GB/s`, 98.4% of HBM2e) with exact GPU Leviathan rejection sampling, **Chunkwise WY Tensor-Core GDP prefill**, **262K+ multi-block parallel radix DSA top-K**, multimodal prefix caching, disconnect cancellation, incremental Tekken v15 `[TOOL_CALLS]` SSE streaming, and **reversible live PEFT LoRA hot-swapping**.
+
+Supports **`--parallel auto|dp2-pp2|pp4|dp4`**: on 4× 64 GiB GPUs, `auto` launches the **`2× PP2` replica pool** (`GPUs [0,1]` + `GPUs [2,3]`) with prefix-cache-aware + least-loaded routing — cutting PCIe hops from `3 → 1`, isolating prefills from decodes across replicas, and delivering **435 tok/s** 4-user aggregate while keeping **4× 1M-context slots** live (`[50.6, 49.8, 50.6, 49.8] GiB` VRAM).
+
+Design & plans: [docs/NEMOCHONK_ARCH_SPEC.md](docs/NEMOCHONK_ARCH_SPEC.md) · [docs/NEMOCHONK_PERF_PLAN.md](docs/NEMOCHONK_PERF_PLAN.md) · [docs/NEMOCHONK_PHASE2_PLAN.md](docs/NEMOCHONK_PHASE2_PLAN.md) · [docs/NEMOCHONK_LORA.md](docs/NEMOCHONK_LORA.md).
+
+### Benchmarks — NemoChonk-Nano-95B (4× CMP 170HX 64 GiB)
+
+Verified end-to-end server benchmarks ([tools/bench_nemochonk_perf.py](tools/bench_nemochonk_perf.py), warm CUDA Graphs, full stack MXFP4 + BF16 + Pixtral ViT + MTP-3 + W4 Draft LM):
+
+| Workload / Metric | Initial `PP4` Baseline | Phase 1 `PP4` | **Phase 2 `2× PP2` (Default)** | Notes |
+|---|---:|---:|---:|---|
+| **Single-Stream Greedy (`temp=0`)** | 62.8–66.1 tok/s | 116.8–121.3 tok/s | **126.9–141.7 tok/s** | **2.14×** speedup · byte-identical MD5 (`18ff132d40b5`) |
+| **Single-Stream Sampled (`temp=0.6..1.0`)** | 34.4–45.8 tok/s | 89.6–102.5 tok/s | **110.8–118.6 tok/s** | **2.59×–3.45×** · GPU Leviathan rejection sampling |
+| **4× Concurrent Greedy (`conc_4u_t0`)** | 215.5 tok/s agg | 298.2 tok/s agg | **396.4 tok/s agg** | **1.84×** vs baseline across 2 independent PP2 replicas |
+| **4× Concurrent Sampled (`conc_4u_t6`)** | 142.0 tok/s agg | 329.9 tok/s agg | **435.1 tok/s agg** | **3.06×** vs baseline · `B=2` CUDA Graphs per replica |
+| **8× Concurrent (`PP4`, `--max-num-seqs 8`)** | — | **301.4 tok/s** *(peak 341.4)* | — | 8× **1M-ctx** slots (`8.39M` live KV tokens) |
+| **Long-Context Decode (`128K` ctx)** | ~33 tok/s | — | **122.7 tok/s** | **3.7×** faster via 32-CTA parallel radix DSA Top-K |
+| **Cold Prefill (`16K` / `64K` ctx)** | — | — | **3,425 / 3,214 tok/s** *(1 replica)* | **~6.4K tok/s** rig aggregate · Chunkwise WY + PRMT WMMA |
+| **262K DSA Top-K Latency (`S=1` / `S=4`)** | ~2,400 / ~9,000+ µs | — | **410 / 835 µs** | Exact top-2048 parity verified at `past = 262,144` |
+| **VRAM Footprint (`2× PP2`, 4× 1M slots)** | — | — | **`[50.6, 49.8, 50.6, 49.8] GiB`** | Balanced `[38, 34]` split + ViT on GPUs 0 & 2 |
+
+### Examples — NemoChonk-Nano-95B
+
+```bash
+# 1. Download checkpoint (MXFP4 + BF16 + 30L Pixtral ViT + MTP-3 all included)
+hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir ./models/NemoChonk-Nano-95B-A7B-Preview
+
+# 2. Serve in recommended 2x PP2 replica pool (--parallel auto selects 2x PP2 on 4x 64 GiB)
+breadgin serve \
+  --model-dir ./models/NemoChonk-Nano-95B-A7B-Preview \
+  --served-model-name nemochonk-nano-95b \
+  --parallel auto \
+  --gpu-memory-utilization 0.95 \
+  --max-num-seqs 4 \
+  --port 8000
+
+# 3. Alternative topologies: PP4 (up to 8x 1M-ctx slots = 8.39M KV) or 4x DP1 (0 PCIe hops)
+breadgin serve --model-dir ./models/NemoChonk-Nano-95B-A7B-Preview --parallel pp4 --max-num-seqs 8 --gpu-memory-utilization 0.95
+breadgin serve --model-dir ./models/NemoChonk-Nano-95B-A7B-Preview --parallel dp4 --max-num-seqs 4 --gpu-memory-utilization 0.95
+
+# 4. Serve with an initial HuggingFace PEFT LoRA adapter
+breadgin serve --model-dir ./models/NemoChonk-Nano-95B-A7B-Preview --lora-dir ./checkpoints/my_lora --port 8000
+
+# 5. CLI generation (reasoning + multimodal Pixtral ViT + optional LoRA)
+breadgin generate --model-dir ./models/NemoChonk-Nano-95B-A7B-Preview \
+  --chat --thinking --prompt "Derive the optimal split-K tile size for Ampere HBM2e." --max-tokens 512
+breadgin generate --model-dir ./models/NemoChonk-Nano-95B-A7B-Preview \
+  --image ./diagram.png --prompt "Analyze this architecture diagram." --max-tokens 512
+```
+
+OpenAI API & Live LoRA Hot-Swap examples:
+```bash
+# Chat completion with reasoning_effort ("none" | "low" | "high" | "max") + streaming
+curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "nemochonk-nano-95b",
+  "reasoning_effort": "high",
+  "temperature": 0.6, "min_p": 0.05, "max_tokens": 1024, "stream": true,
+  "messages": [{"role": "user", "content": "Compare 2x PP2 vs PP4 on PCIe Gen2 x4."}]
+}'
+
+# Multimodal Pixtral ViT image_url request (multi-turn images hit multimodal prefix cache!)
+curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "nemochonk-nano-95b",
+  "messages": [{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": "file:///path/to/photo.png"}},
+    {"type": "text", "text": "What is shown in this image?"}
+  ]}]
+}'
+
+# Zero-restart live PEFT LoRA hot-swap across all replicas (atomic rollback on error)
+curl -s http://127.0.0.1:8000/v1/lora/status
+curl -s -X POST http://127.0.0.1:8000/v1/lora/load -H 'Content-Type: application/json' \
+  -d '{"adapter_dir": "/path/to/peft_lora_adapter"}'
+curl -s -X POST http://127.0.0.1:8000/v1/lora/unload
+
+# vLLM-compatible aliases also supported:
+curl -s -X POST http://127.0.0.1:8000/v1/load_lora_adapter -H 'Content-Type: application/json' \
+  -d '{"lora_name": "cycle_001", "lora_path": "/path/to/peft_lora_adapter"}'
+```
+
+---
+
+## Model 3: Qwen4-35B-A3B (`sm_120` · 1× RTX 5090)
+
+35B total / 3B active parameters, 40 layers (30 **GDN** Gated DeltaNet linear attention + 10 **QSA** sparse attention at interval 4), hidden 2048, vocab 248,320, 256-expert top-8 + 1 shared W4A16 INT4 MoE, **19.07 GiB FP8 PLE n-gram embedding table** in pinned host RAM (zero-copy UVA at Layer 1, 0 GiB VRAM), sync-free doorbell decode loop, and lossless native **MTP (`K=1..3`)** / **DFlash2 (`K=3`)** drafters. Loads on 1 GPU in `~18 s` (`22.12 GiB` VRAM).
+
+Design docs & performance roadmap: [notes/qwen4/README.md](notes/qwen4/README.md) · [notes/qwen4/PERF_ROADMAP.md](notes/qwen4/PERF_ROADMAP.md) · [evidence/mtp/sweep/SUMMARY.md](evidence/mtp/sweep/SUMMARY.md).
+
+### Benchmarks — Qwen4-35B-A3B (1× RTX 5090 `sm_120`, 700-token server completions, temp 0)
+
+| Mode | Decode Throughput | vs Current Plain | Notes |
+|---|---:|---:|---|
+| Plain (`--drafter none`) | **118.5 tok/s** | `1.00×` | **1.76×** over initial 67.5 tok/s baseline (`14.3 → 8.40 ms/step`) |
+| DFlash2 `K=3` (`--drafter dflash2`, `BREADGIN_DFLASH2_K=3`) | **141.6 tok/s** | **1.19×** | Separate 5-layer sliding-attn drafter |
+| MTP `K=1` (`--drafter mtp --mtp-k 1`) | **133.2 tok/s** | `1.12×` | Native checkpoint `mtp.*` head |
+| **MTP `K=2` (`--drafter mtp --mtp-k 2`) — Recommended** | **141.4 tok/s** | **1.19×** | **Zero extra weights** (loads from main checkpoint), lossless |
+| MTP `K=3` (`--drafter mtp --mtp-k 3`) | **130.5 tok/s** | `1.10×` | Higher verify overhead (`~1.5 ms`/pos) |
+
+Per-step decode-perf campaign wins (`DP1 → DP2a → DP2b → DP2c`): `qsa_topk` `2.360 → 0.206 ms` (**11.5×**), `qsa_attn` `2.726 → 1.073 ms` (**2.54×**), `moe_routed` `2.067 → 1.140 ms` (**1.81×**), `gdn_proj` `1.200 → 1.056 ms` (**1.14×**). Losslessness verified byte-identical vs plain decode via [tools/spec_losslessness_server.sh](tools/spec_losslessness_server.sh); M4 Transformers logit parity max diff `0.0162–0.0191 ≤ 2e-2` ([notes/qwen4/M4_TRANSFORMERS_PARITY.md](notes/qwen4/M4_TRANSFORMERS_PARITY.md)).
+
+### Examples — Qwen4-35B-A3B
+
+```bash
+# 1. Build for Blackwell RTX 5090 (sm_120)
+CUDA_ARCH=sm_120 CUDA_HOME=/opt/cuda ./install.sh
+
+# 2. Serve — recommended native MTP K=2 drafter (141.4 tok/s, lossless)
+breadgin serve \
+  --model-dir ./models/Qwen4-35B-A3B-GPTQ-Int4 \
+  --drafter mtp --mtp-k 2 \
+  --no-vision --port 8000
+
+# 3. Serve — alternative DFlash2 K=3 drafter (requires ./models/Qwen4-35B-A3B-Dflash2)
+BREADGIN_DFLASH2_K=3 breadgin serve \
+  --model-dir ./models/Qwen4-35B-A3B-GPTQ-Int4 \
+  --drafter dflash2 --no-vision --port 8000
+
+# 4. CLI generation with native MTP K=2
+breadgin generate \
+  --model-dir ./models/Qwen4-35B-A3B-GPTQ-Int4 \
+  --drafter mtp --mtp-k 2 --no-vision \
+  --chat --prompt "Explain Gated DeltaNet linear attention." --max-tokens 512
+
+# 5. OpenAI chat completion (efforts: "none" | "low" | "high" | "xhigh")
+curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "qwen4-35b-a3b",
+  "reasoning_effort": "high",
+  "temperature": 0.0, "max_tokens": 700,
+  "messages": [{"role": "user", "content": "Implement a binary indexed tree in Rust."}]
+}'
+
+# 6. Verify speculative decoding losslessness & run 5-mode K-sweep
+./tools/spec_losslessness_server.sh
+./tools/k_sweep.sh
+```
+
+> Note: The Qwen4 checkpoint includes BF16 vision tensors (`model.visual.*`), while the engine's Qwen4 vision path is not yet wired — serve with `--no-vision`. See [notes/qwen4/CHECKPOINT_PROVENANCE.md](notes/qwen4/CHECKPOINT_PROVENANCE.md) for checkpoint details.
+
+---
+
+## Wrapper Script, Endpoints & Key Environment Variables
+
+Convenience wrapper (`./serve.sh` auto-detects model family when `SERVED_MODEL_NAME` is unset):
+```bash
+MODEL_DIR=./models/NemoChonk-Nano-95B-A7B-Preview PARALLEL=auto MAX_NUM_SEQS=4 ./serve.sh
+MODEL_DIR=./models/GLM-5.3-Flash-W4A16-MTP MAX_SEQ_LEN=1048576 MAX_NUM_SEQS=3 ./serve.sh
+```
+
+**HTTP Endpoints:**
+- `GET /dashboard` (and `GET /`) — Live Neural Engine Dashboard & 3D Atlas
+- `GET /api/telemetry` · `POST /api/telemetry/reset` — Live JSON telemetry snapshot & counter reset
+- `GET /health` · `GET /v1/models` — Health & canonical `capabilities` metadata
+- `POST /v1/chat/completions` · `POST /v1/completions` — OpenAI-compatible text, vision (`image_url`), reasoning & streaming tool calling
+- `GET /v1/lora/status` · `POST /v1/lora/load` · `POST /v1/lora/unload` (plus vLLM aliases `/v1/load_lora_adapter`, `/v1/unload_lora_adapter`) — Live NemoChonk PEFT LoRA hot-swap
+- `POST /v1/code/verify` · `GET /v1/profiler/dashboard` — GLM execution verifier & op profiler
+
+**Key Environment Variables:**
+- `CUDA_ARCH` (`sm_80` / `sm_120`), `CUDA_HOME` — build-time target SASS architecture & CUDA toolkit
+- `BREADGIN_MODEL_DIR`, `BREADGIN_DFLASH2_DIR`, `BREADGIN_SANDBOX` (`auto|strict|off`)
+- `NEMOCHONK_PARALLEL` (`auto|dp2-pp2|pp4|dp4`), `NEMOCHONK_LORA_DIR`, `NEMOCHONK_NO_VISION=1`, `NEMOCHONK_NO_MTP=1`
+- `BREADGIN_DFLASH2_K`, `BREADGIN_DECODE_PROFILE`, `BREADGIN_SPEC_PROFILE`, `BREADGIN_NO_GRAPH`
+
+---
+
+## Project Layout
 
 ```text
-breadgin/
-├── install.sh / serve.sh      # one-command installer + server wrapper
-├── cuda/                      # native sm_80/sm_120 kernels + FFI header
+breadgine/
+├── install.sh / serve.sh      # one-command installer + multi-family server wrapper
+├── assets/                    # branding banner
+├── cuda/
+│   ├── Makefile               # auto-detecting nvcc + cuobjdump native SASS build
+│   ├── breadgin_kernels.cu    # native sm_80/sm_120 kernels (Marlin MoE, KDA, DSA, GDN, QSA, PLE, mHC, DFlash2, MTP)
+│   ├── nemochonk_kernels.cu   # native sm_80 NemoChonk kernels (MXFP4 PRMT/WMMA MoE, WY GDP, DSA-MQA, W4 draft, Pixtral ViT)
+│   └── breadgin_kernels.h     # C FFI header
 ├── crates/
-│   ├── kernels/               # breadgin-kernels — FFI bindings, auto-detecting build.rs
-│   ├── engine/                # breadgin-engine — loaders, pipelines, drafters, vision, CPU oracles
-│   ├── infer-kit/             # infer-kit — model/HW-agnostic test-time compute + sandbox
-│   ├── profiler/              # breadgin-profiler — op profiler + HTML dashboard exporter
-│   └── server/                # breadgin — CLI + Axum OpenAI servers + live /dashboard
-├── docs/                      # architecture specs & roadmap
-├── tools/                     # benchmark + losslessness + perf-sweep suites
-├── notes/qwen4/               # Qwen4 design docs (GDN/QSA/PLE/MTP math)
-└── evidence/                  # verified benchmark JSONs & sweep artifacts
+│   ├── infer-kit/             # model/HW-agnostic test-time compute, Landlock+Seccomp sandbox & live orchestrator
+│   ├── kernels/               # breadgin-kernels — Rust FFI bindings + auto-CUDA build.rs
+│   ├── engine/                # breadgin-engine — loaders, pipelines, replica pool, CUDA Graphs, drafters, vision, CPU oracles
+│   ├── profiler/              # breadgin-profiler — zero-overhead op profiler & HTML exporter
+│   └── server/                # breadgin — CLI + Axum OpenAI servers + live /dashboard & 3D Atlas
+├── docs/                      # NemoChonk specs/plans/LoRA + intelligence roadmap + dashboard.gif
+├── notes/qwen4/               # Qwen4 design docs (GDN/QSA/PLE/MTP math, parity recipes, perf roadmap)
+├── tools/                     # benchmark suites (compare_engines.py, bench_nemochonk_perf.py, k_sweep.sh, losslessness)
+└── evidence/                  # verified benchmark JSONs, sweep summaries & kernel gate reports
 ```

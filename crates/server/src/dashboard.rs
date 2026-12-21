@@ -4,6 +4,7 @@
 //! Zero hot-path decode overhead: GPU expert histograms are only read (~8 us/GPU) when a dashboard
 //! client has actively polled within the last 5 seconds, and `nvidia-smi` runs on a 1.5s background timer.
 
+use breadgin_engine::nemochonk::lora::LoraStatus;
 use breadgin_engine::nemochonk::pool::NemoChonkReplicaPool;
 use breadgin_engine::pipeline::{now_epoch_ms, LayerMeta, LiveTelemetry, PipelineEngine, StageStaticMeta};
 use infer_kit::orchestrator::{OrchestrationSnapshot, OrchestrationTracker};
@@ -38,6 +39,9 @@ pub struct HistoryPoint {
 #[derive(Debug, Clone, Serialize)]
 pub struct StageLiveSnapshot {
     pub gpu_id: i32,
+    pub replica_idx: usize,
+    pub stage_in_replica: usize,
+    pub pp_depth: usize,
     pub layer_start: usize,
     pub layer_end: usize,
     pub fixed_gib: f64,
@@ -55,8 +59,39 @@ pub struct StageLiveSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ReplicaLiveSnapshot {
+    pub replica_idx: usize,
+    pub label: String,
+    pub gpu_ids: Vec<i32>,
+    pub stage_indices: Vec<usize>,
+    pub slot_start: usize,
+    pub slot_end: usize,
+    pub active_requests: usize,
+    pub slots_capacity: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelArchSpecs {
+    pub family_display: String,
+    pub total_params: String,
+    pub precision: String,
+    pub hidden_size: usize,
+    pub vocab_size: usize,
+    pub num_layers: usize,
+    pub num_arch_slots: usize,
+    pub mixer_summary: String,
+    pub moe_summary: String,
+    pub vision_summary: String,
+    pub spec_summary: String,
+    pub extra_feature: String,
+    pub supports_intelligence_tiers: bool,
+    pub supports_lora: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct SlotLiveSnapshot {
     pub slot_id: usize,
+    pub replica_idx: usize,
     pub phase: &'static str,
     pub seq_len: usize,
     pub max_seq: usize,
@@ -95,9 +130,16 @@ pub struct ExpertMatrixSnapshot {
 pub struct TelemetryPayload {
     pub now_ms: u64,
     pub uptime_s: u64,
+    pub family_id: &'static str,
+    pub topology_label: String,
+    pub pp_depth: usize,
+    pub num_replicas: usize,
     pub model_name: String,
     pub spec_label: &'static str,
     pub arch_subtitle: String,
+    pub model_specs: ModelArchSpecs,
+    pub lora: Option<LoraStatus>,
+    pub replicas: Vec<ReplicaLiveSnapshot>,
     pub max_seq_len: usize,
     pub num_slots: usize,
     pub total_kv_tokens: usize,
@@ -130,12 +172,19 @@ pub struct TelemetryPayload {
     pub deep_candidates_run: u64,
     pub deep_consensus_skips: u64,
     pub deep_refinements: u64,
+    pub total_vram_used_gib: f64,
+    pub total_vram_capacity_gib: f64,
+    pub total_gpu_power_w: f64,
+    pub avg_gpu_temp_c: f64,
+    pub max_gpu_temp_c: u64,
+    pub avg_gpu_util_pct: f64,
     pub layers: Vec<LayerMeta>,
     pub stages: Vec<StageLiveSnapshot>,
     pub slots: Vec<SlotLiveSnapshot>,
     pub gpus: Vec<GpuHwInfo>,
     pub history: Vec<HistoryPoint>,
     pub experts: ExpertMatrixSnapshot,
+    pub replica_experts: Vec<ExpertMatrixSnapshot>,
     pub orchestration: OrchestrationSnapshot,
     pub sandbox: SandboxStatus,
 }
@@ -147,6 +196,8 @@ struct SamplerState {
     peak_decode_tps: f64,
     prev_experts: Vec<Vec<u32>>,
     last_experts: ExpertMatrixSnapshot,
+    prev_rep_experts: Vec<Vec<Vec<u32>>>,
+    last_rep_experts: Vec<ExpertMatrixSnapshot>,
     last_hist_read_ms: u64,
 }
 
@@ -175,10 +226,10 @@ impl DashboardSource {
             Self::NemoChonk(p) => p.slot_cache_lengths(),
         }
     }
-    fn read_expert_hist(&self) -> Result<Vec<(usize, Vec<u32>)>, String> {
+    fn read_expert_hist_by_replica(&self) -> Result<Vec<Vec<(usize, Vec<u32>)>>, String> {
         match self {
-            Self::Glm(p) => p.read_expert_hist(),
-            Self::NemoChonk(p) => p.read_expert_hist(),
+            Self::Glm(p) => Ok(vec![p.read_expert_hist()?]),
+            Self::NemoChonk(p) => p.read_expert_hist_by_replica(),
         }
     }
     fn reset_telemetry(&self) -> Result<(), String> {
@@ -223,6 +274,217 @@ impl DashboardSource {
             Self::NemoChonk(p) => p.config.moe.num_experts.max(1),
         }
     }
+    fn family_id(&self) -> &'static str {
+        match self {
+            Self::Glm(p) if p.family_id == "qwen4" => "qwen4",
+            Self::Glm(_) => "glm5",
+            Self::NemoChonk(_) => "nemochonk",
+        }
+    }
+    fn topology_label(&self) -> String {
+        match self {
+            Self::Glm(p) => {
+                let n = p.telemetry.stages_meta.len().max(1);
+                if n == 1 {
+                    "1x GPU".to_string()
+                } else {
+                    format!("PP{}", n)
+                }
+            }
+            Self::NemoChonk(p) => {
+                let nr = p.replicas.len();
+                let pp = p.replica_devs.first().map(|d| d.len()).unwrap_or(1);
+                if nr > 1 && pp > 1 {
+                    format!("{}x PP{}", nr, pp)
+                } else if nr > 1 {
+                    format!("{}x DP1", nr)
+                } else if pp > 1 {
+                    format!("PP{}", pp)
+                } else {
+                    "1x GPU".to_string()
+                }
+            }
+        }
+    }
+    fn pp_depth(&self) -> usize {
+        match self {
+            Self::Glm(p) => p.telemetry.stages_meta.len().max(1),
+            Self::NemoChonk(p) => p.replica_devs.first().map(|d| d.len()).unwrap_or(1).max(1),
+        }
+    }
+    fn num_replicas(&self) -> usize {
+        match self {
+            Self::Glm(_) => 1,
+            Self::NemoChonk(p) => p.replicas.len().max(1),
+        }
+    }
+    fn slots_per_replica(&self) -> usize {
+        match self {
+            Self::Glm(p) => p.num_slots.max(1),
+            Self::NemoChonk(p) => p.slots_per_replica.max(1),
+        }
+    }
+    fn replicas_snapshot(&self) -> Vec<ReplicaLiveSnapshot> {
+        match self {
+            Self::Glm(p) => {
+                let gpu_ids: Vec<i32> = p.telemetry.stages_meta.iter().map(|s| s.gpu_id).collect();
+                let stage_indices: Vec<usize> = (0..p.telemetry.stages_meta.len()).collect();
+                let label = if gpu_ids.len() <= 1 {
+                    "Single-GPU Engine".to_string()
+                } else {
+                    format!("Pipeline (PP{})", gpu_ids.len())
+                };
+                vec![ReplicaLiveSnapshot {
+                    replica_idx: 0,
+                    label,
+                    gpu_ids,
+                    stage_indices,
+                    slot_start: 0,
+                    slot_end: p.num_slots,
+                    active_requests: p.active_requests(),
+                    slots_capacity: p.num_slots,
+                }]
+            }
+            Self::NemoChonk(p) => {
+                let pp = p.replica_devs.first().map(|d| d.len()).unwrap_or(1);
+                p.replica_devs
+                    .iter()
+                    .enumerate()
+                    .map(|(r_idx, devs)| {
+                        let st_start = r_idx * pp;
+                        let sl_start = r_idx * p.slots_per_replica;
+                        let label = if p.replicas.len() == 1 {
+                            format!("Replica 0 (PP{})", pp)
+                        } else if pp == 1 {
+                            format!("Replica {} (DP1 · GPU {})", r_idx, devs[0])
+                        } else {
+                            format!("Replica {} (PP{})", r_idx, pp)
+                        };
+                        ReplicaLiveSnapshot {
+                            replica_idx: r_idx,
+                            label,
+                            gpu_ids: devs.clone(),
+                            stage_indices: (st_start..st_start + devs.len()).collect(),
+                            slot_start: sl_start,
+                            slot_end: sl_start + p.slots_per_replica,
+                            active_requests: p
+                                .replicas
+                                .get(r_idx)
+                                .map(|r| r.active_requests())
+                                .unwrap_or(0),
+                            slots_capacity: p.slots_per_replica,
+                        }
+                    })
+                    .collect()
+            }
+        }
+    }
+    fn lora_status(&self) -> Option<LoraStatus> {
+        match self {
+            Self::Glm(_) => None,
+            Self::NemoChonk(p) => Some(p.lora_status()),
+        }
+    }
+    fn model_specs(&self) -> ModelArchSpecs {
+        match self {
+            Self::Glm(p) if p.family_id == "qwen4" => {
+                let n_layers = p.tc.num_hidden_layers;
+                let n_qsa = p.telemetry.layers_meta.iter().filter(|l| l.attn_type.eq_ignore_ascii_case("qsa")).count();
+                let n_gdn = n_layers.saturating_sub(n_qsa);
+                let n_moe = p.telemetry.layers_meta.iter().filter(|l| l.n_experts > 0).count();
+                ModelArchSpecs {
+                    family_display: "Qwen4-35B-A3B".to_string(),
+                    total_params: "35B total / 3B active".to_string(),
+                    precision: "W4A16 INT4 GPTQ + BF16 Mixers + FP8 PLE".to_string(),
+                    hidden_size: p.tc.hidden_size,
+                    vocab_size: p.tc.vocab_size,
+                    num_layers: n_layers,
+                    num_arch_slots: n_layers,
+                    mixer_summary: format!("{} GDN Linear + {} QSA Sparse", n_gdn, n_qsa),
+                    moe_summary: format!("{} MoE × {}E (top-8 + 1 shared)", n_moe, p.tc.n_routed_experts),
+                    vision_summary: if p.vision_cfg.is_some() {
+                        "BF16 Vision Tower".to_string()
+                    } else {
+                        "Disabled (--no-vision)".to_string()
+                    },
+                    spec_summary: if p.has_mtp {
+                        format!("Native MTP (K={})", p.mtp_k)
+                    } else if p.has_dflash2 {
+                        "DFlash2 Sliding-Attn (K=3)".to_string()
+                    } else {
+                        "Disabled".to_string()
+                    },
+                    extra_feature: "19.07 GiB Pin-RAM UVA PLE N-Gram + Doorbell Decode".to_string(),
+                    supports_intelligence_tiers: false,
+                    supports_lora: false,
+                }
+            }
+            Self::Glm(p) => {
+                let n_layers = p.tc.num_hidden_layers;
+                let n_dsa = p.telemetry.layers_meta.iter().filter(|l| l.attn_type.eq_ignore_ascii_case("dsa")).count();
+                let n_kda = n_layers.saturating_sub(n_dsa);
+                let n_moe = p.telemetry.layers_meta.iter().filter(|l| l.n_experts > 0).count();
+                ModelArchSpecs {
+                    family_display: "GLM-5.3-Flash".to_string(),
+                    total_params: "W4A16 INT4 Sparse MoE".to_string(),
+                    precision: "W4A16 Marlin MoE + BF16 KDA/DSA + BF16 ViT".to_string(),
+                    hidden_size: p.tc.hidden_size,
+                    vocab_size: p.tc.vocab_size,
+                    num_layers: n_layers,
+                    num_arch_slots: n_layers,
+                    mixer_summary: format!("{} KDA Linear + {} DSA Sparse MLA", n_kda, n_dsa),
+                    moe_summary: format!("{} MoE × {}E (top-8 + 1 shared)", n_moe, p.tc.n_routed_experts),
+                    vision_summary: if p.vision_cfg.is_some() {
+                        "24L BF16 ViT on GPU 0 (~15 ms)".to_string()
+                    } else {
+                        "Disabled (--no-vision)".to_string()
+                    },
+                    spec_summary: if p.has_dflash2 {
+                        "DFlash2 Block-Diffusion (5L, K=7)".to_string()
+                    } else {
+                        "Disabled".to_string()
+                    },
+                    extra_feature: "4-Stream mHC + 3-Level Prefix Cache + 4-Tier Intelligence".to_string(),
+                    supports_intelligence_tiers: true,
+                    supports_lora: false,
+                }
+            }
+            Self::NemoChonk(p) => {
+                let n_blocks = p.telemetry.layers_meta.len();
+                let n_dsa = p.telemetry.layers_meta.iter().filter(|l| l.attn_type.eq_ignore_ascii_case("dsa")).count();
+                let n_gdp = n_blocks.saturating_sub(n_dsa);
+                let n_moe = p.telemetry.layers_meta.iter().filter(|l| l.n_experts > 0).count();
+                let vit_gpus: Vec<String> = p.replica_devs.iter().filter_map(|d| d.first().map(|g| format!("GPU {}", g))).collect();
+                ModelArchSpecs {
+                    family_display: "NemoChonk-Nano-95B".to_string(),
+                    total_params: "95.2B total / 6.7B active".to_string(),
+                    precision: "MXFP4 E2M1 MoE + BF16 Mixers + W4 Draft LM".to_string(),
+                    hidden_size: p.config.dim,
+                    vocab_size: p.config.vocab_size,
+                    num_layers: n_blocks,
+                    num_arch_slots: p.config.n_layers,
+                    mixer_summary: format!("{} GDP (3-HH) + {} Global DSA MQA", n_gdp, n_dsa),
+                    moe_summary: format!("{} Shortcut-MoE × {}E (top-{} + 1 shared)", n_moe, p.config.moe.num_experts, p.config.moe.num_experts_per_tok),
+                    vision_summary: if p.has_vision {
+                        format!("30L BF16 Pixtral ViT ({})", vit_gpus.join(", "))
+                    } else {
+                        "Disabled".to_string()
+                    },
+                    spec_summary: if p.has_mtp {
+                        "Native MTP-3 + W4 Group-32 Draft LM Head".to_string()
+                    } else {
+                        "Disabled".to_string()
+                    },
+                    extra_feature: format!(
+                        "{} Replica Pool · Shortcut-MoE ‖ Mixer Overlap · Live PEFT LoRA",
+                        self.topology_label()
+                    ),
+                    supports_intelligence_tiers: false,
+                    supports_lora: true,
+                }
+            }
+        }
+    }
     fn spec_label(&self) -> &'static str {
         match self {
             Self::Glm(p) if p.has_mtp => "MTP",
@@ -234,7 +496,10 @@ impl DashboardSource {
         match self {
             Self::Glm(p) if p.family_id == "qwen4" => "Real-time stage waves across GDN linear attention, QSA sparse attention, 256-expert MoE & MTP/DFlash2".to_string(),
             Self::Glm(_) => "Real-time stage waves across KDA linear attention, DSA sparse MLA, 288-expert MoE, Vision ViT & DFlash2".to_string(),
-            Self::NemoChonk(_) => "Real-time stage waves across GDP linear attention, DSA sparse MQA, 512-expert MXFP4 MoE, Pixtral ViT & MTP-3".to_string(),
+            Self::NemoChonk(_) => format!(
+                "{} replica pool across GDP linear attention, Global DSA MQA, 512-expert MXFP4 Shortcut-MoE, Pixtral ViT & MTP-3",
+                self.topology_label()
+            ),
         }
     }
 }
@@ -298,6 +563,19 @@ impl DashboardHub {
         let n_moe_layers = moe_layer_ids.len();
 
         let empty_mat = vec![vec![0u32; n_experts]; n_moe_layers];
+        let n_reps = source.num_replicas().max(1);
+        let empty_snap = ExpertMatrixSnapshot {
+            first_layer: first_moe_layer,
+            num_layers: n_moe_layers,
+            num_experts: n_experts,
+            layer_ids: moe_layer_ids.clone(),
+            total_max: 0,
+            delta_max: 0,
+            cumulative: empty_mat.clone(),
+            delta: empty_mat.clone(),
+            top_live: Vec::new(),
+            top_total: Vec::new(),
+        };
         let gpu_hw = Arc::new(Mutex::new(poll_nvidia_smi()));
         let sampler = Arc::new(Mutex::new(SamplerState {
             history: VecDeque::with_capacity(64),
@@ -305,18 +583,9 @@ impl DashboardHub {
             live_prefill_tps: 0.0,
             peak_decode_tps: 0.0,
             prev_experts: empty_mat.clone(),
-            last_experts: ExpertMatrixSnapshot {
-                first_layer: first_moe_layer,
-                num_layers: n_moe_layers,
-                num_experts: n_experts,
-                layer_ids: moe_layer_ids.clone(),
-                total_max: 0,
-                delta_max: 0,
-                cumulative: empty_mat.clone(),
-                delta: empty_mat,
-                top_live: Vec::new(),
-                top_total: Vec::new(),
-            },
+            last_experts: empty_snap.clone(),
+            prev_rep_experts: vec![empty_mat; n_reps],
+            last_rep_experts: vec![empty_snap; n_reps],
             last_hist_read_ms: 0,
         }));
         let last_viewer_ms = Arc::new(AtomicU64::new(0));
@@ -371,7 +640,7 @@ impl DashboardHub {
                         // Only read GPU expert histograms if a browser dashboard tab polled in the last 5s!
                         let viewer_recent = now_ms.saturating_sub(viewer.load(Ordering::Relaxed)) <= 5000;
                         let new_hist = if viewer_recent {
-                            src.read_expert_hist().ok()
+                            src.read_expert_hist_by_replica().ok()
                         } else {
                             None
                         };
@@ -392,8 +661,8 @@ impl DashboardHub {
                             active_reqs: active,
                         });
 
-                        if let Some(rows) = new_hist {
-                            update_expert_snapshot(&mut g, rows, &moe_layer_ids, n_experts, now_ms);
+                        if let Some(rep_rows) = new_hist {
+                            update_expert_snapshots(&mut g, rep_rows, &moe_layer_ids, n_experts, now_ms);
                         }
                     }
                 });
@@ -426,11 +695,11 @@ impl DashboardHub {
             now_ms.saturating_sub(g.last_hist_read_ms) > 1000
         };
         if need_fresh_hist {
-            if let Ok(rows) = self.source.read_expert_hist() {
+            if let Ok(rep_rows) = self.source.read_expert_hist_by_replica() {
                 let mut g = self.sampler.lock().unwrap();
                 let layer_ids = g.last_experts.layer_ids.clone();
                 let ne = g.last_experts.num_experts;
-                update_expert_snapshot(&mut g, rows, &layer_ids, ne, now_ms);
+                update_expert_snapshots(&mut g, rep_rows, &layer_ids, ne, now_ms);
             }
         }
 
@@ -438,6 +707,8 @@ impl DashboardHub {
         let active_reqs = self.source.active_requests();
         let cache_lens = self.source.slot_cache_lengths();
 
+        let pp_depth = self.source.pp_depth();
+        let slots_per_rep = self.source.slots_per_replica();
         let stages: Vec<StageLiveSnapshot> = tel
             .stages_meta
             .iter()
@@ -453,6 +724,9 @@ impl DashboardHub {
                 };
                 StageLiveSnapshot {
                     gpu_id: sm.gpu_id,
+                    replica_idx: i / pp_depth,
+                    stage_in_replica: i % pp_depth,
+                    pp_depth,
                     layer_start: sm.layer_start,
                     layer_end: sm.layer_end,
                     fixed_gib: (sm.fixed_gib * 100.0).round() / 100.0,
@@ -487,6 +761,7 @@ impl DashboardHub {
                 let hit_code = sl.last_hit_kind.load(Ordering::Relaxed);
                 SlotLiveSnapshot {
                     slot_id: sid,
+                    replica_idx: sid / slots_per_rep,
                     phase: match phase_code {
                         1 => "prefill",
                         2 => "decode",
@@ -520,7 +795,7 @@ impl DashboardHub {
         let df_active = now_ms.saturating_sub(tel.dflash2_last_active_ms.load(Ordering::Relaxed)) <= 900;
         let vis_active = now_ms.saturating_sub(tel.vision_last_active_ms.load(Ordering::Relaxed)) <= 1500;
 
-        let (live_dec, live_pre, peak_dec, history, experts) = {
+        let (live_dec, live_pre, peak_dec, history, experts, replica_experts) = {
             let g = self.sampler.lock().unwrap();
             (
                 (g.live_decode_tps * 10.0).round() / 10.0,
@@ -528,16 +803,39 @@ impl DashboardHub {
                 (g.peak_decode_tps * 10.0).round() / 10.0,
                 g.history.iter().cloned().collect(),
                 g.last_experts.clone(),
+                g.last_rep_experts.clone(),
             )
         };
         let gpus = self.gpu_hw.lock().unwrap().clone();
+        let total_vram_used_gib = (gpus.iter().map(|g| g.mem_used_mib).sum::<u64>() as f64) / 1024.0;
+        let total_vram_capacity_gib =
+            (gpus.iter().map(|g| g.mem_total_mib).sum::<u64>() as f64) / 1024.0;
+        let total_gpu_power_w = gpus.iter().map(|g| g.power_w).sum::<f64>();
+        let avg_gpu_temp_c = if gpus.is_empty() {
+            0.0
+        } else {
+            gpus.iter().map(|g| g.temp_c as f64).sum::<f64>() / (gpus.len() as f64)
+        };
+        let max_gpu_temp_c = gpus.iter().map(|g| g.temp_c).max().unwrap_or(0);
+        let avg_gpu_util_pct = if gpus.is_empty() {
+            0.0
+        } else {
+            gpus.iter().map(|g| g.util_pct as f64).sum::<f64>() / (gpus.len() as f64)
+        };
 
         TelemetryPayload {
             now_ms,
             uptime_s: now_ms.saturating_sub(tel.started_epoch_ms) / 1000,
+            family_id: self.source.family_id(),
+            topology_label: self.source.topology_label(),
+            pp_depth,
+            num_replicas: self.source.num_replicas(),
             model_name: self.served_model_name.clone(),
             spec_label: self.source.spec_label(),
             arch_subtitle: self.source.arch_subtitle(),
+            model_specs: self.source.model_specs(),
+            lora: self.source.lora_status(),
+            replicas: self.source.replicas_snapshot(),
             max_seq_len: self.max_seq_len,
             num_slots: self.source.num_slots(),
             total_kv_tokens: self.source.total_kv_tokens(),
@@ -570,12 +868,19 @@ impl DashboardHub {
             deep_candidates_run: tel.deep_candidates_run.load(Ordering::Relaxed),
             deep_consensus_skips: tel.deep_consensus_skips.load(Ordering::Relaxed),
             deep_refinements: tel.deep_refinements.load(Ordering::Relaxed),
+            total_vram_used_gib: (total_vram_used_gib * 10.0).round() / 10.0,
+            total_vram_capacity_gib: (total_vram_capacity_gib * 10.0).round() / 10.0,
+            total_gpu_power_w: (total_gpu_power_w * 10.0).round() / 10.0,
+            avg_gpu_temp_c: (avg_gpu_temp_c * 10.0).round() / 10.0,
+            max_gpu_temp_c,
+            avg_gpu_util_pct: (avg_gpu_util_pct * 10.0).round() / 10.0,
             layers: tel.layers_meta.clone(),
             stages,
             slots,
             gpus,
             history,
             experts,
+            replica_experts,
             orchestration: self.orchestrator.snapshot(now_ms),
             sandbox: detect_sandbox_status(self.sandbox_mode),
         }
@@ -600,6 +905,23 @@ impl DashboardHub {
         g.last_experts.delta_max = 0;
         g.last_experts.top_live.clear();
         g.last_experts.top_total.clear();
+        for prev in &mut g.prev_rep_experts {
+            for row in prev {
+                row.fill(0);
+            }
+        }
+        for snap in &mut g.last_rep_experts {
+            for row in &mut snap.cumulative {
+                row.fill(0);
+            }
+            for row in &mut snap.delta {
+                row.fill(0);
+            }
+            snap.total_max = 0;
+            snap.delta_max = 0;
+            snap.top_live.clear();
+            snap.top_total.clear();
+        }
         Ok(())
     }
 }
@@ -610,15 +932,17 @@ impl Drop for DashboardHub {
     }
 }
 
-fn update_expert_snapshot(
-    g: &mut SamplerState,
-    rows: Vec<(usize, Vec<u32>)>,
+fn build_expert_snapshot(
+    prev_mat: &mut Vec<Vec<u32>>,
+    rows: &[(usize, Vec<u32>)],
     layer_ids: &[usize],
     n_experts: usize,
-    now_ms: u64,
-) {
+) -> ExpertMatrixSnapshot {
     let n_layers = layer_ids.len();
     let first_layer = layer_ids.first().copied().unwrap_or(0);
+    if prev_mat.len() != n_layers {
+        *prev_mat = vec![vec![0u32; n_experts]; n_layers];
+    }
     let mut cum = vec![vec![0u32; n_experts]; n_layers];
     let mut delta = vec![vec![0u32; n_experts]; n_layers];
     let mut total_max = 0u32;
@@ -627,10 +951,10 @@ fn update_expert_snapshot(
     let mut total_list: Vec<TopExpertItem> = Vec::new();
 
     for (layer_idx, counts) in rows {
-        let Some(r) = layer_ids.iter().position(|&id| id == layer_idx) else {
+        let Some(r) = layer_ids.iter().position(|&id| id == *layer_idx) else {
             continue;
         };
-        let prev_row = &g.prev_experts[r];
+        let prev_row = &prev_mat[r];
         for (e, &c) in counts.iter().take(n_experts).enumerate() {
             let d = c.saturating_sub(prev_row[e]);
             cum[r][e] = c;
@@ -643,7 +967,7 @@ fn update_expert_snapshot(
             }
             if d > 0 {
                 live_list.push(TopExpertItem {
-                    layer: layer_idx,
+                    layer: *layer_idx,
                     expert: e,
                     delta: d,
                     total: c,
@@ -651,7 +975,7 @@ fn update_expert_snapshot(
             }
             if c > 0 {
                 total_list.push(TopExpertItem {
-                    layer: layer_idx,
+                    layer: *layer_idx,
                     expert: e,
                     delta: d,
                     total: c,
@@ -665,8 +989,8 @@ fn update_expert_snapshot(
     total_list.sort_by(|a, b| b.total.cmp(&a.total));
     total_list.truncate(12);
 
-    g.prev_experts = cum.clone();
-    g.last_experts = ExpertMatrixSnapshot {
+    *prev_mat = cum.clone();
+    ExpertMatrixSnapshot {
         first_layer,
         num_layers: n_layers,
         num_experts: n_experts,
@@ -677,7 +1001,45 @@ fn update_expert_snapshot(
         delta,
         top_live: live_list,
         top_total: total_list,
-    };
+    }
+}
+
+fn update_expert_snapshots(
+    g: &mut SamplerState,
+    rep_rows: Vec<Vec<(usize, Vec<u32>)>>,
+    layer_ids: &[usize],
+    n_experts: usize,
+    now_ms: u64,
+) {
+    let n_reps = rep_rows.len().max(1);
+    let n_layers = layer_ids.len();
+    if g.prev_rep_experts.len() != n_reps {
+        g.prev_rep_experts = vec![vec![vec![0u32; n_experts]; n_layers]; n_reps];
+    }
+
+    let mut merged: std::collections::BTreeMap<usize, Vec<u32>> = std::collections::BTreeMap::new();
+    let mut rep_snaps = Vec::with_capacity(n_reps);
+    for (r_idx, rows) in rep_rows.iter().enumerate() {
+        rep_snaps.push(build_expert_snapshot(
+            &mut g.prev_rep_experts[r_idx],
+            rows,
+            layer_ids,
+            n_experts,
+        ));
+        for (layer_idx, counts) in rows {
+            merged
+                .entry(*layer_idx)
+                .and_modify(|acc| {
+                    for (a, &b) in acc.iter_mut().zip(counts.iter()) {
+                        *a = a.saturating_add(b);
+                    }
+                })
+                .or_insert_with(|| counts.clone());
+        }
+    }
+    let combined_rows: Vec<(usize, Vec<u32>)> = merged.into_iter().collect();
+    g.last_experts = build_expert_snapshot(&mut g.prev_experts, &combined_rows, layer_ids, n_experts);
+    g.last_rep_experts = rep_snaps;
     g.last_hist_read_ms = now_ms;
 }
 
@@ -724,18 +1086,21 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>BreadGin · Live Neural Engine Dashboard</title>
+<title>BreadGin · Live Neural Engine Dashboard &amp; 3D Atlas</title>
 <style>
   :root {
-    --bg: #07090f;
-    --bg2: #0d1220;
-    --card: rgba(16, 22, 38, 0.72);
-    --card-border: rgba(148, 163, 184, 0.14);
+    --bg: #06080f;
+    --bg2: #0c1222;
+    --card: rgba(14, 20, 36, 0.78);
+    --card-solid: #0d1323;
+    --card-border: rgba(148, 163, 184, 0.15);
     --text: #e8eefc;
     --muted: #8b9bb8;
     --cyan: #22d3ee;
+    --teal: #2dd4bf;
     --emerald: #10b981;
     --violet: #a78bfa;
+    --fuchsia: #e879f9;
     --amber: #f59e0b;
     --rose: #f43f5e;
     --blue: #3b82f6;
@@ -743,122 +1108,277 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
     background:
-      radial-gradient(1200px 600px at 15% -10%, rgba(34,211,238,0.11), transparent 60%),
-      radial-gradient(900px 500px at 88% 0%, rgba(167,139,250,0.12), transparent 55%),
-      linear-gradient(180deg, #06080f 0%, #0a0f1d 100%);
+      radial-gradient(1200px 640px at 14% -8%, rgba(34,211,238,0.12), transparent 60%),
+      radial-gradient(960px 520px at 88% -4%, rgba(167,139,250,0.13), transparent 55%),
+      radial-gradient(900px 500px at 50% 105%, rgba(16,185,129,0.07), transparent 60%),
+      linear-gradient(180deg, #05070e 0%, #090e1c 100%);
     color: var(--text);
     font-family: Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
     min-height: 100vh;
-    padding: 20px 24px 40px;
+    padding: 18px 22px 44px;
     -webkit-font-smoothing: antialiased;
   }
-  .wrap { max-width: 1520px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
+  .wrap { max-width: 1580px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
 
   /* Header */
   header {
     display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 14px;
     padding: 14px 20px;
-    background: var(--card); backdrop-filter: blur(14px);
+    background: var(--card); backdrop-filter: blur(16px);
     border: 1px solid var(--card-border); border-radius: 16px;
-    box-shadow: 0 12px 40px rgba(0,0,0,0.35);
+    box-shadow: 0 14px 40px rgba(0,0,0,0.38);
   }
   .brand { display: flex; align-items: center; gap: 12px; }
   .logo-dot {
     width: 12px; height: 12px; border-radius: 50%; background: var(--emerald);
-    box-shadow: 0 0 14px var(--emerald); animation: pulseDot 2s infinite;
+    box-shadow: 0 0 14px var(--emerald); animation: pulseDot 2s infinite; flex-shrink: 0;
   }
-  .logo-dot.busy { background: var(--cyan); box-shadow: 0 0 18px var(--cyan); animation: pulseDot 0.7s infinite; }
+  .logo-dot.busy { background: var(--cyan); box-shadow: 0 0 18px var(--cyan); animation: pulseDot 0.65s infinite; }
   @keyframes pulseDot {
     0%, 100% { transform: scale(1); opacity: 1; }
-    50% { transform: scale(1.32); opacity: 0.65; }
+    50% { transform: scale(1.34); opacity: 0.62; }
   }
-  .brand h1 { font-size: 18px; font-weight: 700; letter-spacing: -0.02em; }
+  .brand h1 { font-size: 18px; font-weight: 800; letter-spacing: -0.02em; }
   .brand h1 span { color: var(--cyan); font-weight: 600; }
-  .sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
-  .pills { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .sub { font-size: 12px; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .pills { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
   .pill {
     font-size: 11px; font-weight: 600; padding: 4px 10px; border-radius: 999px;
-    border: 1px solid rgba(148,163,184,0.2); background: rgba(15,23,42,0.7); color: #cbd5e1;
+    border: 1px solid rgba(148,163,184,0.2); background: rgba(15,23,42,0.75); color: #cbd5e1;
+    white-space: nowrap;
   }
-  .pill.on { border-color: rgba(34,211,238,0.38); color: var(--cyan); background: rgba(34,211,238,0.09); }
-  .pill.violet { border-color: rgba(167,139,250,0.4); color: var(--violet); background: rgba(167,139,250,0.1); }
-  .pill.amber { border-color: rgba(245,158,11,0.4); color: var(--amber); background: rgba(245,158,11,0.1); }
-  .controls { display: flex; align-items: center; gap: 8px; }
+  .pill.on { border-color: rgba(34,211,238,0.4); color: var(--cyan); background: rgba(34,211,238,0.09); }
+  .pill.green { border-color: rgba(16,185,129,0.45); color: #6ee7b7; background: rgba(16,185,129,0.11); }
+  .pill.violet { border-color: rgba(167,139,250,0.42); color: #ddd6fe; background: rgba(167,139,250,0.11); }
+  .pill.amber { border-color: rgba(245,158,11,0.45); color: #fde68a; background: rgba(245,158,11,0.11); }
+  .pill.rose { border-color: rgba(244,63,94,0.45); color: #fda4af; background: rgba(244,63,94,0.11); }
+  .controls { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
   button.btn {
-    cursor: pointer; font-size: 12px; font-weight: 600; padding: 6px 12px; border-radius: 10px;
-    border: 1px solid var(--card-border); background: rgba(30,41,59,0.65); color: var(--text);
-    transition: all 0.16s ease;
+    cursor: pointer; font-size: 11.5px; font-weight: 600; padding: 6px 11px; border-radius: 9px;
+    border: 1px solid var(--card-border); background: rgba(30,41,59,0.72); color: var(--text);
+    transition: all 0.16s ease; white-space: nowrap;
   }
-  button.btn:hover { border-color: rgba(34,211,238,0.5); background: rgba(34,211,238,0.14); }
-  button.btn.active { border-color: var(--cyan); color: var(--cyan); background: rgba(34,211,238,0.14); }
+  button.btn:hover { border-color: rgba(34,211,238,0.55); background: rgba(34,211,238,0.14); }
+  button.btn.active { border-color: var(--cyan); color: var(--cyan); background: rgba(34,211,238,0.15); box-shadow: 0 0 14px rgba(34,211,238,0.15); }
+  button.btn.violet-active { border-color: var(--violet); color: #ddd6fe; background: rgba(167,139,250,0.18); }
 
-  /* KPI Grid */
-  .kpi-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 14px; }
-  @media (max-width: 1200px) { .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-  @media (max-width: 680px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  /* Card Base */
   .card {
     background: var(--card); backdrop-filter: blur(14px);
     border: 1px solid var(--card-border); border-radius: 16px;
-    padding: 16px 18px; position: relative; overflow: hidden;
-    box-shadow: 0 10px 30px rgba(0,0,0,0.28);
+    padding: 15px 17px; position: relative; overflow: hidden;
+    box-shadow: 0 10px 32px rgba(0,0,0,0.3);
   }
-  .kpi-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .sec-head {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+    margin-bottom: 12px;
+  }
+  .sec-title { font-size: 14px; font-weight: 700; letter-spacing: -0.01em; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .sec-sub { font-size: 12px; color: var(--muted); }
+
+  /* Hero KPI Grid (8 cards: 4x2 desktop) */
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 1180px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 600px) { .kpi-grid { grid-template-columns: 1fr; } }
+  .kpi-card {
+    background: var(--card); backdrop-filter: blur(14px);
+    border: 1px solid var(--card-border); border-radius: 14px;
+    padding: 13px 16px; position: relative; overflow: hidden;
+    box-shadow: 0 8px 26px rgba(0,0,0,0.26);
+  }
+  .kpi-label { font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
   .kpi-val {
-    font-size: 28px; font-weight: 700; letter-spacing: -0.03em; margin-top: 6px;
+    font-size: 26px; font-weight: 800; letter-spacing: -0.03em; margin-top: 5px;
     font-variant-numeric: tabular-nums; display: flex; align-items: baseline; gap: 6px;
   }
-  .kpi-unit { font-size: 13px; font-weight: 500; color: var(--muted); }
-  .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 6px; font-variant-numeric: tabular-nums; }
+  .kpi-unit { font-size: 12px; font-weight: 600; color: var(--muted); }
+  .kpi-sub { font-size: 11.5px; color: var(--muted); margin-top: 5px; font-variant-numeric: tabular-nums; }
   .c-cyan { color: var(--cyan); }
   .c-emerald { color: var(--emerald); }
   .c-violet { color: var(--violet); }
   .c-amber { color: var(--amber); }
+  .c-rose { color: var(--rose); }
 
-  /* Section header */
-  .sec-head {
+  /* ===================================================================== */
+  /* INTERACTIVE 3D NEURAL ENGINE ATLAS STUDIO                             */
+  /* ===================================================================== */
+  .atlas-card {
+    padding: 16px 18px;
+    background:
+      radial-gradient(700px 400px at 20% 0%, rgba(34,211,238,0.08), transparent 60%),
+      radial-gradient(600px 380px at 85% 100%, rgba(167,139,250,0.09), transparent 60%),
+      rgba(10, 15, 29, 0.88);
+    border: 1px solid rgba(56, 189, 248, 0.24);
+  }
+  .atlas-topbar {
     display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
-    margin-bottom: 14px;
+    margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid rgba(148,163,184,0.12);
   }
-  .sec-title { font-size: 14px; font-weight: 700; letter-spacing: -0.01em; display: flex; align-items: center; gap: 8px; }
-  .sec-sub { font-size: 12px; color: var(--muted); }
+  .scene-tabs { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .scene-tab {
+    cursor: pointer; font-size: 11.5px; font-weight: 600; padding: 5px 11px; border-radius: 999px;
+    border: 1px solid rgba(148,163,184,0.2); background: rgba(15,23,42,0.75); color: #94a3b8;
+    transition: all 0.16s ease;
+  }
+  .scene-tab:hover { color: var(--text); border-color: rgba(34,211,238,0.5); }
+  .scene-tab.active {
+    color: #06121a; background: linear-gradient(90deg, var(--cyan), var(--teal));
+    border-color: transparent; font-weight: 700; box-shadow: 0 0 18px rgba(34,211,238,0.3);
+  }
+  .slider-wrap {
+    display: inline-flex; align-items: center; gap: 7px; font-size: 11px; color: var(--muted);
+    background: rgba(15,23,42,0.7); border: 1px solid rgba(148,163,184,0.16);
+    padding: 4px 10px; border-radius: 9px;
+  }
+  .slider-wrap input[type=range] { width: 78px; accent-color: var(--cyan); cursor: pointer; }
+  .atlas-grid { display: grid; grid-template-columns: 1fr 348px; gap: 14px; align-items: start; }
+  @media (max-width: 1160px) { .atlas-grid { grid-template-columns: 1fr; } }
 
-  /* 4-GPU Pipeline Visualizer */
-  .pipe-row {
-    display: grid;
-    grid-template-columns: 1fr 28px 1fr 28px 1fr 28px 1fr;
-    align-items: stretch; gap: 0;
+  .atlas-stage {
+    position: relative; width: 100%; height: 470px; border-radius: 14px; overflow: hidden;
+    background:
+      radial-gradient(ellipse at 50% 45%, rgba(16, 28, 56, 0.72) 0%, rgba(5, 8, 17, 0.98) 74%);
+    border: 1px solid rgba(148,163,184,0.16);
+    cursor: grab; user-select: none;
   }
-  @media (max-width: 1120px) {
-    .pipe-row { grid-template-columns: 1fr 1fr; gap: 14px; }
+  .atlas-stage:active { cursor: grabbing; }
+  #atlasCanvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  #atlasTetherSvg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 3; }
+  .atlas-labels { position: absolute; inset: 0; pointer-events: none; z-index: 2; overflow: hidden; }
+  .atlas-pin {
+    position: absolute; transform: translate(-50%, -100%);
+    font-size: 10px; font-weight: 700; letter-spacing: 0.03em;
+    padding: 2px 7px; border-radius: 6px;
+    background: rgba(7, 11, 22, 0.82); border: 1px solid rgba(148,163,184,0.28);
+    color: #dbeafe; white-space: nowrap; backdrop-filter: blur(6px);
+    box-shadow: 0 4px 14px rgba(0,0,0,0.45);
+  }
+  .atlas-pin.cyan { border-color: rgba(34,211,238,0.55); color: #a5f3fc; }
+  .atlas-pin.emerald { border-color: rgba(16,185,129,0.55); color: #a7f3d0; }
+  .atlas-pin.violet { border-color: rgba(167,139,250,0.55); color: #ddd6fe; }
+  .atlas-pin.amber { border-color: rgba(245,158,11,0.55); color: #fde68a; }
+  .atlas-pin.teal { border-color: rgba(45,212,191,0.55); color: #99f6e4; }
+  .atlas-pin.idle { border-color: rgba(100,116,139,0.34); color: #94a3b8; background: rgba(7, 11, 22, 0.7); }
+
+  .atlas-float-card {
+    position: absolute; top: 14px; right: 14px; z-index: 4; width: 262px; max-height: 158px; overflow: hidden;
+    padding: 10px 12px; border-radius: 12px;
+    background: rgba(8, 13, 27, 0.94); border: 1px solid rgba(34,211,238,0.45);
+    backdrop-filter: blur(12px); box-shadow: 0 12px 34px rgba(0,0,0,0.55);
+    display: none; pointer-events: none;
+  }
+  .atlas-float-card.visible { display: block; }
+  .af-meta { font-size: 9.5px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; color: var(--cyan); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .af-title { font-size: 12.5px; font-weight: 700; margin-top: 3px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .af-desc { font-size: 11px; color: #cbd5e1; margin-top: 4px; line-height: 1.38; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+  .af-fact {
+    margin-top: 6px; padding-top: 6px; border-top: 1px solid rgba(148,163,184,0.16);
+    font-size: 10.5px; color: var(--teal); font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+
+  .atlas-legend {
+    position: absolute; left: 12px; top: 12px; z-index: 3;
+    display: flex; flex-direction: column; gap: 4px;
+    padding: 8px 10px; border-radius: 10px;
+    background: rgba(7, 11, 22, 0.76); border: 1px solid rgba(148,163,184,0.16);
+    backdrop-filter: blur(8px); font-size: 10.5px; color: #cbd5e1;
+  }
+  .atlas-legend-row { display: flex; align-items: center; gap: 6px; }
+  .atlas-hint {
+    position: absolute; left: 12px; bottom: 10px; z-index: 3;
+    font-size: 10.5px; color: rgba(148,163,184,0.8);
+    background: rgba(7, 11, 22, 0.7); padding: 4px 9px; border-radius: 8px;
+    border: 1px solid rgba(148,163,184,0.12);
+  }
+  .atlas-live-hud {
+    position: absolute; right: 12px; bottom: 10px; z-index: 3;
+    display: flex; align-items: center; gap: 8px;
+    font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums;
+    background: rgba(7, 11, 22, 0.84); padding: 5px 11px; border-radius: 8px;
+    border: 1px solid rgba(148,163,184,0.24); color: #dbeafe;
+  }
+  .atlas-live-hud.active { border-color: rgba(16,185,129,0.55); box-shadow: 0 0 14px rgba(16,185,129,0.18); }
+
+  /* Fixed height matching .atlas-stage so hovering NEVER causes page layout shift/jumping! */
+  .atlas-sidebar {
+    height: 470px; overflow: hidden;
+    background: rgba(9, 14, 27, 0.86); border: 1px solid rgba(148,163,184,0.15);
+    border-radius: 14px; padding: 13px 14px; display: flex; flex-direction: column; gap: 8px;
+    justify-content: space-between;
+  }
+  @media (max-width: 1160px) { .atlas-sidebar { height: auto; overflow: visible; } }
+  .narr-head { height: 64px; overflow: hidden; flex-shrink: 0; }
+  .narr-badge {
+    display: inline-block; font-size: 10px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase;
+    padding: 3px 8px; border-radius: 999px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    background: rgba(34,211,238,0.14); border: 1px solid rgba(34,211,238,0.38); color: var(--cyan);
+  }
+  .narr-title {
+    font-size: 14.5px; font-weight: 700; margin-top: 5px; line-height: 1.24;
+    height: 36px; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  }
+  .narr-box {
+    padding: 8px 10px; border-radius: 10px; font-size: 11.5px; line-height: 1.44;
+    height: 98px; overflow-y: auto; flex-shrink: 0;
+    background: rgba(15,23,42,0.7); border: 1px solid rgba(148,163,184,0.12); color: #cbd5e1;
+  }
+  .narr-box .box-lbl {
+    display: block; font-size: 9.5px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase;
+    color: var(--muted); margin-bottom: 3px;
+  }
+  .narr-box.tech { height: 84px; border-color: rgba(167,139,250,0.25); background: rgba(24,18,48,0.42); }
+  .narr-box.tech .box-lbl { color: var(--violet); }
+  .narr-chips { display: flex; flex-wrap: wrap; align-content: flex-start; gap: 5px; height: 52px; overflow: hidden; flex-shrink: 0; }
+  .narr-chip {
+    font-size: 10.5px; font-weight: 600; padding: 3px 8px; border-radius: 7px;
+    background: rgba(30,41,59,0.8); border: 1px solid rgba(148,163,184,0.18); color: #e2e8f0;
+    font-variant-numeric: tabular-nums;
+  }
+  .preset-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+
+  /* Architecture Specs + LoRA/Runtime Status Row */
+  .spec-row { display: grid; grid-template-columns: 1.65fr 1fr; gap: 14px; }
+  @media (max-width: 1080px) { .spec-row { grid-template-columns: 1fr; } }
+  .spec-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; }
+  @media (max-width: 780px) { .spec-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .spec-cell {
+    padding: 9px 11px; border-radius: 10px;
+    background: rgba(10, 15, 29, 0.78); border: 1px solid rgba(148,163,184,0.12);
+  }
+  .spec-k { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .spec-v { font-size: 12.5px; font-weight: 700; color: var(--text); margin-top: 3px; line-height: 1.3; word-break: break-word; }
+
+  /* Replica-Grouped Multi-GPU Pipeline Visualizer */
+  .replicas-wrap { display: grid; grid-template-columns: repeat(auto-fit, minmax(520px, 1fr)); gap: 14px; }
+  @media (max-width: 640px) { .replicas-wrap { grid-template-columns: 1fr; } }
+  .replica-box {
+    background: rgba(8, 12, 24, 0.72); border: 1px solid rgba(148,163,184,0.18);
+    border-radius: 14px; padding: 12px 13px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .replica-box.active { border-color: rgba(34,211,238,0.45); box-shadow: 0 0 24px rgba(34,211,238,0.09); }
+  .replica-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+  .replica-title { font-size: 12.5px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .pipe-row { display: grid; align-items: stretch; gap: 0; }
+  @media (max-width: 960px) {
+    .pipe-row { grid-template-columns: 1fr !important; gap: 10px; }
     .pipe-link { display: none !important; }
   }
   .gpu-card {
-    background: rgba(11, 16, 30, 0.85);
+    background: rgba(12, 18, 34, 0.9);
     border: 1px solid rgba(148,163,184,0.16);
-    border-radius: 14px; padding: 14px; display: flex; flex-direction: column; gap: 10px;
+    border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 9px;
     transition: border-color 0.25s ease, box-shadow 0.25s ease;
   }
-  .gpu-card.active-prefill {
-    border-color: rgba(34,211,238,0.65);
-    box-shadow: 0 0 26px rgba(34,211,238,0.18), inset 0 0 18px rgba(34,211,238,0.06);
-  }
-  .gpu-card.active-decode {
-    border-color: rgba(16,185,129,0.65);
-    box-shadow: 0 0 26px rgba(16,185,129,0.18), inset 0 0 18px rgba(16,185,129,0.06);
-  }
-  .gpu-card.active-vision {
-    border-color: rgba(245,158,11,0.7);
-    box-shadow: 0 0 26px rgba(245,158,11,0.22);
-  }
-  .gpu-card.active-dflash2 {
-    border-color: rgba(167,139,250,0.7);
-    box-shadow: 0 0 26px rgba(167,139,250,0.22);
-  }
-  .gpu-top { display: flex; align-items: center; justify-content: space-between; }
-  .gpu-title { font-size: 13px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .gpu-card.active-prefill { border-color: rgba(34,211,238,0.7); box-shadow: 0 0 24px rgba(34,211,238,0.18), inset 0 0 16px rgba(34,211,238,0.06); }
+  .gpu-card.active-decode { border-color: rgba(16,185,129,0.7); box-shadow: 0 0 24px rgba(16,185,129,0.18), inset 0 0 16px rgba(16,185,129,0.06); }
+  .gpu-card.active-vision { border-color: rgba(245,158,11,0.75); box-shadow: 0 0 24px rgba(245,158,11,0.22); }
+  .gpu-card.active-dflash2 { border-color: rgba(167,139,250,0.75); box-shadow: 0 0 24px rgba(167,139,250,0.22); }
+  .gpu-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .gpu-title { font-size: 12.5px; font-weight: 700; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .stage-badge {
     font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em;
-    padding: 3px 8px; border-radius: 999px; background: rgba(100,116,139,0.2); color: var(--muted);
+    padding: 3px 8px; border-radius: 999px; background: rgba(100,116,139,0.22); color: var(--muted);
   }
   .stage-badge.prefill { background: rgba(34,211,238,0.18); color: var(--cyan); }
   .stage-badge.decode { background: rgba(16,185,129,0.18); color: var(--emerald); }
@@ -866,134 +1386,107 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
   .stage-badge.dflash2 { background: rgba(167,139,250,0.22); color: var(--violet); }
 
   /* Animated PCIe connectors */
-  .pipe-link {
-    display: flex; align-items: center; justify-content: center; position: relative;
-  }
-  .pipe-rail {
-    width: 100%; height: 4px; background: rgba(148,163,184,0.16); border-radius: 99px;
-    position: relative; overflow: hidden;
-  }
+  .pipe-link { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; position: relative; }
+  .pipe-link-lbl { font-size: 8.5px; font-weight: 700; color: rgba(148,163,184,0.6); text-transform: uppercase; letter-spacing: 0.04em; }
+  .pipe-rail { width: 100%; height: 4px; background: rgba(148,163,184,0.18); border-radius: 99px; position: relative; overflow: hidden; }
   .pipe-rail::after {
     content: ""; position: absolute; inset: 0;
     background: linear-gradient(90deg, transparent, var(--cyan), var(--violet), transparent);
     transform: translateX(-100%); opacity: 0;
   }
-  .pipe-link.flowing .pipe-rail::after {
-    opacity: 1; animation: flowBeam 0.65s linear infinite;
-  }
+  .pipe-link.flowing .pipe-rail::after { opacity: 1; animation: flowBeam 0.65s linear infinite; }
   .pipe-link.flowing-decode .pipe-rail::after {
     background: linear-gradient(90deg, transparent, var(--emerald), var(--cyan), transparent);
     opacity: 1; animation: flowBeam 0.45s linear infinite;
   }
-  @keyframes flowBeam {
-    0% { transform: translateX(-100%); }
-    100% { transform: translateX(100%); }
-  }
+  @keyframes flowBeam { 0% { transform: translateX(-100%); } 100% { transform: translateX(100%); } }
 
-  /* Special module pills (Vision / DFlash2) */
+  /* Special module pills */
   .mod-pill {
-    display: flex; align-items: center; justify-content: space-between;
-    padding: 6px 10px; border-radius: 10px; font-size: 11px; font-weight: 600;
-    background: rgba(30,41,59,0.55); border: 1px solid rgba(148,163,184,0.14); color: #cbd5e1;
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 5px 9px; border-radius: 9px; font-size: 11px; font-weight: 600;
+    background: rgba(30,41,59,0.58); border: 1px solid rgba(148,163,184,0.15); color: #cbd5e1;
     transition: all 0.25s ease;
   }
-  .mod-pill.lit-amber {
-    border-color: rgba(245,158,11,0.7); background: rgba(245,158,11,0.16); color: #fde68a;
-    box-shadow: 0 0 18px rgba(245,158,11,0.24);
-  }
-  .mod-pill.lit-violet {
-    border-color: rgba(167,139,250,0.75); background: rgba(167,139,250,0.16); color: #ddd6fe;
-    box-shadow: 0 0 18px rgba(167,139,250,0.25);
-  }
+  .mod-pill.lit-amber { border-color: rgba(245,158,11,0.75); background: rgba(245,158,11,0.17); color: #fde68a; box-shadow: 0 0 16px rgba(245,158,11,0.24); }
+  .mod-pill.lit-violet { border-color: rgba(167,139,250,0.78); background: rgba(167,139,250,0.18); color: #ddd6fe; box-shadow: 0 0 16px rgba(167,139,250,0.24); }
 
   /* Layer activation tiles */
-  .layer-grid {
-    display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 5px;
-  }
+  .layer-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; }
   .ltile {
-    position: relative; border-radius: 7px; padding: 6px 4px; text-align: center;
-    background: rgba(30, 41, 59, 0.55); border: 1px solid rgba(148,163,184,0.12);
-    cursor: default; overflow: hidden; transition: transform 0.15s ease, border-color 0.2s ease;
+    position: relative; border-radius: 6px; padding: 5px 2px; text-align: center;
+    background: rgba(30, 41, 59, 0.56); border: 1px solid rgba(148,163,184,0.13);
+    cursor: default; overflow: hidden; transition: transform 0.14s ease, border-color 0.2s ease;
   }
-  .ltile:hover { transform: translateY(-2px); border-color: rgba(255,255,255,0.4); z-index: 2; }
-  .ltile .lid { font-size: 10px; font-weight: 700; color: #dbeafe; }
-  .ltile .ltag { font-size: 9px; color: var(--muted); margin-top: 1px; }
-  .ltile.dsa { border-color: rgba(59,130,246,0.34); background: rgba(30,58,138,0.24); }
-  .ltile.dense { border-color: rgba(245,158,11,0.32); }
-  .ltile.pulse-prefill {
-    border-color: rgba(34,211,238,0.8);
-    animation: layerWaveCyan 0.85s ease-in-out infinite;
-    animation-delay: calc(var(--li) * 32ms);
-  }
-  .ltile.pulse-decode {
-    border-color: rgba(16,185,129,0.85);
-    animation: layerWaveGreen 0.55s ease-in-out infinite;
-    animation-delay: calc(var(--li) * 20ms);
-  }
+  .ltile:hover { transform: translateY(-2px); border-color: rgba(255,255,255,0.5); z-index: 2; }
+  .ltile .lid { font-size: 9.5px; font-weight: 700; color: #dbeafe; }
+  .ltile .ltag { font-size: 8.5px; color: var(--muted); margin-top: 1px; }
+  .ltile.dsa { border-color: rgba(167,139,250,0.48); background: rgba(88,28,135,0.26); }
+  .ltile.qsa { border-color: rgba(232,121,249,0.48); background: rgba(112,26,117,0.26); }
+  .ltile.dense { border-color: rgba(245,158,11,0.45); background: rgba(120,53,15,0.24); }
+  .ltile.pulse-prefill { border-color: rgba(34,211,238,0.85); animation: layerWaveCyan 0.85s ease-in-out infinite; animation-delay: calc(var(--li) * 28ms); }
+  .ltile.pulse-decode { border-color: rgba(16,185,129,0.88); animation: layerWaveGreen 0.55s ease-in-out infinite; animation-delay: calc(var(--li) * 18ms); }
   @keyframes layerWaveCyan {
     0%, 100% { background: rgba(34,211,238,0.10); box-shadow: none; }
-    45% { background: rgba(34,211,238,0.36); box-shadow: 0 0 12px rgba(34,211,238,0.45); }
+    45% { background: rgba(34,211,238,0.38); box-shadow: 0 0 11px rgba(34,211,238,0.48); }
   }
   @keyframes layerWaveGreen {
     0%, 100% { background: rgba(16,185,129,0.10); box-shadow: none; }
-    45% { background: rgba(16,185,129,0.36); box-shadow: 0 0 12px rgba(16,185,129,0.45); }
+    45% { background: rgba(16,185,129,0.38); box-shadow: 0 0 11px rgba(16,185,129,0.48); }
   }
 
   /* Hardware bars */
-  .hw-meta { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .hw-meta { display: flex; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; flex-wrap: wrap; }
   .bar-bg { width: 100%; height: 6px; border-radius: 99px; background: rgba(148,163,184,0.14); overflow: hidden; }
   .bar-fill { height: 100%; border-radius: 99px; transition: width 0.45s cubic-bezier(.22,1,.36,1); }
 
   /* Two-column lower rows */
-  .split-main { display: grid; grid-template-columns: 2.2fr 1fr; gap: 16px; }
-  .split-half { display: grid; grid-template-columns: 1.25fr 1fr; gap: 16px; }
+  .split-main { display: grid; grid-template-columns: 2.2fr 1fr; gap: 14px; }
+  .split-half { display: grid; grid-template-columns: 1.25fr 1fr; gap: 14px; }
   @media (max-width: 1060px) { .split-main, .split-half { grid-template-columns: 1fr; } }
 
-  /* Expert Heatmap Canvas */
+  /* Expert Heatmap + Speed Canvases */
   .canvas-box { position: relative; width: 100%; }
   #expertCanvas {
-    width: 100%; height: 290px; display: block; border-radius: 10px;
+    width: 100%; height: 295px; display: block; border-radius: 10px;
     background: #060913; border: 1px solid rgba(148,163,184,0.14); cursor: crosshair;
   }
   #speedCanvas {
-    width: 100%; height: 205px; display: block; border-radius: 10px;
-    background: rgba(6, 9, 19, 0.7); border: 1px solid rgba(148,163,184,0.12);
+    width: 100%; height: 215px; display: block; border-radius: 10px;
+    background: rgba(6, 9, 19, 0.72); border: 1px solid rgba(148,163,184,0.12);
   }
   .tooltip {
     position: fixed; pointer-events: none; z-index: 99; display: none;
     padding: 8px 11px; border-radius: 10px; font-size: 12px; line-height: 1.45;
-    background: rgba(9, 13, 25, 0.95); border: 1px solid rgba(34,211,238,0.45);
-    color: var(--text); box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+    background: rgba(9, 13, 25, 0.96); border: 1px solid rgba(34,211,238,0.48);
+    color: var(--text); box-shadow: 0 10px 30px rgba(0,0,0,0.55);
     font-variant-numeric: tabular-nums;
   }
 
   /* Top Experts list */
   .exp-list { display: flex; flex-direction: column; gap: 7px; }
-  .exp-row { display: grid; grid-template-columns: 76px 1fr 64px; align-items: center; gap: 8px; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .exp-row { display: grid; grid-template-columns: 82px 1fr 66px; align-items: center; gap: 8px; font-size: 12px; font-variant-numeric: tabular-nums; }
   .exp-tag { font-weight: 700; color: #dbeafe; }
   .exp-bar-bg { height: 7px; border-radius: 99px; background: rgba(148,163,184,0.12); overflow: hidden; }
   .exp-bar { height: 100%; border-radius: 99px; background: linear-gradient(90deg, var(--cyan), var(--violet)); transition: width 0.35s ease; }
 
   /* Slots table */
-  .slot-list { display: flex; flex-direction: column; gap: 10px; }
+  .slot-list { display: flex; flex-direction: column; gap: 9px; }
   .slot-item {
-    padding: 11px 13px; border-radius: 12px;
-    background: rgba(11,16,30,0.75); border: 1px solid rgba(148,163,184,0.13);
-    display: flex; flex-direction: column; gap: 7px;
+    padding: 10px 12px; border-radius: 11px;
+    background: rgba(11,16,30,0.78); border: 1px solid rgba(148,163,184,0.13);
+    display: flex; flex-direction: column; gap: 6px;
   }
-  .slot-item.busy { border-color: rgba(16,185,129,0.5); }
-  .slot-head { display: flex; align-items: center; justify-content: space-between; font-size: 12px; }
+  .slot-item.busy { border-color: rgba(16,185,129,0.55); box-shadow: 0 0 16px rgba(16,185,129,0.1); }
+  .slot-head { display: flex; align-items: center; justify-content: space-between; font-size: 12px; gap: 6px; flex-wrap: wrap; }
   .legend { display: flex; align-items: center; gap: 12px; font-size: 11px; color: var(--muted); flex-wrap: wrap; }
   .swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; margin-right: 4px; vertical-align: middle; }
 
-  /* Live Intelligence & Reasoning Orchestrator */
-  .orch-mode-grid {
-    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px;
-  }
+  /* Live Intelligence & Request Orchestrator */
+  .orch-mode-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
   @media (max-width: 980px) { .orch-mode-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   .mode-tile {
-    cursor: pointer; text-align: left;
-    padding: 10px 12px; border-radius: 12px;
+    cursor: pointer; text-align: left; padding: 10px 12px; border-radius: 12px;
     background: rgba(11, 16, 30, 0.72); border: 1px solid rgba(148,163,184,0.14);
     transition: all 0.18s ease; display: flex; flex-direction: column; gap: 4px;
   }
@@ -1002,7 +1495,6 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
   .mode-tile-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
   .mode-count { font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; }
   .mode-meta { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
-
   .mbadge {
     display: inline-flex; align-items: center; gap: 4px;
     font-size: 10px; font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase;
@@ -1014,30 +1506,23 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
   .mbadge.VERIFY { background: rgba(16,185,129,0.17); color: #6ee7b7; border-color: rgba(16,185,129,0.45); }
 
   .blueprint-box {
-    margin-bottom: 14px; padding: 12px 14px; border-radius: 12px;
+    margin-bottom: 12px; padding: 12px 14px; border-radius: 12px;
     background: rgba(9, 14, 28, 0.88); border: 1px dashed rgba(167,139,250,0.36);
     display: none; flex-direction: column; gap: 8px;
   }
   .blueprint-box.open { display: flex; }
   .bp-flow { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 11.5px; }
-  .bp-node {
-    padding: 4px 9px; border-radius: 8px; background: rgba(30,41,59,0.75);
-    border: 1px solid rgba(148,163,184,0.22); color: #e2e8f0; font-weight: 600;
-  }
+  .bp-node { padding: 4px 9px; border-radius: 8px; background: rgba(30,41,59,0.75); border: 1px solid rgba(148,163,184,0.22); color: #e2e8f0; font-weight: 600; }
   .bp-arrow { color: var(--muted); font-weight: 700; }
   .bp-desc { font-size: 12px; color: #cbd5e1; line-height: 1.45; }
 
-  .orch-body { display: grid; grid-template-columns: 1.68fr 1fr; gap: 14px; align-items: start; }
+  .orch-body { display: grid; grid-template-columns: 1.65fr 1fr; gap: 14px; align-items: start; }
   @media (max-width: 1120px) { .orch-body { grid-template-columns: 1fr; } }
-
   .run-stage-card {
     background: rgba(10, 15, 29, 0.82); border: 1px solid rgba(148,163,184,0.15);
-    border-radius: 14px; padding: 14px; display: flex; flex-direction: column; gap: 12px;
+    border-radius: 13px; padding: 13px; display: flex; flex-direction: column; gap: 11px;
   }
-  .run-stage-card.is-running {
-    border-color: rgba(34,211,238,0.5);
-    box-shadow: 0 0 26px rgba(34,211,238,0.11), inset 0 0 18px rgba(34,211,238,0.04);
-  }
+  .run-stage-card.is-running { border-color: rgba(34,211,238,0.52); box-shadow: 0 0 24px rgba(34,211,238,0.12); }
   .run-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
   .run-title-grp { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; font-size: 12.5px; }
   .run-meta-grp { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -1049,32 +1534,23 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
   }
   .phase-banner {
     display: flex; align-items: center; gap: 9px; padding: 8px 11px; border-radius: 10px;
-    font-size: 12.5px; font-weight: 600;
+    font-size: 12px; font-weight: 600;
     background: rgba(34,211,238,0.09); border: 1px solid rgba(34,211,238,0.28); color: #cffafe;
   }
-  .phase-banner.done {
-    background: rgba(16,185,129,0.10); border-color: rgba(16,185,129,0.32); color: #d1fae5;
-  }
-  .phase-banner.error {
-    background: rgba(244,63,94,0.11); border-color: rgba(244,63,94,0.35); color: #ffe4e6;
-  }
+  .phase-banner.done { background: rgba(16,185,129,0.10); border-color: rgba(16,185,129,0.32); color: #d1fae5; }
+  .phase-banner.error { background: rgba(244,63,94,0.11); border-color: rgba(244,63,94,0.35); color: #ffe4e6; }
   .phase-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: var(--cyan); box-shadow: 0 0 10px var(--cyan); }
   .phase-dot.pulse { animation: pulseDot 0.85s infinite; }
   .phase-dot.done { background: var(--emerald); box-shadow: 0 0 8px var(--emerald); }
   .phase-dot.error { background: var(--rose); box-shadow: 0 0 8px var(--rose); }
 
-  /* Horizontal Stage Flow */
   .stage-flow { display: flex; align-items: stretch; gap: 6px; overflow-x: auto; padding-bottom: 2px; }
   .stage-step {
     flex: 1 1 115px; min-width: 112px; padding: 8px 9px; border-radius: 10px;
     background: rgba(15, 23, 42, 0.65); border: 1px solid rgba(148,163,184,0.15);
-    display: flex; flex-direction: column; gap: 3px; position: relative;
-    transition: border-color 0.2s ease, background 0.2s ease;
+    display: flex; flex-direction: column; gap: 3px;
   }
-  .stage-step.active {
-    border-color: rgba(34,211,238,0.8); background: rgba(34,211,238,0.12);
-    box-shadow: 0 0 16px rgba(34,211,238,0.18);
-  }
+  .stage-step.active { border-color: rgba(34,211,238,0.8); background: rgba(34,211,238,0.12); box-shadow: 0 0 14px rgba(34,211,238,0.18); }
   .stage-step.done { border-color: rgba(59,130,246,0.42); background: rgba(30,58,138,0.18); }
   .stage-step.pass { border-color: rgba(16,185,129,0.58); background: rgba(16,185,129,0.12); }
   .stage-step.warn { border-color: rgba(245,158,11,0.55); background: rgba(245,158,11,0.11); }
@@ -1085,7 +1561,6 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
   .stage-ms { font-size: 10px; color: #94a3b8; font-family: ui-monospace, monospace; }
   .stage-conn { display: flex; align-items: center; color: rgba(148,163,184,0.45); font-size: 12px; font-weight: 700; flex-shrink: 0; }
 
-  /* Parallel Paths Comparison Grid */
   .paths-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
   @media (max-width: 720px) { .paths-grid { grid-template-columns: 1fr; } }
   .path-card {
@@ -1093,16 +1568,13 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
     background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(148,163,184,0.16);
     display: flex; flex-direction: column; gap: 6px;
   }
-  .path-card.running { border-color: rgba(34,211,238,0.62); box-shadow: 0 0 18px rgba(34,211,238,0.13); }
-  .path-card.winner { border-color: rgba(16,185,129,0.72); background: rgba(16,185,129,0.08); box-shadow: 0 0 18px rgba(16,185,129,0.12); }
+  .path-card.running { border-color: rgba(34,211,238,0.62); }
+  .path-card.winner { border-color: rgba(16,185,129,0.72); background: rgba(16,185,129,0.08); }
   .path-card.failed { border-color: rgba(244,63,94,0.48); background: rgba(244,63,94,0.06); }
   .path-card.eliminated { opacity: 0.68; }
   .path-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px; font-weight: 700; }
   .path-pills { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
-  .pstat {
-    font-size: 9.5px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.05em;
-    padding: 2px 7px; border-radius: 999px; background: rgba(100,116,139,0.25); color: #cbd5e1;
-  }
+  .pstat { font-size: 9.5px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.05em; padding: 2px 7px; border-radius: 999px; background: rgba(100,116,139,0.25); color: #cbd5e1; }
   .pstat.running { background: rgba(34,211,238,0.2); color: var(--cyan); }
   .pstat.winner { background: rgba(16,185,129,0.22); color: #6ee7b7; }
   .pstat.failed { background: rgba(244,63,94,0.22); color: #fda4af; }
@@ -1111,14 +1583,13 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
   .pstat.score-neg { background: rgba(244,63,94,0.2); color: #fda4af; }
   .path-note { font-size: 11px; color: #cbd5e1; line-height: 1.35; }
 
-  /* Right Sidebar: Recent Runs + Live Event Feed */
-  .orch-side { display: flex; flex-direction: column; gap: 12px; }
+  .orch-side { display: flex; flex-direction: column; gap: 11px; }
   .side-box {
     background: rgba(10, 15, 29, 0.78); border: 1px solid rgba(148,163,184,0.14);
     border-radius: 12px; padding: 11px 12px; display: flex; flex-direction: column; gap: 8px;
   }
-  .side-title { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
-  .run-list { display: flex; flex-direction: column; gap: 6px; max-height: 195px; overflow-y: auto; }
+  .side-title { font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
+  .run-list { display: flex; flex-direction: column; gap: 6px; max-height: 185px; overflow-y: auto; }
   .run-row {
     cursor: pointer; padding: 7px 9px; border-radius: 9px;
     background: rgba(15, 23, 42, 0.65); border: 1px solid rgba(148,163,184,0.12);
@@ -1128,9 +1599,8 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
   .run-row.selected { border-color: var(--cyan); background: rgba(34,211,238,0.09); }
   .run-row-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11.5px; font-variant-numeric: tabular-nums; }
   .run-row-sub { font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-
-  .ev-feed { display: flex; flex-direction: column; gap: 5px; max-height: 200px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
-  .ev-row { display: grid; grid-template-columns: 44px 48px 1fr; gap: 6px; align-items: baseline; line-height: 1.35; padding: 3px 4px; border-radius: 6px; background: rgba(15,23,42,0.45); }
+  .ev-feed { display: flex; flex-direction: column; gap: 5px; max-height: 185px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+  .ev-row { display: grid; grid-template-columns: 40px 48px 1fr; gap: 6px; align-items: baseline; line-height: 1.35; padding: 3px 4px; border-radius: 6px; background: rgba(15,23,42,0.45); }
   .ev-time { color: #64748b; font-size: 10px; text-align: right; }
   .ev-tag { font-size: 9.5px; font-weight: 800; text-align: center; padding: 1px 4px; border-radius: 4px; text-transform: uppercase; }
   .ev-tag.clone { background: rgba(167,139,250,0.2); color: #ddd6fe; }
@@ -1151,8 +1621,8 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
     <div class="brand">
       <div id="liveDot" class="logo-dot"></div>
       <div>
-        <h1>BreadGin <span>· Live Engine Dashboard</span></h1>
-        <div class="sub" id="subTitle">Connecting to native Rust + CUDA SM80 pipeline...</div>
+        <h1>BreadGin <span>· Live Neural Engine &amp; 3D Atlas</span></h1>
+        <div class="sub" id="subTitle">Connecting to native Rust + CUDA pipeline...</div>
       </div>
     </div>
     <div class="pills" id="featurePills"></div>
@@ -1162,106 +1632,165 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
     </div>
   </header>
 
-  <!-- Hero KPI Strip -->
+  <!-- 8-Card Hero KPI Strip -->
   <section class="kpi-grid">
-    <div class="card">
-      <div class="kpi-label">Live Decode Speed</div>
+    <div class="kpi-card">
+      <div class="kpi-label"><span>Live Decode Speed</span><span id="kTopoBadge" class="c-cyan">—</span></div>
       <div class="kpi-val c-emerald"><span id="kDec">0.0</span><span class="kpi-unit">tok/s</span></div>
       <div class="kpi-sub">Peak: <b id="kPeak">0.0</b> · Last: <b id="kLastDec">0.0</b> tok/s</div>
     </div>
-    <div class="card">
-      <div class="kpi-label">Prefill &amp; TTFT</div>
+    <div class="kpi-card">
+      <div class="kpi-label"><span>Prefill &amp; TTFT</span><span id="kLivePre" class="c-cyan">0 tok/s</span></div>
       <div class="kpi-val c-cyan"><span id="kTtft">0.0</span><span class="kpi-unit">ms</span></div>
       <div class="kpi-sub">Last prefill: <b id="kPre">0</b> tok/s</div>
     </div>
-    <div class="card">
-      <div class="kpi-label" id="specKpiLabel">Speculative Decoding</div>
+    <div class="kpi-card">
+      <div class="kpi-label"><span id="specKpiLabel">Speculative Decoding</span><span id="kSpecAccPct" class="c-violet">—</span></div>
       <div class="kpi-val c-violet"><span id="kDfMean">0.00</span><span class="kpi-unit">tok/step</span></div>
       <div class="kpi-sub">Steps: <b id="kDfSteps">0</b> · Acc drafts: <b id="kDfAcc">0</b></div>
     </div>
-    <div class="card">
-      <div class="kpi-label">Prefix Cache Reuse</div>
+    <div class="kpi-card">
+      <div class="kpi-label"><span>Prefix Cache Reuse</span><span id="kCacheMiss">0 miss</span></div>
       <div class="kpi-val c-amber"><span id="kCachePct">0.0</span><span class="kpi-unit">%</span></div>
       <div class="kpi-sub" id="kCacheSub">Live 0 · Ckpt0 0 · Ckpt1 0</div>
     </div>
-    <div class="card">
-      <div class="kpi-label">Active Slots &amp; Deep Mode</div>
+    <div class="kpi-card">
+      <div class="kpi-label"><span>Active Slots &amp; Replicas</span><span id="kRepDist" class="c-emerald">—</span></div>
       <div class="kpi-val"><span id="kActive">0</span><span class="kpi-unit" id="kSlotsMax">/ 4</span></div>
-      <div class="kpi-sub">Reqs: <b id="kReqs">0</b> · Deep: <b id="kDeepReqs">0</b> (<b id="kDeepRef">0</b> syn)</div>
+      <div class="kpi-sub">Requests: <b id="kReqs">0</b> · <span id="kDeepMeta">Deep: 0</span></div>
     </div>
-    <div class="card">
-      <div class="kpi-label">Tokens Processed</div>
+    <div class="kpi-card">
+      <div class="kpi-label"><span>Tokens &amp; Vision ViT</span><span id="kVisMs">0.0 ms</span></div>
       <div class="kpi-val"><span id="kGenTot">0</span><span class="kpi-unit">gen</span></div>
-      <div class="kpi-sub">Cached: <b id="kCachedTot">0</b> · Vision: <b id="kVisImgs">0</b> img</div>
+      <div class="kpi-sub">Prompt: <b id="kPromptTot">0</b> · Cached: <b id="kCachedTot">0</b> · <b id="kVisImgs">0</b> img</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label"><span>Cluster VRAM Pool</span><span id="kKvPool" class="c-cyan">0 KV</span></div>
+      <div class="kpi-val c-cyan"><span id="kVramUsed">0.0</span><span class="kpi-unit" id="kVramTot">/ 0 GiB</span></div>
+      <div class="bar-bg" style="margin-top:6px;"><div id="kVramBar" class="bar-fill" style="width:0%;background:linear-gradient(90deg,var(--blue),var(--cyan));"></div></div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label"><span>Rig Power &amp; Thermals</span><span id="kGpuUtil">0% util</span></div>
+      <div class="kpi-val c-amber"><span id="kPower">0</span><span class="kpi-unit">W</span></div>
+      <div class="kpi-sub">Avg temp: <b id="kTempAvg">0</b>°C · Max: <b id="kTempMax">0</b>°C</div>
     </div>
   </section>
 
-  <!-- Live Intelligence & Reasoning Orchestrator (-think / -pro / -verify / standard) -->
-  <section class="card" id="orchSection">
-    <div class="sec-head">
+  <!-- INTERACTIVE 3D NEURAL ENGINE ATLAS (Qwen-Atlas / Breadwen Style, Live Telemetry Driven) -->
+  <section class="card atlas-card">
+    <div class="atlas-topbar">
       <div>
         <div class="sec-title">
-          Live Intelligence &amp; Reasoning Orchestrator
-          <span id="orchLiveBadge" class="stage-badge">standby</span>
+          <span>Interactive 3D Neural Engine Atlas</span>
+          <span id="atlasModePill" class="stage-badge prefill">LIVE TELEMETRY</span>
         </div>
-        <div class="sec-sub">Real-time view of test-time scaling logic: GPU KV clones, parallel 2-path racing, consensus skips, anti-loop scoring, Live-KV judges &amp; sandboxed self-debug repair</div>
+        <div class="sec-sub" id="atlasSub">Real-time 3D architecture schematic — live GPU stages, replica lanes, mixer plates, MoE expert clouds, Vision ViT &amp; drafter pulses</div>
+      </div>
+      <div class="scene-tabs" id="atlasSceneTabs">
+        <button class="scene-tab active" data-scene="live" onclick="setAtlasScene('live')">● Live Engine</button>
+        <button class="scene-tab" data-scene="nemochonk_pp2" onclick="setAtlasScene('nemochonk_pp2')">NemoChonk 2×PP2</button>
+        <button class="scene-tab" data-scene="nemochonk_pp4" onclick="setAtlasScene('nemochonk_pp4')">NemoChonk PP4</button>
+        <button class="scene-tab" data-scene="glm5_pp4" onclick="setAtlasScene('glm5_pp4')">GLM-5.3 PP4</button>
+        <button class="scene-tab" data-scene="qwen4_1gpu" onclick="setAtlasScene('qwen4_1gpu')">Qwen4 1×GPU</button>
       </div>
       <div class="controls">
-        <button id="btnAutoFollow" class="btn active" onclick="toggleAutoFollow()">Auto-Follow Live</button>
-        <button id="btnBlueprints" class="btn" onclick="toggleBlueprints()">How Modes Work</button>
+        <label class="slider-wrap">
+          <span>Spread</span>
+          <input id="atlasSpread" type="range" min="0" max="1" step="0.02" value="0.18" oninput="setAtlasSpread(this.value)" />
+        </label>
+        <button id="btnSimFlow" class="btn" onclick="toggleAtlasSimFlow()" title="Simulate animated token flow when idle">Sim Flow</button>
+        <button id="btnTour" class="btn" onclick="toggleAtlasTour()">▶ Guided Tour</button>
+        <button id="btnOrbit" class="btn" onclick="toggleAtlasOrbit()">Auto-Orbit</button>
+        <button class="btn" onclick="resetAtlasCamera()">Reset View</button>
       </div>
     </div>
 
-    <!-- 4-Mode Counter Strip (click any mode to inspect its architecture blueprint) -->
-    <div class="orch-mode-grid" id="orchModeGrid"></div>
-
-    <!-- Collapsible Educational Architecture Blueprint -->
-    <div class="blueprint-box" id="blueprintBox"></div>
-
-    <!-- Active/Selected Run Visualizer + Recent Runs & Decision Stream -->
-    <div class="orch-body">
-      <div id="orchMainView" class="run-stage-card">
-        <div class="sec-sub">Waiting for requests… Send a prompt to <b>glm-5.3-flash</b>, <b>-think</b>, <b>-pro</b>, or <b>-verify</b> (or click a mode card above to inspect its logic blueprint).</div>
+    <div class="atlas-grid">
+      <div class="atlas-stage" id="atlasStage">
+        <canvas id="atlasCanvas"></canvas>
+        <div class="atlas-labels" id="atlasLabels"></div>
+        <svg id="atlasTetherSvg"></svg>
+        <div class="atlas-legend" id="atlasLegend"></div>
+        <div class="atlas-float-card" id="atlasFloatCard">
+          <div class="af-meta" id="afMeta">LAYER</div>
+          <div class="af-title" id="afTitle">—</div>
+          <div class="af-desc" id="afDesc">—</div>
+          <div class="af-fact" id="afFact">—</div>
+        </div>
+        <div class="atlas-hint">Drag to orbit · Shift/Right-drag to pan · Scroll to zoom · Click any 3D plate or module</div>
+        <div class="atlas-live-hud" id="atlasLiveHud">0.0 tok/s · Idle</div>
       </div>
-      <div class="orch-side">
-        <div class="side-box">
-          <div class="side-title">
-            <span>Active &amp; Recent Runs</span>
-            <span id="runCountMeta">0</span>
+
+      <aside class="atlas-sidebar">
+        <div style="display:flex;flex-direction:column;gap:8px;min-height:0;">
+          <div class="narr-head">
+            <span class="narr-badge" id="narrBadge">LIVE ARCHITECTURE</span>
+            <div class="narr-title" id="narrTitle">Loading 3D Engine Atlas…</div>
           </div>
-          <div class="run-list" id="orchRunList">
-            <div class="sec-sub">No runs recorded yet.</div>
+          <div class="narr-box">
+            <span class="box-lbl">What You Are Seeing</span>
+            <div id="narrSimple">Real-time 3D view of every GPU stage, hybrid attention plate, MoE expert constellation, and speculative drafter inside BreadGin.</div>
+          </div>
+          <div class="narr-box tech">
+            <span class="box-lbl">Kernel &amp; Hardware Telemetry</span>
+            <div id="narrTech">Hover or click any translucent plate, GPU cage, Vision ViT prism, MoE cloud, or drafter ring to inspect exact hardware telemetry.</div>
+          </div>
+          <div class="narr-chips" id="narrChips"></div>
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:8px;padding-top:8px;border-top:1px solid rgba(148,163,184,0.14);">
+          <div class="side-title"><span>Camera Focus Presets</span><span id="tourStepLbl">Free Orbit</span></div>
+          <div class="preset-row">
+            <button class="btn" onclick="flyAtlasPreset('overview')">Overview</button>
+            <button class="btn" onclick="flyAtlasPreset('gpus')">Replica / GPU Split</button>
+            <button class="btn" onclick="flyAtlasPreset('moe')">MoE Expert Cloud</button>
+            <button class="btn" onclick="flyAtlasPreset('endpoints')">Vision &amp; Drafter</button>
           </div>
         </div>
-        <div class="side-box">
-          <div class="side-title">
-            <span>Live Logic Decision Feed</span>
-            <span id="evCountMeta">0 events</span>
-          </div>
-          <div class="ev-feed" id="orchEventFeed">
-            <div class="sec-sub">Decisions (KV clones, consensus fast-paths, sandbox evals, repairs) appear here in real time.</div>
-          </div>
-        </div>
-      </div>
+      </aside>
     </div>
   </section>
 
-  <!-- 4-GPU Pipeline & Animated Layer Activation Flow -->
+  <!-- Model Specifications + LoRA / Runtime Specialty Strip -->
+  <section class="spec-row">
+    <div class="card">
+      <div class="sec-head">
+        <div>
+          <div class="sec-title">Engine &amp; Model Architecture Specification <span id="specFamilyPill" class="stage-badge prefill">—</span></div>
+          <div class="sec-sub">Exact runtime dimensions, quantization formats, hybrid attention mix &amp; memory layout</div>
+        </div>
+      </div>
+      <div class="spec-grid" id="modelSpecGrid"></div>
+    </div>
+
+    <div class="card">
+      <div class="sec-head">
+        <div>
+          <div class="sec-title" id="specialtyTitle">Runtime Extensions &amp; Hot-Swap Status</div>
+          <div class="sec-sub" id="specialtySub">Live PEFT LoRA adapter / sandbox / accelerator status</div>
+        </div>
+        <span id="specialtyBadge" class="stage-badge">ready</span>
+      </div>
+      <div id="specialtyBody" style="display:flex;flex-direction:column;gap:9px;"></div>
+    </div>
+  </section>
+
+  <!-- Replica-Grouped Multi-GPU Pipeline & Live Layer Activations -->
   <section class="card">
     <div class="sec-head">
       <div>
-        <div class="sec-title"><span id="dimsTopology">4-GPU</span> Neural Pipeline &amp; Live Layer Activations (<span id="dimsLayers">45 Layers</span>)</div>
-        <div class="sec-sub" id="pipeSub">Real-time stage waves across KDA linear attention, DSA sparse MLA, 288-expert MoE, Vision ViT &amp; DFlash2</div>
+        <div class="sec-title"><span id="dimsTopology">Multi-GPU</span> Neural Pipeline &amp; Live Layer Activations (<span id="dimsLayers">—</span>)</div>
+        <div class="sec-sub" id="pipeSub">Real-time stage waves across replicas, GPUs, attention mixers, Vision ViT &amp; speculative drafters</div>
       </div>
       <div class="legend">
-        <span><i class="swatch" style="background:rgba(34,211,238,0.55)"></i>Prefill Wave</span>
-        <span><i class="swatch" style="background:rgba(16,185,129,0.55)"></i>Decode Wave</span>
-        <span><i class="swatch" style="background:rgba(59,130,246,0.55)"></i>DSA Sparse Attn</span>
-        <span><i class="swatch" style="background:rgba(245,158,11,0.55)"></i>Dense MLP / Vision</span>
-        <span><i class="swatch" style="background:rgba(167,139,250,0.55)"></i><span id="specLegend">Spec Drafter</span></span>
+        <span><i class="swatch" style="background:rgba(34,211,238,0.65)"></i>Prefill Wave</span>
+        <span><i class="swatch" style="background:rgba(16,185,129,0.65)"></i>Decode Wave</span>
+        <span><i class="swatch" style="background:rgba(167,139,250,0.65)"></i>DSA / QSA Sparse</span>
+        <span><i class="swatch" style="background:rgba(245,158,11,0.65)"></i>Dense FFN / Vision</span>
+        <span><i class="swatch" style="background:rgba(56,189,248,0.55)"></i>Linear Mixer (GDP/KDA/GDN)</span>
       </div>
     </div>
-    <div class="pipe-row" id="pipeRow"></div>
+    <div class="replicas-wrap" id="replicasWrap"></div>
   </section>
 
   <!-- Live MoE Expert Heatmap + Hottest Experts -->
@@ -1269,10 +1798,11 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
     <div class="card">
       <div class="sec-head">
         <div>
-          <div class="sec-title">MoE Routed Expert Matrix (<span id="dimsMoe">42 Layers × 288 Experts</span>)</div>
-          <div class="sec-sub">GPU-native zero-sync atomic counters inside CUDA Graphs · Hover any cell to inspect</div>
+          <div class="sec-title">MoE Routed Expert Matrix (<span id="dimsMoe">—</span>)</div>
+          <div class="sec-sub">GPU-native zero-sync atomic counters inside CUDA Graphs (aggregated across all replicas) · Hover any cell</div>
         </div>
         <div class="controls">
+          <span id="heatReplicaTabs" style="display:inline-flex;gap:5px;"></span>
           <button id="modeLive" class="btn active" onclick="setHeatMode('live')">Live Pulse</button>
           <button id="modeCum" class="btn" onclick="setHeatMode('cum')">Cumulative</button>
         </div>
@@ -1281,7 +1811,7 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
         <canvas id="expertCanvas"></canvas>
       </div>
       <div class="legend" style="margin-top:8px; justify-content:space-between;">
-        <span id="dimsAxes">X-axis: Experts E0 → E287 · Y-axis: Routed Layers L3 → L44</span>
+        <span id="dimsAxes">X-axis: Experts · Y-axis: Routed MoE Layers</span>
         <span id="heatMeta">Waiting for expert routing activity...</span>
       </div>
     </div>
@@ -1290,7 +1820,7 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
       <div class="sec-head">
         <div>
           <div class="sec-title" id="topExpTitle">Top Active Experts (Live)</div>
-          <div class="sec-sub">Hottest layer/expert pairs firing across the 4 GPUs</div>
+          <div class="sec-sub">Hottest layer/expert pairs firing across the cluster</div>
         </div>
       </div>
       <div class="exp-list" id="topExpList">
@@ -1305,7 +1835,7 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
       <div class="sec-head">
         <div>
           <div class="sec-title">Live Throughput History (30s Window)</div>
-          <div class="sec-sub">Aggregate decode tok/s (emerald) &amp; prefill tok/s (cyan)</div>
+          <div class="sec-sub">Aggregate decode tok/s (emerald), prefill tok/s (cyan) &amp; active concurrency bars (violet)</div>
         </div>
       </div>
       <canvas id="speedCanvas"></canvas>
@@ -1315,10 +1845,44 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
       <div class="sec-head">
         <div>
           <div class="sec-title">Concurrent KV Slots &amp; Prefix Cache State</div>
-          <div class="sec-sub">Live, Prompt-End (Ckpt[0]) &amp; System+Tools (Ckpt[1]) snapshots per slot</div>
+          <div class="sec-sub">Replica assignment, KV occupancy &amp; Live / Ckpt[0] / Ckpt[1] prefix cache lengths</div>
         </div>
       </div>
       <div class="slot-list" id="slotList"></div>
+    </div>
+  </section>
+
+  <!-- Live Request & Intelligence Orchestrator -->
+  <section class="card" id="orchSection">
+    <div class="sec-head">
+      <div>
+        <div class="sec-title">
+          Live Request &amp; Intelligence Orchestrator
+          <span id="orchLiveBadge" class="stage-badge">standby</span>
+        </div>
+        <div class="sec-sub" id="orchSub">Real-time request routing, replica/slot telemetry, prefix-cache hits, speculative acceptance &amp; test-time scaling</div>
+      </div>
+      <div class="controls">
+        <button id="btnAutoFollow" class="btn active" onclick="toggleAutoFollow()">Auto-Follow Live</button>
+        <button id="btnBlueprints" class="btn" onclick="toggleBlueprints()">How Modes Work</button>
+      </div>
+    </div>
+    <div class="orch-mode-grid" id="orchModeGrid"></div>
+    <div class="blueprint-box" id="blueprintBox"></div>
+    <div class="orch-body">
+      <div id="orchMainView" class="run-stage-card">
+        <div class="sec-sub">Waiting for requests… Send a chat completion to inspect live routing, prefill caching, and decode metrics here.</div>
+      </div>
+      <div class="orch-side">
+        <div class="side-box">
+          <div class="side-title"><span>Active &amp; Recent Runs</span><span id="runCountMeta">0</span></div>
+          <div class="run-list" id="orchRunList"><div class="sec-sub">No runs recorded yet.</div></div>
+        </div>
+        <div class="side-box">
+          <div class="side-title"><span>Live Decision &amp; Event Feed</span><span id="evCountMeta">0 events</span></div>
+          <div class="ev-feed" id="orchEventFeed"><div class="sec-sub">Events appear here in real time.</div></div>
+        </div>
+      </div>
     </div>
   </section>
 </div>
@@ -1326,11 +1890,14 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
 <div id="tooltip" class="tooltip"></div>
 
 <script>
+"use strict";
+
 let paused = false;
 let heatMode = 'live';
+let heatReplica = 'all'; // 'all' | 0 | 1 | ...
 let lastData = null;
-// Smooth phosphor decay buffer for Live Pulse mode (42 x 288 floats in 0..1)
 let glowBuf = null;
+let repGlowBufs = []; // per-replica phosphor glow buffers for 3D Atlas & per-replica heatmap!
 let hoverCell = null;
 let autoFollowLive = true;
 let selectedRunId = null;
@@ -1339,24 +1906,24 @@ let selectedBlueprint = 'PRO';
 
 const MODE_BLUEPRINTS = {
   STANDARD: {
-    name: 'glm-5.3-flash (Standard)',
-    nodes: ['Prompt + Prefix Cache', 'Single-Pass Decode (DFlash2 K=7)', 'Adaptive Think Budget + Spiral Guard', 'Stream Response'],
-    desc: 'Fastest single-pass path. Reuses Live / Ckpt[0] / Ckpt[1] KV snapshots, runs lossless DFlash2 K=7 block-diffusion speculation when greedy, and reserves answer tokens via the Adaptive Thinking-Budget Controller.'
+    name: 'Standard Single-Pass (Speculative Accelerated)',
+    nodes: ['Prompt + Prefix Cache', 'Replica / Slot Route', 'Lossless Spec Decode (MTP / DFlash2)', 'Stream Response'],
+    desc: 'Fastest single-pass path. Reuses Live / Ckpt[0] / Ckpt[1] KV snapshots (plus multimodal image hashes on NemoChonk), runs lossless MTP-3 / DFlash2 / MTP-K2 speculation, and streams incremental reasoning + tool calls.'
   },
   THINK: {
-    name: 'glm-5.3-flash-think (Self-Verify & Refine)',
-    nodes: ['Pass 1 Greedy DFlash2', 'Tools? → Anti-Loop Score (≥20 OK / <20 Ckpt[0] Retry)', 'No Tools? → Pass 2 Live-KV Edge-Case Audit', 'Clean Merge (Zero Meta-Leak)'],
-    desc: 'For pure coding/chat, reuses Pass 1’s Live KV cache (~100ms prefill) to audit off-by-one/edge cases and merges the refined answer with Pass 1’s authentic reasoning. In agent tool loops, detects duplicate tool calls and resamples cleanly from Ckpt[0].'
+    name: 'GLM -think (Self-Verify & Refine)',
+    nodes: ['Pass 1 Greedy DFlash2', 'Tools? → Anti-Loop Score', 'Pure Code/Chat → Pass 2 Live-KV Audit', 'Clean Merge'],
+    desc: 'Reuses Pass 1 Live KV cache (~100ms) to audit edge cases and refine answers with zero meta-leak. On tool loops, detects duplicate tool calls and resamples cleanly from Ckpt[0].'
   },
   PRO: {
-    name: 'glm-5.3-flash-pro (Parallel Differential Synthesis)',
-    nodes: ['Single Prefill', '<0.5ms GPU KV+KDA Clone', '2-Path Parallel Race (Greedy vs Diverse)', 'Smart Consensus (\\boxed{} / Code / Tools)? → Fast-Path!', 'Diverged → Anti-Loop/1-Tok Selector OR Live-KV Judge'],
-    desc: 'Prefills once, clones exact DSA+KDA+DFlash2 state in <0.5ms D2D to a sibling slot, and decodes 2 independent trajectories concurrently. Semantic consensus (exact tool calls, normalized \\boxed{} math answers, or identical fenced code blocks) skips the Judge immediately; divergent paths invoke a Live-KV cross-examining Judge or ~25ms silent 1-token selector on Ckpt[0].'
+    name: 'GLM -pro (Parallel Differential Synthesis)',
+    nodes: ['Single Prefill', '<0.5ms GPU KV Clone', '2-Path Parallel Race', 'Semantic Consensus Fast-Path', 'Live-KV Cross-Examining Judge'],
+    desc: 'Prefills once, clones exact DSA+KDA+DFlash2 state in <0.5ms D2D to a sibling slot, and races 2 independent trajectories concurrently. Exact consensus skips the Judge immediately.'
   },
   VERIFY: {
-    name: 'glm-5.3-flash-verify (Hardened Execution-in-the-Loop)',
-    nodes: ['Prefill + <0.5ms KV Clone', 'R1 Parallel 2-Path Code Gen', 'Kernel-Hardened Sandbox (Landlock + Seccomp + rlimit)', '100% Green? → Early Exit!', 'Else → Live-KV Self-Debug Repair (R2..N)'],
-    desc: 'Generates 2 parallel candidate solutions and runs both inside a kernel-enforced Linux sandbox (Landlock LSM filesystem/TCP allowlist + Seccomp-BPF network/syscall deny-list + rlimits + killpg). Any 100% pass exits immediately; failures feed exact compiler/WA/TLE diffs back into prefix-cached Live-KV repair rounds.'
+    name: 'GLM -verify (Hardened Execution-in-the-Loop)',
+    nodes: ['Prefill + KV Clone', 'R1 Parallel 2-Path Code Gen', 'Landlock + Seccomp Sandbox', '100% Pass → Early Exit', 'Else → Live-KV Repair R2..N'],
+    desc: 'Runs 2 candidate solutions inside a kernel-hardened Linux Landlock + Seccomp-BPF + rlimit sandbox, feeding exact compiler/WA/TLE diffs back into prefix-cached Live-KV repair rounds.'
   }
 };
 
@@ -1364,13 +1931,20 @@ function esc(s) {
   if (s === null || s === undefined) return '';
   return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
-
+function fmtNum(n) {
+  if (n === null || n === undefined || isNaN(n)) return '0';
+  if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K';
+  return String(Math.round(n));
+}
 function fmtMs(ms) {
   if (ms === null || ms === undefined) return '';
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  return `${(ms / 1000).toFixed(2)}s`;
+  return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(2)}s`;
 }
-
+function fmtUptime(s) {
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  return (h > 0 ? h + 'h ' : '') + m + 'm ' + sec + 's';
+}
 function fmtAgo(tsMs, nowMs) {
   const s = Math.max(0, Math.floor((nowMs - tsMs) / 1000));
   if (s < 60) return `${s}s`;
@@ -1379,44 +1953,1324 @@ function fmtAgo(tsMs, nowMs) {
   return `${Math.floor(m / 60)}h`;
 }
 
+function togglePause() {
+  paused = !paused;
+  const b = document.getElementById('btnPause');
+  b.textContent = paused ? 'Resume' : 'Pause';
+  b.classList.toggle('active', paused);
+}
+async function resetTelemetry() {
+  try {
+    await fetch('/api/telemetry/reset', { method: 'POST' });
+    glowBuf = null; selectedRunId = null; autoFollowLive = true;
+    document.getElementById('btnAutoFollow').classList.add('active');
+    await poll();
+  } catch (e) {}
+}
+function setHeatMode(m) {
+  heatMode = m;
+  document.getElementById('modeLive').classList.toggle('active', m === 'live');
+  document.getElementById('modeCum').classList.toggle('active', m === 'cum');
+  document.getElementById('topExpTitle').textContent = m === 'live' ? 'Top Active Experts (Live)' : 'Top Active Experts (Cumulative)';
+  if (lastData) renderTopExperts(lastData);
+}
+function setHeatReplica(sel) {
+  heatReplica = sel;
+  if (lastData) {
+    renderHeatReplicaTabs(lastData);
+    renderTopExperts(lastData);
+    updateHeatMeta(lastData);
+  }
+}
+function getSelectedExperts(d) {
+  if (!d) return null;
+  if (heatReplica !== 'all' && Array.isArray(d.replica_experts) && d.replica_experts[heatReplica]) {
+    return d.replica_experts[heatReplica];
+  }
+  return d.experts;
+}
+function getSelectedGlowBuf() {
+  if (heatReplica !== 'all' && repGlowBufs[heatReplica]) return repGlowBufs[heatReplica];
+  return glowBuf;
+}
+function renderHeatReplicaTabs(d) {
+  const el = document.getElementById('heatReplicaTabs');
+  if (!el) return;
+  const reps = d.replicas || [];
+  if (reps.length <= 1) { el.innerHTML = ''; heatReplica = 'all'; return; }
+  let html = `<button class="btn ${heatReplica === 'all' ? 'active' : ''}" onclick="setHeatReplica('all')">All (${reps.length}×)</button>`;
+  reps.forEach(r => {
+    const gTxt = (r.gpu_ids || []).join(',');
+    html += `<button class="btn ${heatReplica === r.replica_idx ? 'violet-active' : ''}" onclick="setHeatReplica(${r.replica_idx})">R${r.replica_idx} (GPU ${gTxt})</button>`;
+  });
+  el.innerHTML = html;
+}
+function updateHeatMeta(d) {
+  const ex = getSelectedExperts(d);
+  if (!ex || !ex.num_layers) return;
+  let firingNow = 0, usedEver = 0;
+  const totalCells = ex.num_layers * ex.num_experts;
+  for (let r = 0; r < ex.num_layers; r++) {
+    for (let e = 0; e < ex.num_experts; e++) {
+      if (ex.cumulative[r][e] > 0) usedEver++;
+      if (ex.delta[r][e] > 0) firingNow++;
+    }
+  }
+  const covPct = totalCells > 0 ? ((usedEver / totalCells) * 100).toFixed(1) : '0.0';
+  const scope = heatReplica === 'all'
+    ? ((d.num_replicas || 1) > 1 ? `All ${d.num_replicas} Replicas Sum` : 'All GPUs')
+    : `Replica ${heatReplica}`;
+  document.getElementById('heatMeta').textContent =
+    firingNow > 0
+      ? `${scope} · Live firing: ${firingNow} pairs · Max Δ +${ex.delta_max} · Coverage: ${covPct}% · Max ${fmtNum(ex.total_max)}`
+      : `${scope} · Coverage: ${covPct}% (${fmtNum(usedEver)}/${fmtNum(totalCells)}) · Max hits/expert: ${fmtNum(ex.total_max)}`;
+}
 function toggleAutoFollow() {
   autoFollowLive = !autoFollowLive;
   document.getElementById('btnAutoFollow').classList.toggle('active', autoFollowLive);
   if (autoFollowLive) selectedRunId = null;
   if (lastData) renderOrchestrator(lastData);
 }
-
 function toggleBlueprints() {
   showBlueprints = !showBlueprints;
   document.getElementById('btnBlueprints').classList.toggle('active', showBlueprints);
   renderBlueprintBox();
 }
-
 function selectBlueprintMode(modeKey) {
-  if (showBlueprints && selectedBlueprint === modeKey) {
-    showBlueprints = false;
-  } else {
-    selectedBlueprint = modeKey;
-    showBlueprints = true;
-  }
+  if (showBlueprints && selectedBlueprint === modeKey) showBlueprints = false;
+  else { selectedBlueprint = modeKey; showBlueprints = true; }
   document.getElementById('btnBlueprints').classList.toggle('active', showBlueprints);
   renderBlueprintBox();
-  if (lastData) renderOrchModeTiles(lastData.orchestration);
+  if (lastData) renderOrchModeTiles(lastData);
 }
-
 function selectRun(runId) {
-  selectedRunId = runId;
-  autoFollowLive = false;
+  selectedRunId = runId; autoFollowLive = false;
   document.getElementById('btnAutoFollow').classList.remove('active');
   if (lastData) renderOrchestrator(lastData);
 }
+
+/* =========================================================================
+ * INTERACTIVE 3D NEURAL ENGINE ATLAS (Zero-CDN Pure Perspective 3D Engine)
+ * Qwen-Atlas / Breadwen-35B-A3B inspired translucent glass plates, additive
+ * luminous neuron dots, 3D GPU stage cages, parallel replica lanes (2x PP2 /
+ * 4x DP1 / PP4 / 1x GPU), MoE expert constellations, ViT prisms, PLE host-RAM
+ * bank, golden LoRA ribbons, SVG laser tethers & live telemetry animation.
+ * ========================================================================= */
+
+const ATLAS_MODELS = {
+  nemochonk_pp2: {
+    id: 'nemochonk', topo: '2x PP2', title: 'NemoChonk-Nano-95B · 2× PP2 Replica Pool',
+    subtitle: '2 independent 2-GPU replicas ([0→1] + [2→3]) · 40 blocks (32 GDP + 8 DSA) · 512E MXFP4 Shortcut-MoE · 30L Pixtral ViT · MTP-3 + W4 Draft',
+    replicas: [
+      { idx: 0, label: 'Replica 0 (PP2)', gpus: [0, 1], splits: [[0, 38], [38, 72]] },
+      { idx: 1, label: 'Replica 1 (PP2)', gpus: [2, 3], splits: [[0, 38], [38, 72]] },
+    ],
+    layers: (() => {
+      const dsa = new Set([5, 12, 21, 30, 39, 48, 57, 64]);
+      const dense = new Set([1, 3, 69, 71]);
+      const arr = [];
+      let slot = 0;
+      for (let i = 0; i < 40; i++) {
+        // Approximate canonical 40-block slot mapping across 0..71
+        const sIdx = Math.round((i / 39) * 70);
+        const isDsa = (i === 3 || i === 7 || i === 12 || i === 17 || i === 22 || i === 27 || i === 32 || i === 36);
+        const isDense = (i === 0 || i === 1 || i === 38 || i === 39);
+        arr.push({
+          layer_idx: sIdx, attn_type: isDsa ? 'dsa' : 'gdp',
+          mlp_type: isDense ? 'dense' : (i % 5 === 2 ? 'none' : 'moe'), n_experts: isDense ? 0 : 512
+        });
+      }
+      return arr;
+    })(),
+    linearLabel: 'GDP (3-HH Linear)', sparseLabel: 'Global DSA (MQA)', moeLabel: '512E MXFP4 Shortcut-MoE',
+    visionLabel: '30L Pixtral ViT', specLabel: 'MTP-3 + W4 Draft LM', hasPle: false, hasLora: true,
+    chips: ['95.2B / 6.7B Active', '2× PP2 (1 PCIe Hop)', '512E MXFP4 MoE', '30L Pixtral ViT', 'MTP-3 + W4 Draft', 'Live PEFT LoRA'],
+    simple: 'Two independent 2-GPU pipelines run side-by-side in 3D space: Replica 0 (GPU 0→1) and Replica 1 (GPU 2→3). Each holds a complete 95.2B model, cuts PCIe hops from 3→1, isolates prefills from decodes, and routes requests by prefix-cache affinity.',
+    tech: 'Balanced [38, 34] slot split (~27.5 / 27.8 GiB weights/GPU). 32 GDP (3-Householder Chunkwise WY) + 8 Global DSA (262K+ parallel radix top-K) + 28 MXFP4 Shortcut-MoE overlapped on side_stream + W4 Group-32 __dp4a MTP-3 draft LM head (1,500 GB/s).'
+  },
+  nemochonk_pp4: {
+    id: 'nemochonk', topo: 'PP4', title: 'NemoChonk-Nano-95B · 4-GPU PP4 Pipeline',
+    subtitle: 'Single 4-GPU pipeline ([20, 18, 18, 16]) · 40 blocks (32 GDP + 8 DSA) · 8× 1M-ctx slots (8.39M KV tok) · Pixtral ViT · MTP-3',
+    replicas: [{ idx: 0, label: 'Pipeline (PP4)', gpus: [0, 1, 2, 3], splits: [[0, 20], [20, 38], [38, 56], [56, 72]] }],
+    layers: null, // shares nemochonk_pp2 layers
+    linearLabel: 'GDP (3-HH Linear)', sparseLabel: 'Global DSA (MQA)', moeLabel: '512E MXFP4 Shortcut-MoE',
+    visionLabel: '30L Pixtral ViT', specLabel: 'MTP-3 + W4 Draft LM', hasPle: false, hasLora: true,
+    chips: ['95.2B / 6.7B Active', 'PP4 [20,18,18,16]', '8.39M KV Tokens', '30L Pixtral ViT', 'MTP-3 + W4 Draft'],
+    simple: 'All 4 CMP 170HX GPUs form one deep pipeline with ~46 GiB free VRAM per GPU — unlocking up to 8× 1M-token context windows simultaneously with B=2 micro-batched CUDA Graphs.',
+    tech: '3 inter-GPU PCIe Gen2 ×4 double-buffered XferLinks with zero-sync CudaEvent chaining, Shortcut-MoE ‖ Mixer overlap on side_stream, and GPU-resident Leviathan stochastic rejection sampling.'
+  },
+  glm5_pp4: {
+    id: 'glm5', topo: 'PP4', title: 'GLM-5.3-Flash · 4-GPU PP4 + 4-Stream mHC + DFlash2',
+    subtitle: '45 layers across 4 GPUs (13/11/11/10) · 34 KDA + 11 DSA Sparse MLA · 288E W4A16 Marlin MoE · 24L ViT · DFlash2 K=7',
+    replicas: [{ idx: 0, label: 'Pipeline (PP4)', gpus: [0, 1, 2, 3], splits: [[0, 13], [13, 24], [24, 35], [35, 45]] }],
+    layers: (() => {
+      const arr = [];
+      for (let i = 0; i < 45; i++) {
+        const isDsa = (i % 4 === 3);
+        arr.push({ layer_idx: i, attn_type: isDsa ? 'dsa' : 'kda', mlp_type: i < 3 ? 'dense' : 'moe', n_experts: i < 3 ? 0 : 288 });
+      }
+      return arr;
+    })(),
+    linearLabel: 'KDA (Linear Attn)', sparseLabel: 'DSA (Sparse MLA)', moeLabel: '288E W4A16 Marlin MoE',
+    visionLabel: '24L BF16 ViT', specLabel: 'DFlash2 K=7 Drafter', hasPle: false, hasLora: false,
+    chips: ['45 Layers (13/11/11/10)', '34 KDA + 11 DSA', '288E Marlin (1,502 GB/s)', '4-Stream mHC', 'DFlash2 K=7', '4-Tier -pro/-verify'],
+    simple: 'Tokens enter GPU 0 (with 24L Vision ViT), flow across 45 translucent KDA/DSA layers threaded by 4 mHC hyper-connection rivers, activate 8 of 288 Marlin INT4 experts per layer, and accelerate via DFlash2 K=7 on GPU 3.',
+    tech: 'Marlin W4A16 MoE at 1,502 GB/s (98.6% HBM2e ceiling), Chunkwise TC KDA (C=32), 128-pool TC DSA indexer + Split-K FlashMLA (>1M ctx), <0.5ms D2D CloneSlot for -pro/-verify parallel trajectories.'
+  },
+  qwen4_1gpu: {
+    id: 'qwen4', topo: '1x GPU', title: 'Qwen4-35B-A3B · Single-GPU RTX 5090 + Host-RAM PLE',
+    subtitle: '40 layers on 1 GPU (sm_120) · 30 GDN + 10 QSA · 256E W4A16 MoE · 19.07 GiB Pin-RAM UVA PLE · Native MTP K=2',
+    replicas: [{ idx: 0, label: 'Single GPU (sm_120)', gpus: [0], splits: [[0, 40]] }],
+    layers: (() => {
+      const arr = [];
+      for (let i = 0; i < 40; i++) {
+        const isQsa = (i % 4 === 3);
+        arr.push({ layer_idx: i, attn_type: isQsa ? 'qsa' : 'gdn', mlp_type: 'moe', n_experts: 256 });
+      }
+      return arr;
+    })(),
+    linearLabel: 'GDN (Gated DeltaNet)', sparseLabel: 'QSA (Sparse Attn)', moeLabel: '256E W4A16 GEMV/Marlin',
+    visionLabel: 'Text-Only (--no-vision)', specLabel: 'Native MTP K=2 / DFlash2', hasPle: true, hasLora: false,
+    chips: ['35B / 3B Active', '1× RTX 5090 (22.1 GiB)', '30 GDN + 10 QSA', '19.07 GiB UVA PLE', 'MTP K=2 (141.4 tok/s)', 'Doorbell Decode'],
+    simple: 'All 40 layers fit on a single Blackwell GPU (22.12 GiB VRAM) with zero PCIe pipeline hops. Below Layer 1 floats the 19.07 GiB FP8 PLE N-Gram Embedding Bank in pinned host RAM streaming over UVA.',
+    tech: 'Sync-free doorbell decode loop (67.5 → 118.5 tok/s plain, 141.4 tok/s lossless MTP K=2), grouped GDN in-proj GEMMs, warp-per-index QSA decode attention, register-dequant MoE GEMV for S≤8.'
+  }
+};
+ATLAS_MODELS.nemochonk_pp4.layers = ATLAS_MODELS.nemochonk_pp2.layers;
+
+const atlasState = {
+  sceneMode: 'live',
+  spread: 0.18,
+  theta: 0.42, phi: 1.16, radius: 42,
+  dTheta: 0.42, dPhi: 1.16, dRadius: 42,
+  target: { x: 0, y: 0.2, z: 0 },
+  dTarget: { x: 0, y: 0.2, z: 0 },
+  autoOrbit: false,
+  simFlow: false,
+  tourActive: false,
+  tourIdx: 0,
+  tourTimer: 0,
+  dragging: false, panning: false, px: 0, py: 0,
+  mouseX: -999, mouseY: -999,
+  hoveredObj: null, selectedObj: null,
+  hitBoxes: [],
+  stars: Array.from({ length: 240 }, () => ({
+    x: (Math.random() - 0.5) * 76,
+    y: (Math.random() - 0.5) * 38,
+    z: (Math.random() - 0.5) * 48,
+    s: 0.6 + Math.random() * 1.3
+  })),
+  t: 0,
+};
+
+const TOUR_STOPS = [
+  {
+    name: '1/5 · Full Engine Overview',
+    cam: { theta: 0.42, phi: 1.16, radius: 42, target: [0, 0.2, 0] },
+    badge: 'TOUR 1/5 · TOPOLOGY',
+    title: 'Multi-GPU / Replica Topology Overview',
+    simple: 'Every translucent glass plate is a transformer layer or decoder block. Wireframe enclosures show physical GPUs — in 2× PP2, two complete replica pipelines run side-by-side in parallel.',
+    tech: 'Zero-sync CUDA Graphs + event-chained async PCIe hops (only between stages inside the same replica) keep HBM2e saturated.'
+  },
+  {
+    name: '2/5 · Input & Vision ViT Tower',
+    cam: { theta: -0.58, phi: 1.18, radius: 26, target: [-11.5, 0.8, 0] },
+    badge: 'TOUR 2/5 · INPUT & VISION',
+    title: 'Token Embeddings & Native BF16 Vision ViT',
+    simple: 'Prompt tokens and multimodal images enter Stage 0. Native BF16 Vision ViT prisms (30L Pixtral on NemoChonk, 24L ViT on GLM) splice visual embeddings directly into the token stream.',
+    tech: 'Multimodal prefix caching hashes image patches into deterministic sentinel keys so multi-turn image chats skip ViT re-encoding (0 ms).'
+  },
+  {
+    name: '3/5 · Hybrid Linear + Sparse Mixers',
+    cam: { theta: 0.12, phi: 1.26, radius: 24, target: [0, 0.5, 0] },
+    badge: 'TOUR 3/5 · HYBRID MIXERS',
+    title: 'Linear Recurrence + Global Sparse Attention',
+    simple: 'Cyan glass plates run O(1)-memory linear recurrence (GDP / KDA / GDN), while bright magenta/violet plates run Global Sparse Attention (DSA / QSA) for exact needle retrieval up to 1M context.',
+    tech: 'Chunkwise Tensor-Core WY prefill + warp-independent recurrence + multi-block parallel radix Top-K keep 128K–262K decode nearly flat.'
+  },
+  {
+    name: '4/5 · MoE Expert Constellation',
+    cam: { theta: 0.35, phi: 1.44, radius: 27, target: [0, -2.9, 0] },
+    badge: 'TOUR 4/5 · SPARSE MoE',
+    title: 'Live Routed Expert Constellation (256–512 Experts)',
+    simple: 'Beneath the layers floats the sparse MoE constellation. Each glowing star represents a routed expert firing in real time from GPU-native atomic counters inside CUDA Graphs.',
+    tech: 'NemoChonk runs 512E MXFP4 Shortcut-MoE overlapped with mixers on side_stream; GLM runs 288E Marlin W4A16 at 1,502 GB/s (98.6% HBM2e).'
+  },
+  {
+    name: '5/5 · Speculative Drafter & LoRA',
+    cam: { theta: 0.72, phi: 1.14, radius: 25, target: [11.5, 0.5, 0] },
+    badge: 'TOUR 5/5 · SPECULATION & LORA',
+    title: 'Lossless Speculative Drafter Ring & Live LoRA',
+    simple: 'At the exit of each replica, the holographic drafter ring (MTP-3 + W4 Draft LM, DFlash2 K=7, or MTP K=2) predicts multiple future tokens per step with exact target verification.',
+    tech: '100% lossless greedy & exact Leviathan stochastic rejection sampling on GPU. Golden ribbons illuminate when a PEFT LoRA adapter is hot-swapped in.'
+  }
+];
+
+function getActiveAtlasConfig() {
+  if (atlasState.sceneMode !== 'live') {
+    const preset = ATLAS_MODELS[atlasState.sceneMode] || ATLAS_MODELS.nemochonk_pp2;
+    return { ...preset, isLive: false, liveData: null };
+  }
+  const d = lastData;
+  if (!d) return { ...ATLAS_MODELS.nemochonk_pp2, isLive: true, liveData: null };
+  const fid = d.family_id || 'nemochonk';
+  const base = fid === 'glm5' ? ATLAS_MODELS.glm5_pp4 : (fid === 'qwen4' ? ATLAS_MODELS.qwen4_1gpu : ATLAS_MODELS.nemochonk_pp2);
+  const reps = (d.replicas && d.replicas.length) ? d.replicas.map(r => {
+    const stObjs = (r.stage_indices || []).map(si => d.stages[si]).filter(Boolean);
+    return {
+      idx: r.replica_idx,
+      label: r.label,
+      gpus: r.gpu_ids,
+      splits: stObjs.map(st => [st.layer_start, st.layer_end]),
+      stages: stObjs,
+      active_requests: r.active_requests,
+      slots_capacity: r.slots_capacity
+    };
+  }) : base.replicas;
+  const specs = d.model_specs || {};
+  return {
+    ...base,
+    isLive: true,
+    liveData: d,
+    id: fid,
+    topo: d.topology_label || base.topo,
+    title: `${d.model_name} · ${d.topology_label || base.topo}`,
+    subtitle: d.arch_subtitle || base.subtitle,
+    replicas: reps,
+    layers: (d.layers && d.layers.length) ? d.layers : base.layers,
+    visionLabel: d.vision_enabled ? (fid === 'nemochonk' ? '30L Pixtral ViT' : '24L BF16 ViT') : 'Vision Off',
+    specLabel: d.dflash2_enabled ? (d.spec_label || base.specLabel) : 'Spec Off',
+    hasLora: fid === 'nemochonk',
+    loraLoaded: !!(d.lora && d.lora.loaded),
+    chips: [
+      specs.total_params || d.model_name,
+      `${d.topology_label || base.topo} (${(d.gpus || []).length || reps.reduce((a,r)=>a+r.gpus.length,0)} GPU)`,
+      specs.mixer_summary || '',
+      specs.moe_summary || '',
+      d.dflash2_enabled ? `${d.spec_label} (${(d.dflash2_mean_tok_per_step || 0).toFixed(2)} tok/s)` : 'Plain Decode',
+      `${d.num_slots} slots × ${fmtNum(d.max_seq_len)} ctx`
+    ].filter(Boolean)
+  };
+}
+
+function setAtlasScene(mode) {
+  atlasState.sceneMode = mode;
+  atlasState.selectedObj = null;
+  document.querySelectorAll('#atlasSceneTabs .scene-tab').forEach(el => {
+    el.classList.toggle('active', el.dataset.scene === mode);
+  });
+  const cfg = getActiveAtlasConfig();
+  const pill = document.getElementById('atlasModePill');
+  if (mode === 'live') {
+    pill.textContent = `LIVE · ${cfg.topo}`;
+    pill.className = 'stage-badge decode';
+  } else {
+    pill.textContent = `PREVIEW · ${cfg.topo}`;
+    pill.className = 'stage-badge dflash2';
+  }
+  refreshAtlasNarrator();
+  flyAtlasPreset('overview');
+}
+
+function setAtlasSpread(v) { atlasState.spread = parseFloat(v) || 0; }
+function toggleAtlasOrbit() {
+  atlasState.autoOrbit = !atlasState.autoOrbit;
+  document.getElementById('btnOrbit').classList.toggle('active', atlasState.autoOrbit);
+}
+function toggleAtlasSimFlow() {
+  atlasState.simFlow = !atlasState.simFlow;
+  document.getElementById('btnSimFlow').classList.toggle('active', atlasState.simFlow);
+}
+function toggleAtlasTour() {
+  atlasState.tourActive = !atlasState.tourActive;
+  const b = document.getElementById('btnTour');
+  b.classList.toggle('active', atlasState.tourActive);
+  b.textContent = atlasState.tourActive ? '⏸ Stop Tour' : '▶ Guided Tour';
+  if (atlasState.tourActive) {
+    atlasState.tourIdx = 0;
+    atlasState.tourTimer = 0;
+    applyTourStop(0);
+  } else {
+    document.getElementById('tourStepLbl').textContent = 'Free Orbit';
+    refreshAtlasNarrator();
+  }
+}
+function applyTourStop(idx) {
+  const stop = TOUR_STOPS[idx % TOUR_STOPS.length];
+  flyToCam(stop.cam);
+  document.getElementById('tourStepLbl').textContent = stop.name;
+  document.getElementById('narrBadge').textContent = stop.badge;
+  document.getElementById('narrTitle').textContent = stop.title;
+  document.getElementById('narrSimple').textContent = stop.simple;
+  document.getElementById('narrTech').textContent = stop.tech;
+}
+function flyToCam(c) {
+  atlasState.dTheta = c.theta;
+  atlasState.dPhi = c.phi;
+  atlasState.dRadius = c.radius;
+  atlasState.dTarget = { x: c.target[0], y: c.target[1], z: c.target[2] };
+}
+function flyAtlasPreset(name) {
+  atlasState.tourActive = false;
+  document.getElementById('btnTour').classList.remove('active');
+  document.getElementById('btnTour').textContent = '▶ Guided Tour';
+  document.getElementById('tourStepLbl').textContent = name.toUpperCase();
+  const cfg = getActiveAtlasConfig();
+  const multiRep = (cfg.replicas || []).length > 1;
+  if (name === 'overview') {
+    flyToCam({ theta: multiRep ? 0.52 : 0.34, phi: multiRep ? 1.08 : 1.18, radius: multiRep ? 44 : 40, target: [0, 0.2, 0] });
+  } else if (name === 'gpus') {
+    flyToCam({ theta: 0.08, phi: multiRep ? 0.92 : 1.15, radius: multiRep ? 40 : 38, target: [0, 0.4, 0] });
+  } else if (name === 'moe') {
+    flyToCam({ theta: 0.42, phi: 1.46, radius: 29, target: [0, -2.7, 0] });
+  } else if (name === 'endpoints') {
+    flyToCam({ theta: 0.78, phi: 1.12, radius: 34, target: [4.5, 0.4, 0] });
+  }
+}
+function resetAtlasCamera() {
+  atlasState.selectedObj = null;
+  atlasState.spread = 0.18;
+  document.getElementById('atlasSpread').value = '0.18';
+  atlasState.autoOrbit = false;
+  document.getElementById('btnOrbit').classList.remove('active');
+  flyAtlasPreset('overview');
+  refreshAtlasNarrator();
+}
+
+function refreshAtlasNarrator() {
+  if (atlasState.tourActive) return;
+  const cfg = getActiveAtlasConfig();
+  const obj = atlasState.selectedObj || atlasState.hoveredObj;
+  document.getElementById('atlasSub').textContent = cfg.subtitle;
+  const legendItems = [
+    `<div class="atlas-legend-row"><i class="swatch" style="background:#38bdf8"></i>${esc(cfg.linearLabel)}</div>`,
+    `<div class="atlas-legend-row"><i class="swatch" style="background:#e879f9"></i>${esc(cfg.sparseLabel)}</div>`,
+    `<div class="atlas-legend-row"><i class="swatch" style="background:#f59e0b"></i>Dense FFN / ${esc(cfg.visionLabel)}</div>`,
+    `<div class="atlas-legend-row"><i class="swatch" style="background:#a78bfa"></i>${esc(cfg.specLabel)}</div>`,
+    `<div class="atlas-legend-row"><i class="swatch" style="background:#10b981"></i>${esc(cfg.moeLabel)}</div>`,
+  ];
+  if (cfg.hasPle) legendItems.push(`<div class="atlas-legend-row"><i class="swatch" style="background:#2dd4bf"></i>19.07 GiB Host-RAM PLE</div>`);
+  if (cfg.hasLora) legendItems.push(`<div class="atlas-legend-row"><i class="swatch" style="background:${cfg.loraLoaded ? '#fbbf24' : 'rgba(251,191,36,0.35)'}"></i>Runtime PEFT LoRA ${cfg.loraLoaded ? '(ACTIVE)' : '(Baked Base · Ready)'}</div>`);
+  document.getElementById('atlasLegend').innerHTML = legendItems.join('');
+
+  if (obj) {
+    document.getElementById('narrBadge').textContent = obj.meta;
+    document.getElementById('narrTitle').textContent = obj.title;
+    document.getElementById('narrSimple').textContent = obj.desc;
+    document.getElementById('narrTech').textContent = obj.fact;
+  } else {
+    document.getElementById('narrBadge').textContent = cfg.isLive ? `LIVE · ${cfg.topo}` : `3D SCHEME · ${cfg.topo}`;
+    document.getElementById('narrTitle').textContent = cfg.title;
+    document.getElementById('narrSimple').textContent = cfg.simple;
+    document.getElementById('narrTech').textContent = cfg.tech;
+  }
+  document.getElementById('narrChips').innerHTML = (cfg.chips || []).map(c => `<span class="narr-chip">${esc(c)}</span>`).join('');
+}
+
+// 3D math helpers
+function makeCameraBasis(st) {
+  const sp = Math.sin(st.phi);
+  const cx = st.target.x + st.radius * sp * Math.sin(st.theta);
+  const cy = st.target.y + st.radius * Math.cos(st.phi);
+  const cz = st.target.z + st.radius * sp * Math.cos(st.theta);
+  let fx = st.target.x - cx, fy = st.target.y - cy, fz = st.target.z - cz;
+  const fl = Math.hypot(fx, fy, fz) || 1;
+  fx /= fl; fy /= fl; fz /= fl;
+  // right = normalize(forward x up(0,1,0))
+  let rx = -fz, ry = 0, rz = fx;
+  const rl = Math.hypot(rx, rz) || 1;
+  rx /= rl; rz /= rl;
+  // camUp = right x forward
+  const ux = ry * fz - rz * fy;
+  const uy = rz * fx - rx * fz;
+  const uz = rx * fy - ry * fx;
+  return { cx, cy, cz, fx, fy, fz, rx, ry, rz, ux, uy, uz };
+}
+
+function project3D(x, y, z, cam, W, H, fovScale) {
+  const dx = x - cam.cx, dy = y - cam.cy, dz = z - cam.cz;
+  const vz = dx * cam.fx + dy * cam.fy + dz * cam.fz;
+  if (vz < 0.6) return null;
+  const vx = dx * cam.rx + dy * cam.ry + dz * cam.rz;
+  const vy = dx * cam.ux + dy * cam.uy + dz * cam.uz;
+  const inv = fovScale / vz;
+  return { sx: W * 0.5 + vx * inv, sy: H * 0.5 - vy * inv, depth: vz, scale: inv };
+}
+
+function drawLine3D(ctx, p0, p1, color, lw) {
+  if (!p0 || !p1) return;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = lw;
+  ctx.beginPath();
+  ctx.moveTo(p0.sx, p0.sy);
+  ctx.lineTo(p1.sx, p1.sy);
+  ctx.stroke();
+}
+
+function drawGlowDot(ctx, sx, sy, r, rgb, alpha) {
+  if (r < 0.5 || alpha <= 0.01) return;
+  const g = ctx.createRadialGradient(sx, sy, 0, sx, sy, r);
+  g.addColorStop(0, `rgba(255,255,255,${Math.min(1, alpha * 1.15)})`);
+  g.addColorStop(0.32, `rgba(${rgb},${alpha})`);
+  g.addColorStop(1, `rgba(${rgb},0)`);
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.arc(sx, sy, r, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawWireBox3D(ctx, x0, x1, y0, y1, z0, z1, cam, W, H, fov, strokeCol, fillCol, lw) {
+  const corners = [
+    [x0,y0,z0],[x1,y0,z0],[x1,y1,z0],[x0,y1,z0],
+    [x0,y0,z1],[x1,y0,z1],[x1,y1,z1],[x0,y1,z1]
+  ].map(c => project3D(c[0], c[1], c[2], cam, W, H, fov));
+  if (corners.some(c => !c)) return null;
+  const edges = [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];
+  if (fillCol) {
+    ctx.fillStyle = fillCol;
+    const faces = [[0,1,2,3],[4,5,6,7],[0,1,5,4],[3,2,6,7]];
+    faces.forEach(f => {
+      ctx.beginPath();
+      ctx.moveTo(corners[f[0]].sx, corners[f[0]].sy);
+      for (let i = 1; i < 4; i++) ctx.lineTo(corners[f[i]].sx, corners[f[i]].sy);
+      ctx.closePath();
+      ctx.fill();
+    });
+  }
+  ctx.strokeStyle = strokeCol;
+  ctx.lineWidth = lw;
+  ctx.beginPath();
+  edges.forEach(([a, b]) => {
+    ctx.moveTo(corners[a].sx, corners[a].sy);
+    ctx.lineTo(corners[b].sx, corners[b].sy);
+  });
+  ctx.stroke();
+  return project3D((x0 + x1) * 0.5, y1 + 0.35, (z0 + z1) * 0.5, cam, W, H, fov);
+}
+
+function drawAtlas3D(dt) {
+  const canvas = document.getElementById('atlasCanvas');
+  const stageEl = document.getElementById('atlasStage');
+  if (!canvas || !stageEl) return;
+
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const rect = stageEl.getBoundingClientRect();
+  const W = Math.max(320, Math.floor(rect.width * dpr));
+  const H = Math.max(260, Math.floor(rect.height * dpr));
+  if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, W, H);
+
+  atlasState.t += dt;
+  if (atlasState.tourActive) {
+    atlasState.tourTimer += dt;
+    if (atlasState.tourTimer >= 5.5) {
+      atlasState.tourTimer = 0;
+      atlasState.tourIdx = (atlasState.tourIdx + 1) % TOUR_STOPS.length;
+      applyTourStop(atlasState.tourIdx);
+    }
+  } else if (atlasState.autoOrbit && !atlasState.dragging) {
+    atlasState.dTheta += dt * 0.11;
+  }
+
+  // Smooth exponential camera damping
+  const k = 1 - Math.exp(-dt * 5.8);
+  atlasState.theta += (atlasState.dTheta - atlasState.theta) * k;
+  atlasState.phi += (atlasState.dPhi - atlasState.phi) * k;
+  atlasState.radius += (atlasState.dRadius - atlasState.radius) * k;
+  atlasState.target.x += (atlasState.dTarget.x - atlasState.target.x) * k;
+  atlasState.target.y += (atlasState.dTarget.y - atlasState.target.y) * k;
+  atlasState.target.z += (atlasState.dTarget.z - atlasState.target.z) * k;
+
+  const cam = makeCameraBasis(atlasState);
+  const fov = Math.min(W, H) * 1.18;
+  const cfg = getActiveAtlasConfig();
+  const d = cfg.liveData;
+  const t = atlasState.t;
+  const spread = atlasState.spread;
+
+  // Live speed multiplier: 0 when truly idle in Live mode (unless user enables Sim Flow!)
+  const liveDecTps = d ? (d.live_decode_tps || 0) : 0;
+  const livePreTps = d ? (d.live_prefill_tps || 0) : 0;
+  const simActive = atlasState.simFlow || !cfg.isLive;
+  const globalActive = cfg.isLive
+    ? (!!d && (d.active_requests > 0 || liveDecTps > 0.5 || livePreTps > 10 || (d.stages || []).some(s => s.active_now)))
+    : atlasState.simFlow;
+
+  // 1. Subtle 3D spatial dot-matrix lattice backdrop
+  ctx.fillStyle = 'rgba(100, 116, 139, 0.28)';
+  for (let i = 0; i < atlasState.stars.length; i++) {
+    const s = atlasState.stars[i];
+    const p = project3D(s.x, s.y, s.z, cam, W, H, fov);
+    if (!p || p.sx < 0 || p.sx > W || p.sy < 0 || p.sy > H) continue;
+    const rad = Math.max(0.6, s.s * dpr * (18 / p.depth));
+    ctx.fillRect(p.sx, p.sy, rad, rad);
+  }
+
+  // Build render queue (depth-sorted drawables) + interactive hitboxes + projected HUD pins
+  const drawables = [];
+  const hitBoxes = [];
+  const pins = [];
+  const reps = cfg.replicas || [];
+  const nReps = reps.length;
+  const laneSpacingZ = (nReps === 1 ? 0 : (nReps === 2 ? 7.6 : 5.4)) * (1 + spread * 0.45);
+  const layers = cfg.layers || [];
+  const nLayers = layers.length;
+  const baseSpanX = 21.5 * (1 + spread * 0.34);
+  const hwMap = {};
+  if (d && d.gpus) d.gpus.forEach(g => { hwMap[g.index] = g; });
+
+  reps.forEach((rep, rIdx) => {
+    const zCenter = (rIdx - (nReps - 1) * 0.5) * laneSpacingZ;
+    const repStages = rep.stages || [];
+    const splits = rep.splits || [];
+    const nStages = splits.length;
+    const stageGap = 1.45 + spread * 1.15;
+    const totalW = baseSpanX + Math.max(0, nStages - 1) * stageGap;
+    const xLeft = -totalW * 0.5;
+
+    // Exact per-replica live activity (idle replicas stay calm & still!)
+    const repStageActive = repStages.some(s => s && s.active_now);
+    const repActive = atlasState.simFlow
+      ? true
+      : (cfg.isLive ? ((rep.active_requests || 0) > 0 || repStageActive) : false);
+    const repPhase = atlasState.simFlow
+      ? 'decode'
+      : (repStages.find(s => s && s.active_now && s.phase !== 'idle')?.phase || ((rep.active_requests || 0) > 0 ? 'decode' : 'idle'));
+    const repSparkSpeed = repActive
+      ? (repPhase === 'prefill' ? 1.15 : (0.45 + Math.min(1.8, Math.max(liveDecTps, 40) / 80)))
+      : 0;
+
+    // Assign each layer an X position grouped by its GPU stage
+    const layerCoords = [];
+    const stageBounds = splits.map(() => ({ minX: 1e9, maxX: -1e9, count: 0 }));
+    const stepX = baseSpanX / Math.max(1, nLayers - 1);
+
+    for (let li = 0; li < nLayers; li++) {
+      const l = layers[li];
+      let stIdx = 0;
+      for (let si = 0; si < splits.length; si++) {
+        if (l.layer_idx >= splits[si][0] && l.layer_idx < splits[si][1]) { stIdx = si; break; }
+      }
+      const x = xLeft + li * stepX + stIdx * stageGap;
+      layerCoords.push({ x, stIdx, l, li });
+      if (x < stageBounds[stIdx].minX) stageBounds[stIdx].minX = x;
+      if (x > stageBounds[stIdx].maxX) stageBounds[stIdx].maxX = x;
+      stageBounds[stIdx].count++;
+    }
+
+    // 2. Replica GPU Stage Wireframe Enclosures + Intra-Replica PCIe Bridges
+    for (let si = 0; si < nStages; si++) {
+      const sb = stageBounds[si];
+      if (sb.count === 0) continue;
+      const stLive = repStages[si] || null;
+      const gpuId = rep.gpus[si] ?? si;
+      const hw = hwMap[gpuId] || null;
+      const stIsHot = atlasState.simFlow ? true : !!(stLive && stLive.active_now);
+      const phase = atlasState.simFlow ? 'decode' : (stIsHot ? stLive.phase : 'idle');
+      const padX = 0.58;
+      const bx0 = sb.minX - padX, bx1 = sb.maxX + padX;
+      const by0 = -2.35, by1 = 2.45;
+      const bz0 = zCenter - 2.05, bz1 = zCenter + 2.05;
+      const midP = project3D((bx0 + bx1) * 0.5, 0, zCenter, cam, W, H, fov);
+      const depth = midP ? midP.depth : 40;
+
+      const phaseStroke = phase === 'prefill' ? 'rgba(34,211,238,0.88)'
+        : phase === 'decode' ? 'rgba(16,185,129,0.9)'
+        : phase === 'vision' ? 'rgba(245,158,11,0.88)'
+        : phase === 'dflash2' ? 'rgba(167,139,250,0.88)'
+        : 'rgba(100,116,139,0.28)';
+      const phaseFill = phase === 'prefill' ? 'rgba(34,211,238,0.055)'
+        : phase === 'decode' ? 'rgba(16,185,129,0.055)'
+        : 'rgba(15,23,42,0.05)';
+
+      drawables.push({
+        depth: depth + 4,
+        draw: () => {
+          const topPin = drawWireBox3D(ctx, bx0, bx1, by0, by1, bz0, bz1, cam, W, H, fov, phaseStroke, phaseFill, (phase === 'idle' ? 1.0 : 2.0) * dpr);
+          if (topPin) {
+            const vramTxt = hw ? `${(hw.mem_used_mib/1024).toFixed(1)}G` : '';
+            const phaseTxt = phase !== 'idle' ? ` · ${phase.toUpperCase()}` : ' · IDLE';
+            const pinCls = phase === 'decode' ? 'emerald' : (phase === 'prefill' ? 'cyan' : (phase === 'vision' ? 'amber' : 'idle'));
+            pins.push({
+              x: topPin.sx / dpr, y: topPin.sy / dpr - 4,
+              cls: pinCls,
+              text: `${nReps > 1 ? 'R' + rIdx + ' · ' : ''}GPU ${gpuId}${vramTxt ? ' · ' + vramTxt : ''}${phaseTxt}`
+            });
+          }
+        }
+      });
+
+      // PCIe Bridge ONLY between consecutive stages INSIDE the same replica (static when idle!)
+      if (si < nStages - 1 && stageBounds[si + 1].count > 0) {
+        const nx0 = stageBounds[si + 1].minX - padX;
+        const nextSt = repStages[si + 1] || null;
+        const linkHot = atlasState.simFlow || stIsHot || !!(nextSt && nextSt.active_now);
+        const linkRgb = (phase === 'decode' || (nextSt && nextSt.phase === 'decode')) ? '16,185,129' : '34,211,238';
+        drawables.push({
+          depth: depth + 1,
+          draw: () => {
+            ctx.save();
+            ctx.globalCompositeOperation = 'lighter';
+            for (let b = -1; b <= 1; b++) {
+              const p0 = project3D(bx1, b * 0.55, zCenter, cam, W, H, fov);
+              const p1 = project3D(nx0, b * 0.55, zCenter, cam, W, H, fov);
+              drawLine3D(ctx, p0, p1, linkHot ? `rgba(${linkRgb},0.72)` : 'rgba(100,116,139,0.22)', (linkHot ? 1.8 : 0.9) * dpr);
+              if (linkHot) {
+                const u = ((t * Math.max(0.5, repSparkSpeed) * 1.4 + b * 0.31 + rIdx * 0.4) % 1 + 1) % 1;
+                const sp = project3D(bx1 + (nx0 - bx1) * u, b * 0.55, zCenter, cam, W, H, fov);
+                if (sp) drawGlowDot(ctx, sp.sx, sp.sy, 6.8 * dpr, linkRgb, 0.94);
+              }
+            }
+            ctx.restore();
+          }
+        });
+      }
+    }
+
+    // 3. Input Orb + Vision ViT Prism (left of Stage 0 — static when idle!)
+    const vitX = xLeft - 2.9;
+    const vitHot = atlasState.simFlow || (!!(d && d.vision_active_now) && repActive);
+    const vitP = project3D(vitX, 0.2, zCenter, cam, W, H, fov);
+    if (vitP) {
+      drawables.push({
+        depth: vitP.depth,
+        draw: () => {
+          ctx.save();
+          ctx.globalCompositeOperation = 'lighter';
+          const col = cfg.visionLabel.includes('Off') || cfg.visionLabel.includes('Text') ? '56,189,248' : '245,158,11';
+          for (let k = -1; k <= 1; k++) {
+            const xk = vitX + k * 0.32;
+            const c0 = project3D(xk, -1.25, zCenter - 0.95, cam, W, H, fov);
+            const c1 = project3D(xk,  1.25, zCenter - 0.95, cam, W, H, fov);
+            const c2 = project3D(xk,  1.25, zCenter + 0.95, cam, W, H, fov);
+            const c3 = project3D(xk, -1.25, zCenter + 0.95, cam, W, H, fov);
+            if (c0 && c1 && c2 && c3) {
+              ctx.fillStyle = `rgba(${col},${vitHot ? 0.24 : 0.045})`;
+              ctx.strokeStyle = `rgba(${col},${vitHot ? 0.95 : 0.3})`;
+              ctx.lineWidth = (vitHot ? 1.5 : 0.95) * dpr;
+              ctx.beginPath();
+              ctx.moveTo(c0.sx, c0.sy); ctx.lineTo(c1.sx, c1.sy); ctx.lineTo(c2.sx, c2.sy); ctx.lineTo(c3.sx, c3.sy);
+              ctx.closePath(); ctx.fill(); ctx.stroke();
+            }
+          }
+          for (let f = -2; f <= 2; f++) {
+            const p0 = project3D(vitX + 0.35, f * 0.45, zCenter, cam, W, H, fov);
+            const p1 = project3D(xLeft, f * 0.65, zCenter, cam, W, H, fov);
+            drawLine3D(ctx, p0, p1, `rgba(${col},${vitHot ? 0.72 : 0.14})`, (vitHot ? 1.3 : 0.8) * dpr);
+          }
+          if (vitHot) drawGlowDot(ctx, vitP.sx, vitP.sy, 14 * dpr, col, 0.9);
+          ctx.restore();
+          if (rIdx === 0) {
+            pins.push({ x: vitP.sx / dpr, y: vitP.sy / dpr - 22, cls: vitHot ? 'amber' : 'idle', text: cfg.visionLabel });
+          }
+        }
+      });
+      hitBoxes.push({
+        sx: vitP.sx / dpr, sy: vitP.sy / dpr, r: 22, depth: vitP.depth,
+        data: {
+          meta: `REPLICA ${rIdx} · GPU ${rep.gpus[0]} · INPUT`,
+          title: `${cfg.visionLabel} & Token Embed`,
+          desc: `Ingests prompt tokens and multimodal images on GPU ${rep.gpus[0]} before streaming activations into Stage 0.`,
+          fact: d ? `Encoded: ${d.vision_images_encoded} img · Last ViT: ${(d.vision_last_ms || 0).toFixed(1)} ms` : `Native BF16 Vision Encoder`
+        }
+      });
+    }
+
+    // 4. Translucent Luminous Glass Layer Plates (calm when idle, wave-lit when active!)
+    const showLora = cfg.hasLora && (cfg.loraLoaded || (!cfg.isLive && atlasState.simFlow));
+    for (let i = 0; i < layerCoords.length; i++) {
+      const { x, stIdx, l, li } = layerCoords[i];
+      const attn = (l.attn_type || '').toLowerCase();
+      const mlp = (l.mlp_type || '').toLowerCase();
+      const isSparse = (attn === 'dsa' || attn === 'qsa');
+      const isDense = (mlp === 'dense');
+      const stLive = repStages[stIdx] || null;
+      const stActive = atlasState.simFlow || !!(stLive && stLive.active_now);
+      const wavePhase = stActive ? (0.5 + 0.5 * Math.sin(t * 9.5 - li * 0.55)) : 0;
+
+      const baseRgb = isSparse ? '232,121,249' : (isDense ? '245,158,11' : '56,189,248');
+      const rgb = stActive && stLive && stLive.phase === 'decode' && !isSparse ? '16,185,129' : baseRgb;
+      const hHalf = isSparse ? 1.85 : 1.62;
+      const wHalf = isSparse ? 1.48 : 1.32;
+      const centerP = project3D(x, 0, zCenter, cam, W, H, fov);
+      if (!centerP) continue;
+
+      const isSel = (atlasState.selectedObj && atlasState.selectedObj._key === `${rIdx}-${l.layer_idx}`) ||
+                    (atlasState.hoveredObj && atlasState.hoveredObj._key === `${rIdx}-${l.layer_idx}`);
+
+      drawables.push({
+        depth: centerP.depth,
+        draw: () => {
+          const c0 = project3D(x, -hHalf, zCenter - wHalf, cam, W, H, fov);
+          const c1 = project3D(x,  hHalf, zCenter - wHalf, cam, W, H, fov);
+          const c2 = project3D(x,  hHalf, zCenter + wHalf, cam, W, H, fov);
+          const c3 = project3D(x, -hHalf, zCenter + wHalf, cam, W, H, fov);
+          if (!c0 || !c1 || !c2 || !c3) return;
+          ctx.save();
+          ctx.globalCompositeOperation = 'lighter';
+          const fillA = (stActive ? (isSparse ? 0.11 : 0.065) : (isSparse ? 0.05 : 0.028)) + wavePhase * 0.16 + (isSel ? 0.18 : 0);
+          const edgeA = (stActive ? (isSparse ? 0.72 : 0.48) : (isSparse ? 0.42 : 0.24)) + wavePhase * 0.3 + (isSel ? 0.45 : 0);
+          ctx.fillStyle = `rgba(${rgb},${Math.min(0.45, fillA)})`;
+          ctx.strokeStyle = isSel ? 'rgba(255,255,255,0.95)' : `rgba(${rgb},${Math.min(1, edgeA)})`;
+          ctx.lineWidth = (isSel ? 2.0 : (isSparse ? 1.2 : 0.8)) * dpr;
+          ctx.beginPath();
+          ctx.moveTo(c0.sx, c0.sy); ctx.lineTo(c1.sx, c1.sy); ctx.lineTo(c2.sx, c2.sy); ctx.lineTo(c3.sx, c3.sy);
+          ctx.closePath(); ctx.fill(); ctx.stroke();
+
+          // Internal neuron dots (dim static when idle, glowing when stage is active)
+          const nDots = isSparse ? 5 : 3;
+          for (let nd = 0; nd < nDots; nd++) {
+            const fy = (((li * 17 + nd * 31) % 100) / 100 - 0.5) * (hHalf * 1.6);
+            const fz = (((li * 29 + nd * 19) % 100) / 100 - 0.5) * (wHalf * 1.5);
+            const dp = project3D(x, fy, zCenter + fz, cam, W, H, fov);
+            if (dp) {
+              const dr = (stActive ? (isSparse ? 2.8 : 2.1) : 1.5) * dpr * (28 / dp.depth);
+              drawGlowDot(ctx, dp.sx, dp.sy, dr, rgb, stActive ? (0.55 + wavePhase * 0.4) : 0.22);
+            }
+          }
+
+          // Golden PEFT LoRA crown ribbon ONLY when a runtime PEFT adapter is loaded
+          if (showLora && (isSparse || li % 4 === 0)) {
+            const la = project3D(x, hHalf + 0.16, zCenter - wHalf * 0.9, cam, W, H, fov);
+            const lb = project3D(x, hHalf + 0.16, zCenter + wHalf * 0.9, cam, W, H, fov);
+            drawLine3D(ctx, la, lb, 'rgba(251,191,36,0.95)', 2.4 * dpr);
+          }
+          ctx.restore();
+        }
+      });
+
+      const gpuId = rep.gpus[stIdx] ?? stIdx;
+      hitBoxes.push({
+        sx: centerP.sx / dpr, sy: centerP.sy / dpr, r: Math.max(8, 12 * (34 / centerP.depth)), depth: centerP.depth,
+        data: {
+          _key: `${rIdx}-${l.layer_idx}`,
+          meta: `${nReps > 1 ? 'REPLICA ' + rIdx + ' · ' : ''}GPU ${gpuId} · ${attn.toUpperCase()}`,
+          title: `Layer / Slot L${l.layer_idx} (${isSparse ? cfg.sparseLabel : cfg.linearLabel})`,
+          desc: `${isSparse ? 'Global sparse attention block with exact long-context Top-K retrieval.' : 'O(1)-memory linear recurrence mixer block.'} FFN: ${mlp.toUpperCase()}${l.n_experts ? ` (${l.n_experts} routed experts + shared)` : ''}.`,
+          fact: stLive ? `GPU ${gpuId} · Phase: ${stLive.phase.toUpperCase()} · Step: ${stLive.last_step_ms.toFixed(2)} ms` : `Stage ${stIdx} on GPU ${gpuId}`
+        }
+      });
+    }
+
+    // 5. Horizontal Hyper-Connection / Residual Light Rivers (ZERO sparks when idle!)
+    const riverCols = repPhase === 'prefill'
+      ? ['34,211,238', '56,189,248', '45,212,191', '167,139,250']
+      : ['16,185,129', '34,211,238', '45,212,191', '251,191,36'];
+    const riverOffsets = [
+      { y: -0.9, z: -0.55 }, { y: -0.3, z: 0.55 }, { y: 0.3, z: -0.55 }, { y: 0.9, z: 0.55 }
+    ];
+    const xRight = xLeft + totalW;
+    drawables.push({
+      depth: (project3D(0, 0, zCenter, cam, W, H, fov) || { depth: 36 }).depth - 0.5,
+      draw: () => {
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        riverOffsets.forEach((ro, ri) => {
+          const col = riverCols[ri];
+          ctx.strokeStyle = repActive ? `rgba(${col},0.34)` : 'rgba(100,116,139,0.12)';
+          ctx.lineWidth = (repActive ? 1.2 : 0.75) * dpr;
+          ctx.beginPath();
+          let started = false;
+          const phaseT = repActive ? t * 0.9 : 0;
+          for (let s = 0; s <= 18; s++) {
+            const u = s / 18;
+            const x = xLeft + (xRight - xLeft) * u;
+            const y = ro.y + Math.sin(u * Math.PI * 3 + ri + phaseT) * (repActive ? 0.16 : 0.08);
+            const z = zCenter + ro.z + Math.cos(u * Math.PI * 2 + ri) * 0.1;
+            const p = project3D(x, y, z, cam, W, H, fov);
+            if (!p) continue;
+            if (!started) { ctx.moveTo(p.sx, p.sy); started = true; } else ctx.lineTo(p.sx, p.sy);
+          }
+          ctx.stroke();
+
+          // Traveling token sparks ONLY when this replica is actively computing!
+          if (repActive && repSparkSpeed > 0) {
+            for (let spIdx = 0; spIdx < 3; spIdx++) {
+              const u = ((t * repSparkSpeed + spIdx * 0.333 + ri * 0.17 + rIdx * 0.25) % 1 + 1) % 1;
+              const x = xLeft + (xRight - xLeft) * u;
+              const y = ro.y + Math.sin(u * Math.PI * 3 + ri + phaseT) * 0.16;
+              const z = zCenter + ro.z + Math.cos(u * Math.PI * 2 + ri) * 0.1;
+              const p = project3D(x, y, z, cam, W, H, fov);
+              if (p) drawGlowDot(ctx, p.sx, p.sy, 6.0 * dpr, col, 0.94);
+            }
+          }
+        });
+        ctx.restore();
+      }
+    });
+
+    // 6. MoE Expert Constellation Cloud (ONLY flashes from real live GPU counters or Sim Flow!)
+    const exData = (d && d.experts && d.experts.num_layers > 0) ? d.experts : null;
+    const moeY = -3.35 - spread * 0.65;
+    const moeCenterP = project3D(0, moeY, zCenter, cam, W, H, fov);
+    if (moeCenterP) {
+      drawables.push({
+        depth: moeCenterP.depth,
+        draw: () => {
+          ctx.save();
+          ctx.globalCompositeOperation = 'lighter';
+          const nCols = 32, nRows = 4;
+          for (let ix = 0; ix < nCols; ix++) {
+            for (let iz = 0; iz < nRows; iz++) {
+              const exX = xLeft + ((ix + 0.5) / nCols) * totalW;
+              const exZ = zCenter + (iz - (nRows - 1) * 0.5) * 0.85;
+              const p = project3D(exX, moeY, exZ, cam, W, H, fov);
+              if (!p) continue;
+              let hot = 0;
+              if (atlasState.simFlow) {
+                const pulse = Math.sin(t * 2.8 + ix * 0.9 + iz * 1.7 + rIdx * 2.1);
+                hot = pulse > 0.78 ? (pulse - 0.78) * 4.2 : 0;
+              } else if (cfg.isLive && exData && repActive) {
+                const rBuf = (repGlowBufs[rIdx] && repGlowBufs[rIdx].length > 0) ? repGlowBufs[rIdx] : glowBuf;
+                if (rBuf && rBuf.length > 0) {
+                  const rr = Math.floor((ix / nCols) * rBuf.length);
+                  const ee = Math.floor(((iz + (ix % 4) * nRows) / (nRows * 4)) * rBuf[0].length);
+                  hot = rBuf[rr] ? (rBuf[rr][ee] || 0) : 0;
+                }
+              }
+              if (hot > 0.12) {
+                const rgb = hot > 0.55 ? '251,191,36' : '34,211,238';
+                const rad = (4.2 + hot * 4.5) * dpr * (32 / p.depth);
+                drawGlowDot(ctx, p.sx, p.sy, rad, rgb, 0.9);
+              } else {
+                const rad = 1.6 * dpr * (32 / p.depth);
+                drawGlowDot(ctx, p.sx, p.sy, rad, '16,185,129', 0.16);
+              }
+            }
+          }
+          ctx.restore();
+          if (rIdx === nReps - 1) {
+            pins.push({ x: moeCenterP.sx / dpr, y: moeCenterP.sy / dpr + 22, cls: repActive ? 'emerald' : 'idle', text: cfg.moeLabel });
+          }
+        }
+      });
+      hitBoxes.push({
+        sx: moeCenterP.sx / dpr, sy: moeCenterP.sy / dpr, r: 24, depth: moeCenterP.depth,
+        data: {
+          meta: `REPLICA ${rIdx} · SPARSE MoE`,
+          title: cfg.moeLabel,
+          desc: 'Routed sparse MoE experts firing per token with GPU-native atomic counters captured directly inside CUDA Graphs.',
+          fact: exData ? `${exData.num_layers} MoE layers × ${exData.num_experts} experts · Peak delta +${exData.delta_max}` : cfg.moeLabel
+        }
+      });
+    }
+
+    // 7. Qwen4 Host-RAM FP8 PLE Bank (below Layer 1!)
+    if (cfg.hasPle) {
+      const pleX = layerCoords[Math.min(1, layerCoords.length - 1)]?.x || (xLeft + 1);
+      const pleP = project3D(pleX, -4.6, zCenter, cam, W, H, fov);
+      if (pleP) {
+        drawables.push({
+          depth: pleP.depth,
+          draw: () => {
+            drawWireBox3D(ctx, pleX - 1.5, pleX + 1.5, -5.0, -4.2, zCenter - 1.2, zCenter + 1.2, cam, W, H, fov, 'rgba(45,212,191,0.75)', 'rgba(45,212,191,0.08)', 1.3 * dpr);
+            const p0 = project3D(pleX, -4.2, zCenter, cam, W, H, fov);
+            const p1 = project3D(pleX, -1.65, zCenter, cam, W, H, fov);
+            drawLine3D(ctx, p0, p1, 'rgba(45,212,191,0.55)', 1.4 * dpr);
+            pins.push({ x: pleP.sx / dpr, y: pleP.sy / dpr + 22, cls: 'teal', text: '19.07 GiB Pin-RAM UVA PLE' });
+          }
+        });
+        hitBoxes.push({
+          sx: pleP.sx / dpr, sy: pleP.sy / dpr, r: 22, depth: pleP.depth,
+          data: {
+            meta: 'HOST RAM ZERO-COPY UVA · LAYER 1',
+            title: '19.07 GiB Pin-RAM PLE N-Gram Bank',
+            desc: 'Per-layer embedding n-gram table pinned in host RAM (0 GiB VRAM!). Only active batch rows stream directly to GPU Layer 1 via zero-copy UVA.',
+            fact: '0.00 GiB VRAM · 19.07 GiB Pinned Host RAM'
+          }
+        });
+      }
+    }
+
+    // 8. Speculative Drafter Holographic Ring (stationary when idle, spinning when drafting!)
+    const specX = xRight + 2.85;
+    const specP = project3D(specX, 0.1, zCenter, cam, W, H, fov);
+    const specHot = atlasState.simFlow || (!!(d && d.dflash2_active_now) && repActive);
+    if (specP) {
+      drawables.push({
+        depth: specP.depth,
+        draw: () => {
+          ctx.save();
+          ctx.globalCompositeOperation = 'lighter';
+          const ringR = 1.45;
+          const spin = specHot ? t * 1.4 : 0;
+          ctx.strokeStyle = `rgba(167,139,250,${specHot ? 0.95 : 0.28})`;
+          ctx.lineWidth = (specHot ? 2.2 : 1.0) * dpr;
+          ctx.beginPath();
+          for (let a = 0; a <= 28; a++) {
+            const ang = (a / 28) * Math.PI * 2 + spin;
+            const p = project3D(specX + Math.sin(ang) * 0.35, Math.cos(ang) * ringR, zCenter + Math.sin(ang) * ringR, cam, W, H, fov);
+            if (!p) continue;
+            if (a === 0) ctx.moveTo(p.sx, p.sy); else ctx.lineTo(p.sx, p.sy);
+          }
+          ctx.stroke();
+          // Draft-token satellites (only spin & glow bright while drafting!)
+          for (let k = 0; k < 3; k++) {
+            const ang = (specHot ? t * 2.6 : 0.4) + k * ((Math.PI * 2) / 3);
+            const sp = project3D(specX + Math.sin(ang) * 0.35, Math.cos(ang) * ringR, zCenter + Math.sin(ang) * ringR, cam, W, H, fov);
+            if (sp) drawGlowDot(ctx, sp.sx, sp.sy, (specHot ? 7.2 : 2.6) * dpr, '167,139,250', specHot ? 0.95 : 0.28);
+          }
+          const pLast = project3D(xRight, 0, zCenter, cam, W, H, fov);
+          drawLine3D(ctx, pLast, specP, `rgba(167,139,250,${specHot ? 0.8 : 0.18})`, (specHot ? 1.5 : 0.9) * dpr);
+          if (specHot) drawGlowDot(ctx, specP.sx, specP.sy, 14 * dpr, '167,139,250', 0.88);
+          ctx.restore();
+          if (rIdx === 0) {
+            const meanTxt = d && d.dflash2_mean_tok_per_step > 0 ? ` (${d.dflash2_mean_tok_per_step.toFixed(2)} tok/s)` : '';
+            pins.push({ x: specP.sx / dpr, y: specP.sy / dpr - 24, cls: specHot ? 'violet' : 'idle', text: `${cfg.specLabel}${meanTxt}` });
+          }
+        }
+      });
+      hitBoxes.push({
+        sx: specP.sx / dpr, sy: specP.sy / dpr, r: 24, depth: specP.depth,
+        data: {
+          meta: `REPLICA ${rIdx} · GPU ${rep.gpus[rep.gpus.length - 1]} · SPEC DECODE`,
+          title: `${cfg.specLabel} & Output LM Head`,
+          desc: 'Drafts K future tokens per forward pass inside captured CUDA Graphs, verified losslessly by the exact BF16 target LM head.',
+          fact: d ? `Mean: ${(d.dflash2_mean_tok_per_step || 0).toFixed(2)} tok/step · Steps: ${fmtNum(d.dflash2_steps)} · Acc: ${fmtNum(d.dflash2_accepted_drafts)}` : cfg.specLabel
+        }
+      });
+    }
+  });
+
+  // Depth sort back-to-front (painter's algorithm)
+  drawables.sort((a, b) => b.depth - a.depth);
+  for (let i = 0; i < drawables.length; i++) drawables[i].draw();
+
+  atlasState.hitBoxes = hitBoxes;
+
+  // Update projected DOM micro-annotations
+  const labelsEl = document.getElementById('atlasLabels');
+  labelsEl.innerHTML = pins
+    .filter(p => p.x > 16 && p.x < rect.width - 16 && p.y > 14 && p.y < rect.height - 14)
+    .map(p => `<div class="atlas-pin ${p.cls}" style="left:${p.x.toFixed(1)}px;top:${p.y.toFixed(1)}px">${esc(p.text)}</div>`)
+    .join('');
+
+  // Hover hit-test & SVG laser tether to floating inspector card
+  let foundHover = null;
+  if (!atlasState.dragging && atlasState.mouseX >= 0) {
+    let bestD = 9999;
+    for (const hb of hitBoxes) {
+      const dist = Math.hypot(hb.sx - atlasState.mouseX, hb.sy - atlasState.mouseY);
+      if (dist <= hb.r && hb.depth < bestD) {
+        bestD = hb.depth;
+        foundHover = hb;
+      }
+    }
+  }
+  const prevHoverKey = atlasState.hoveredObj ? atlasState.hoveredObj.title : null;
+  atlasState.hoveredObj = foundHover ? foundHover.data : null;
+  if ((atlasState.hoveredObj ? atlasState.hoveredObj.title : null) !== prevHoverKey && !atlasState.selectedObj) {
+    refreshAtlasNarrator();
+  }
+
+  const activePin = foundHover || (atlasState.selectedObj ? hitBoxes.find(h => h.data.title === atlasState.selectedObj.title) : null);
+  const floatCard = document.getElementById('atlasFloatCard');
+  const tetherSvg = document.getElementById('atlasTetherSvg');
+  if (activePin) {
+    document.getElementById('afMeta').textContent = activePin.data.meta;
+    document.getElementById('afTitle').textContent = activePin.data.title;
+    document.getElementById('afDesc').textContent = activePin.data.desc;
+    document.getElementById('afFact').textContent = activePin.data.fact;
+    floatCard.classList.add('visible');
+    const fx = rect.width - 276, fy = 58;
+    tetherSvg.innerHTML = `
+      <line x1="${activePin.sx.toFixed(1)}" y1="${activePin.sy.toFixed(1)}" x2="${fx.toFixed(1)}" y2="${fy.toFixed(1)}"
+            stroke="rgba(34,211,238,0.75)" stroke-width="1.3" stroke-dasharray="4 3" />
+      <circle cx="${activePin.sx.toFixed(1)}" cy="${activePin.sy.toFixed(1)}" r="4.5" fill="#22d3ee" />
+      <circle cx="${fx.toFixed(1)}" cy="${fy.toFixed(1)}" r="3" fill="#22d3ee" />
+    `;
+  } else {
+    floatCard.classList.remove('visible');
+    tetherSvg.innerHTML = '';
+  }
+
+  // Live HUD corner readout (crystal-clear Idle vs Prefilling vs Decoding state!)
+  const hud = document.getElementById('atlasLiveHud');
+  hud.classList.toggle('active', globalActive || atlasState.simFlow);
+  if (atlasState.simFlow) {
+    hud.innerHTML = `<span style="color:var(--violet)">● SIM FLOW</span> · <span>${esc(cfg.topo)}</span>`;
+  } else if (cfg.isLive && d) {
+    if (!globalActive) {
+      hud.innerHTML = `<span style="color:var(--muted)">● IDLE · Standby</span> · <span>0/${d.num_slots} active</span> · <span style="color:var(--cyan)">${esc(d.topology_label)}</span>`;
+    } else if (livePreTps > liveDecTps * 3 && livePreTps > 50) {
+      hud.innerHTML = `<span style="color:var(--cyan)">● PREFILLING</span> · <b>${fmtNum(livePreTps)} tok/s</b> · <span>${d.active_requests}/${d.num_slots} active</span>`;
+    } else {
+      hud.innerHTML = `<span style="color:var(--emerald)">● DECODING</span> · <b>${liveDecTps.toFixed(1)} tok/s</b> · <span>${d.active_requests}/${d.num_slots} active</span>`;
+    }
+  } else {
+    hud.innerHTML = `<span style="color:var(--muted)">● 3D PREVIEW (Static)</span> · <span>${esc(cfg.topo)}</span>`;
+  }
+}
+
+// Mouse & touch orbit/pan/zoom/click bindings on 3D Atlas stage
+(function bindAtlasControls() {
+  const stage = document.getElementById('atlasStage');
+  if (!stage) return;
+  stage.addEventListener('mousedown', e => {
+    atlasState.dragging = true;
+    atlasState.panning = (e.button === 2) || e.shiftKey;
+    atlasState.px = e.clientX; atlasState.py = e.clientY;
+    atlasState.autoOrbit = false;
+    document.getElementById('btnOrbit').classList.remove('active');
+  });
+  window.addEventListener('mousemove', e => {
+    const r = stage.getBoundingClientRect();
+    atlasState.mouseX = e.clientX - r.left;
+    atlasState.mouseY = e.clientY - r.top;
+    if (!atlasState.dragging) return;
+    const dx = e.clientX - atlasState.px, dy = e.clientY - atlasState.py;
+    atlasState.px = e.clientX; atlasState.py = e.clientY;
+    if (atlasState.panning) {
+      const s = atlasState.dRadius * 0.0016;
+      atlasState.dTarget.x -= Math.cos(atlasState.theta) * dx * s;
+      atlasState.dTarget.z += Math.sin(atlasState.theta) * dx * s;
+      atlasState.dTarget.y += dy * s;
+    } else {
+      atlasState.dTheta -= dx * 0.0065;
+      atlasState.dPhi = Math.max(0.28, Math.min(Math.PI - 0.28, atlasState.dPhi - dy * 0.006));
+    }
+  });
+  window.addEventListener('mouseup', () => { atlasState.dragging = false; atlasState.panning = false; });
+  stage.addEventListener('mouseleave', () => { atlasState.mouseX = -999; atlasState.mouseY = -999; });
+  stage.addEventListener('wheel', e => {
+    e.preventDefault();
+    atlasState.dRadius = Math.max(12, Math.min(62, atlasState.dRadius + e.deltaY * 0.02));
+  }, { passive: false });
+  stage.addEventListener('contextmenu', e => e.preventDefault());
+  stage.addEventListener('click', () => {
+    if (atlasState.hoveredObj) {
+      atlasState.selectedObj = atlasState.hoveredObj;
+      refreshAtlasNarrator();
+    } else if (atlasState.selectedObj) {
+      atlasState.selectedObj = null;
+      refreshAtlasNarrator();
+    }
+  });
+})();
+
+/* =========================================================================
+ * ARCHITECTURE SPECS, SPECIALTY (LoRA / SANDBOX / PLE) & REPLICA PIPELINE
+ * ========================================================================= */
+
+function renderModelSpecs(d) {
+  const sp = d.model_specs;
+  if (!sp) return;
+  document.getElementById('specFamilyPill').textContent = `${sp.family_display} · ${d.topology_label}`;
+  const items = [
+    ['Model Family', sp.family_display],
+    ['Parallel Topology', `${d.topology_label} (${d.num_replicas} replica × PP${d.pp_depth})`],
+    ['Parameter Scale', sp.total_params],
+    ['Quantization / Precision', sp.precision],
+    ['Dimensions', `hidden ${fmtNum(sp.hidden_size)} · vocab ${fmtNum(sp.vocab_size)}`],
+    ['Hybrid Attention Mix', sp.mixer_summary],
+    ['MoE Architecture', sp.moe_summary],
+    ['Speculative Drafter', sp.spec_summary],
+    ['Vision & Specials', `${sp.vision_summary} · ${sp.extra_feature}`],
+  ];
+  document.getElementById('modelSpecGrid').innerHTML = items.map(([k, v]) => `
+    <div class="spec-cell">
+      <div class="spec-k">${esc(k)}</div>
+      <div class="spec-v">${esc(v)}</div>
+    </div>
+  `).join('');
+
+  // Right specialty card (LoRA on NemoChonk, Sandbox/Tiers on GLM, PLE/Doorbell on Qwen4)
+  const titleEl = document.getElementById('specialtyTitle');
+  const subEl = document.getElementById('specialtySub');
+  const badgeEl = document.getElementById('specialtyBadge');
+  const bodyEl = document.getElementById('specialtyBody');
+
+  if (sp.supports_lora) {
+    const lora = d.lora || { loaded: false, num_targets: 0, total_lora_params: 0, ranks: [], use_rslora: false, load_ms: 0, stage_counts: [] };
+    titleEl.textContent = 'Live PEFT LoRA Hot-Swap Monitor';
+    subEl.textContent = 'Zero-restart weight-space BF16 merge across all replicas (/v1/lora/load & /v1/load_lora_adapter)';
+    badgeEl.textContent = lora.loaded ? 'LORA ACTIVE' : 'BAKED / BASE';
+    badgeEl.className = 'stage-badge ' + (lora.loaded ? 'vision' : 'decode');
+    bodyEl.innerHTML = `
+      <div class="spec-grid" style="grid-template-columns:repeat(2,minmax(0,1fr));">
+        <div class="spec-cell">
+          <div class="spec-k">Runtime Adapter Overlay</div>
+          <div class="spec-v" style="font-family:ui-monospace,monospace;font-size:11.5px;">${lora.adapter_dir ? esc(lora.adapter_dir) : 'None (Baked Checkpoint · Ready)'}</div>
+        </div>
+        <div class="spec-cell">
+          <div class="spec-k">Patched Targets &amp; Ranks</div>
+          <div class="spec-v">${lora.num_targets} matrices · r=${(lora.ranks && lora.ranks.length) ? esc(lora.ranks.join(',')) : '—'}${lora.use_rslora ? ' (rsLoRA)' : ''}</div>
+        </div>
+        <div class="spec-cell">
+          <div class="spec-k">LoRA Parameters &amp; Swap Time</div>
+          <div class="spec-v">${fmtNum(lora.total_lora_params)} params · ${(lora.load_ms || 0).toFixed(1)} ms</div>
+        </div>
+        <div class="spec-cell">
+          <div class="spec-k">Per-Stage Patched Counts</div>
+          <div class="spec-v" style="font-family:ui-monospace,monospace;">[${(lora.stage_counts || []).join(', ')}]</div>
+        </div>
+      </div>
+      <div class="hw-meta">
+        <span>Replica pool atomic rollback enabled</span>
+        <span>CUDA Graphs &amp; W4 draft LM auto-preserved</span>
+      </div>
+    `;
+  } else if (sp.supports_intelligence_tiers) {
+    const sb = d.sandbox || { enabled: false, label: 'Off' };
+    titleEl.textContent = 'Test-Time Intelligence & Sandbox Security';
+    subEl.textContent = '4-tier inference routing (-think / -pro / -verify) + Linux LSM execution sandbox';
+    badgeEl.textContent = sb.enabled ? sb.label : 'SANDBOX OFF';
+    badgeEl.className = 'stage-badge ' + (sb.enabled ? 'decode' : 'vision');
+    bodyEl.innerHTML = `
+      <div class="spec-grid" style="grid-template-columns:repeat(2,minmax(0,1fr));">
+        <div class="spec-cell"><div class="spec-k">Deep Requests</div><div class="spec-v">${fmtNum(d.deep_requests)} total · ${fmtNum(d.deep_candidates_run)} paths</div></div>
+        <div class="spec-cell"><div class="spec-k">Consensus Fast-Path</div><div class="spec-v">${fmtNum(d.deep_consensus_skips)} judge skips · ${fmtNum(d.deep_refinements)} synth</div></div>
+        <div class="spec-cell"><div class="spec-k">Sandbox Mode</div><div class="spec-v">${esc(sb.label || 'auto')}</div></div>
+        <div class="spec-cell"><div class="spec-k">KV Clone Cost</div><div class="spec-v">&lt; 0.5 ms GPU-local D2D</div></div>
+      </div>
+    `;
+  } else {
+    titleEl.textContent = 'Qwen4 Single-GPU Accelerator Stack';
+    subEl.textContent = 'Host-RAM zero-copy UVA PLE + sync-free doorbell decode loop';
+    badgeEl.textContent = 'SM120 / SINGLE GPU';
+    badgeEl.className = 'stage-badge prefill';
+    bodyEl.innerHTML = `
+      <div class="spec-grid" style="grid-template-columns:repeat(2,minmax(0,1fr));">
+        <div class="spec-cell"><div class="spec-k">PLE N-Gram Bank</div><div class="spec-v">19.07 GiB Pin-RAM (0 GiB VRAM)</div></div>
+        <div class="spec-cell"><div class="spec-k">Decode Fast-Paths</div><div class="spec-v">Doorbell · MoE GEMV · Grouped GDN</div></div>
+        <div class="spec-cell"><div class="spec-k">Drafter Mode</div><div class="spec-v">${esc(sp.spec_summary)}</div></div>
+        <div class="spec-cell"><div class="spec-k">Max Seq Cap</div><div class="spec-v">${fmtNum(d.max_seq_len)} tokens / slot</div></div>
+      </div>
+    `;
+  }
+}
+
+function renderPipeline(d) {
+  const wrap = document.getElementById('replicasWrap');
+  const hwMap = {};
+  (d.gpus || []).forEach(g => { hwMap[g.index] = g; });
+
+  const reps = (d.replicas && d.replicas.length) ? d.replicas : [{
+    replica_idx: 0, label: d.topology_label || 'Pipeline',
+    gpu_ids: d.stages.map(s => s.gpu_id),
+    stage_indices: d.stages.map((_, i) => i),
+    slot_start: 0, slot_end: d.num_slots,
+    active_requests: d.active_requests, slots_capacity: d.num_slots
+  }];
+
+  wrap.innerHTML = reps.map(rep => {
+    const repStages = (rep.stage_indices || []).map(idx => d.stages[idx]).filter(Boolean);
+    const nSt = repStages.length;
+    const colsCss = repStages.map((_, i) => i < nSt - 1 ? '1fr 34px' : '1fr').join(' ');
+    const repBusy = rep.active_requests > 0 || repStages.some(s => s.active_now);
+
+    let pipeHtml = '';
+    repStages.forEach((st, idx) => {
+      const hw = hwMap[st.gpu_id] || {};
+      const vramUsed = hw.mem_used_mib ? (hw.mem_used_mib / 1024).toFixed(1) : (st.fixed_gib + st.experts_gib).toFixed(1);
+      const vramTot = hw.mem_total_mib ? (hw.mem_total_mib / 1024).toFixed(1) : st.total_hbm_gib.toFixed(1);
+      const vramPct = hw.mem_total_mib ? Math.min(100, (hw.mem_used_mib / hw.mem_total_mib) * 100) : 0;
+      const util = hw.util_pct ?? 0;
+      const temp = hw.temp_c ?? 0;
+      const power = hw.power_w ? hw.power_w.toFixed(0) + 'W' : '—';
+
+      const cardCls = st.active_now ? ('active-' + st.phase) : '';
+      const pulseCls = st.active_now ? (st.phase === 'prefill' ? 'pulse-prefill' : 'pulse-decode') : '';
+
+      let modHtml = '';
+      if (st.has_vision) {
+        const vitLabel = d.family_id === 'nemochonk' ? 'Pixtral ViT (30L BF16)' : 'Vision ViT (24L BF16)';
+        modHtml += `<div class="mod-pill ${d.vision_active_now ? 'lit-amber' : ''}">
+          <span>${vitLabel}</span>
+          <span>${d.vision_images_encoded} img · ${d.vision_last_ms.toFixed(1)} ms</span>
+        </div>`;
+      }
+      if (st.has_dflash2) {
+        const specModLabel = d.family_id === 'nemochonk'
+          ? 'MTP-3 + W4 Draft LM'
+          : (d.spec_label === 'MTP' ? 'Native MTP Drafter' : 'DFlash2 Drafter (5L, K=7)');
+        modHtml += `<div class="mod-pill ${d.dflash2_active_now ? 'lit-violet' : ''}">
+          <span>${specModLabel}</span>
+          <span>${d.dflash2_mean_tok_per_step.toFixed(2)} tok/step</span>
+        </div>`;
+      }
+
+      // FIXED FOR 2x PP2 / 4x DP1: select layers by stage's layer_start..layer_end range
+      // instead of LayerMeta.gpu_id (which only held Replica 0 GPUs!).
+      const stageLayers = (d.layers || []).filter(l => l.layer_idx >= st.layer_start && l.layer_idx < st.layer_end);
+      const tiles = stageLayers.map((l, li) => {
+        const attnUp = (l.attn_type || '').toUpperCase();
+        const mlpLow = (l.mlp_type || '').toLowerCase();
+        const cls = [
+          'ltile',
+          attnUp === 'DSA' ? 'dsa' : (attnUp === 'QSA' ? 'qsa' : ''),
+          mlpLow === 'dense' ? 'dense' : '',
+          pulseCls
+        ].filter(Boolean).join(' ');
+        const title = `Slot/Layer L${l.layer_idx} · Replica ${rep.replica_idx} · GPU ${st.gpu_id} · ${attnUp} + ${l.mlp_type}${l.n_experts ? ' (' + l.n_experts + 'E)' : ''}`;
+        return `<div class="${cls}" style="--li:${li}" title="${title}">
+          <div class="lid">L${l.layer_idx}</div>
+          <div class="ltag">${attnUp}</div>
+        </div>`;
+      }).join('');
+
+      pipeHtml += `<div class="gpu-card ${cardCls}">
+        <div class="gpu-top">
+          <div class="gpu-title">
+            GPU ${st.gpu_id}
+            <span style="color:var(--muted);font-weight:500;font-size:11px;">L${st.layer_start}..L${st.layer_end - 1} (${stageLayers.length} blk)</span>
+          </div>
+          <span class="stage-badge ${st.phase}">${st.phase}${st.active_now && st.last_batch_s ? ' · S=' + st.last_batch_s : ''}</span>
+        </div>
+        ${modHtml}
+        <div class="layer-grid">${tiles}</div>
+        <div>
+          <div class="hw-meta">
+            <span>VRAM <b>${vramUsed}</b> / ${vramTot} GiB (${vramPct.toFixed(0)}%)</span>
+            <span>Util <b>${util}%</b> · ${temp}°C · ${power}</span>
+          </div>
+          <div class="bar-bg" style="margin-top:4px;">
+            <div class="bar-fill" style="width:${vramPct.toFixed(1)}%;background:linear-gradient(90deg,var(--blue),var(--cyan));"></div>
+          </div>
+        </div>
+        <div class="hw-meta">
+          <span>Step: <b>${st.last_step_ms.toFixed(2)} ms</b> (${fmtNum(st.steps)} steps)</span>
+          <span>Tokens: <b>${fmtNum(st.tokens_processed)}</b></span>
+        </div>
+      </div>`;
+
+      if (idx < nSt - 1) {
+        const nextSt = repStages[idx + 1];
+        const flow = st.active_now || nextSt.active_now;
+        const linkCls = flow ? (st.phase === 'decode' || nextSt.phase === 'decode' ? 'flowing-decode' : 'flowing') : '';
+        pipeHtml += `<div class="pipe-link ${linkCls}"><div class="pipe-rail"></div><span class="pipe-link-lbl">PCIe</span></div>`;
+      }
+    });
+
+    const slotRangeTxt = rep.slot_end > rep.slot_start + 1
+      ? `Slots ${rep.slot_start}–${rep.slot_end - 1}`
+      : `Slot ${rep.slot_start}`;
+    return `<div class="replica-box ${repBusy ? 'active' : ''}">
+      <div class="replica-head">
+        <div class="replica-title">
+          <span class="pill ${repBusy ? 'green' : 'on'}">${esc(rep.label)}</span>
+          <span style="color:var(--muted);font-size:11.5px;">GPUs [${rep.gpu_ids.join(', ')}] · ${slotRangeTxt}</span>
+        </div>
+        <div style="font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums;">
+          Active: <b style="color:${rep.active_requests > 0 ? 'var(--emerald)' : 'var(--text)'}">${rep.active_requests} / ${rep.slots_capacity}</b>
+        </div>
+      </div>
+      <div class="pipe-row" style="grid-template-columns:${colsCss};">${pipeHtml}</div>
+    </div>`;
+  }).join('');
+}
+
+/* =========================================================================
+ * ORCHESTRATOR, EXPERTS, SLOTS & SPEED CHART
+ * ========================================================================= */
 
 function renderBlueprintBox() {
   const box = document.getElementById('blueprintBox');
   if (!box) return;
   box.classList.toggle('open', showBlueprints);
   if (!showBlueprints) return;
-  const bp = MODE_BLUEPRINTS[selectedBlueprint] || MODE_BLUEPRINTS.PRO;
+  const bp = MODE_BLUEPRINTS[selectedBlueprint] || MODE_BLUEPRINTS.STANDARD;
   const flowHtml = bp.nodes.map((n, i) =>
     `<span class="bp-node">${esc(n)}</span>${i < bp.nodes.length - 1 ? '<span class="bp-arrow">→</span>' : ''}`
   ).join('');
@@ -1426,49 +3280,32 @@ function renderBlueprintBox() {
         <span class="mbadge ${selectedBlueprint}">${selectedBlueprint}</span>
         <b style="font-size:12.5px;">${esc(bp.name)}</b>
       </div>
-      <span style="font-size:11px;color:var(--muted);">Zero-hot-path telemetry · click another mode card to compare</span>
+      <span style="font-size:11px;color:var(--muted);">Zero-hot-path telemetry</span>
     </div>
     <div class="bp-flow">${flowHtml}</div>
     <div class="bp-desc">${esc(bp.desc)}</div>
   `;
 }
 
-function renderOrchModeTiles(o) {
+function renderOrchModeTiles(d) {
   const el = document.getElementById('orchModeGrid');
-  if (!el || !o) return;
-  const st = o.stats;
+  if (!el || !d || !d.orchestration) return;
+  const supportsTiers = !!(d.model_specs && d.model_specs.supports_intelligence_tiers);
+  if (!supportsTiers) {
+    el.style.display = 'none';
+    return;
+  }
+  el.style.display = 'grid';
+  const st = d.orchestration.stats;
   const tiles = [
-    {
-      key: 'STANDARD',
-      label: 'glm-5.3-flash',
-      count: st.standard_reqs,
-      meta: `Single-pass DFlash2 · adaptive think cap`
-    },
-    {
-      key: 'THINK',
-      label: '-think · Self-Verify',
-      count: st.think_reqs,
-      meta: `Audits & recoveries: ${fmtNum(st.agent_recoveries)} recov`
-    },
-    {
-      key: 'PRO',
-      label: '-pro · Parallel Synth',
-      count: st.pro_reqs,
-      meta: `${fmtNum(st.kv_clones)} KV clones · ${fmtNum(st.consensus_skips)} consensus · ${fmtNum(st.judge_syntheses)} synth · ${fmtNum(st.agent_score_picks + st.agent_selector_calls)} agent`
-    },
-    {
-      key: 'VERIFY',
-      label: '-verify · Exec Sandbox',
-      count: st.verify_reqs,
-      meta: `R1 green: ${fmtNum(st.verify_pass_r1)} · Repaired: ${fmtNum(st.verify_pass_repaired)} · ${fmtNum(st.sandbox_runs)} sandboxes`
-    }
+    { key: 'STANDARD', label: `${d.model_name}`, count: st.standard_reqs, meta: 'Single-pass speculative · adaptive think cap' },
+    { key: 'THINK', label: '-think · Self-Verify', count: st.think_reqs, meta: `Audits & recoveries: ${fmtNum(st.agent_recoveries)}` },
+    { key: 'PRO', label: '-pro · Parallel Synth', count: st.pro_reqs, meta: `${fmtNum(st.kv_clones)} KV clones · ${fmtNum(st.consensus_skips)} consensus · ${fmtNum(st.judge_syntheses)} synth` },
+    { key: 'VERIFY', label: '-verify · Exec Sandbox', count: st.verify_reqs, meta: `R1 green: ${fmtNum(st.verify_pass_r1)} · Repaired: ${fmtNum(st.verify_pass_repaired)} · ${fmtNum(st.sandbox_runs)} runs` }
   ];
   el.innerHTML = tiles.map(t => `
     <button type="button" class="mode-tile ${showBlueprints && selectedBlueprint === t.key ? 'selected' : ''}" onclick="selectBlueprintMode('${t.key}')">
-      <div class="mode-tile-top">
-        <span class="mbadge ${t.key}">${t.key}</span>
-        <span class="mode-count">${fmtNum(t.count)}</span>
-      </div>
+      <div class="mode-tile-top"><span class="mbadge ${t.key}">${t.key}</span><span class="mode-count">${fmtNum(t.count)}</span></div>
       <div style="font-size:12px;font-weight:600;color:var(--text);">${esc(t.label)}</div>
       <div class="mode-meta">${esc(t.meta)}</div>
     </button>
@@ -1477,12 +3314,8 @@ function renderOrchModeTiles(o) {
 
 function stageIcon(status) {
   switch (status) {
-    case 'active': return '●';
-    case 'pass': return '✓';
-    case 'done': return '✓';
-    case 'skipped': return '↷';
-    case 'warn': return '⚠';
-    case 'fail': return '✕';
+    case 'active': return '●'; case 'pass': case 'done': return '✓';
+    case 'skipped': return '↷'; case 'warn': return '⚠'; case 'fail': return '✕';
     default: return '○';
   }
 }
@@ -1490,14 +3323,13 @@ function stageIcon(status) {
 function renderOrchestrator(d) {
   const o = d.orchestration;
   if (!o) return;
-  renderOrchModeTiles(o);
+  renderOrchModeTiles(d);
   renderBlueprintBox();
 
   const active = o.active_runs || [];
   const recent = o.recent_runs || [];
   const allRuns = [...active, ...recent];
 
-  // Header live badge
   const badge = document.getElementById('orchLiveBadge');
   if (active.length > 0) {
     const first = active[0];
@@ -1511,34 +3343,19 @@ function renderOrchestrator(d) {
     badge.className = 'stage-badge';
   }
 
-  // Pick which run to display in the main inspector
   let curRun = null;
-  if (autoFollowLive) {
-    curRun = active[0] || recent[0] || null;
-  } else if (selectedRunId !== null) {
-    curRun = allRuns.find(r => r.run_id === selectedRunId) || active[0] || recent[0] || null;
-  } else {
-    curRun = active[0] || recent[0] || null;
-  }
+  if (autoFollowLive) curRun = active[0] || recent[0] || null;
+  else if (selectedRunId !== null) curRun = allRuns.find(r => r.run_id === selectedRunId) || active[0] || recent[0] || null;
+  else curRun = active[0] || recent[0] || null;
 
-  // Main inspector card
   const mainEl = document.getElementById('orchMainView');
   if (!curRun) {
     mainEl.className = 'run-stage-card';
-    mainEl.innerHTML = `<div class="sec-sub">Waiting for requests… Send a prompt to <b>${esc(d.model_name)}</b>, <b>-think</b>, <b>-pro</b>, or <b>-verify</b> — or click any mode card above to explore its architecture blueprint.</div>`;
+    mainEl.innerHTML = `<div class="sec-sub">Waiting for requests… Send a prompt to <b>${esc(d.model_name)}</b> to inspect live replica routing, prefix cache hits, and speculative decoding steps.</div>`;
   } else {
     const isRun = curRun.status === 'running';
     mainEl.className = 'run-stage-card' + (isRun ? ' is-running' : '');
-    const cacheStr = curRun.prompt_tokens > 0
-      ? `${fmtNum(curRun.cached_tokens)}/${fmtNum(curRun.prompt_tokens)} cached`
-      : 'preparing';
-    const thinkStr = curRun.think_budget === 0
-      ? 'uncapped (spiral-guard)'
-      : (curRun.think_budget ? `${fmtNum(curRun.think_budget)} think cap` : 'no cap');
-    const verifyMeta = curRun.mode === 'execution-verify'
-      ? `<span class="pill on">${esc(curRun.language || 'auto')} · ${esc(curRun.tests_spec || 'checks')} · R${curRun.round}/${curRun.max_rounds}</span>`
-      : '';
-
+    const cacheStr = curRun.prompt_tokens > 0 ? `${fmtNum(curRun.cached_tokens)}/${fmtNum(curRun.prompt_tokens)} cached` : 'preparing';
     const stagesHtml = (curRun.stages || []).map((st, idx) => `
       <div class="stage-step ${esc(st.status)}">
         <div class="stage-top">
@@ -1551,240 +3368,74 @@ function renderOrchestrator(d) {
     `).join('');
 
     const pathsHtml = (curRun.paths || []).map(p => {
-      const tps = p.elapsed_ms > 150 && p.tokens_generated > 0
-        ? (p.tokens_generated / (p.elapsed_ms / 1000)).toFixed(1) + ' tok/s'
-        : '';
-      const scorePill = p.score !== null && p.score !== undefined
-        ? `<span class="pstat ${p.score >= 20 ? 'score-pos' : 'score-neg'}">Score ${p.score >= 0 ? '+' : ''}${p.score}</span>`
-        : '';
-      const testPill = p.test_total !== null && p.test_total !== undefined
-        ? `<span class="pstat ${p.test_status === 'PASS' ? 'winner' : 'failed'}">${p.test_passed ?? 0}/${p.test_total} ${esc(p.test_status || '')}</span>`
-        : '';
-      const slotPill = p.slot_id !== null && p.slot_id !== undefined
-        ? `<span class="pstat">Slot ${p.slot_id}</span>`
-        : '';
-      const statusLabel = p.status === 'winner' ? '★ WINNER' : p.status.toUpperCase();
-      const budgetPct = p.think_budget && p.think_budget > 0
-        ? Math.min(100, (p.tokens_generated / (p.think_budget + 1024)) * 100)
-        : (p.tokens_generated > 0 ? Math.min(100, Math.log10(p.tokens_generated + 10) * 28) : 0);
+      const tps = p.elapsed_ms > 150 && p.tokens_generated > 0 ? (p.tokens_generated / (p.elapsed_ms / 1000)).toFixed(1) + ' tok/s' : '';
+      const slotPill = p.slot_id !== null && p.slot_id !== undefined ? `<span class="pstat">Slot ${p.slot_id}</span>` : '';
+      const statusLabel = p.status === 'winner' ? '✓ DONE' : p.status.toUpperCase();
+      const budgetPct = p.tokens_generated > 0 ? Math.min(100, Math.log10(p.tokens_generated + 10) * 28) : 0;
       return `<div class="path-card ${esc(p.status)}">
-        <div class="path-head">
-          <span>${esc(p.label)}</span>
-          <div class="path-pills">
-            ${slotPill}
-            ${scorePill}
-            ${testPill}
-            <span class="pstat ${esc(p.status)}">${esc(statusLabel)}</span>
-          </div>
-        </div>
-        <div class="hw-meta">
-          <span>${esc(p.sampling_desc)}${p.think_budget ? ' · cap ' + fmtNum(p.think_budget) : ''}</span>
-          <span><b>${fmtNum(p.tokens_generated)} tok</b> · ${fmtMs(p.elapsed_ms)}${tps ? ' · ' + tps : ''}</span>
-        </div>
-        <div class="bar-bg">
-          <div class="bar-fill" style="width:${budgetPct.toFixed(1)}%;background:${p.status === 'winner' ? 'linear-gradient(90deg,var(--emerald),var(--cyan))' : p.status === 'failed' ? 'var(--rose)' : 'linear-gradient(90deg,var(--violet),var(--cyan))'};"></div>
-        </div>
+        <div class="path-head"><span>${esc(p.label)}</span><div class="path-pills">${slotPill}<span class="pstat ${esc(p.status)}">${esc(statusLabel)}</span></div></div>
+        <div class="hw-meta"><span>${esc(p.sampling_desc)}</span><span><b>${fmtNum(p.tokens_generated)} tok</b> · ${fmtMs(p.elapsed_ms)}${tps ? ' · ' + tps : ''}</span></div>
+        <div class="bar-bg"><div class="bar-fill" style="width:${budgetPct.toFixed(1)}%;background:linear-gradient(90deg,var(--emerald),var(--cyan));"></div></div>
         ${p.note ? `<div class="path-note">${esc(p.note)}</div>` : ''}
       </div>`;
     }).join('');
 
     const bannerCls = isRun ? '' : (curRun.status === 'error' ? 'error' : 'done');
     const dotCls = isRun ? 'pulse' : (curRun.status === 'error' ? 'error' : 'done');
-    const bannerTxt = isRun ? curRun.current_phase : (curRun.outcome || curRun.current_phase);
-
     mainEl.innerHTML = `
       <div class="run-head">
         <div class="run-title-grp">
           <b>#${curRun.run_id}</b>
           <span class="mbadge ${esc(curRun.mode_badge)}">${esc(curRun.mode_badge)}</span>
           <span style="font-weight:600;color:#dbeafe;">${esc(curRun.model)}</span>
-          <span class="pill ${curRun.has_tools ? 'amber' : 'on'}">${curRun.has_tools ? 'Agent Tools' : 'Pure Code/Chat'}</span>
-          ${verifyMeta}
+          <span class="pill ${curRun.has_tools ? 'amber' : 'on'}">${curRun.has_tools ? 'Tools' : 'Chat/Code'}</span>
         </div>
         <div class="run-meta-grp">
-          <span>Effort: <b>${esc(curRun.effort)}</b> (${esc(thinkStr)})</span>
+          <span>Effort: <b>${esc(curRun.effort)}</b></span>
           <span>KV: <b>${cacheStr}</b></span>
           <span>Out: <b>${fmtNum(curRun.completion_tokens)} tok</b></span>
           <span>Time: <b>${fmtMs(curRun.elapsed_ms)}</b></span>
         </div>
       </div>
       ${curRun.prompt_preview ? `<div class="run-prompt" title="${esc(curRun.prompt_preview)}">❯ ${esc(curRun.prompt_preview)}</div>` : ''}
-      <div class="phase-banner ${bannerCls}">
-        <span class="phase-dot ${dotCls}"></span>
-        <span>${esc(bannerTxt)}</span>
-      </div>
+      <div class="phase-banner ${bannerCls}"><span class="phase-dot ${dotCls}"></span><span>${esc(isRun ? curRun.current_phase : (curRun.outcome || curRun.current_phase))}</span></div>
       <div class="stage-flow">${stagesHtml}</div>
       ${pathsHtml ? `<div class="paths-grid">${pathsHtml}</div>` : ''}
     `;
   }
 
-  // Recent Runs Sidebar
   document.getElementById('runCountMeta').textContent = `${active.length} live · ${recent.length} recent`;
   const runListEl = document.getElementById('orchRunList');
-  if (!allRuns.length) {
-    runListEl.innerHTML = '<div class="sec-sub">No runs recorded yet.</div>';
-  } else {
-    runListEl.innerHTML = allRuns.map(r => {
-      const sel = curRun && curRun.run_id === r.run_id;
-      const liveMark = r.status === 'running' ? '<span style="color:var(--cyan);font-weight:800;">● LIVE</span>' : fmtMs(r.elapsed_ms);
-      return `<div class="run-row ${sel ? 'selected' : ''}" onclick="selectRun(${r.run_id})">
-        <div class="run-row-top">
-          <div style="display:flex;align-items:center;gap:6px;">
-            <b>#${r.run_id}</b>
-            <span class="mbadge ${esc(r.mode_badge)}">${esc(r.mode_badge)}</span>
-            ${r.has_tools ? '<span style="font-size:10px;color:var(--amber);">tools</span>' : ''}
-          </div>
-          <span style="color:var(--muted);">${liveMark} · ${fmtNum(r.completion_tokens)} tok</span>
-        </div>
-        <div class="run-row-sub">${esc(r.status === 'running' ? r.current_phase : (r.outcome || r.prompt_preview))}</div>
-      </div>`;
-    }).join('');
-  }
+  runListEl.innerHTML = !allRuns.length ? '<div class="sec-sub">No runs recorded yet.</div>' : allRuns.map(r => {
+    const sel = curRun && curRun.run_id === r.run_id;
+    const liveMark = r.status === 'running' ? '<span style="color:var(--cyan);font-weight:800;">● LIVE</span>' : fmtMs(r.elapsed_ms);
+    return `<div class="run-row ${sel ? 'selected' : ''}" onclick="selectRun(${r.run_id})">
+      <div class="run-row-top">
+        <div style="display:flex;align-items:center;gap:6px;"><b>#${r.run_id}</b><span class="mbadge ${esc(r.mode_badge)}">${esc(r.mode_badge)}</span></div>
+        <span style="color:var(--muted);">${liveMark} · ${fmtNum(r.completion_tokens)} tok</span>
+      </div>
+      <div class="run-row-sub">${esc(r.status === 'running' ? r.current_phase : (r.outcome || r.prompt_preview))}</div>
+    </div>`;
+  }).join('');
 
-  // Live Logic Decision Feed
   const evs = o.events || [];
   document.getElementById('evCountMeta').textContent = `${evs.length} events`;
   const evEl = document.getElementById('orchEventFeed');
-  if (!evs.length) {
-    evEl.innerHTML = '<div class="sec-sub">Decisions appear here as requests execute.</div>';
-  } else {
-    evEl.innerHTML = evs.slice(0, 30).map(ev => `
-      <div class="ev-row">
-        <span class="ev-time">${fmtAgo(ev.ts_ms, d.now_ms)}</span>
-        <span class="ev-tag ${esc(ev.kind)}">${esc(ev.kind)}</span>
-        <span class="ev-msg"><b style="color:var(--muted);">#${ev.run_id}</b> ${esc(ev.message)}</span>
-      </div>
-    `).join('');
-  }
-}
-
-function fmtNum(n) {
-  if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
-  if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K';
-  return String(Math.round(n));
-}
-
-function fmtUptime(s) {
-  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
-  return (h > 0 ? h + 'h ' : '') + m + 'm ' + sec + 's';
-}
-
-function setHeatMode(m) {
-  heatMode = m;
-  document.getElementById('modeLive').classList.toggle('active', m === 'live');
-  document.getElementById('modeCum').classList.toggle('active', m === 'cum');
-  document.getElementById('topExpTitle').textContent = m === 'live' ? 'Top Active Experts (Live)' : 'Top Active Experts (Cumulative)';
-  if (lastData) renderTopExperts(lastData);
-}
-
-function togglePause() {
-  paused = !paused;
-  const b = document.getElementById('btnPause');
-  b.textContent = paused ? 'Resume' : 'Pause';
-  b.classList.toggle('active', paused);
-}
-
-async function resetTelemetry() {
-  try {
-    await fetch('/api/telemetry/reset', { method: 'POST' });
-    glowBuf = null;
-    selectedRunId = null;
-    autoFollowLive = true;
-    document.getElementById('btnAutoFollow').classList.add('active');
-    await poll();
-  } catch (e) {}
-}
-
-function renderPipeline(d) {
-  const row = document.getElementById('pipeRow');
-  const hwMap = {};
-  (d.gpus || []).forEach(g => { hwMap[g.index] = g; });
-  const layersByGpu = [[], [], [], []];
-  (d.layers || []).forEach(l => {
-    if (l.gpu_id >= 0 && l.gpu_id < 4) layersByGpu[l.gpu_id].push(l);
-  });
-
-  let html = '';
-  d.stages.forEach((st, idx) => {
-    const hw = hwMap[st.gpu_id] || {};
-    const vramUsed = hw.mem_used_mib ? (hw.mem_used_mib / 1024).toFixed(1) : (st.fixed_gib + st.experts_gib).toFixed(1);
-    const vramTot = hw.mem_total_mib ? (hw.mem_total_mib / 1024).toFixed(1) : st.total_hbm_gib.toFixed(1);
-    const vramPct = hw.mem_total_mib ? Math.min(100, (hw.mem_used_mib / hw.mem_total_mib) * 100) : 0;
-    const util = hw.util_pct ?? 0;
-    const temp = hw.temp_c ?? 0;
-    const power = hw.power_w ? hw.power_w.toFixed(0) + 'W' : '—';
-
-    const cardCls = st.active_now ? ('active-' + st.phase) : '';
-    const pulseCls = st.active_now ? (st.phase === 'prefill' ? 'pulse-prefill' : 'pulse-decode') : '';
-
-    let modHtml = '';
-    if (st.has_vision) {
-      const vitLabel = (d.spec_label === 'MTP-3') ? 'Pixtral ViT (30L BF16)' : 'Vision ViT (24L BF16)';
-      modHtml += `<div class="mod-pill ${d.vision_active_now ? 'lit-amber' : ''}">
-        <span>${vitLabel}</span>
-        <span>${d.vision_images_encoded} img · ${d.vision_last_ms.toFixed(1)} ms</span>
-      </div>`;
-    }
-    if (st.has_dflash2) {
-      const specModLabel = (d.spec_label === 'MTP-3') ? 'MTP-3 Drafter (1L, K=3)' : 'DFlash2 Drafter (5L, K=7)';
-      modHtml += `<div class="mod-pill ${d.dflash2_active_now ? 'lit-violet' : ''}">
-        <span>${specModLabel}</span>
-        <span>${d.dflash2_mean_tok_per_step.toFixed(2)} tok/step</span>
-      </div>`;
-    }
-
-    const tiles = layersByGpu[st.gpu_id].map((l, li) => {
-      const attnUp = (l.attn_type || '').toUpperCase();
-      const mlpLow = (l.mlp_type || '').toLowerCase();
-      const cls = [
-        'ltile',
-        attnUp === 'DSA' ? 'dsa' : '',
-        mlpLow === 'dense' ? 'dense' : '',
-        pulseCls
-      ].filter(Boolean).join(' ');
-      const title = `Layer L${l.layer_idx} · GPU ${l.gpu_id} · ${attnUp} + ${l.mlp_type}${l.n_experts ? ' (' + l.n_experts + 'E)' : ''}`;
-      return `<div class="${cls}" style="--li:${li}" title="${title}">
-        <div class="lid">L${l.layer_idx}</div>
-        <div class="ltag">${attnUp}</div>
-      </div>`;
-    }).join('');
-
-    html += `<div class="gpu-card ${cardCls}">
-      <div class="gpu-top">
-        <div class="gpu-title">GPU ${st.gpu_id} <span style="color:var(--muted);font-weight:500">L${st.layer_start}..L${st.layer_end - 1}</span></div>
-        <span class="stage-badge ${st.phase}">${st.phase}${st.active_now && st.last_batch_s ? ' · S=' + st.last_batch_s : ''}</span>
-      </div>
-      ${modHtml}
-      <div class="layer-grid">${tiles}</div>
-      <div>
-        <div class="hw-meta">
-          <span>VRAM ${vramUsed} / ${vramTot} GiB</span>
-          <span>Util ${util}% · ${temp}°C · ${power}</span>
-        </div>
-        <div class="bar-bg" style="margin-top:5px;">
-          <div class="bar-fill" style="width:${vramPct.toFixed(1)}%;background:linear-gradient(90deg,var(--blue),var(--cyan));"></div>
-        </div>
-      </div>
-      <div class="hw-meta">
-        <span>Step: <b>${st.last_step_ms.toFixed(2)} ms</b></span>
-        <span>Tokens: <b>${fmtNum(st.tokens_processed)}</b></span>
-      </div>
-    </div>`;
-
-    if (idx < d.stages.length - 1) {
-      const nextSt = d.stages[idx + 1];
-      const flow = st.active_now || nextSt.active_now;
-      const linkCls = flow ? (st.phase === 'decode' || nextSt.phase === 'decode' ? 'flowing-decode' : 'flowing') : '';
-      html += `<div class="pipe-link ${linkCls}"><div class="pipe-rail"></div></div>`;
-    }
-  });
-  row.innerHTML = html;
+  evEl.innerHTML = !evs.length ? '<div class="sec-sub">Events appear here as requests execute.</div>' : evs.slice(0, 30).map(ev => `
+    <div class="ev-row">
+      <span class="ev-time">${fmtAgo(ev.ts_ms, d.now_ms)}</span>
+      <span class="ev-tag ${esc(ev.kind)}">${esc(ev.kind)}</span>
+      <span class="ev-msg"><b style="color:var(--muted);">#${ev.run_id}</b> ${esc(ev.message)}</span>
+    </div>
+  `).join('');
 }
 
 function renderTopExperts(d) {
+  const ex = getSelectedExperts(d);
+  if (!ex) return;
   const list = heatMode === 'live'
-    ? (d.experts.top_live.length ? d.experts.top_live : d.experts.top_total)
-    : d.experts.top_total;
+    ? (ex.top_live.length ? ex.top_live : ex.top_total)
+    : ex.top_total;
   const el = document.getElementById('topExpList');
   if (!list || !list.length) {
     el.innerHTML = '<div class="sec-sub">Send a request to watch routed experts fire in real time.</div>';
@@ -1805,18 +3456,20 @@ function renderTopExperts(d) {
 
 function renderSlots(d) {
   const el = document.getElementById('slotList');
-  el.innerHTML = d.slots.map(s => {
+  const multiRep = (d.num_replicas || 1) > 1;
+  el.innerHTML = (d.slots || []).map(s => {
     const pct = s.max_seq > 0 ? Math.min(100, (s.seq_len / s.max_seq) * 100) : 0;
     const busy = s.phase !== 'idle';
+    const repTag = multiRep ? `<span class="pill ${s.replica_idx % 2 === 0 ? 'on' : 'violet'}" style="padding:1px 7px;font-size:10px;">R${s.replica_idx}</span>` : '';
     return `<div class="slot-item ${busy ? 'busy' : ''}">
       <div class="slot-head">
-        <div><b>Slot ${s.slot_id}</b> &nbsp;<span class="stage-badge ${s.phase}">${s.phase}</span></div>
+        <div style="display:flex;align-items:center;gap:6px;">${repTag}<b>Slot ${s.slot_id}</b><span class="stage-badge ${s.phase}">${s.phase}</span></div>
         <div style="color:var(--muted);font-variant-numeric:tabular-nums;">
           ${s.cur_k > 0 ? 'K=' + s.cur_k + ' · ' : ''}${s.decode_tps > 0 ? '<b style="color:var(--emerald)">' + s.decode_tps.toFixed(1) + ' tok/s</b>' : '—'}
         </div>
       </div>
       <div class="hw-meta">
-        <span>KV ${fmtNum(s.seq_len)} / ${fmtNum(s.max_seq)} (${pct.toFixed(1)}%)</span>
+        <span>KV <b>${fmtNum(s.seq_len)}</b> / ${fmtNum(s.max_seq)} (${pct.toFixed(2)}%)</span>
         <span>Last hit: <b>${s.last_hit_kind}</b> (${fmtNum(s.cached_tokens)})</span>
       </div>
       <div class="bar-bg">
@@ -1830,24 +3483,17 @@ function renderSlots(d) {
 }
 
 function colorForHeat(t) {
-  // t in 0..1 -> smooth neon indigo -> cyan -> emerald -> amber -> white
   if (t <= 0.001) return [10, 15, 30];
-  if (t < 0.35) {
-    const u = t / 0.35;
-    return [Math.round(14 + 20 * u), Math.round(30 + 181 * u), Math.round(70 + 168 * u)];
-  }
-  if (t < 0.7) {
-    const u = (t - 0.35) / 0.35;
-    return [Math.round(34 + 211 * u), Math.round(211 - 53 * u), Math.round(238 - 227 * u)];
-  }
+  if (t < 0.35) { const u = t / 0.35; return [Math.round(14 + 20 * u), Math.round(30 + 181 * u), Math.round(70 + 168 * u)]; }
+  if (t < 0.7) { const u = (t - 0.35) / 0.35; return [Math.round(34 + 211 * u), Math.round(211 - 53 * u), Math.round(238 - 227 * u)]; }
   const u = (t - 0.7) / 0.3;
   return [Math.round(245 + 10 * u), Math.round(158 + 97 * u), Math.round(11 + 235 * u)];
 }
 
 function drawExpertCanvas() {
   const c = document.getElementById('expertCanvas');
-  if (!c || !lastData || !lastData.experts) return;
-  const ex = lastData.experts;
+  const ex = getSelectedExperts(lastData);
+  if (!c || !ex) return;
   const nl = ex.num_layers, ne = ex.num_experts;
   if (!nl || !ne) return;
 
@@ -1863,26 +3509,32 @@ function drawExpertCanvas() {
   const gw = W - padL - padR, gh = H - padT - padB;
   const cw = gw / ne, ch = gh / nl;
 
-  if (!glowBuf || glowBuf.length !== nl) {
+  if (!glowBuf || glowBuf.length !== nl || glowBuf[0].length !== ne) {
     glowBuf = Array.from({ length: nl }, () => new Float32Array(ne));
   }
-
-  // Smooth exponential fade for Live Pulse mode
   if (heatMode === 'live') {
     for (let r = 0; r < nl; r++) {
       const row = glowBuf[r];
-      for (let e = 0; e < ne; e++) row[e] *= 0.91;
+      for (let e = 0; e < ne; e++) row[e] *= 0.92;
+    }
+    for (let ri = 0; ri < repGlowBufs.length; ri++) {
+      const rb = repGlowBufs[ri];
+      if (!rb || rb.length !== nl) continue;
+      for (let r = 0; r < nl; r++) {
+        const row = rb[r];
+        for (let e = 0; e < ne; e++) row[e] *= 0.92;
+      }
     }
   }
-
+  const activeGlow = getSelectedGlowBuf() || glowBuf;
   const maxTot = Math.max(1, ex.total_max);
   for (let r = 0; r < nl; r++) {
     const y = padT + r * ch;
     for (let e = 0; e < ne; e++) {
       let t = 0;
       if (heatMode === 'live') {
-        const g = glowBuf[r][e];
-        const base = ex.cumulative[r][e] > 0 ? Math.sqrt(ex.cumulative[r][e] / maxTot) * 0.22 : 0;
+        const g = activeGlow[r] ? activeGlow[r][e] : 0;
+        const base = ex.cumulative[r][e] > 0 ? Math.sqrt(ex.cumulative[r][e] / maxTot) * 0.24 : 0;
         t = Math.min(1, Math.max(base, g));
       } else {
         t = ex.cumulative[r][e] > 0 ? Math.sqrt(ex.cumulative[r][e] / maxTot) : 0;
@@ -1894,46 +3546,54 @@ function drawExpertCanvas() {
     }
   }
 
-  const layerIds = (ex.layer_ids && ex.layer_ids.length === nl)
-    ? ex.layer_ids
-    : Array.from({ length: nl }, (_, i) => ex.first_layer + i);
-  const gpuOfLayer = l => {
-    for (const st of (lastData.stages || [])) {
-      if (l >= st.layer_start && l < st.layer_end) return st.gpu_id;
+  const layerIds = (ex.layer_ids && ex.layer_ids.length === nl) ? ex.layer_ids : Array.from({ length: nl }, (_, i) => ex.first_layer + i);
+  const stageIdxOfLayer = l => {
+    const pp = lastData.pp_depth || (lastData.stages || []).length;
+    for (let i = 0; i < Math.min(pp, (lastData.stages || []).length); i++) {
+      const st = lastData.stages[i];
+      if (l >= st.layer_start && l < st.layer_end) return i;
     }
     return 0;
   };
-
-  // GPU stage horizontal dividers
-  ctx.strokeStyle = 'rgba(148,163,184,0.28)';
+  const gpusForStageIdx = sIdx => {
+    const stages = (lastData.stages || []).filter(st => st.stage_in_replica === sIdx && (heatReplica === 'all' || st.replica_idx === heatReplica));
+    if (!stages.length) return '';
+    return 'GPU ' + stages.map(s => s.gpu_id).join(',');
+  };
+  ctx.strokeStyle = 'rgba(148,163,184,0.35)';
   ctx.lineWidth = Math.max(1, dpr);
   const yTicks = [0];
+  const bandStarts = [{ r: 0, sIdx: stageIdxOfLayer(layerIds[0]) }];
   for (let r = 1; r < nl; r++) {
-    if (gpuOfLayer(layerIds[r]) !== gpuOfLayer(layerIds[r - 1])) {
+    const sCur = stageIdxOfLayer(layerIds[r]);
+    if (sCur !== stageIdxOfLayer(layerIds[r - 1])) {
       const y = padT + r * ch;
       ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
       yTicks.push(r);
+      bandStarts.push({ r, sIdx: sCur });
     }
   }
   if (nl > 1) yTicks.push(nl - 1);
 
-  // Axis labels
+  // Subtle right-edge GPU band badges so user immediately sees which GPUs own each row band!
+  ctx.font = `700 ${Math.round(9.5 * dpr)}px ui-monospace, SFMono-Regular, monospace`;
+  ctx.textAlign = 'right';
+  ctx.fillStyle = 'rgba(203,213,225,0.68)';
+  bandStarts.forEach(b => {
+    const lbl = gpusForStageIdx(b.sIdx);
+    if (lbl) ctx.fillText(lbl, W - padR - 5 * dpr, padT + b.r * ch + 11 * dpr);
+  });
+
   ctx.fillStyle = '#8b9bb8';
   ctx.font = `${Math.round(10 * dpr)}px ui-monospace, SFMono-Regular, monospace`;
   ctx.textAlign = 'right';
-  yTicks.forEach(r => {
-    ctx.fillText('L' + layerIds[r], padL - 5 * dpr, padT + (r + 0.75) * ch);
-  });
+  yTicks.forEach(r => ctx.fillText('L' + layerIds[r], padL - 5 * dpr, padT + (r + 0.75) * ch));
   ctx.textAlign = 'center';
-  const xTicks = [0, Math.floor(ne / 4), Math.floor(ne / 2), Math.floor((3 * ne) / 4), ne - 1];
-  xTicks.forEach(e => {
+  [0, Math.floor(ne / 4), Math.floor(ne / 2), Math.floor((3 * ne) / 4), ne - 1].forEach(e => {
     ctx.fillText('E' + e, padL + (e + 0.5) * cw, H - 4 * dpr);
   });
-
-  // Hover highlight
   if (hoverCell) {
-    ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = 1.5 * dpr;
+    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.5 * dpr;
     ctx.strokeRect(padL + hoverCell.e * cw, padT + hoverCell.r * ch, Math.max(3 * dpr, cw), Math.max(4 * dpr, ch));
   }
 }
@@ -1954,7 +3614,6 @@ function drawSpeedChart(d) {
   const gw = W - padL - padR, gh = H - padT - padB;
   const maxDec = Math.max(20, ...hist.map(p => p.decode_tps)) * 1.15;
 
-  // Gridlines
   ctx.strokeStyle = 'rgba(148,163,184,0.12)';
   ctx.fillStyle = '#8b9bb8';
   ctx.font = `${Math.round(10 * dpr)}px ui-monospace, monospace`;
@@ -1962,58 +3621,62 @@ function drawSpeedChart(d) {
   for (let i = 0; i <= 4; i++) {
     const y = padT + (gh * i) / 4;
     ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
-    const val = maxDec * (1 - i / 4);
-    ctx.fillText(val.toFixed(0), padL - 6 * dpr, y + 3 * dpr);
+    ctx.fillText((maxDec * (1 - i / 4)).toFixed(0), padL - 6 * dpr, y + 3 * dpr);
   }
   if (hist.length < 2) return;
 
-  // Decode area + stroke
   const stepX = gw / Math.max(1, hist.length - 1);
+  // Active concurrency subtle background bars
+  const maxSlots = Math.max(1, d.num_slots || 4);
+  hist.forEach((p, i) => {
+    if (p.active_reqs > 0) {
+      const bh = (Math.min(1, p.active_reqs / maxSlots)) * gh * 0.32;
+      ctx.fillStyle = 'rgba(167,139,250,0.14)';
+      ctx.fillRect(padL + i * stepX - stepX * 0.4, padT + gh - bh, Math.max(2 * dpr, stepX * 0.8), bh);
+    }
+  });
+
+  // Decode area + stroke
   ctx.beginPath();
   hist.forEach((p, i) => {
     const x = padL + i * stepX;
     const y = padT + gh * (1 - Math.min(1, p.decode_tps / maxDec));
     if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
   });
-  ctx.strokeStyle = '#10b981';
-  ctx.lineWidth = 2.2 * dpr;
-  ctx.stroke();
-
+  ctx.strokeStyle = '#10b981'; ctx.lineWidth = 2.2 * dpr; ctx.stroke();
   ctx.lineTo(padL + (hist.length - 1) * stepX, padT + gh);
   ctx.lineTo(padL, padT + gh);
   ctx.closePath();
   const grad = ctx.createLinearGradient(0, padT, 0, padT + gh);
   grad.addColorStop(0, 'rgba(16,185,129,0.32)');
   grad.addColorStop(1, 'rgba(16,185,129,0.0)');
-  ctx.fillStyle = grad;
-  ctx.fill();
+  ctx.fillStyle = grad; ctx.fill();
 
-  // Prefill normalized indicator pulses (cyan)
+  // Prefill normalized indicator pulses
   const maxPre = Math.max(500, ...hist.map(p => p.prefill_tps));
   ctx.beginPath();
   hist.forEach((p, i) => {
     const x = padL + i * stepX;
-    const y = padT + gh * (1 - Math.min(1, (p.prefill_tps / maxPre) * 0.9));
+    const y = padT + gh * (1 - Math.min(1, (p.prefill_tps / maxPre) * 0.88));
     if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
   });
-  ctx.strokeStyle = 'rgba(34,211,238,0.75)';
-  ctx.lineWidth = 1.5 * dpr;
-  ctx.stroke();
+  ctx.strokeStyle = 'rgba(34,211,238,0.75)'; ctx.lineWidth = 1.5 * dpr; ctx.stroke();
 }
 
-// Config-driven dims text: replace the static GLM defaults (45 layers /
-// 42x288) with the loaded engine's actual topology. Works for any family.
 function updateDims(d) {
   const topo = document.getElementById('dimsTopology');
-  if (topo && Array.isArray(d.gpus) && d.gpus.length) {
-    topo.textContent = `${d.gpus.length}-GPU (${d.gpus[0].name})`;
-  }
+  const gpuName = (d.gpus && d.gpus.length) ? d.gpus[0].name : 'CUDA';
+  if (topo) topo.textContent = `${d.topology_label || 'Multi-GPU'} · ${(d.gpus || []).length || (d.stages || []).length}-GPU (${gpuName})`;
   const ex = d.experts;
   if (ex && ex.num_layers && ex.num_experts) {
     const layers = document.getElementById('dimsLayers');
-    if (layers && Array.isArray(d.layers)) layers.textContent = `${d.layers.length} Layers`;
+    if (layers && Array.isArray(d.layers)) {
+      const sp = d.model_specs || {};
+      const archNote = sp.num_arch_slots && sp.num_arch_slots !== d.layers.length ? ` / ${sp.num_arch_slots} Slots` : '';
+      layers.textContent = `${d.layers.length} Blocks${archNote}`;
+    }
     const moe = document.getElementById('dimsMoe');
-    if (moe) moe.textContent = `${ex.num_layers} Layers × ${ex.num_experts} Experts`;
+    if (moe) moe.textContent = `${ex.num_layers} MoE Layers × ${ex.num_experts} Experts`;
     const firstL = (ex.layer_ids && ex.layer_ids.length) ? ex.layer_ids[0] : ex.first_layer;
     const lastL = (ex.layer_ids && ex.layer_ids.length) ? ex.layer_ids[ex.layer_ids.length - 1] : (ex.first_layer + ex.num_layers - 1);
     const axes = document.getElementById('dimsAxes');
@@ -2022,93 +3685,140 @@ function updateDims(d) {
 }
 
 function updateUI(d) {
+  const firstLoad = !lastData;
   lastData = d;
   updateDims(d);
   document.getElementById('liveDot').classList.toggle('busy', d.active_requests > 0);
   document.getElementById('subTitle').textContent =
-    `${d.model_name} · ${d.num_slots} slots × ${fmtNum(d.max_seq_len)} ctx (${fmtNum(d.total_kv_tokens)} KV) · Uptime ${fmtUptime(d.uptime_s)}`;
+    `${d.model_name} · ${d.topology_label} · ${d.num_slots} slots × ${fmtNum(d.max_seq_len)} ctx (${fmtNum(d.total_kv_tokens)} KV) · Uptime ${fmtUptime(d.uptime_s)}`;
 
-  const sb = d.sandbox;
-  const sbPill = sb
-    ? (sb.enabled
-        ? `<span class="pill on" title="Kernel-enforced sandbox isolation for -verify">Sandbox: ${esc(sb.label)}</span>`
-        : `<span class="pill amber" title="Code execution sandbox disabled (--sandbox off)">Sandbox: Disabled</span>`)
-    : '';
-  const specLbl = d.spec_label || 'DFlash2 K=7';
-  document.getElementById('specKpiLabel').textContent = `${specLbl} Speculation`;
-  document.getElementById('specLegend').textContent = `${specLbl} Drafter`;
-  if (d.arch_subtitle) {
-    document.getElementById('pipeSub').textContent = d.arch_subtitle;
-  }
-  document.getElementById('featurePills').innerHTML = [
-    `<span class="pill on">Tool Calling</span>`,
+  const sp = d.model_specs || {};
+  const specLbl = d.spec_label || 'Spec';
+  const pills = [
+    `<span class="pill green">${esc(d.topology_label)}</span>`,
     `<span class="pill on">Prefix Cache</span>`,
-    `<span class="pill on">-think Self-Verify</span>`,
-    `<span class="pill violet">-pro Parallel Synth</span>`,
-    sbPill,
-    d.dflash2_enabled ? `<span class="pill violet">${esc(specLbl)}</span>` : '',
-    d.vision_enabled ? `<span class="pill amber">Vision ViT</span>` : '',
-  ].join('');
+    `<span class="pill on">Tool Calling</span>`,
+  ];
+  if (d.dflash2_enabled) pills.push(`<span class="pill violet">${esc(specLbl)}</span>`);
+  if (d.vision_enabled) pills.push(`<span class="pill amber">${d.family_id === 'nemochonk' ? 'Pixtral ViT' : 'Vision ViT'}</span>`);
+  if (sp.supports_lora) {
+    const loraOn = d.lora && d.lora.loaded;
+    pills.push(`<span class="pill ${loraOn ? 'amber' : 'on'}">${loraOn ? 'LoRA Active' : 'LoRA Ready'}</span>`);
+  }
+  if (sp.supports_intelligence_tiers) {
+    pills.push(`<span class="pill violet">-think / -pro / -verify</span>`);
+    if (d.sandbox) pills.push(`<span class="pill ${d.sandbox.enabled ? 'green' : 'amber'}">Sandbox: ${esc(d.sandbox.label)}</span>`);
+  }
+  document.getElementById('featurePills').innerHTML = pills.join('');
 
+  // Hero KPIs
+  document.getElementById('kTopoBadge').textContent = d.topology_label || '';
   document.getElementById('kDec').textContent = d.live_decode_tps.toFixed(1);
   document.getElementById('kPeak').textContent = d.peak_decode_tps.toFixed(1);
   document.getElementById('kLastDec').textContent = d.last_decode_tps.toFixed(1);
+  document.getElementById('kLivePre').textContent = `${fmtNum(d.live_prefill_tps)} tok/s live`;
   document.getElementById('kTtft').textContent = d.last_ttft_ms.toFixed(1);
   document.getElementById('kPre').textContent = fmtNum(d.last_prefill_tps);
+
+  document.getElementById('specKpiLabel').textContent = `${specLbl} Speculation`;
   document.getElementById('kDfMean').textContent = d.dflash2_mean_tok_per_step.toFixed(2);
   document.getElementById('kDfSteps').textContent = fmtNum(d.dflash2_steps);
   document.getElementById('kDfAcc').textContent = fmtNum(d.dflash2_accepted_drafts);
+  const maxK = d.family_id === 'glm5' ? 7 : (d.family_id === 'qwen4' ? 2 : 3);
+  const accPct = d.dflash2_steps > 0 ? Math.min(100, ((d.dflash2_accepted_drafts / (d.dflash2_steps * maxK)) * 100)) : 0;
+  document.getElementById('kSpecAccPct').textContent = d.dflash2_steps > 0 ? `${accPct.toFixed(0)}% acc` : 'idle';
 
   const cachePct = d.total_prompt_tokens > 0 ? (d.total_cached_tokens / d.total_prompt_tokens) * 100 : 0;
   document.getElementById('kCachePct').textContent = cachePct.toFixed(1);
-  document.getElementById('kCacheSub').textContent =
-    `Live ${d.cache_hits_live} · Ckpt0 ${d.cache_hits_ckpt0} · Ckpt1 ${d.cache_hits_ckpt1}`;
+  document.getElementById('kCacheMiss').textContent = `${fmtNum(d.cache_misses)} miss`;
+  document.getElementById('kCacheSub').textContent = `Live ${d.cache_hits_live} · Ckpt0 ${d.cache_hits_ckpt0} · Ckpt1 ${d.cache_hits_ckpt1}`;
 
   document.getElementById('kActive').textContent = d.active_requests;
   document.getElementById('kSlotsMax').textContent = `/ ${d.num_slots}`;
   document.getElementById('kReqs').textContent = fmtNum(d.total_requests);
-  document.getElementById('kDeepReqs').textContent = fmtNum(d.deep_requests || 0);
-  document.getElementById('kDeepRef').textContent = fmtNum(d.deep_refinements || 0);
+  const repDist = (d.replicas || []).map(r => `R${r.replica_idx}:${r.active_requests}/${r.slots_capacity}`).join(' · ');
+  document.getElementById('kRepDist').textContent = repDist || '—';
+  document.getElementById('kDeepMeta').textContent = sp.supports_intelligence_tiers
+    ? `Deep: ${fmtNum(d.deep_requests)} (${fmtNum(d.deep_refinements)} syn)`
+    : `${d.num_replicas} replica × PP${d.pp_depth}`;
+
   document.getElementById('kGenTot').textContent = fmtNum(d.total_generated_tokens);
+  document.getElementById('kPromptTot').textContent = fmtNum(d.total_prompt_tokens);
   document.getElementById('kCachedTot').textContent = fmtNum(d.total_cached_tokens);
   document.getElementById('kVisImgs').textContent = d.vision_images_encoded;
+  document.getElementById('kVisMs').textContent = `${(d.vision_last_ms || 0).toFixed(1)} ms ViT`;
 
-  // Inject fresh delta flashes into phosphor glowBuf
+  document.getElementById('kVramUsed').textContent = (d.total_vram_used_gib || 0).toFixed(1);
+  document.getElementById('kVramTot').textContent = `/ ${(d.total_vram_capacity_gib || 0).toFixed(0)} GiB`;
+  document.getElementById('kKvPool').textContent = `${fmtNum(d.total_kv_tokens)} KV`;
+  const vramPct = d.total_vram_capacity_gib > 0 ? Math.min(100, (d.total_vram_used_gib / d.total_vram_capacity_gib) * 100) : 0;
+  document.getElementById('kVramBar').style.width = `${vramPct.toFixed(1)}%`;
+
+  document.getElementById('kPower').textContent = Math.round(d.total_gpu_power_w || 0);
+  document.getElementById('kGpuUtil').textContent = `${Math.round(d.avg_gpu_util_pct || 0)}% avg util`;
+  document.getElementById('kTempAvg').textContent = Math.round(d.avg_gpu_temp_c || 0);
+  document.getElementById('kTempMax').textContent = d.max_gpu_temp_c || 0;
+
+  if (d.arch_subtitle) document.getElementById('pipeSub').textContent = d.arch_subtitle;
+  if (atlasState.sceneMode === 'live') {
+    const pill = document.getElementById('atlasModePill');
+    pill.textContent = `LIVE · ${d.topology_label}`;
+    pill.className = 'stage-badge ' + (d.active_requests > 0 ? 'decode' : 'prefill');
+  }
+
+  // Inject fresh delta flashes into combined + per-replica phosphor glow buffers
   const ex = d.experts;
   if (ex && ex.num_layers > 0) {
     if (!glowBuf || glowBuf.length !== ex.num_layers || glowBuf[0].length !== ex.num_experts) {
       glowBuf = Array.from({ length: ex.num_layers }, () => new Float32Array(ex.num_experts));
     }
     const dMax = Math.max(1, ex.delta_max);
-    let firingNow = 0;
     for (let r = 0; r < ex.num_layers; r++) {
       for (let e = 0; e < ex.num_experts; e++) {
         const dv = ex.delta[r][e];
         if (dv > 0) {
-          firingNow++;
           glowBuf[r][e] = Math.min(1.0, Math.max(glowBuf[r][e], 0.45 + 0.55 * Math.sqrt(dv / dMax)));
         }
       }
     }
-    document.getElementById('heatMeta').textContent =
-      firingNow > 0
-        ? `Live firing: ${firingNow} layer-expert pairs · Max delta +${ex.delta_max} · Max total ${fmtNum(ex.total_max)}`
-        : `Total max hits/expert: ${fmtNum(ex.total_max)} · Idle`;
+    const repList = d.replica_experts || [];
+    while (repGlowBufs.length < repList.length) {
+      repGlowBufs.push(Array.from({ length: ex.num_layers }, () => new Float32Array(ex.num_experts)));
+    }
+    repList.forEach((rex, ri) => {
+      if (!rex || !rex.num_layers) return;
+      if (!repGlowBufs[ri] || repGlowBufs[ri].length !== rex.num_layers || repGlowBufs[ri][0].length !== rex.num_experts) {
+        repGlowBufs[ri] = Array.from({ length: rex.num_layers }, () => new Float32Array(rex.num_experts));
+      }
+      const rdMax = Math.max(1, rex.delta_max);
+      for (let r = 0; r < rex.num_layers; r++) {
+        for (let e = 0; e < rex.num_experts; e++) {
+          const dv = rex.delta[r][e];
+          if (dv > 0) {
+            repGlowBufs[ri][r][e] = Math.min(1.0, Math.max(repGlowBufs[ri][r][e], 0.45 + 0.55 * Math.sqrt(dv / rdMax)));
+          }
+        }
+      }
+    });
+    renderHeatReplicaTabs(d);
+    updateHeatMeta(d);
   }
 
-  renderOrchestrator(d);
+  if (firstLoad) refreshAtlasNarrator();
+  renderModelSpecs(d);
   renderPipeline(d);
   renderTopExperts(d);
   renderSlots(d);
   drawSpeedChart(d);
+  renderOrchestrator(d);
 }
 
 // Interactive tooltip on MoE Expert Canvas
 const expCanvas = document.getElementById('expertCanvas');
 const tip = document.getElementById('tooltip');
 expCanvas.addEventListener('mousemove', ev => {
-  if (!lastData || !lastData.experts) return;
-  const ex = lastData.experts;
+  const ex = getSelectedExperts(lastData);
+  if (!ex) return;
   const rect = expCanvas.getBoundingClientRect();
   const x = ev.clientX - rect.left, y = ev.clientY - rect.top;
   const padL = 36, padT = 8, padR = 8, padB = 18;
@@ -2120,11 +3830,12 @@ expCanvas.addEventListener('mousemove', ev => {
   const r = Math.min(ex.num_layers - 1, Math.max(0, Math.floor(((y - padT) / gh) * ex.num_layers)));
   hoverCell = { r, e };
   const layer = (ex.layer_ids && ex.layer_ids.length > r) ? ex.layer_ids[r] : (ex.first_layer + r);
-  let gpu = 0;
-  for (const st of (lastData.stages || [])) {
-    if (layer >= st.layer_start && layer < st.layer_end) { gpu = st.gpu_id; break; }
-  }
-  tip.innerHTML = `<b>Layer L${layer} · Expert E${e}</b> (GPU ${gpu})<br/>Live delta: <b style="color:var(--cyan)">+${ex.delta[r][e]}</b><br/>Total hits: <b>${ex.cumulative[r][e]}</b>`;
+  const gpus = (lastData.stages || [])
+    .filter(st => layer >= st.layer_start && layer < st.layer_end && (heatReplica === 'all' || st.replica_idx === heatReplica))
+    .map(st => st.gpu_id);
+  const gpuLabel = gpus.length > 1 ? `GPUs ${gpus.join(', ')}` : `GPU ${gpus[0] ?? 0}`;
+  const repNote = heatReplica === 'all' ? ((lastData.num_replicas || 1) > 1 ? 'All Replicas' : '') : `Replica ${heatReplica}`;
+  tip.innerHTML = `<b>Layer L${layer} · Expert E${e}</b> (${gpuLabel}${repNote ? ' · ' + repNote : ''})<br/>Live delta: <b style="color:var(--cyan)">+${ex.delta[r][e]}</b><br/>Total hits: <b>${ex.cumulative[r][e]}</b>`;
   tip.style.left = (ev.clientX + 14) + 'px';
   tip.style.top = (ev.clientY + 14) + 'px';
   tip.style.display = 'block';
@@ -2139,8 +3850,11 @@ async function poll() {
   } catch (e) {}
 }
 
-// 30fps smooth canvas animation loop for live expert afterglow fade
-function animLoop() {
+let lastAnimTs = performance.now();
+function animLoop(now) {
+  const dt = Math.min(0.05, Math.max(0.004, (now - lastAnimTs) / 1000));
+  lastAnimTs = now;
+  drawAtlas3D(dt);
   drawExpertCanvas();
   requestAnimationFrame(animLoop);
 }

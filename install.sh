@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Community installer & builder for breadgin (Native Rust + CUDA SM80 Inference Engine for GLM-5.3-Flash)
+# Community installer & builder for BreadGin (Native Rust + CUDA Inference Engine: GLM-5.3-Flash · Qwen4-35B-A3B · NemoChonk-Nano-95B)
 # Usage:
 #   ./install.sh                                      # Build + install to ~/.local/bin + optional model download prompt
 #   ./install.sh --download-models --models-dir=./models  # Build + install + auto-download W4A16 target & DFlash2 drafter
@@ -236,20 +236,22 @@ if [ "$DOWNLOAD_MODELS" != "yes" ]; then
   echo "  hf download ${DFLASH2_REPO} --local-dir ${MODELS_DIR}/GLM-5.3-Flash-DFlash2"
   echo ""
 fi
-echo "Quick start (pass your local GLM-5.3-Flash checkpoint directory):"
+echo "Quick start (auto-detects GLM-5.3-Flash, Qwen4-35B-A3B, or NemoChonk-Nano-95B from --model-dir):"
 echo ""
-echo "  # 1) Full 1M (1,048,576) context x 3 concurrent slots (auto-discovers DFlash2 if sibling dir):"
+echo "  # 1) GLM-5.3-Flash — Full 1M context x 3 slots (auto-discovers sibling DFlash2):"
 echo "  breadgin serve \\"
 echo "    --model-dir ${MODELS_DIR}/GLM-5.3-Flash-W4A16-MTP \\"
 echo "    --dflash2-dir ${MODELS_DIR}/GLM-5.3-Flash-DFlash2 \\"
 echo "    --gpu-memory-utilization 0.95 \\"
 echo "    --max-seq-len 1048576 --max-num-seqs 3 --port 8000"
 echo ""
-echo "  # 2) Auto-sized max VRAM pool (e.g., 836K ctx x 4 slots = 3.34M KV tokens on 4x 64 GiB):"
+echo "  # 2) NemoChonk-Nano-95B (Mistral 5 Nano) — 2x PP2 replica pool on 4x 64 GiB GPUs:"
 echo "  breadgin serve \\"
-echo "    --model-dir ${MODELS_DIR}/GLM-5.3-Flash-W4A16-MTP \\"
-echo "    --gpu-memory-utilization 0.95 --max-seq-len 0 --max-num-seqs 4 --port 8000"
+echo "    --model-dir ${MODELS_DIR}/NemoChonk-Nano-95B-A7B-Preview \\"
+echo "    --parallel auto --gpu-memory-utilization 0.95 --max-num-seqs 4 --port 8000"
 echo ""
-echo "  # 3) Run without DFlash2 drafter or without vision encoder:"
-echo "  breadgin serve --model-dir ${MODELS_DIR}/GLM-5.3-Flash-W4A16-MTP --no-dflash2 --no-vision"
+echo "  # 3) Qwen4-35B-A3B (1x RTX 5090 sm_120) — Native MTP K=2 drafter:"
+echo "  breadgin serve \\"
+echo "    --model-dir ${MODELS_DIR}/Qwen4-35B-A3B-GPTQ-Int4 \\"
+echo "    --drafter mtp --mtp-k 2 --no-vision --port 8000"
 echo ""

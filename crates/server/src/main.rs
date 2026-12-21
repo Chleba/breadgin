@@ -42,7 +42,7 @@ use tokio::sync::{mpsc, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 
 #[derive(Parser)]
-#[command(name = "breadgin", about = "Native SM80 Ampere Inference Engine for GLM-5.3-Flash")]
+#[command(name = "breadgin", about = "BreadGin — Native Rust + CUDA Inference Engine (GLM-5.3-Flash · Qwen4-35B-A3B · NemoChonk-Nano-95B)")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,

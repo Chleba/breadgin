@@ -624,10 +624,18 @@ impl NemoChonkReplicaPool {
         )
     }
 
+    pub fn read_expert_hist_by_replica(&self) -> Result<Vec<Vec<(usize, Vec<u32>)>>, String> {
+        let mut out = Vec::with_capacity(self.replicas.len());
+        for rep in &self.replicas {
+            out.push(rep.read_expert_hist()?);
+        }
+        Ok(out)
+    }
+
     pub fn read_expert_hist(&self) -> Result<Vec<(usize, Vec<u32>)>, String> {
         let mut merged: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
-        for rep in &self.replicas {
-            for (layer_idx, counts) in rep.read_expert_hist()? {
+        for rows in self.read_expert_hist_by_replica()? {
+            for (layer_idx, counts) in rows {
                 merged
                     .entry(layer_idx)
                     .and_modify(|acc| {
