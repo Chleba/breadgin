@@ -1,5 +1,7 @@
 # AGENTS.md
 
+Version: v0.1.0 (see CHANGELOG.md). This is the official release version; the Cargo workspace version (`version = "0.1.0"` under `[workspace.package]` in Cargo.toml) is already aligned.
+
 Project: `breadgin` — native Rust + CUDA inference engine for TWO model families. Zero-Python.
 OpenAI-compatible HTTP/SSE server + live web dashboard.
 
