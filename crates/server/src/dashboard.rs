@@ -4,6 +4,7 @@
 //! Zero hot-path decode overhead: GPU expert histograms are only read (~8 us/GPU) when a dashboard
 //! client has actively polled within the last 5 seconds, and `nvidia-smi` runs on a 1.5s background timer.
 
+use breadgin_engine::nemochonk::jepa::JepaStatus;
 use breadgin_engine::nemochonk::lora::LoraStatus;
 use breadgin_engine::nemochonk::pool::NemoChonkReplicaPool;
 use breadgin_engine::pipeline::{now_epoch_ms, LayerMeta, LiveTelemetry, PipelineEngine, StageStaticMeta};
@@ -139,6 +140,7 @@ pub struct TelemetryPayload {
     pub arch_subtitle: String,
     pub model_specs: ModelArchSpecs,
     pub lora: Option<LoraStatus>,
+    pub jepa: Option<JepaStatus>,
     pub replicas: Vec<ReplicaLiveSnapshot>,
     pub max_seq_len: usize,
     pub num_slots: usize,
@@ -383,6 +385,12 @@ impl DashboardSource {
         match self {
             Self::Glm(_) => None,
             Self::NemoChonk(p) => Some(p.lora_status()),
+        }
+    }
+    fn jepa_status(&self) -> Option<JepaStatus> {
+        match self {
+            Self::Glm(_) => None,
+            Self::NemoChonk(p) => Some(p.jepa_status()),
         }
     }
     fn model_specs(&self) -> ModelArchSpecs {
@@ -835,6 +843,7 @@ impl DashboardHub {
             arch_subtitle: self.source.arch_subtitle(),
             model_specs: self.source.model_specs(),
             lora: self.source.lora_status(),
+            jepa: self.source.jepa_status(),
             replicas: self.source.replicas_snapshot(),
             max_seq_len: self.max_seq_len,
             num_slots: self.source.num_slots(),
@@ -2931,6 +2940,114 @@ function drawAtlas3D(dt) {
         }
       });
     }
+
+    // 9. Native Latent JEPA Bilinear Tangent Fiber Arc (Midpoint Slot 38 -> JEPA Prism -> Final Slot 71)
+    if (d && d.jepa && layerCoords.length >= 2) {
+      const jepa = d.jepa;
+      const midEntry = layerCoords.find(c => c.l.layer_idx >= 36) || layerCoords[Math.floor(layerCoords.length / 2)];
+      const finEntry = layerCoords[layerCoords.length - 1];
+      const midX = midEntry.x;
+      const finX = finEntry.x;
+      const jepaX = (midX + finX) * 0.5;
+      const jepaY = 3.55 + spread * 0.45;
+      const jepaP = project3D(jepaX, jepaY, zCenter, cam, W, H, fov);
+      const jepaLoaded = !!jepa.loaded;
+      const jepaMode = (jepa.default_mode || 'off').toLowerCase();
+      const jepaActive = jepaLoaded && jepaMode !== 'off';
+      const sc = jepa.last_score || null;
+      const pSuc = sc ? Number(sc.p_success || 0) : 0;
+      const pSpi = sc ? Number(sc.p_spiral || 0) : 0;
+      const tMargin = sc ? Number(sc.tangent_margin || 0) : 0;
+      const thresh = (jepa.config && jepa.config.spiral_thresh) ? jepa.config.spiral_thresh : 0.82;
+      const jepaHot = atlasState.simFlow || (jepaActive && (repActive || (jepa.checks_run || 0) > 0)) || ((jepa.extracts_run || 0) > 0 && repActive);
+      const jepaRgb = !jepaLoaded ? '129,140,248'
+        : (!jepaActive ? '99,102,241'
+        : (pSpi >= thresh ? '244,63,94' : (pSpi >= 0.5 ? '245,158,11' : '34,211,238')));
+
+      if (jepaP) {
+        drawables.push({
+          depth: jepaP.depth - 0.8,
+          draw: () => {
+            ctx.save();
+            ctx.globalCompositeOperation = 'lighter';
+            // Draw elevated parabolic tangent fiber arcs: L38 (z_mid) -> JEPA Prism -> L71 (z_fin)
+            const drawArc = (x0, y0, x1, y1, ctrlY, rgbStr, alpha, widthPx, speedDir) => {
+              ctx.strokeStyle = `rgba(${rgbStr},${alpha})`;
+              ctx.lineWidth = widthPx * dpr;
+              ctx.beginPath();
+              let started = false;
+              for (let s = 0; s <= 18; s++) {
+                const u = s / 18;
+                const omt = 1 - u;
+                const ax = omt * omt * x0 + 2 * omt * u * ((x0 + x1) * 0.5) + u * u * x1;
+                const ay = omt * omt * y0 + 2 * omt * u * ctrlY + u * u * y1;
+                const az = zCenter + Math.sin(u * Math.PI) * 0.45;
+                const pt = project3D(ax, ay, az, cam, W, H, fov);
+                if (!pt) continue;
+                if (!started) { ctx.moveTo(pt.sx, pt.sy); started = true; } else ctx.lineTo(pt.sx, pt.sy);
+              }
+              ctx.stroke();
+              if (jepaHot) {
+                for (let k = 0; k < 2; k++) {
+                  const u = ((t * 0.95 * speedDir + k * 0.5 + rIdx * 0.3) % 1 + 1) % 1;
+                  const omt = 1 - u;
+                  const ax = omt * omt * x0 + 2 * omt * u * ((x0 + x1) * 0.5) + u * u * x1;
+                  const ay = omt * omt * y0 + 2 * omt * u * ctrlY + u * u * y1;
+                  const az = zCenter + Math.sin(u * Math.PI) * 0.45;
+                  const pt = project3D(ax, ay, az, cam, W, H, fov);
+                  if (pt) drawGlowDot(ctx, pt.sx, pt.sy, 6.2 * dpr, rgbStr, 0.95);
+                }
+              }
+            };
+
+            const arcAlpha = jepaHot ? 0.82 : (jepaLoaded ? 0.46 : 0.22);
+            const arcW = jepaHot ? 2.0 : (jepaLoaded ? 1.3 : 0.9);
+            drawArc(midX, 1.85, jepaX, jepaY, jepaY + 0.55, jepaRgb, arcAlpha, arcW, 1.0);
+            drawArc(jepaX, jepaY, finX, 1.85, jepaY + 0.55, jepaLoaded ? '16,185,129' : jepaRgb, arcAlpha, arcW, 1.0);
+
+            // JEPA Bilinear Tangent Octahedron / Diamond Node
+            const rNode = jepaActive ? 0.72 : 0.52;
+            const nTop = project3D(jepaX, jepaY + rNode, zCenter, cam, W, H, fov);
+            const nBot = project3D(jepaX, jepaY - rNode, zCenter, cam, W, H, fov);
+            const nL = project3D(jepaX - rNode * 1.3, jepaY, zCenter, cam, W, H, fov);
+            const nR = project3D(jepaX + rNode * 1.3, jepaY, zCenter, cam, W, H, fov);
+            if (nTop && nBot && nL && nR) {
+              ctx.fillStyle = `rgba(${jepaRgb},${jepaActive ? 0.28 : 0.1})`;
+              ctx.strokeStyle = `rgba(${jepaRgb},${jepaActive ? 0.95 : 0.45})`;
+              ctx.lineWidth = (jepaActive ? 1.8 : 1.1) * dpr;
+              ctx.beginPath();
+              ctx.moveTo(nTop.sx, nTop.sy); ctx.lineTo(nR.sx, nR.sy);
+              ctx.lineTo(nBot.sx, nBot.sy); ctx.lineTo(nL.sx, nL.sy);
+              ctx.closePath(); ctx.fill(); ctx.stroke();
+            }
+            // Tap anchors on L38 and L71
+            const pMidTop = project3D(midX, 1.85, zCenter, cam, W, H, fov);
+            const pFinTop = project3D(finX, 1.85, zCenter, cam, W, H, fov);
+            if (pMidTop) drawGlowDot(ctx, pMidTop.sx, pMidTop.sy, (jepaHot ? 6.5 : 3.5) * dpr, jepaRgb, jepaHot ? 0.95 : 0.45);
+            if (pFinTop) drawGlowDot(ctx, pFinTop.sx, pFinTop.sy, (jepaHot ? 6.5 : 3.5) * dpr, '16,185,129', jepaHot ? 0.95 : 0.45);
+            if (jepaHot) drawGlowDot(ctx, jepaP.sx, jepaP.sy, 15 * dpr, jepaRgb, 0.92);
+            ctx.restore();
+
+            if (rIdx === 0) {
+              const modeTxt = jepaLoaded ? jepaMode.toUpperCase() : 'TAP READY';
+              const scTxt = sc ? ` · suc ${(pSuc * 100).toFixed(0)}% / spi ${(pSpi * 100).toFixed(0)}%` : '';
+              const pinCls = !jepaLoaded ? 'idle' : (pSpi >= thresh ? 'amber' : (jepaActive ? 'cyan' : 'idle'));
+              pins.push({ x: jepaP.sx / dpr, y: jepaP.sy / dpr - 20, cls: pinCls, text: `JEPA L38→L71 · ${modeTxt}${scTxt}` });
+            }
+          }
+        });
+        hitBoxes.push({
+          sx: jepaP.sx / dpr, sy: jepaP.sy / dpr, r: 24, depth: jepaP.depth,
+          data: {
+            _key: `jepa-${rIdx}`,
+            meta: `REPLICA ${rIdx} · NATIVE LATENT JEPA (SLOT 38 → SLOT 71)`,
+            title: `Bilinear Tangent JEPA Head (${jepaLoaded ? jepaMode.toUpperCase() : 'UNLOADED · TAPS ARMED'})`,
+            desc: `Zero-overhead midpoint tap from XferLink pinned RAM (Slot 38 z_mid) + post-RMSNorm final tap (Slot 71 z_fin). Predicts success/spiral trajectory manifolds on CPU in <0.2 ms for SpiralBreaker [/THINK] injection & 2-replica Guarded-Bo2 pruning.`,
+            fact: `Params: ${fmtNum(jepa.num_params || 0)} · Checks: ${fmtNum(jepa.checks_run || 0)} · Breaks: ${(jepa.spiral_breaks_jepa || 0)} JEPA / ${(jepa.spiral_breaks_reserve || 0)} rsv · Bo2 Prunes: ${fmtNum(jepa.bo2_prunes || 0)} · Extracts: ${fmtNum(jepa.extracts_run || 0)}${sc ? ` · Last margin: ${tMargin >= 0 ? '+' : ''}${tMargin.toFixed(3)}` : ''}`
+          }
+        });
+      }
+    }
   });
 
   // Depth sort back-to-front (painter's algorithm)
@@ -3083,32 +3200,66 @@ function renderModelSpecs(d) {
 
   if (sp.supports_lora) {
     const lora = d.lora || { loaded: false, num_targets: 0, total_lora_params: 0, ranks: [], use_rslora: false, load_ms: 0, stage_counts: [] };
-    titleEl.textContent = 'Live PEFT LoRA Hot-Swap Monitor';
-    subEl.textContent = 'Zero-restart weight-space BF16 merge across all replicas (/v1/lora/load & /v1/load_lora_adapter)';
-    badgeEl.textContent = lora.loaded ? 'LORA ACTIVE' : 'BAKED / BASE';
-    badgeEl.className = 'stage-badge ' + (lora.loaded ? 'vision' : 'decode');
+    const jepa = d.jepa || { loaded: false, default_mode: 'off', num_params: 0, checks_run: 0, spiral_breaks_jepa: 0, spiral_breaks_reserve: 0, bo2_runs: 0, bo2_prunes: 0, extracts_run: 0, last_score: null, config: null };
+    const jMode = (jepa.default_mode || 'off').toLowerCase();
+    const sc = jepa.last_score || null;
+    const pSucPct = sc ? Math.max(0, Math.min(100, sc.p_success * 100)) : 0;
+    const pSpiPct = sc ? Math.max(0, Math.min(100, sc.p_spiral * 100)) : 0;
+    const spiThresh = (jepa.config && jepa.config.spiral_thresh) ? jepa.config.spiral_thresh : 0.82;
+    const tanMargin = sc ? Number(sc.tangent_margin || 0) : 0;
+
+    titleEl.textContent = 'Native Latent JEPA & PEFT LoRA Control';
+    subEl.textContent = 'Live Slot-38→Slot-71 Tangent JEPA (SpiralBreaker / Guarded-Bo2) + zero-restart BF16 LoRA merge';
+    badgeEl.textContent = jepa.loaded ? `JEPA ${jMode.toUpperCase()}` : (lora.loaded ? 'LORA ACTIVE' : 'JEPA TAPS READY');
+    badgeEl.className = 'stage-badge ' + (jepa.loaded && jMode !== 'off' ? 'prefill' : (lora.loaded ? 'vision' : 'decode'));
+
+    const modeBtn = (m, lbl) => `<button class="btn ${jMode === m ? 'active' : ''}" style="padding:3px 8px;font-size:11px;" onclick="setJepaMode('${m}')">${lbl}</button>`;
+
     bodyEl.innerHTML = `
-      <div class="spec-grid" style="grid-template-columns:repeat(2,minmax(0,1fr));">
-        <div class="spec-cell">
-          <div class="spec-k">Runtime Adapter Overlay</div>
-          <div class="spec-v" style="font-family:ui-monospace,monospace;font-size:11.5px;">${lora.adapter_dir ? esc(lora.adapter_dir) : 'None (Baked Checkpoint · Ready)'}</div>
+      <div style="padding:9px 10px;border-radius:10px;background:rgba(34,211,238,0.06);border:1px solid rgba(34,211,238,0.22);display:flex;flex-direction:column;gap:8px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <div style="font-size:12px;font-weight:700;color:var(--cyan);">
+            Latent JEPA (Slot 38 z_mid → Slot 71 z_fin)
+            <span style="color:var(--muted);font-weight:500;font-size:11px;">${jepa.loaded ? `· ${(jepa.num_params / 1e6).toFixed(2)}M params` : '· Head not loaded'}</span>
+          </div>
+          <div style="display:flex;gap:4px;flex-wrap:wrap;">
+            ${modeBtn('off', 'Off')}
+            ${modeBtn('monitor', 'Monitor')}
+            ${modeBtn('spiral_breaker', 'SpiralBreaker')}
+            ${modeBtn('guarded_bo2', 'Guarded-Bo2')}
+          </div>
         </div>
-        <div class="spec-cell">
-          <div class="spec-k">Patched Targets &amp; Ranks</div>
-          <div class="spec-v">${lora.num_targets} matrices · r=${(lora.ranks && lora.ranks.length) ? esc(lora.ranks.join(',')) : '—'}${lora.use_rslora ? ' (rsLoRA)' : ''}</div>
+        <div class="spec-grid" style="grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;">
+          <div class="spec-cell">
+            <div class="spec-k">Live p_success</div>
+            <div class="spec-v" style="color:var(--emerald);">${sc ? pSucPct.toFixed(1) + '%' : '—'}</div>
+            <div class="bar-bg" style="margin-top:4px;"><div class="bar-fill" style="width:${pSucPct.toFixed(1)}%;background:var(--emerald);"></div></div>
+          </div>
+          <div class="spec-cell">
+            <div class="spec-k">Live p_spiral (th=${(spiThresh*100).toFixed(0)}%)</div>
+            <div class="spec-v" style="color:${pSpiPct >= spiThresh*100 ? '#fb7185' : 'var(--amber)'};">${sc ? pSpiPct.toFixed(1) + '%' : '—'}</div>
+            <div class="bar-bg" style="margin-top:4px;"><div class="bar-fill" style="width:${pSpiPct.toFixed(1)}%;background:${pSpiPct >= spiThresh*100 ? '#f43f5e' : 'var(--amber)'};"></div></div>
+          </div>
+          <div class="spec-cell">
+            <div class="spec-k">Tangent Margin (e+ − e−)</div>
+            <div class="spec-v" style="color:${tanMargin >= 0 ? 'var(--cyan)' : '#fb7185'};">${sc ? (tanMargin >= 0 ? '+' : '') + tanMargin.toFixed(3) : '—'}</div>
+            <div style="font-size:10.5px;color:var(--muted);margin-top:3px;">${sc ? `@ ${sc.think_tokens} think tok` : 'awaiting check'}</div>
+          </div>
         </div>
-        <div class="spec-cell">
-          <div class="spec-k">LoRA Parameters &amp; Swap Time</div>
-          <div class="spec-v">${fmtNum(lora.total_lora_params)} params · ${(lora.load_ms || 0).toFixed(1)} ms</div>
-        </div>
-        <div class="spec-cell">
-          <div class="spec-k">Per-Stage Patched Counts</div>
-          <div class="spec-v" style="font-family:ui-monospace,monospace;">[${(lora.stage_counts || []).join(', ')}]</div>
+        <div class="hw-meta" style="font-size:11px;">
+          <span>Checks: <b>${fmtNum(jepa.checks_run || 0)}</b> · Breaks: <b>${fmtNum(jepa.spiral_breaks_jepa || 0)}</b> JEPA / <b>${fmtNum(jepa.spiral_breaks_reserve || 0)}</b> rsv</span>
+          <span>Bo2: <b>${fmtNum(jepa.bo2_prunes || 0)}</b>/${fmtNum(jepa.bo2_runs || 0)} · Extracts: <b>${fmtNum(jepa.extracts_run || 0)}</b></span>
         </div>
       </div>
-      <div class="hw-meta">
-        <span>Replica pool atomic rollback enabled</span>
-        <span>CUDA Graphs &amp; W4 draft LM auto-preserved</span>
+      <div class="spec-grid" style="grid-template-columns:repeat(2,minmax(0,1fr));">
+        <div class="spec-cell">
+          <div class="spec-k">Runtime PEFT LoRA Overlay</div>
+          <div class="spec-v" style="font-family:ui-monospace,monospace;font-size:11px;">${lora.adapter_dir ? esc(lora.adapter_dir) : 'None (Baked / Base · Ready)'}</div>
+        </div>
+        <div class="spec-cell">
+          <div class="spec-k">LoRA Targets &amp; Swap Time</div>
+          <div class="spec-v">${lora.num_targets} mats · r=${(lora.ranks && lora.ranks.length) ? esc(lora.ranks.join(',')) : '—'}${lora.use_rslora ? ' (rsLoRA)' : ''} · ${(lora.load_ms || 0).toFixed(1)} ms</div>
+        </div>
       </div>
     `;
   } else if (sp.supports_intelligence_tiers) {
@@ -3841,6 +3992,17 @@ expCanvas.addEventListener('mousemove', ev => {
   tip.style.display = 'block';
 });
 expCanvas.addEventListener('mouseleave', () => { hoverCell = null; tip.style.display = 'none'; });
+
+async function setJepaMode(mode) {
+  try {
+    const r = await fetch('/v1/jepa/mode', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode }),
+    });
+    if (r.ok) poll();
+  } catch (e) {}
+}
 
 async function poll() {
   if (paused) return;
