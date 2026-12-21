@@ -10,13 +10,14 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use breadgin_kernels::{device_count, mem_get_info};
 
 use crate::nemochonk::config::{BlockFfnKind, BlockMixerKind, NemoChonkConfig};
+use crate::nemochonk::jepa::{JepaHead, JepaMode, JepaRuntime, JepaScore, JepaStatus};
 use crate::nemochonk::lora::LoraStatus;
 use crate::nemochonk::model::ConsolidatedShards;
 use crate::nemochonk::pipeline::NemoChonkPipeline;
@@ -44,6 +45,7 @@ pub struct NemoChonkReplicaPool {
     pub has_mtp: bool,
     pub has_vision: bool,
     pub telemetry: Arc<LiveTelemetry>,
+    pub jepa: Arc<JepaRuntime>,
     rr_counter: AtomicUsize,
 }
 
@@ -114,6 +116,31 @@ impl NemoChonkReplicaPool {
     pub fn load_with_lora(
         model_dir: &Path,
         lora_dir: Option<&Path>,
+        parallel: Option<&str>,
+        total_num_slots: usize,
+        max_seq_len: usize,
+        max_chunk_tokens: usize,
+        gpu_mem_util: f64,
+    ) -> Result<Self, String> {
+        Self::load_with_lora_and_jepa(
+            model_dir,
+            lora_dir,
+            None,
+            None,
+            parallel,
+            total_num_slots,
+            max_seq_len,
+            max_chunk_tokens,
+            gpu_mem_util,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_lora_and_jepa(
+        model_dir: &Path,
+        lora_dir: Option<&Path>,
+        jepa_dir: Option<&Path>,
+        jepa_mode: Option<JepaMode>,
         parallel: Option<&str>,
         total_num_slots: usize,
         max_seq_len: usize,
@@ -196,14 +223,43 @@ impl NemoChonkReplicaPool {
         }
         let telemetry = Arc::new(LiveTelemetry::new(eff_total_slots, layers_meta, stages_meta));
 
+        // Load shared Latent JEPA head if requested or bundled inside `model_dir`
+        let resolved_jepa_dir = match jepa_dir {
+            Some(d) => Some(d.to_path_buf()),
+            None if model_dir.join("jepa_head.safetensors").is_file() => Some(model_dir.to_path_buf()),
+            None => None,
+        };
+        let jepa_head = match resolved_jepa_dir.as_deref() {
+            Some(dir) => {
+                let h = Arc::new(JepaHead::load(dir)?);
+                eprintln!(
+                    "[nemochonk-jepa] Loaded {} ({:.2}M params in {:.1} ms, spiral_thresh={:.2}, min_think={})",
+                    dir.display(),
+                    (h.num_params as f64) / 1e6,
+                    h.load_ms,
+                    h.config.spiral_thresh,
+                    h.config.min_think_tokens,
+                );
+                Some(h)
+            }
+            None => None,
+        };
+        let eff_jepa_mode = match (jepa_head.is_some(), jepa_mode) {
+            (true, Some(m)) => m,
+            (true, None) => JepaMode::SpiralBreaker,
+            (false, _) => JepaMode::Off,
+        };
+        let jepa = Arc::new(JepaRuntime::new(jepa_head, eff_jepa_mode));
+
         eprintln!(
-            "[nemochonk-pool] Launching topology={} ({} replica(s) x PP{}, GPUs {:?}, {} slots/replica = {} total)",
+            "[nemochonk-pool] Launching topology={} ({} replica(s) x PP{}, GPUs {:?}, {} slots/replica = {} total, jepa={})",
             topology.label(),
             num_replicas,
             pp_depth,
             replica_devs,
             slots_per_replica,
             eff_total_slots,
+            eff_jepa_mode.as_str(),
         );
 
         // Load all replicas in parallel across their disjoint GPU sets
@@ -214,6 +270,7 @@ impl NemoChonkReplicaPool {
             for (r_idx, devs) in replica_devs.iter().enumerate() {
                 let shards_c = Arc::clone(&shards);
                 let tel_c = Arc::clone(&telemetry);
+                let jepa_c = Arc::clone(&jepa);
                 let st_off = r_idx * pp_depth;
                 let sl_off = r_idx * slots_per_replica;
                 handles.push(scope.spawn(move || {
@@ -227,6 +284,7 @@ impl NemoChonkReplicaPool {
                         gpu_mem_util,
                         Some(shards_c),
                         Some(tel_c),
+                        Some(jepa_c),
                         st_off,
                         sl_off,
                     )
@@ -274,6 +332,7 @@ impl NemoChonkReplicaPool {
             has_mtp,
             has_vision,
             telemetry,
+            jepa,
             rr_counter: AtomicUsize::new(0),
         })
     }
@@ -359,6 +418,42 @@ impl NemoChonkReplicaPool {
 
     pub fn lora_status(&self) -> LoraStatus {
         self.replicas[0].lora_status()
+    }
+
+    pub fn jepa_status(&self) -> JepaStatus {
+        self.jepa.status()
+    }
+
+    pub fn load_jepa(&self, dir: &Path, mode: Option<JepaMode>) -> Result<JepaStatus, String> {
+        let st = self.jepa.load_head(dir, mode)?;
+        eprintln!(
+            "[nemochonk-jepa] Hot-loaded {} ({:.2}M params in {:.1} ms, mode={})",
+            dir.display(),
+            (st.num_params as f64) / 1e6,
+            st.load_ms,
+            st.default_mode.as_str()
+        );
+        Ok(st)
+    }
+
+    pub fn unload_jepa(&self) -> JepaStatus {
+        eprintln!("[nemochonk-jepa] Unloaded JEPA head (mode=off)");
+        self.jepa.unload_head()
+    }
+
+    pub fn set_jepa_mode(&self, mode: JepaMode) -> JepaStatus {
+        self.jepa.set_default_mode(mode);
+        self.jepa.status()
+    }
+
+    /// Run fast pipelined latent extraction across the least-loaded replica.
+    pub fn extract_jepa_latents(
+        &self,
+        tokens: &[i32],
+        spans: &[(usize, usize)],
+    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<usize>, f64), String> {
+        let mut lease = self.acquire_slot_for_prompt(tokens);
+        self.replicas[lease.replica_idx].extract_jepa_latents(&mut lease.lease, tokens, spans)
     }
 
     pub fn load_lora(&self, lora_dir: &Path) -> Result<LoraStatus, String> {
@@ -622,6 +717,228 @@ impl NemoChonkReplicaPool {
             on_tokens,
             is_cancelled,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_slot_multimodal_cancellable_jepa<EosF, TokF, CancelF>(
+        &self,
+        slot: &mut PoolSlotLease,
+        prompt_ids: &[i32],
+        images: &[PreparedPixtralImage],
+        max_new: usize,
+        params: &SamplingParams,
+        jepa_mode_override: Option<JepaMode>,
+        is_eos: EosF,
+        on_tokens: TokF,
+        is_cancelled: CancelF,
+    ) -> Result<GenerateOutput, String>
+    where
+        EosF: Fn(i32) -> bool,
+        TokF: FnMut(&[i32]) -> bool,
+        CancelF: FnMut() -> bool,
+    {
+        self.replicas[slot.replica_idx].generate_slot_multimodal_cancellable_jepa(
+            &mut slot.lease,
+            prompt_ids,
+            images,
+            max_new,
+            params,
+            jepa_mode_override,
+            is_eos,
+            on_tokens,
+            is_cancelled,
+            None,
+        )
+    }
+
+    /// Parallel 2-replica JEPA-Guarded Best-of-2 (`GuardedBo2`) across `2x PP2` replicas:
+    /// dispatches 2 independent stochastic candidates simultaneously on Replica 0 & Replica 1,
+    /// scores both with `JepaHead` at `bo2_eval_tokens` (or early `[/THINK]` closure), cancels
+    /// the losing/spiraling candidate immediately, and returns the winning completion at zero
+    /// extra wall-clock latency!
+    ///
+    /// Gracefully falls back to single-replica `SpiralBreaker` when `replicas.len() < 2` or
+    /// when no JEPA head is loaded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_guarded_bo2<EosF, CancelF>(
+        &self,
+        prompt_ids: &[i32],
+        images: &[PreparedPixtralImage],
+        max_new: usize,
+        params: &SamplingParams,
+        is_eos: EosF,
+        is_cancelled: CancelF,
+    ) -> Result<GenerateOutput, String>
+    where
+        EosF: Fn(i32) -> bool + Sync,
+        CancelF: Fn() -> bool + Sync,
+    {
+        let Some(head) = self.jepa.head() else {
+            let mut lease = self.acquire_slot_for_multimodal(prompt_ids, images);
+            return self.generate_slot_multimodal_cancellable_jepa(
+                &mut lease,
+                prompt_ids,
+                images,
+                max_new,
+                params,
+                Some(JepaMode::Off),
+                &is_eos,
+                |_| !is_cancelled(),
+                &is_cancelled,
+            );
+        };
+        if self.replicas.len() < 2 {
+            let mut lease = self.acquire_slot_for_multimodal(prompt_ids, images);
+            return self.generate_slot_multimodal_cancellable_jepa(
+                &mut lease,
+                prompt_ids,
+                images,
+                max_new,
+                params,
+                Some(JepaMode::SpiralBreaker),
+                &is_eos,
+                |_| !is_cancelled(),
+                &is_cancelled,
+            );
+        }
+
+        self.jepa.telemetry.bo2_runs.fetch_add(1, Ordering::Relaxed);
+        let eval_toks = head.config.bo2_eval_tokens.max(128);
+        let base_seed = params.seed.unwrap_or_else(|| {
+            crate::pipeline::now_epoch_ms()
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1)
+        });
+        let mut p0 = params.clone();
+        let mut p1 = params.clone();
+        if p0.temperature <= 0.0 {
+            // Greedy Bo2 would produce identical chains -> use mild diversity on candidate 1
+            p0.seed = Some(base_seed);
+            p1.temperature = 0.6;
+            p1.top_p = 0.95;
+            p1.seed = Some(base_seed ^ 0x9E3779B97F4A7C15);
+        } else {
+            p0.seed = Some(base_seed);
+            p1.seed = Some(base_seed ^ 0x9E3779B97F4A7C15);
+        }
+
+        struct Bo2State {
+            scores: [Option<JepaScore>; 2],
+            finished_clean: [bool; 2],
+            winner: Option<usize>,
+        }
+        let coord = Arc::new(Mutex::new(Bo2State {
+            scores: [None, None],
+            finished_clean: [false, false],
+            winner: None,
+        }));
+        let cancel_flags = [Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false))];
+
+        let maybe_decide = |st: &mut Bo2State| {
+            if st.winner.is_some() {
+                return;
+            }
+            if let (Some(s0), Some(s1)) = (st.scores[0], st.scores[1]) {
+                let mut u0 = s0.bo2_utility();
+                let mut u1 = s1.bo2_utility();
+                if st.finished_clean[0] && !st.finished_clean[1] {
+                    u0 += 0.08;
+                } else if st.finished_clean[1] && !st.finished_clean[0] {
+                    u1 += 0.08;
+                }
+                let win = if u0 >= u1 { 0 } else { 1 };
+                st.winner = Some(win);
+                cancel_flags[1 - win].store(true, Ordering::Release);
+                self.jepa.telemetry.bo2_prunes.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+
+        let mut results: [Option<Result<GenerateOutput, String>>; 2] = [None, None];
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(2);
+            let params_pair = [p0, p1];
+            for idx in 0..2 {
+                let rep = Arc::clone(&self.replicas[idx]);
+                let coord_c = Arc::clone(&coord);
+                let my_cancel = Arc::clone(&cancel_flags[idx]);
+                let is_eos_ref = &is_eos;
+                let is_cancelled_ref = &is_cancelled;
+                let sp = params_pair[idx].clone();
+                let jepa_tel = &self.jepa.telemetry;
+                let maybe_decide_ref = &maybe_decide;
+                handles.push(scope.spawn(move || {
+                    let mut lease = rep.acquire_slot_for_multimodal(prompt_ids, images);
+                    let mut reported = false;
+                    let mut hook = |tr: &mut crate::nemochonk::jepa::JepaDecodeTracker, total_toks: usize| -> bool {
+                        if my_cancel.load(Ordering::Acquire) || is_cancelled_ref() {
+                            return false;
+                        }
+                        if !reported && (tr.think_tokens >= eval_toks || tr.closed_think || total_toks >= eval_toks) {
+                            let sc = tr
+                                .evaluate_now(jepa_tel)
+                                .or(tr.last_score)
+                                .unwrap_or_default();
+                            reported = true;
+                            let mut g = coord_c.lock().unwrap();
+                            g.scores[idx] = Some(sc);
+                            maybe_decide_ref(&mut g);
+                            if g.winner == Some(1 - idx) {
+                                return false;
+                            }
+                        }
+                        !my_cancel.load(Ordering::Acquire) && !is_cancelled_ref()
+                    };
+                    let res = rep.generate_slot_multimodal_cancellable_jepa(
+                        &mut lease,
+                        prompt_ids,
+                        images,
+                        max_new,
+                        &sp,
+                        Some(JepaMode::SpiralBreaker),
+                        is_eos_ref,
+                        |_| !my_cancel.load(Ordering::Acquire) && !is_cancelled_ref(),
+                        || my_cancel.load(Ordering::Acquire) || is_cancelled_ref(),
+                        Some(&mut hook),
+                    );
+                    // If this candidate finished cleanly before eval_toks, report its score now
+                    let clean_ok = res
+                        .as_ref()
+                        .map(|o| o.finish_reason == "stop" && !my_cancel.load(Ordering::Acquire))
+                        .unwrap_or(false);
+                    let mut g = coord_c.lock().unwrap();
+                    if clean_ok {
+                        g.finished_clean[idx] = true;
+                    }
+                    if !reported {
+                        g.scores[idx] = Some(JepaScore {
+                            p_success: if clean_ok { 0.75 } else { 0.25 },
+                            p_spiral: 0.0,
+                            ..JepaScore::default()
+                        });
+                    }
+                    maybe_decide_ref(&mut g);
+                    res
+                }));
+            }
+            for (idx, h) in handles.into_iter().enumerate() {
+                results[idx] = Some(
+                    h.join()
+                        .unwrap_or_else(|_| Err(format!("bo2 candidate {} panicked", idx))),
+                );
+            }
+        });
+
+        let win_idx = coord.lock().unwrap().winner.unwrap_or(0);
+        let [r0, r1] = results;
+        let (primary, backup) = if win_idx == 0 {
+            (r0.unwrap(), r1.unwrap())
+        } else {
+            (r1.unwrap(), r0.unwrap())
+        };
+        match primary {
+            Ok(out) => Ok(out),
+            Err(e) => backup.or(Err(e)),
+        }
     }
 
     pub fn read_expert_hist_by_replica(&self) -> Result<Vec<Vec<(usize, Vec<u32>)>>, String> {

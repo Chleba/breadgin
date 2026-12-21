@@ -17,6 +17,7 @@ use breadgin_engine::nemochonk::chat::{
     parse_tool_calls_v15, split_reasoning_v15, NemoChonkChatTemplate, ReasoningEffort,
     V15StreamDelta, V15StreamParser,
 };
+use breadgin_engine::nemochonk::jepa::JepaMode;
 use breadgin_engine::nemochonk::pipeline::{NemoChonkPipeline, NemoChonkTokenizer};
 use breadgin_engine::nemochonk::pool::{NemoChonkReplicaPool, PoolSlotLease};
 use breadgin_engine::pipeline::PrefillReady;
@@ -392,6 +393,8 @@ struct NcChatReq {
     chat_template_kwargs: Option<serde_json::Value>,
     #[serde(default)]
     enable_thinking: Option<bool>,
+    #[serde(default)]
+    jepa_mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -425,6 +428,7 @@ async fn nc_health_handler(State(st): State<NcServerState>) -> impl IntoResponse
         "max_seq_len": st.max_seq_len,
         "active_requests": st.pipeline.active_requests(),
         "lora": st.pipeline.lora_status(),
+        "jepa": st.pipeline.jepa_status(),
     }))
 }
 
@@ -540,6 +544,195 @@ async fn nc_lora_unload_handler(State(st): State<NcServerState>) -> Response {
         Ok(Ok(status)) => (StatusCode::OK, Json(status)).into_response(),
         Ok(Err(e)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": {"message": e}})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": {"message": e.to_string()}})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct NcJepaLoadReq {
+    jepa_dir: String,
+    #[serde(default)]
+    mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NcJepaModeReq {
+    mode: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct NcJepaExtractReq {
+    #[serde(default)]
+    tokens: Option<Vec<i32>>,
+    #[serde(default)]
+    text: Option<String>,
+    spans: Vec<[usize; 2]>,
+    #[serde(default)]
+    format: Option<String>,
+}
+
+async fn nc_jepa_status_handler(State(st): State<NcServerState>) -> impl IntoResponse {
+    Json(st.pipeline.jepa_status())
+}
+
+async fn nc_jepa_load_handler(
+    State(st): State<NcServerState>,
+    Json(req): Json<NcJepaLoadReq>,
+) -> Response {
+    let dir = std::path::PathBuf::from(req.jepa_dir.trim());
+    if !dir.is_dir() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": {"message": format!("jepa_dir '{}' does not exist or is not a directory", dir.display())}
+            })),
+        )
+            .into_response();
+    }
+    let mode = match req.mode.as_deref() {
+        Some(m) if !m.trim().is_empty() => match JepaMode::parse(m) {
+            Ok(parsed) => Some(parsed),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": {"message": e}})),
+                )
+                    .into_response();
+            }
+        },
+        _ => None,
+    };
+    let pipe = Arc::clone(&st.pipeline);
+    match tokio::task::spawn_blocking(move || pipe.load_jepa(&dir, mode)).await {
+        Ok(Ok(status)) => (StatusCode::OK, Json(status)).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": {"message": e}})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": {"message": e.to_string()}})),
+        )
+            .into_response(),
+    }
+}
+
+async fn nc_jepa_unload_handler(State(st): State<NcServerState>) -> impl IntoResponse {
+    Json(st.pipeline.unload_jepa())
+}
+
+async fn nc_jepa_mode_handler(
+    State(st): State<NcServerState>,
+    Json(req): Json<NcJepaModeReq>,
+) -> Response {
+    match JepaMode::parse(&req.mode) {
+        Ok(mode) => (StatusCode::OK, Json(st.pipeline.set_jepa_mode(mode))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": {"message": e}})),
+        )
+            .into_response(),
+    }
+}
+
+fn encode_f32_slice_b64(vals: &[f32]) -> String {
+    breadgin_engine::nemochonk::jepa::encode_f32_slice_b64(vals)
+}
+
+async fn nc_jepa_extract_handler(
+    State(st): State<NcServerState>,
+    Json(req): Json<NcJepaExtractReq>,
+) -> Response {
+    let tokens = match (req.tokens, req.text) {
+        (Some(toks), _) => toks,
+        (None, Some(txt)) => match st.tokenizer.encode(&txt) {
+            Ok(ids) => ids,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": {"message": e}})),
+                )
+                    .into_response();
+            }
+        },
+        (None, None) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": {"message": "provide either 'tokens' or 'text'"}})),
+            )
+                .into_response();
+        }
+    };
+    if req.spans.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": {"message": "spans must be non-empty"}})),
+        )
+            .into_response();
+    }
+    let spans: Vec<(usize, usize)> = req.spans.iter().map(|&[a, b]| (a, b)).collect();
+    let use_b64 = req
+        .format
+        .as_deref()
+        .map(|s| !s.eq_ignore_ascii_case("json"))
+        .unwrap_or(true);
+    let permit = match st.admission.clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error": {"message": "server shutting down"}})),
+            )
+                .into_response();
+        }
+    };
+    let pipe = Arc::clone(&st.pipeline);
+    let n_tokens = tokens.len();
+    let res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        pipe.extract_jepa_latents(&tokens, &spans)
+    })
+    .await;
+
+    match res {
+        Ok(Ok((z_mid, z_fin, counts, elapsed_ms))) => {
+            let dim = z_fin.first().map(|v| v.len()).unwrap_or(0);
+            if use_b64 {
+                let mid_b64: Vec<String> = z_mid.iter().map(|v| encode_f32_slice_b64(v)).collect();
+                let fin_b64: Vec<String> = z_fin.iter().map(|v| encode_f32_slice_b64(v)).collect();
+                Json(serde_json::json!({
+                    "format": "f32_b64",
+                    "dim": dim,
+                    "num_tokens": n_tokens,
+                    "counts": counts,
+                    "elapsed_ms": elapsed_ms,
+                    "z_mid_b64": mid_b64,
+                    "z_fin_b64": fin_b64,
+                }))
+                .into_response()
+            } else {
+                Json(serde_json::json!({
+                    "format": "json",
+                    "dim": dim,
+                    "num_tokens": n_tokens,
+                    "counts": counts,
+                    "elapsed_ms": elapsed_ms,
+                    "z_mid": z_mid,
+                    "z_fin": z_fin,
+                }))
+                .into_response()
+            }
+        }
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": {"message": e}})),
         )
             .into_response(),
@@ -690,6 +883,21 @@ async fn nc_chat_completions_handler(
         }
     };
 
+    let jepa_mode_override: Option<JepaMode> = match req.jepa_mode.as_deref() {
+        Some(m) if !m.trim().is_empty() => match JepaMode::parse(m) {
+            Ok(parsed) => Some(parsed),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": {"message": e}})),
+                )
+                    .into_response();
+            }
+        },
+        _ => None,
+    };
+    let eff_jepa_mode = jepa_mode_override.unwrap_or_else(|| st.pipeline.jepa.default_mode());
+
     let max_new = req.max_completion_tokens.unwrap_or(req.max_tokens);
     let sp = SamplingParams {
         temperature: req.temperature,
@@ -799,12 +1007,13 @@ async fn nc_chat_completions_handler(
             let mut parser = V15StreamParser::new();
             let mut started_decode = false;
 
-            let res = pipe.generate_slot_multimodal_cancellable(
+            let res = pipe.generate_slot_multimodal_cancellable_jepa(
                 &mut lease,
                 &prompt_ids,
                 &images,
                 max_new,
                 &sp,
+                jepa_mode_override,
                 |t| tok.is_eos(t),
                 |new_toks| {
                     if tx.is_closed() {
@@ -972,24 +1181,38 @@ async fn nc_chat_completions_handler(
             None,
         );
         let mut started_decode = false;
-        let out = pipe.generate_slot_multimodal_cancellable(
-            &mut lease,
-            &prompt_ids,
-            &images,
-            max_new,
-            &sp,
-            |t| tok.is_eos(t),
-            |new_toks| {
-                if !started_decode {
-                    started_decode = true;
-                    run_guard.update_stage("prefill", "done", "Prefill complete", None);
-                    run_guard.update_stage("decode", "active", "Decoding MTP-3 tokens", None);
-                }
-                tok_ctr.add(new_toks.len());
-                !cancel_c.load(Ordering::Relaxed)
-            },
-            || cancel_c.load(Ordering::Relaxed),
-        );
+        let out = if eff_jepa_mode == JepaMode::GuardedBo2 && pipe.replicas.len() >= 2 && pipe.jepa.head().is_some() {
+            drop(lease);
+            run_guard.update_stage("decode", "active", "JEPA Guarded-Bo2 (2x PP2)", None);
+            pipe.generate_guarded_bo2(
+                &prompt_ids,
+                &images,
+                max_new,
+                &sp,
+                |t| tok.is_eos(t),
+                || cancel_c.load(Ordering::Relaxed),
+            )
+        } else {
+            pipe.generate_slot_multimodal_cancellable_jepa(
+                &mut lease,
+                &prompt_ids,
+                &images,
+                max_new,
+                &sp,
+                jepa_mode_override,
+                |t| tok.is_eos(t),
+                |new_toks| {
+                    if !started_decode {
+                        started_decode = true;
+                        run_guard.update_stage("prefill", "done", "Prefill complete", None);
+                        run_guard.update_stage("decode", "active", "Decoding MTP-3 tokens", None);
+                    }
+                    tok_ctr.add(new_toks.len());
+                    !cancel_c.load(Ordering::Relaxed)
+                },
+                || cancel_c.load(Ordering::Relaxed),
+            )
+        };
         let elapsed_ms = t_req.elapsed().as_millis() as u64;
         match &out {
             Ok(o) => {
@@ -1199,6 +1422,8 @@ async fn nc_completions_handler(
 pub async fn run_nemochonk_server(
     model_dir: &Path,
     lora_dir: Option<&Path>,
+    jepa_dir: Option<&Path>,
+    jepa_mode: &str,
     parallel: &str,
     host: &str,
     port: u16,
@@ -1213,10 +1438,17 @@ pub async fn run_nemochonk_server(
     } else {
         served_model_name
     };
+    let parsed_jepa_mode = if jepa_mode.trim().eq_ignore_ascii_case("auto") || jepa_mode.trim().is_empty() {
+        None
+    } else {
+        Some(JepaMode::parse(jepa_mode)?)
+    };
     let tokenizer = Arc::new(NemoChonkTokenizer::load(model_dir)?);
-    let pipeline = Arc::new(NemoChonkReplicaPool::load_with_lora(
+    let pipeline = Arc::new(NemoChonkReplicaPool::load_with_lora_and_jepa(
         model_dir,
         lora_dir,
+        jepa_dir,
+        parsed_jepa_mode,
         Some(parallel),
         max_num_seqs.max(1),
         max_seq_len,
@@ -1255,6 +1487,12 @@ pub async fn run_nemochonk_server(
         // vLLM-compatible dynamic LoRA hot-swap aliases (plug-and-play with v5.4 rollout_backends.py)
         .route("/v1/load_lora_adapter", post(nc_lora_load_handler))
         .route("/v1/unload_lora_adapter", post(nc_lora_unload_handler))
+        // Native Latent JEPA runtime endpoints (status, hot-load, mode, fast latent extraction)
+        .route("/v1/jepa/status", get(nc_jepa_status_handler))
+        .route("/v1/jepa/load", post(nc_jepa_load_handler))
+        .route("/v1/jepa/unload", post(nc_jepa_unload_handler))
+        .route("/v1/jepa/mode", post(nc_jepa_mode_handler))
+        .route("/v1/jepa/extract", post(nc_jepa_extract_handler))
         .route("/api/telemetry", get(nc_telemetry_handler))
         .route("/api/telemetry/reset", post(nc_telemetry_reset_handler))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))

@@ -169,6 +169,12 @@ enum Cmd {
         /// NemoChonk multi-GPU parallelism topology: auto (2x PP2 on 4x64G), pp4, dp2-pp2, or dp4
         #[arg(long, env = "NEMOCHONK_PARALLEL", default_value = "auto")]
         parallel: String,
+        /// Optional native Latent JEPA head directory (contains jepa_head.safetensors + jepa_config.json)
+        #[arg(long, env = "NEMOCHONK_JEPA_DIR")]
+        jepa_dir: Option<PathBuf>,
+        /// Native Latent JEPA mode: auto (spiral_breaker if head loaded, else off), off, monitor, spiral_breaker, guarded_bo2
+        #[arg(long, env = "NEMOCHONK_JEPA_MODE", default_value = "auto")]
+        jepa_mode: String,
     },
 }
 
@@ -2140,7 +2146,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
         Cmd::Serve {
             model_dir, lora_dir, dflash2_dir, no_dflash2, no_vision, host, port, served_model_name,
             max_seq_len, gpu_memory_utilization, max_num_seqs, max_chunk_tokens, profiler, sandbox,
-            drafter, mtp_k, parallel,
+            drafter, mtp_k, parallel, jepa_dir, jepa_mode,
         } => {
             if nemochonk_server::is_nemochonk_model_dir(&model_dir) {
                 if no_vision {
@@ -2152,6 +2158,8 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 return nemochonk_server::run_nemochonk_server(
                     &model_dir,
                     lora_dir.as_deref(),
+                    jepa_dir.as_deref(),
+                    &jepa_mode,
                     &parallel,
                     &host,
                     port,

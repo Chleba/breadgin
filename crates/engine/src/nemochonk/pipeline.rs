@@ -7,6 +7,10 @@
 
 use crate::model::{sample_token_with_params, SamplingParams};
 use crate::nemochonk::config::{BlockFfnKind, BlockMixerKind, NemoChonkConfig};
+use crate::nemochonk::jepa::{
+    JepaDecodeTracker, JepaHead, JepaMode, JepaRuntime, JepaSlotTap, JepaSpanCollector, JepaStatus,
+    SpiralDecision, NEMOCHONK_THINK_END_ID, NEMOCHONK_THINK_START_ID,
+};
 use crate::nemochonk::lora::{LoraAdapter, LoraStatus};
 use crate::nemochonk::model::{
     run_block_forward_with_side, run_block_forward_batch2_spec_dev, run_block_forward_dev,
@@ -469,6 +473,10 @@ enum StageMsg {
         mtp_tail_tokens: Option<Vec<i32>>, // Stage 3 only: tokens to keep mtp_slot synced on early stop
         reply: mpsc::SyncSender<Result<(), String>>,
     },
+    SaveMtpLastH {
+        slot_id: usize,
+        reply: mpsc::SyncSender<Result<(), String>>,
+    },
     ResetSlot {
         slot_id: usize,
         reply: mpsc::SyncSender<Result<(), String>>,
@@ -542,6 +550,10 @@ pub struct NemoChonkPipeline {
     prefill_chunk_with_decode: usize,
     /// Metadata for the currently active PEFT LoRA adapter (if any)
     active_lora: Mutex<LoraStatus>,
+    /// Shared native Latent JEPA runtime (head + mode + telemetry)
+    pub jepa: Arc<JepaRuntime>,
+    /// Per-slot zero-overhead hidden-state taps shared with stage workers
+    jepa_taps: Arc<Vec<JepaSlotTap>>,
     /// Shared read-only shard mmaps (used to drop page-cache RSS after loads & LoRA swaps)
     base_shards: Arc<ConsolidatedShards>,
     stage_txs: Vec<mpsc::Sender<StageMsg>>,
@@ -588,6 +600,7 @@ impl NemoChonkPipeline {
             gpu_mem_util,
             None,
             None,
+            None,
             0,
             0,
         )
@@ -606,6 +619,7 @@ impl NemoChonkPipeline {
         gpu_mem_util: f64,
         shared_shards: Option<Arc<ConsolidatedShards>>,
         shared_telemetry: Option<Arc<LiveTelemetry>>,
+        shared_jepa: Option<Arc<JepaRuntime>>,
         tel_stage_offset: usize,
         tel_slot_offset: usize,
     ) -> Result<Self, String> {
@@ -805,6 +819,23 @@ impl NemoChonkPipeline {
         let has_vision = stages[0].vision.is_some();
         let has_mtp = stages[num_stages - 1].mtp.is_some();
 
+        let jepa_runtime = match shared_jepa {
+            Some(j) => j,
+            None => {
+                if model_dir.join("jepa_head.safetensors").is_file() {
+                    let head = Arc::new(JepaHead::load(model_dir)?);
+                    Arc::new(JepaRuntime::new(Some(head), JepaMode::SpiralBreaker))
+                } else {
+                    Arc::new(JepaRuntime::new(None, JepaMode::Off))
+                }
+            }
+        };
+        let jepa_taps = Arc::new(
+            (0..num_slots)
+                .map(|_| JepaSlotTap::new(cfg.dim))
+                .collect::<Vec<_>>(),
+        );
+
         let mut txs = Vec::with_capacity(num_stages);
         let mut workers = Vec::with_capacity(num_stages);
         for (st_idx, stage) in stages.into_iter().enumerate() {
@@ -822,11 +853,12 @@ impl NemoChonkPipeline {
             };
             let cfg_c = cfg.clone();
             let telem_c = Arc::clone(&telemetry);
+            let taps_c = Arc::clone(&jepa_taps);
             let dev_tag = stage.dev;
             let h = std::thread::Builder::new()
                 .name(format!("nemochonk-g{}-st{}", dev_tag, st_idx))
                 .spawn(move || {
-                    stage_worker_loop(stage, rx, prev_link, next_link, cfg_c, telem_c);
+                    stage_worker_loop(stage, rx, prev_link, next_link, cfg_c, telem_c, taps_c);
                 })
                 .map_err(|e| format!("spawn stage {} worker: {}", st_idx, e))?;
             workers.push(h);
@@ -889,6 +921,8 @@ impl NemoChonkPipeline {
             sched: PrefillScheduler::new(prefill_inflight_with_decode),
             prefill_chunk_with_decode,
             active_lora: Mutex::new(initial_lora_status),
+            jepa: jepa_runtime,
+            jepa_taps,
             base_shards: shards,
             stage_txs: txs,
             _links: links,
@@ -899,6 +933,107 @@ impl NemoChonkPipeline {
     /// Return status of the currently active PEFT LoRA adapter (if any).
     pub fn lora_status(&self) -> LoraStatus {
         self.active_lora.lock().unwrap().clone()
+    }
+
+    /// Return status of the native Latent JEPA runtime.
+    pub fn jepa_status(&self) -> JepaStatus {
+        self.jepa.status()
+    }
+
+    /// Hot-load a trained `jepa_head.safetensors` directory (zero lock/drain, zero KV invalidation!).
+    pub fn load_jepa(&self, dir: &Path, mode: Option<JepaMode>) -> Result<JepaStatus, String> {
+        self.jepa.load_head(dir, mode)
+    }
+
+    /// Unload the active JEPA head and disable JEPA interventions.
+    pub fn unload_jepa(&self) -> JepaStatus {
+        self.jepa.unload_head()
+    }
+
+    /// Fast pipelined latent extractor (`~3,500–4,500 tok/s`, skips MTP & LM-head!):
+    /// runs one chunked prefill pass on `slot` over `tokens` and returns exact mean-pooled
+    /// `(z_mid[3072], z_fin[3072], counts, elapsed_ms)` for every requested `[start, end)` span.
+    pub fn extract_jepa_latents(
+        &self,
+        slot: &mut SlotLease,
+        tokens: &[i32],
+        spans: &[(usize, usize)],
+    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<usize>, f64), String> {
+        if tokens.is_empty() {
+            return Err("extract_jepa_latents: empty tokens".to_string());
+        }
+        if tokens.len() >= self.max_seq_per_slot {
+            return Err(format!(
+                "extract_jepa_latents: len {} >= max_seq_per_slot {}",
+                tokens.len(),
+                self.max_seq_per_slot
+            ));
+        }
+        let t0 = Instant::now();
+        let sid = slot.meta.slot_id;
+        self.reset_slot(&mut slot.meta)?;
+        slot.cache_state.live_tokens.clear();
+        slot.committed = false;
+
+        let collector = Arc::new(JepaSpanCollector::new(self.config.dim, spans.to_vec()));
+        struct SpanGuard<'a>(&'a JepaSlotTap);
+        impl<'a> Drop for SpanGuard<'a> {
+            fn drop(&mut self) {
+                self.0.set_span_collector(None);
+            }
+        }
+        self.jepa_taps[sid].set_span_collector(Some(Arc::clone(&collector)));
+        let _guard = SpanGuard(&self.jepa_taps[sid]);
+
+        let idle_large_chunk = if self.num_stages <= 2 { 1024 } else { 512 };
+        let mut offset = 0usize;
+        let mut enq_seq = 0usize;
+        let mut pending: VecDeque<mpsc::Receiver<Result<StepOutput, String>>> = VecDeque::new();
+
+        while offset < tokens.len() {
+            while let Some(prx) = pending.front() {
+                match prx.try_recv() {
+                    Ok(res) => {
+                        let _ = pending.pop_front();
+                        let _ = res?;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        return Err("extract_jepa_latents: stage reply dropped".to_string());
+                    }
+                }
+            }
+            let (permit, decoders_active) = self.sched.acquire_prefill_permit();
+            let pipe_chunk = if decoders_active {
+                self.prefill_chunk_with_decode
+            } else {
+                self.max_chunk_tokens.min(idle_large_chunk)
+            };
+            let chunk_len = (tokens.len() - offset).min(pipe_chunk);
+            let rx = self.enqueue_chunk(
+                sid,
+                &tokens[offset..offset + chunk_len],
+                None,
+                enq_seq,
+                WantOutput::None,
+                false,
+                Some(permit),
+            )?;
+            enq_seq += chunk_len;
+            offset += chunk_len;
+            pending.push_back(rx);
+        }
+        while let Some(prx) = pending.pop_front() {
+            let _ = prx
+                .recv()
+                .map_err(|_| "extract_jepa_latents: stage reply dropped".to_string())??;
+        }
+        drop(_guard);
+
+        self.jepa.telemetry.extracts_run.fetch_add(1, Ordering::Relaxed);
+        let (zm, zf, cnts) = collector.finalize();
+        let ms = (t0.elapsed().as_secs_f64() * 1e3 * 10.0).round() / 10.0;
+        Ok((zm, zf, cnts, ms))
     }
 
     /// Hot-load (or hot-swap) a HuggingFace PEFT LoRA adapter directory in-place across all
@@ -1224,6 +1359,7 @@ impl NemoChonkPipeline {
     }
 
     pub fn reset_slot(&self, slot: &mut SlotMeta) -> Result<(), String> {
+        self.jepa_taps[slot.slot_id].clear_prompt_anchor();
         for st in 0..self.num_stages {
             let (tx, rx) = mpsc::sync_channel(1);
             self.stage_txs[st]
@@ -1625,6 +1761,15 @@ impl NemoChonkPipeline {
         Ok(())
     }
 
+    fn save_mtp_last_h(&self, slot_id: usize) -> Result<(), String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.stage_txs[self.num_stages - 1]
+            .send(StageMsg::SaveMtpLastH { slot_id, reply: tx })
+            .map_err(|_| "last stage closed".to_string())?;
+        rx.recv()
+            .map_err(|_| "last stage save_mtp_last_h dropped".to_string())?
+    }
+
     pub fn prefill_only(
         &self,
         slot: &mut SlotLease,
@@ -1690,6 +1835,27 @@ impl NemoChonkPipeline {
         sl_tel.cached_tokens.store(cached_tokens, Ordering::Relaxed);
 
         let to_prefill = &prompt_ids[cached_tokens..];
+        let jepa_prompt_col = if self.jepa.head().is_some()
+            && (cached_tokens == 0 || self.jepa_taps[sid].get_prompt_anchor().is_none())
+        {
+            let col = Arc::new(JepaSpanCollector::new(
+                self.config.dim,
+                vec![(cached_tokens, prompt_ids.len())],
+            ));
+            self.jepa_taps[sid].set_span_collector(Some(Arc::clone(&col)));
+            Some(col)
+        } else {
+            None
+        };
+        struct PromptTapGuard<'a>(&'a JepaSlotTap, bool);
+        impl<'a> Drop for PromptTapGuard<'a> {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.set_span_collector(None);
+                }
+            }
+        }
+        let _jepa_prompt_guard = PromptTapGuard(&self.jepa_taps[sid], jepa_prompt_col.is_some());
         let mut offset = 0usize;
         let mut final_out = StepOutput::None;
         let mut pending: VecDeque<(usize, mpsc::Receiver<Result<StepOutput, String>>)> =
@@ -1783,6 +1949,13 @@ impl NemoChonkPipeline {
 
         slot.cache_state.live_tokens = prompt_ids.to_vec();
         slot.committed = true;
+        drop(_jepa_prompt_guard);
+        if let Some(col) = jepa_prompt_col {
+            let (mut zm, mut zf, cnts) = col.finalize();
+            if cnts.first().copied().unwrap_or(0) > 0 {
+                self.jepa_taps[sid].save_prompt_anchor(zm.remove(0), zf.remove(0));
+            }
+        }
 
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.telemetry
@@ -2097,7 +2270,37 @@ impl NemoChonkPipeline {
         max_new: usize,
         params: &SamplingParams,
         is_eos: EosF,
+        on_tokens: TokF,
+    ) -> Result<GenerateOutput, String>
+    where
+        EosF: Fn(i32) -> bool,
+        TokF: FnMut(&[i32]) -> bool,
+    {
+        self.decode_from_prefilled_jepa(
+            slot,
+            prompt_ids,
+            prefill,
+            max_new,
+            params,
+            None,
+            is_eos,
+            on_tokens,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_from_prefilled_jepa<EosF, TokF>(
+        &self,
+        slot: &mut SlotLease,
+        prompt_ids: &[i32],
+        prefill: &PrefillReady,
+        max_new: usize,
+        params: &SamplingParams,
+        jepa_mode_override: Option<JepaMode>,
+        is_eos: EosF,
         mut on_tokens: TokF,
+        mut on_jepa_step: Option<&mut dyn FnMut(&mut JepaDecodeTracker, usize) -> bool>,
     ) -> Result<GenerateOutput, String>
     where
         EosF: Fn(i32) -> bool,
@@ -2109,6 +2312,51 @@ impl NemoChonkPipeline {
             .unwrap_or_else(|| now_epoch_ms().wrapping_mul(6364136223846793005).wrapping_add(1));
         let mut gen_ids = Vec::with_capacity(max_new.min(4096));
         let mut recent = prompt_ids[prompt_ids.len().saturating_sub(64)..].to_vec();
+
+        // Set up live JEPA decode tracker if a JEPA head is loaded and mode != Off
+        let eff_jepa_mode = jepa_mode_override.unwrap_or_else(|| self.jepa.default_mode());
+        let sid = slot.meta.slot_id;
+        let mut jepa_tracker: Option<JepaDecodeTracker> = if eff_jepa_mode.is_active() {
+            if let Some(head) = self.jepa.head() {
+                let d = head.config.hidden_size;
+                let (z_pm, z_pf) = self.jepa_taps[sid]
+                    .get_prompt_anchor()
+                    .unwrap_or_else(|| (vec![0.0f32; d], vec![0.0f32; d]));
+                let mut prompt_in_think = false;
+                for &tid in prompt_ids.iter().rev().take(64) {
+                    if tid == NEMOCHONK_THINK_END_ID {
+                        prompt_in_think = false;
+                        break;
+                    }
+                    if tid == NEMOCHONK_THINK_START_ID {
+                        prompt_in_think = true;
+                        break;
+                    }
+                }
+                self.jepa_taps[sid].set_decode_active(true);
+                Some(JepaDecodeTracker::new(
+                    head,
+                    eff_jepa_mode,
+                    max_new,
+                    z_pm,
+                    z_pf,
+                    prompt_in_think,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        struct DecodeTapGuard<'a>(&'a JepaSlotTap, bool);
+        impl<'a> Drop for DecodeTapGuard<'a> {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.set_decode_active(false);
+                }
+            }
+        }
+        let _jepa_decode_guard = DecodeTapGuard(&self.jepa_taps[sid], jepa_tracker.is_some());
 
         if max_new == 0 {
             return Ok(GenerateOutput {
@@ -2161,6 +2409,9 @@ impl NemoChonkPipeline {
                 recent.push(next_tok);
                 if recent.len() > 64 {
                     recent.remove(0);
+                }
+                if let Some(tr) = jepa_tracker.as_mut() {
+                    tr.observe_token(next_tok);
                 }
                 self.telemetry
                     .total_generated_tokens
@@ -2380,6 +2631,125 @@ impl NemoChonkPipeline {
                         prev_accept = n_adv as i32;
                         cur_base = emitted[n_adv - 1];
 
+                        // Native Latent JEPA monitoring, Bo2 pruning, and Spiral-Breaker [/THINK] injection!
+                        let mut jepa_cancelled = false;
+                        let mut spiral_dec = SpiralDecision::Continue;
+                        if let Some(tr) = jepa_tracker.as_mut() {
+                            let mut row_i = 0usize;
+                            self.jepa_taps[sid].consume_decode_rows(n_adv, |m_row, f_row| {
+                                tr.observe_token(emitted[row_i]);
+                                tr.accumulate_latent(m_row, f_row);
+                                row_i += 1;
+                            });
+                            while row_i < n_adv {
+                                tr.observe_token(emitted[row_i]);
+                                row_i += 1;
+                            }
+                            if let Some(cb) = on_jepa_step.as_deref_mut() {
+                                if !cb(tr, gen_ids.len()) {
+                                    jepa_cancelled = true;
+                                }
+                            }
+                            if !jepa_cancelled {
+                                spiral_dec = tr.maybe_check_spiral(gen_ids.len(), &self.jepa.telemetry);
+                            }
+                        }
+
+                        if jepa_cancelled {
+                            if precomputed_next.is_some() {
+                                slot.cache_state.live_tokens.clear();
+                                slot.committed = false;
+                            } else {
+                                self.commit_spec(
+                                    slot.meta.slot_id,
+                                    n_adv - 1,
+                                    slot.meta.seq_len,
+                                    verify_toks[1..n_adv].to_vec(),
+                                )?;
+                            }
+                            finish_reason = "stop";
+                            break;
+                        }
+
+                        if spiral_dec != SpiralDecision::Continue
+                            && gen_ids.len() + 2 < max_new
+                            && slot.meta.seq_len + 4 < self.max_seq_per_slot
+                        {
+                            // Exact KV + MTP-aligned forced [/THINK] injection:
+                            // 1) Commit speculative target state up to `slot.meta.seq_len`
+                            let mtp_tail = if precomputed_next.is_some() {
+                                Vec::new()
+                            } else {
+                                verify_toks[1..n_adv].to_vec()
+                            };
+                            self.commit_spec(
+                                slot.meta.slot_id,
+                                n_adv - 1,
+                                slot.meta.seq_len,
+                                mtp_tail,
+                            )?;
+                            // 2) Run target on `cur_base` (`emitted[n_adv - 1]`) so H[cur_base] is computed
+                            let _ = self.run_chunk(
+                                slot.meta.slot_id,
+                                &[cur_base],
+                                None,
+                                slot.meta.seq_len,
+                                WantOutput::Argmax,
+                                precomputed_next.is_none(),
+                            )?;
+                            slot.meta.seq_len += 1;
+                            slot.cache_state.live_tokens.push(cur_base);
+                            if precomputed_next.is_some() && self.has_mtp {
+                                self.save_mtp_last_h(slot.meta.slot_id)?;
+                            }
+                            // 3) Emit forced [/THINK] (token 35)
+                            let close_tok = NEMOCHONK_THINK_END_ID;
+                            gen_ids.push(close_tok);
+                            recent.push(close_tok);
+                            if recent.len() > 64 {
+                                recent.remove(0);
+                            }
+                            if let Some(tr) = jepa_tracker.as_mut() {
+                                tr.observe_token(close_tok);
+                            }
+                            self.telemetry
+                                .total_generated_tokens
+                                .fetch_add(1, Ordering::Relaxed);
+                            if !on_tokens(&[close_tok]) {
+                                finish_reason = "stop";
+                                break;
+                            }
+                            if gen_ids.len() >= max_new {
+                                finish_reason = "length";
+                                break;
+                            }
+                            // 4) Fresh MTP drafts conditioned on (H[cur_base], [/THINK]) and resume full MTP-3!
+                            cur_k = choose_adaptive_k(ema_acc, ema_rej);
+                            let next_stoch = if !params.is_greedy() {
+                                Some(make_gpu_sample_cfg(
+                                    params,
+                                    &recent,
+                                    &mut rng_state,
+                                    cur_k,
+                                    false,
+                                    [0; MTP_MAX_DEPTH],
+                                ))
+                            } else {
+                                None
+                            };
+                            drafts = self.mtp_draft(
+                                slot.meta.slot_id,
+                                &[close_tok],
+                                false,
+                                cur_k,
+                                next_stoch,
+                            )?;
+                            cur_base = close_tok;
+                            prev_accept = 0;
+                            sl_tel.cur_k.store(cur_k, Ordering::Relaxed);
+                            continue;
+                        }
+
                         if let Some((nd, nk)) = precomputed_next {
                             drafts = nd;
                             cur_k = nk;
@@ -2456,12 +2826,40 @@ impl NemoChonkPipeline {
                 slot.meta.seq_len += 1;
                 slot.cache_state.live_tokens.push(next_tok);
 
-                next_tok = match step_out {
-                    StepOutput::Argmax(id) => id,
-                    StepOutput::Logits(logits) => {
-                        sample_token_with_params(&logits, &recent, params, &mut rng_state)
+                let mut s1_force_close = false;
+                let mut s1_jepa_cancel = false;
+                if let Some(tr) = jepa_tracker.as_mut() {
+                    tr.observe_token(next_tok);
+                    self.jepa_taps[sid].consume_decode_rows(1, |m_row, f_row| {
+                        tr.accumulate_latent(m_row, f_row);
+                    });
+                    if let Some(cb) = on_jepa_step.as_deref_mut() {
+                        if !cb(tr, gen_ids.len()) {
+                            s1_jepa_cancel = true;
+                        }
                     }
-                    _ => return Err("missing decode step output".to_string()),
+                    if !s1_jepa_cancel
+                        && tr.maybe_check_spiral(gen_ids.len(), &self.jepa.telemetry)
+                            != SpiralDecision::Continue
+                    {
+                        s1_force_close = true;
+                    }
+                }
+                if s1_jepa_cancel {
+                    finish_reason = "stop";
+                    break;
+                }
+
+                next_tok = if s1_force_close {
+                    NEMOCHONK_THINK_END_ID
+                } else {
+                    match step_out {
+                        StepOutput::Argmax(id) => id,
+                        StepOutput::Logits(logits) => {
+                            sample_token_with_params(&logits, &recent, params, &mut rng_state)
+                        }
+                        _ => return Err("missing decode step output".to_string()),
+                    }
                 };
             }
         }
@@ -2567,6 +2965,46 @@ impl NemoChonkPipeline {
         self.decode_from_prefilled(slot, prompt_ids, &pre, max_new, params, is_eos, on_tokens)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_slot_multimodal_cancellable_jepa<EosF, TokF, CancelF>(
+        &self,
+        slot: &mut SlotLease,
+        prompt_ids: &[i32],
+        images: &[PreparedPixtralImage],
+        max_new: usize,
+        params: &SamplingParams,
+        jepa_mode_override: Option<JepaMode>,
+        is_eos: EosF,
+        on_tokens: TokF,
+        is_cancelled: CancelF,
+        on_jepa_step: Option<&mut dyn FnMut(&mut JepaDecodeTracker, usize) -> bool>,
+    ) -> Result<GenerateOutput, String>
+    where
+        EosF: Fn(i32) -> bool,
+        TokF: FnMut(&[i32]) -> bool,
+        CancelF: FnMut() -> bool,
+    {
+        let want_logits = !params.is_greedy() || (params.repetition_penalty - 1.0).abs() > 1e-4;
+        let pre = self.prefill_only_multimodal_cancellable(
+            slot,
+            prompt_ids,
+            images,
+            want_logits,
+            is_cancelled,
+        )?;
+        self.decode_from_prefilled_jepa(
+            slot,
+            prompt_ids,
+            &pre,
+            max_new,
+            params,
+            jepa_mode_override,
+            is_eos,
+            on_tokens,
+            on_jepa_step,
+        )
+    }
+
     pub fn read_expert_hist(&self) -> Result<Vec<(usize, Vec<u32>)>, String> {
         let mut all = Vec::new();
         for st in 0..self.num_stages {
@@ -2612,6 +3050,7 @@ fn stage_worker_loop(
     next_link: Option<Arc<XferLink>>,
     cfg: NemoChonkConfig,
     telemetry: Arc<LiveTelemetry>,
+    jepa_taps: Arc<Vec<JepaSlotTap>>,
 ) {
     let _ = set_device(stage.dev);
     let _ = stage.stream.activate();
@@ -2619,6 +3058,10 @@ fn stage_worker_loop(
     let d = cfg.dim;
     let rms_eps = cfg.norm_eps.unwrap_or(1e-5) as f32;
     let is_last_stage = stage.stage_idx + 1 == stage.num_stages;
+    // Exact midpoint stage (slot 38 exit = 21/40 blocks): Stage 0 for 2x PP2, Stage 1 for PP4
+    let is_mid_stage = stage.num_stages >= 2 && stage.stage_idx + 1 == (stage.num_stages / 2);
+    // Lazily allocated CPU staging buffer for last_stage JEPA final-hidden D2H (0 bytes when off)
+    let mut jepa_fin_buf: Vec<u16> = Vec::new();
     // Pinned host staging buffer (256 bytes = 64 i32s):
     // [0..2]=past_len[2], [2..4]=prev_accept[2], [4..20]=tokens[16],
     // [20..36]=argmax_out[16], [36..44]=mtp_past[8]
@@ -2735,6 +3178,31 @@ fn stage_worker_loop(
                             }
                         }
                         stage.stream.sync()
+                    });
+                let _ = reply.send(res);
+            }
+            StageMsg::SaveMtpLastH { slot_id, reply } => {
+                let res = set_device(stage.dev)
+                    .and_then(|_| stage.stream.activate())
+                    .and_then(|_| {
+                        if is_last_stage {
+                            if let (Some(fh), Some(ms)) =
+                                (stage.d_final_h.as_ref(), stage.mtp_slots.get(slot_id))
+                            {
+                                check(
+                                    unsafe {
+                                        breadgin_memcpy_d2d_async(
+                                            ms.h_last_target.ptr,
+                                            fh.ptr,
+                                            d * 2,
+                                        )
+                                    },
+                                    "nc_save_mtp_last_h",
+                                )?;
+                                stage.stream.sync()?;
+                            }
+                        }
+                        Ok(())
                     });
                 let _ = reply.send(res);
             }
@@ -2991,6 +3459,15 @@ fn stage_worker_loop(
                             "nc_v_d2h",
                         )?;
                         stage.stream.sync()?;
+                        if is_mid_stage && jepa_taps[slot_id].is_decode_active() {
+                            let raw_u16 = unsafe {
+                                std::slice::from_raw_parts(
+                                    nlink.bufs[buf_idx].ptr as *const u16,
+                                    s * h_res * d,
+                                )
+                            };
+                            jepa_taps[slot_id].write_decode_mid_wide_bf16(raw_u16, s, h_res);
+                        }
                         telemetry.stages[stage.tel_stage_idx]
                             .last_step_us
                             .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -3004,6 +3481,29 @@ fn stage_worker_loop(
                             "nc_v_argmax_d2h",
                         )?;
                         stage.stream.sync()?;
+                        if jepa_taps[slot_id].is_decode_active() {
+                            let fh_ptr = stage
+                                .mtp_slots
+                                .get(slot_id)
+                                .map(|ms| ms.h_verify.ptr)
+                                .unwrap_or_else(|| stage.d_final_h.as_ref().unwrap().ptr);
+                            let n_u16 = s * d;
+                            if jepa_fin_buf.len() < n_u16 {
+                                jepa_fin_buf.resize(n_u16, 0);
+                            }
+                            check(
+                                unsafe {
+                                    breadgin_memcpy_d2h_async(
+                                        jepa_fin_buf.as_mut_ptr() as *mut _,
+                                        fh_ptr,
+                                        n_u16 * 2,
+                                    )
+                                },
+                                "nc_v_jepa_fin_d2h",
+                            )?;
+                            stage.stream.sync()?;
+                            jepa_taps[slot_id].write_decode_fin_bf16(&jepa_fin_buf[..n_u16], s);
+                        }
                         // Release prev_link right after sync so Stage 2 can immediately proceed while we draft!
                         if got_prev {
                             prev_link.as_ref().unwrap().release_read(buf_idx);
@@ -3042,6 +3542,29 @@ fn stage_worker_loop(
                             &h_scalars,
                             &cfg,
                         )?;
+                        if jepa_taps[slot_id].is_decode_active() {
+                            let fh_ptr = stage
+                                .mtp_slots
+                                .get(slot_id)
+                                .map(|ms| ms.h_verify.ptr)
+                                .unwrap_or_else(|| stage.d_final_h.as_ref().unwrap().ptr);
+                            let n_u16 = s * d;
+                            if jepa_fin_buf.len() < n_u16 {
+                                jepa_fin_buf.resize(n_u16, 0);
+                            }
+                            check(
+                                unsafe {
+                                    breadgin_memcpy_d2h_async(
+                                        jepa_fin_buf.as_mut_ptr() as *mut _,
+                                        fh_ptr,
+                                        n_u16 * 2,
+                                    )
+                                },
+                                "nc_vs_jepa_fin_d2h",
+                            )?;
+                            stage.stream.sync()?;
+                            jepa_taps[slot_id].write_decode_fin_bf16(&jepa_fin_buf[..n_u16], s);
+                        }
                         if got_prev {
                             prev_link.as_ref().unwrap().release_read(buf_idx);
                             got_prev = false;
@@ -3343,6 +3866,24 @@ fn stage_worker_loop(
                             "nc_b2_d2h",
                         )?;
                         stage.stream.sync()?;
+                        if is_mid_stage {
+                            let row_u16 = s_each * h_res * d;
+                            let raw_all = unsafe {
+                                std::slice::from_raw_parts(
+                                    nlink.bufs[buf_idx].ptr as *const u16,
+                                    2 * row_u16,
+                                )
+                            };
+                            for bi in 0..2 {
+                                if jepa_taps[slot_ids[bi]].is_decode_active() {
+                                    jepa_taps[slot_ids[bi]].write_decode_mid_wide_bf16(
+                                        &raw_all[bi * row_u16..(bi + 1) * row_u16],
+                                        s_each,
+                                        h_res,
+                                    );
+                                }
+                            }
+                        }
                         telemetry.stages[stage.tel_stage_idx]
                             .last_step_us
                             .store(t_st.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -3356,6 +3897,35 @@ fn stage_worker_loop(
                             "nc_b2_argmax_d2h",
                         )?;
                         stage.stream.sync()?;
+                        if jepa_taps[slot_ids[0]].is_decode_active()
+                            || jepa_taps[slot_ids[1]].is_decode_active()
+                        {
+                            let fh = stage.d_final_h.as_ref().unwrap();
+                            let n_u16 = s_total * d;
+                            if jepa_fin_buf.len() < n_u16 {
+                                jepa_fin_buf.resize(n_u16, 0);
+                            }
+                            check(
+                                unsafe {
+                                    breadgin_memcpy_d2h_async(
+                                        jepa_fin_buf.as_mut_ptr() as *mut _,
+                                        fh.ptr,
+                                        n_u16 * 2,
+                                    )
+                                },
+                                "nc_b2_jepa_fin_d2h",
+                            )?;
+                            stage.stream.sync()?;
+                            let each_u16 = s_each * d;
+                            for bi in 0..2 {
+                                if jepa_taps[slot_ids[bi]].is_decode_active() {
+                                    jepa_taps[slot_ids[bi]].write_decode_fin_bf16(
+                                        &jepa_fin_buf[bi * each_u16..(bi + 1) * each_u16],
+                                        s_each,
+                                    );
+                                }
+                            }
+                        }
                         if got_prev {
                             prev_link.as_ref().unwrap().release_read(buf_idx);
                             got_prev = false;
@@ -3434,6 +4004,35 @@ fn stage_worker_loop(
                         if got_prev {
                             prev_link.as_ref().unwrap().release_read(buf_idx);
                             got_prev = false;
+                        }
+                        if jepa_taps[slot_ids[0]].is_decode_active()
+                            || jepa_taps[slot_ids[1]].is_decode_active()
+                        {
+                            let fh = stage.d_final_h.as_ref().unwrap();
+                            let n_u16 = s_total * d;
+                            if jepa_fin_buf.len() < n_u16 {
+                                jepa_fin_buf.resize(n_u16, 0);
+                            }
+                            check(
+                                unsafe {
+                                    breadgin_memcpy_d2h_async(
+                                        jepa_fin_buf.as_mut_ptr() as *mut _,
+                                        fh.ptr,
+                                        n_u16 * 2,
+                                    )
+                                },
+                                "nc_b2s_jepa_fin_d2h",
+                            )?;
+                            stage.stream.sync()?;
+                            let each_u16 = s_each * d;
+                            for bi in 0..2 {
+                                if jepa_taps[slot_ids[bi]].is_decode_active() {
+                                    jepa_taps[slot_ids[bi]].write_decode_fin_bf16(
+                                        &jepa_fin_buf[bi * each_u16..(bi + 1) * each_u16],
+                                        s_each,
+                                    );
+                                }
+                            }
                         }
                         telemetry.stages[stage.tel_stage_idx]
                             .last_step_us
@@ -3744,8 +4343,53 @@ fn stage_worker_loop(
                                 "nc_stage_d2h",
                             )?;
                             stage.stream.sync()?;
+                            if is_mid_stage {
+                                if jepa_taps[slot_id].is_decode_active() {
+                                    let raw_u16 = unsafe {
+                                        std::slice::from_raw_parts(
+                                            nlink.bufs[buf_idx].ptr as *const u16,
+                                            h_res * d,
+                                        )
+                                    };
+                                    jepa_taps[slot_id].write_decode_mid_wide_bf16(raw_u16, 1, h_res);
+                                }
+                                if let Some(col) = jepa_taps[slot_id].get_span_collector() {
+                                    let raw_u16 = unsafe {
+                                        std::slice::from_raw_parts(
+                                            nlink.bufs[buf_idx].ptr as *const u16,
+                                            h_res * d,
+                                        )
+                                    };
+                                    col.record_mid_wide_bf16(raw_u16, 1, h_res, past_len);
+                                }
+                            }
                             return Ok(StepOutput::None);
                         } else if need_argmax_graph {
+                            if jepa_taps[slot_id].is_decode_active()
+                                || jepa_taps[slot_id].is_span_active()
+                            {
+                                let fh = stage.d_final_h.as_ref().unwrap();
+                                if jepa_fin_buf.len() < d {
+                                    jepa_fin_buf.resize(d, 0);
+                                }
+                                check(
+                                    unsafe {
+                                        breadgin_memcpy_d2h_async(
+                                            jepa_fin_buf.as_mut_ptr() as *mut _,
+                                            fh.ptr,
+                                            d * 2,
+                                        )
+                                    },
+                                    "nc_s1_jepa_fin_d2h",
+                                )?;
+                                stage.stream.sync()?;
+                                if jepa_taps[slot_id].is_decode_active() {
+                                    jepa_taps[slot_id].write_decode_fin_bf16(&jepa_fin_buf[..d], 1);
+                                }
+                                if let Some(col) = jepa_taps[slot_id].get_span_collector() {
+                                    col.record_fin_bf16(&jepa_fin_buf[..d], 1, past_len);
+                                }
+                            }
                             if sync_mtp {
                                 if let Some(toks) = tokens.as_ref() {
                                     sync_mtp_after_target_chunk(&mut stage, slot_id, toks, past_len, &cfg)?;
@@ -3762,6 +4406,31 @@ fn stage_worker_loop(
                             let best_id = unsafe { *sc_ptr.add(2) };
                             return Ok(StepOutput::Argmax(best_id));
                         } else if let WantOutput::GpuSample(scfg) = want_output {
+                            if jepa_taps[slot_id].is_decode_active()
+                                || jepa_taps[slot_id].is_span_active()
+                            {
+                                let fh = stage.d_final_h.as_ref().unwrap();
+                                if jepa_fin_buf.len() < d {
+                                    jepa_fin_buf.resize(d, 0);
+                                }
+                                check(
+                                    unsafe {
+                                        breadgin_memcpy_d2h_async(
+                                            jepa_fin_buf.as_mut_ptr() as *mut _,
+                                            fh.ptr,
+                                            d * 2,
+                                        )
+                                    },
+                                    "nc_s1g_jepa_fin_d2h",
+                                )?;
+                                stage.stream.sync()?;
+                                if jepa_taps[slot_id].is_decode_active() {
+                                    jepa_taps[slot_id].write_decode_fin_bf16(&jepa_fin_buf[..d], 1);
+                                }
+                                if let Some(col) = jepa_taps[slot_id].get_span_collector() {
+                                    col.record_fin_bf16(&jepa_fin_buf[..d], 1, past_len);
+                                }
+                            }
                             if sync_mtp {
                                 if let Some(toks) = tokens.as_ref() {
                                     sync_mtp_after_target_chunk(&mut stage, slot_id, toks, past_len, &cfg)?;
@@ -3923,11 +4592,25 @@ fn stage_worker_loop(
                             "nc_stage_d2h",
                         )?;
                         stage.stream.sync()?;
+                        if is_mid_stage {
+                            if let Some(col) = jepa_taps[slot_id].get_span_collector() {
+                                let raw_u16 = unsafe {
+                                    std::slice::from_raw_parts(
+                                        nlink.bufs[buf_idx].ptr as *const u16,
+                                        s * h_res * d,
+                                    )
+                                };
+                                col.record_mid_wide_bf16(raw_u16, s, h_res, past_len);
+                            }
+                        }
                         Ok(StepOutput::None)
                     } else {
-                        // If MTP is enabled, read out ALL `s` tokens into d_final_h[0..s] so MTP KV
-                        // stays 100% synced across chunked prefill; otherwise read only the last token.
-                        if stage.mtp.is_some() && sync_mtp && tokens.is_some() {
+                        // If MTP sync OR JEPA span collection is active, read out ALL `s` tokens
+                        // into d_final_h[0..s] so both MTP KV and JEPA span pooling are 100% exact.
+                        let jepa_col = jepa_taps[slot_id].get_span_collector();
+                        let need_all_fh = (stage.mtp.is_some() && sync_mtp && tokens.is_some())
+                            || jepa_col.is_some();
+                        if need_all_fh {
                             {
                                 let readout = stage.readout_logit.as_ref().unwrap();
                                 let fnorm = stage.final_norm.as_ref().unwrap();
@@ -3948,8 +4631,29 @@ fn stage_worker_loop(
                                     "nc_final_readout_all",
                                 )?;
                             }
-                            let toks = tokens.as_ref().unwrap();
-                            sync_mtp_after_target_chunk(&mut stage, slot_id, toks, past_len, &cfg)?;
+                            if let Some(col) = jepa_col {
+                                let fh = stage.d_final_h.as_ref().unwrap();
+                                let n_u16 = s * d;
+                                if jepa_fin_buf.len() < n_u16 {
+                                    jepa_fin_buf.resize(n_u16, 0);
+                                }
+                                check(
+                                    unsafe {
+                                        breadgin_memcpy_d2h_async(
+                                            jepa_fin_buf.as_mut_ptr() as *mut _,
+                                            fh.ptr,
+                                            n_u16 * 2,
+                                        )
+                                    },
+                                    "nc_prefill_jepa_fin_d2h",
+                                )?;
+                                stage.stream.sync()?;
+                                col.record_fin_bf16(&jepa_fin_buf[..n_u16], s, past_len);
+                            }
+                            if stage.mtp.is_some() && sync_mtp && tokens.is_some() {
+                                let toks = tokens.as_ref().unwrap();
+                                sync_mtp_after_target_chunk(&mut stage, slot_id, toks, past_len, &cfg)?;
+                            }
                         }
 
                         match want_output {
@@ -3964,7 +4668,7 @@ fn stage_worker_loop(
                                 let out_w = stage.output_weight.as_ref().unwrap();
                                 let d_logits = stage.d_logits.as_ref().unwrap();
 
-                                let last_fh_ptr = if stage.mtp.is_some() && tokens.is_some() {
+                                let last_fh_ptr = if need_all_fh {
                                     unsafe { (fh.ptr as *const u8).add((s - 1) * d * 2) as *const _ }
                                 } else {
                                     let last_tok_ptr = unsafe {
