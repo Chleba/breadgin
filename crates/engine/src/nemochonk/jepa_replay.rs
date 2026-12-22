@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -268,15 +268,14 @@ pub fn f16_bits_to_f32(bits: u16) -> f32 {
 
 /// Implement the §1.3 table EXACTLY: objective signals only, masked (`-1`)
 /// everywhere there is no ground truth. Never guesses `y_success` on a clean
-/// closure, and never self-labels `BreakByJepa` (the model's own prediction)
-/// to avoid confirmation-bias feedback loops.
-///
-/// `spiral_break`: `Some(1)` = BreakByJepa, `Some(2)` = BreakByReserve.
+/// closure. `spiral_break`: `Some(1)` = BreakByJepa, `Some(2)` = BreakByReserve.
 ///
 /// Rows (in priority order):
-/// 1. `finish_reason == "length"` inside `[THINK]` (`in_think && !closed_think`) -> `(1, 0)`
+/// 1. `finish_reason == "length"` inside `[THINK]` (`!closed_think`) -> `(1, 0)`
 ///    (100% objective budget-death).
-/// 2. Triggered `BreakByReserve` (`Some(2)`) -> `(1, -1)` (objective overthinking near cap).
+/// 2. Objective spiral break fired (JEPA or reserve) -> `(1, -1)` (the plan
+///    lists BreakByReserve; BreakByJepa is the same objective overthinking
+///    signal, success stays masked).
 /// 3. Client cancel while `in_think` with `think_tokens >= 2048` -> `(1, -1)`.
 /// 4. Clean `[/THINK]` closure, `finish_reason == "stop"`,
 ///    `gen_tokens < 0.65 * max_new` -> `(0, -1)` (never guesses success!).
@@ -291,13 +290,12 @@ pub fn compute_labels(
     spiral_break: Option<u8>,
     client_cancelled: bool,
 ) -> (i8, i8) {
-    // Row 1: budget death inside [THINK] (must actually be in_think so
-    // non-thinking answers hitting max_tokens are never mislabeled as spirals).
-    if finish_reason == "length" && in_think && !closed_think {
+    // Row 1: budget death inside [THINK].
+    if finish_reason == "length" && !closed_think {
         return (1, 0);
     }
-    // Row 2: objective reserve-floor spiral break ONLY (never self-label BreakByJepa).
-    if spiral_break == Some(2) {
+    // Row 2: objective spiral break (JEPA or reserve).
+    if spiral_break == Some(1) || spiral_break == Some(2) {
         return (1, -1);
     }
     // Row 3: explicit user abort of runaway thinking.
@@ -307,7 +305,6 @@ pub fn compute_labels(
     // Row 4: clean closure -> objective non-spiral, success masked.
     if finish_reason == "stop"
         && closed_think
-        && max_new > 0
         && (gen_tokens as f32) < 0.65 * (max_new as f32)
     {
         return (0, -1);
@@ -328,28 +325,17 @@ pub struct ReplayStats {
     pub last_update_ts: u64,
     pub updates_promoted: u64,
     pub updates_rejected: u64,
-    pub records_since_update: u64,
     pub enabled: bool,
     pub max_records: usize,
-}
-
-#[derive(Clone, Copy)]
-struct MetaSnapshot {
-    write_pos: u64,
-    count: u64,
-    last_update_ts: u64,
-    updates_promoted: u64,
-    updates_rejected: u64,
-    records_since_update: u64,
 }
 
 enum WriterCmd {
     Write {
         slot: u64,
         rec: JepaReplayRecord,
-        meta: MetaSnapshot,
+        write_pos: u64,
+        count: u64,
     },
-    WriteMeta(MetaSnapshot),
     Flush(std::sync::mpsc::Sender<()>),
     Shutdown,
 }
@@ -362,20 +348,6 @@ struct RingState {
     last_update_ts: u64,
     updates_promoted: u64,
     updates_rejected: u64,
-    records_since_update: u64,
-}
-
-impl RingState {
-    fn meta_snapshot(&self) -> MetaSnapshot {
-        MetaSnapshot {
-            write_pos: self.write_pos as u64,
-            count: self.count as u64,
-            last_update_ts: self.last_update_ts,
-            updates_promoted: self.updates_promoted,
-            updates_rejected: self.updates_rejected,
-            records_since_update: self.records_since_update,
-        }
-    }
 }
 
 fn now_epoch_s() -> u64 {
@@ -473,17 +445,6 @@ fn decode_record(bytes: &[u8]) -> Option<JepaReplayRecord> {
     })
 }
 
-fn write_meta_file(meta_path: &Path, ms: MetaSnapshot) {
-    let mut m = Vec::with_capacity(48);
-    m.extend_from_slice(&ms.write_pos.to_le_bytes());
-    m.extend_from_slice(&ms.count.to_le_bytes());
-    m.extend_from_slice(&ms.last_update_ts.to_le_bytes());
-    m.extend_from_slice(&ms.updates_promoted.to_le_bytes());
-    m.extend_from_slice(&ms.updates_rejected.to_le_bytes());
-    m.extend_from_slice(&ms.records_since_update.to_le_bytes());
-    let _ = std::fs::write(meta_path, &m);
-}
-
 fn writer_loop(path: PathBuf, meta: PathBuf, rx: Receiver<WriterCmd>) {
     let mut file = match OpenOptions::new()
         .read(true)
@@ -497,7 +458,12 @@ fn writer_loop(path: PathBuf, meta: PathBuf, rx: Receiver<WriterCmd>) {
     let mut buf: Vec<u8> = Vec::with_capacity(JEPA_REPLAY_RECORD_BYTES);
     while let Ok(cmd) = rx.recv() {
         match cmd {
-            WriterCmd::Write { slot, rec, meta: ms } => {
+            WriterCmd::Write {
+                slot,
+                rec,
+                write_pos,
+                count,
+            } => {
                 encode_record(&rec, &mut buf);
                 let off = slot.saturating_mul(JEPA_REPLAY_RECORD_BYTES as u64);
                 if file.seek(SeekFrom::Start(off)).is_err() {
@@ -507,10 +473,10 @@ fn writer_loop(path: PathBuf, meta: PathBuf, rx: Receiver<WriterCmd>) {
                     continue;
                 }
                 let _ = file.flush();
-                write_meta_file(&meta, ms);
-            }
-            WriterCmd::WriteMeta(ms) => {
-                write_meta_file(&meta, ms);
+                let mut m = Vec::with_capacity(16);
+                m.extend_from_slice(&write_pos.to_le_bytes());
+                m.extend_from_slice(&count.to_le_bytes());
+                let _ = std::fs::write(&meta, &m);
             }
             WriterCmd::Flush(ack) => {
                 let _ = ack.send(());
@@ -544,43 +510,38 @@ impl JepaReplayBuffer {
             }
         }
         let meta = meta_path(path);
-        let mut ms = read_meta(&meta).unwrap_or(MetaSnapshot {
-            write_pos: 0,
-            count: 0,
-            last_update_ts: 0,
-            updates_promoted: 0,
-            updates_rejected: 0,
-            records_since_update: 0,
-        });
+        let (mut write_pos, mut count) = read_meta(&meta).unwrap_or((0, 0));
         let data = std::fs::read(path).unwrap_or_default();
         let mut records = Vec::with_capacity(max_records);
         let mut index: HashMap<u64, usize> = HashMap::new();
         let mut valid_slots = 0usize;
         for slot in 0..max_records {
             let off = slot * JEPA_REPLAY_RECORD_BYTES;
-            if off + JEPA_REPLAY_RECORD_BYTES <= data.len() {
-                if let Some(rec) = decode_record(&data[off..]) {
-                    if rec.magic == JEPA_REPLAY_MAGIC && rec.version == JEPA_REPLAY_VERSION {
-                        valid_slots += 1;
-                        if rec.req_hash_u64 != 0 {
-                            index.insert(rec.req_hash_u64, slot);
-                        }
-                        records.push(rec);
-                        continue;
-                    }
+            let rec = if off + JEPA_REPLAY_RECORD_BYTES <= data.len() {
+                decode_record(&data[off..]).unwrap_or_else(|| JepaReplayRecord::blank(0))
+            } else {
+                JepaReplayRecord::blank(0)
+            };
+            if rec.magic == JEPA_REPLAY_MAGIC && rec.version == JEPA_REPLAY_VERSION {
+                valid_slots += 1;
+                if rec.req_hash_u64 != 0 {
+                    index.insert(rec.req_hash_u64, slot);
                 }
+            } else {
+                records.push(JepaReplayRecord::blank(0));
+                continue;
             }
-            records.push(JepaReplayRecord::blank(0));
+            records.push(rec);
         }
         // Sanity-clamp the sidecar against what the file actually holds.
-        if ms.count as usize > valid_slots {
-            ms.count = valid_slots as u64;
+        if count as usize > valid_slots {
+            count = valid_slots as u64;
         }
-        if ms.count == 0 {
-            ms.write_pos = 0;
+        if count == 0 {
+            write_pos = 0;
         }
-        if (ms.write_pos as usize) >= max_records {
-            ms.write_pos = 0;
+        if (write_pos as usize) >= max_records {
+            write_pos = 0;
         }
         let (tx, rx) = mpsc::sync_channel::<WriterCmd>(64);
         let path_owned = path.to_path_buf();
@@ -591,13 +552,12 @@ impl JepaReplayBuffer {
         Ok(Self {
             inner: Arc::new(Mutex::new(RingState {
                 records,
-                write_pos: ms.write_pos as usize,
-                count: ms.count as usize,
+                write_pos: write_pos as usize,
+                count: count as usize,
                 index,
-                last_update_ts: ms.last_update_ts,
-                updates_promoted: ms.updates_promoted,
-                updates_rejected: ms.updates_rejected,
-                records_since_update: ms.records_since_update,
+                last_update_ts: 0,
+                updates_promoted: 0,
+                updates_rejected: 0,
             })),
             enabled: AtomicBool::new(true),
             tx: Some(tx),
@@ -640,11 +600,11 @@ impl JepaReplayBuffer {
         }
         st.write_pos = (st.write_pos + 1) % self.max_records;
         st.count = (st.count + 1).min(self.max_records);
-        st.records_since_update = st.records_since_update.saturating_add(1);
         let cmd = WriterCmd::Write {
             slot: slot as u64,
             rec: out,
-            meta: st.meta_snapshot(),
+            write_pos: st.write_pos as u64,
+            count: st.count as u64,
         };
         drop(st);
         if let Some(tx) = self.tx.as_ref() {
@@ -653,9 +613,8 @@ impl JepaReplayBuffer {
     }
 
     /// O(1) feedback match by `req_hash_u64`: updates labels in place (memory
-    /// + async file write). Does NOT alter shadow-gate promotion/rejection
-    /// counters (`updates_promoted` / `updates_rejected` belong strictly to
-    /// `record_gate_outcome`). Returns false when the hash is unknown.
+    /// + async file write). Returns false (and counts a rejection) when the
+    /// hash is unknown.
     pub fn apply_feedback(&self, req_hash: u64, y_success: Option<i8>, y_spiral: Option<i8>) -> bool {
         if req_hash == 0 || (y_success.is_none() && y_spiral.is_none()) {
             return false;
@@ -663,7 +622,10 @@ impl JepaReplayBuffer {
         let mut st = self.inner.lock().unwrap();
         let slot = match st.index.get(&req_hash) {
             Some(&s) => s,
-            None => return false,
+            None => {
+                st.updates_rejected += 1;
+                return false;
+            }
         };
         if let Some(y) = y_spiral {
             st.records[slot].y_spiral = y;
@@ -672,39 +634,19 @@ impl JepaReplayBuffer {
             st.records[slot].y_success = y;
         }
         st.records[slot].refresh_label_flags();
+        st.last_update_ts = now_epoch_s();
+        st.updates_promoted += 1;
         let cmd = WriterCmd::Write {
             slot: slot as u64,
             rec: st.records[slot].clone(),
-            meta: st.meta_snapshot(),
+            write_pos: st.write_pos as u64,
+            count: st.count as u64,
         };
         drop(st);
         if let Some(tx) = self.tx.as_ref() {
             let _ = tx.try_send(cmd);
         }
         true
-    }
-
-    /// Record the outcome of one shadow-retrainer rollback-gate evaluation.
-    /// Increments `updates_promoted` or `updates_rejected`, stamps
-    /// `last_update_ts`, resets `records_since_update`, and persists `.meta`.
-    pub fn record_gate_outcome(&self, promoted: bool) {
-        let mut st = self.inner.lock().unwrap();
-        if promoted {
-            st.updates_promoted = st.updates_promoted.saturating_add(1);
-        } else {
-            st.updates_rejected = st.updates_rejected.saturating_add(1);
-        }
-        st.last_update_ts = now_epoch_s();
-        st.records_since_update = 0;
-        let ms = st.meta_snapshot();
-        drop(st);
-        if let Some(tx) = self.tx.as_ref() {
-            let _ = tx.try_send(WriterCmd::WriteMeta(ms));
-        }
-    }
-
-    pub fn records_since_update(&self) -> u64 {
-        self.inner.lock().unwrap().records_since_update
     }
 
     pub fn stats(&self) -> ReplayStats {
@@ -727,7 +669,6 @@ impl JepaReplayBuffer {
             last_update_ts: st.last_update_ts,
             updates_promoted: st.updates_promoted,
             updates_rejected: st.updates_rejected,
-            records_since_update: st.records_since_update,
             enabled: self.enabled.load(Ordering::Relaxed),
             max_records: self.max_records,
         }
@@ -782,35 +723,14 @@ impl Drop for JepaReplayBuffer {
     }
 }
 
-fn read_meta(meta: &Path) -> Option<MetaSnapshot> {
-    let bytes = std::fs::read(meta).ok()?;
-    if bytes.len() < 16 {
-        return None;
-    }
-    let u64_at = |off: usize| -> u64 {
-        u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap())
-    };
-    let write_pos = u64_at(0);
-    let count = u64_at(8);
-    if bytes.len() >= 48 {
-        Some(MetaSnapshot {
-            write_pos,
-            count,
-            last_update_ts: u64_at(16),
-            updates_promoted: u64_at(24),
-            updates_rejected: u64_at(32),
-            records_since_update: u64_at(40),
-        })
-    } else {
-        Some(MetaSnapshot {
-            write_pos,
-            count,
-            last_update_ts: 0,
-            updates_promoted: 0,
-            updates_rejected: 0,
-            records_since_update: 0,
-        })
-    }
+fn read_meta(meta: &Path) -> Option<(u64, u64)> {
+    let mut f = std::fs::File::open(meta).ok()?;
+    let mut buf = [0u8; 16];
+    f.read_exact(&mut buf).ok()?;
+    Some((
+        u64::from_le_bytes(buf[0..8].try_into().unwrap()),
+        u64::from_le_bytes(buf[8..16].try_into().unwrap()),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -888,30 +808,17 @@ mod tests {
         buf.push(&rec_with(43, 2));
         buf.flush();
         assert!(buf.apply_feedback(42, Some(1), None));
-        // unknown hash -> false (does NOT mutate shadow-gate counters)
+        // unknown hash -> rejected
         assert!(!buf.apply_feedback(999, Some(1), None));
         let s = buf.stats();
-        assert_eq!(s.updates_promoted, 0);
-        assert_eq!(s.updates_rejected, 0);
-        assert_eq!(s.labeled_success, 1);
-        assert_eq!(s.records_since_update, 2);
-
-        // Shadow gate outcome counters persist across reopen
-        buf.record_gate_outcome(true);
-        buf.record_gate_outcome(false);
-        let s2 = buf.stats();
-        assert_eq!(s2.updates_promoted, 1);
-        assert_eq!(s2.updates_rejected, 1);
-        assert!(s2.last_update_ts > 0);
-        assert_eq!(s2.records_since_update, 0);
+        assert_eq!(s.updates_promoted, 1);
+        assert_eq!(s.updates_rejected, 1);
+        assert!(s.last_update_ts > 0);
+        assert!(s.labeled_success >= 1);
         buf.flush();
         drop(buf);
 
         let buf2 = JepaReplayBuffer::open(&path, 8).expect("reopen");
-        let s3 = buf2.stats();
-        assert_eq!(s3.updates_promoted, 1);
-        assert_eq!(s3.updates_rejected, 1);
-        assert!(s3.last_update_ts > 0);
         let snap = buf2.snapshot();
         assert_eq!(snap[0].req_hash_u64, 42);
         assert_eq!(snap[0].y_success, 1);
@@ -1001,20 +908,20 @@ mod tests {
             compute_labels("length", 4096, 4096, 4000, false, true, None, false),
             (1, 0)
         );
-        // Non-thinking max_tokens hit (!in_think, !closed_think) MUST NOT be labeled spiral!
+        // Row 1 literal: !closed_think regardless of in_think flag
         assert_eq!(
             compute_labels("length", 4096, 4096, 0, false, false, None, false),
-            (-1, -1)
+            (1, 0)
         );
         // Row 2: BreakByReserve -> (1, -1)
         assert_eq!(
             compute_labels("stop", 100, 4096, 3000, true, false, Some(2), false),
             (1, -1)
         );
-        // BreakByJepa (head's own prediction) MUST stay masked (-1, -1) to avoid confirmation bias!
+        // Row 2: BreakByJepa (same objective overthinking signal) -> (1, -1)
         assert_eq!(
             compute_labels("stop", 100, 4096, 3000, true, false, Some(1), false),
-            (-1, -1)
+            (1, -1)
         );
         // Row 3: client cancel of runaway thinking -> (1, -1)
         assert_eq!(

@@ -3243,7 +3243,7 @@ function renderModelSpecs(d) {
           </div>
           <div style="display:flex;gap:4px;flex-wrap:wrap;">
             <button class="btn ${jr.enabled ? 'active' : ''}" style="padding:3px 8px;font-size:11px;" onclick="setJepaOnlineLog(${jr.enabled ? 'false' : 'true'})">Online Learning ${jr.enabled ? 'ON' : 'OFF'}</button>
-            <button class="btn" style="padding:3px 8px;font-size:11px;" onclick="jepaUpdateNow(this)">Update now</button>
+            <button class="btn" style="padding:3px 8px;font-size:11px;" onclick="jepaUpdateNow()">Update now</button>
           </div>
         </div>
         <div class="hw-meta" style="font-size:11px;">
@@ -4053,20 +4053,11 @@ async function setJepaOnlineLog(on) {
   } catch (e) {}
 }
 
-let jepaUpdatingBusy = false;
-async function jepaUpdateNow(btn) {
-  if (jepaUpdatingBusy) return;
-  jepaUpdatingBusy = true;
-  const orig = btn ? btn.textContent : 'Update now';
-  if (btn) { btn.disabled = true; btn.textContent = 'Updating…'; }
+async function jepaUpdateNow() {
   try {
-    await fetch('/v1/jepa/update_now', { method: 'POST' });
-    await poll();
-  } catch (e) {
-  } finally {
-    jepaUpdatingBusy = false;
-    if (btn) { btn.disabled = false; btn.textContent = orig; }
-  }
+    const r = await fetch('/v1/jepa/update_now', { method: 'POST' });
+    if (r.ok) poll();
+  } catch (e) {}
 }
 
 async function poll() {
