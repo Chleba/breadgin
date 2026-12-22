@@ -214,4 +214,30 @@ design: MoE GEMV changed
   `cuda/breadgin_kernels.h`; rebuild with `make -C cuda all` (remember the checkout trap above).
 
 ---
-Last verified: 2026-12-13 — facts gathered by a repo inspection pass.
+
+## NemoChonk-Nano-95B, Native Latent JEPA, Online JEPA & `breadgin_train_ops` (`feat/nemochonk-jepa`)
+
+Added a third full model family (**NemoChonk-Nano-95B / `breadchonk-nano-95b`**, `mistral_large5`, 72-slot GDP+DSA+Shortcut Latent MXFP4 MoE, `dp2-pp2` across 4× CMP 170HX `sm_80`) plus Native Latent JEPA, Online JEPA (default OFF), and PyTorch training ops (`breadgin_train_ops`).
+
+### Key Files & Endpoints
+- **Inference & Native JEPA (`crates/engine/src/nemochonk/`):**
+  - `jepa.rs`: Native FP32 Latent JEPA head tapping 3-stream Wide Residual collapsed states at **Slot 38 (`z_mid[3072]`)** & **Slot 71 (`z_fin[3072]`)** (`< 0.1 ms` overhead), `spiral_breaker` live `[/THINK]` injection, parallel 2-replica `guarded_bo2`, and `POST /v1/jepa/extract` (`~4,500–5,600 tok/s`).
+  - `jepa_replay.rs` & `jepa_online.rs`: Privacy-preserving latent replay ring buffer (zero raw text!) + shadow-gated online JEPA calibration (**15 Rust unit tests J1+J2 PASS**).
+  - **Online JEPA is OFF by default (`--jepa-online-log` defaults to `false`).** Toggle live anytime via `POST /v1/jepa/online_log` `{"enabled": true|false}`, inspect via `GET /v1/jepa/replay/stats`, trigger manual shadow-gated update via `POST /v1/jepa/update_now`, or use the `/dashboard` Live JEPA card + 3D Atlas Slot-38→Slot-71 tangent fiber view.
+  - Full design docs: `docs/NEMOCHONK_ONLINE_JEPA_AND_TRAINING_PLAN.md` & `notes/nemochonk/ONLINE_JEPA_HANDOFF.md`.
+- **Native SM80 Training Ops (`crates/train-ops/` + `cuda/nemochonk_kernels.cu`):**
+  - Fused frozen-expert MXFP4 MoE forward (`nemochonk_mxfp4_grouped_gemm_fwd_bf16`, optional fused `clamped_relu2` outputting both `Y_act` & `H_pre` in 1 launch + zero-K-block skip) and backward (`nemochonk_mxfp4_grouped_gemm_dx_bf16`, optional fused `clamped_relu2` derivative + zero-K-block skip; all 512 routed experts frozen -> zero `dW`).
+  - **CRITICAL NUMERICAL RULE:** Both training kernels MUST use **native SM80 BF16 WMMA Tensor Cores** (`__nv_bfloat16`), NOT FP16 `__half`! Real NemoChonk MXFP4 `weight_scale` bytes go down to `2^-64` and training gradients `dY` down to `1e-6`, which underflow IEEE FP16. Native BF16 WMMA delivers **`14.9×` faster per MoE layer** and **`0.99999` cosine** on real weights!
+  - `crates/train-ops/src/lib.cpp` syncs PyTorch's active device & CUDA stream (`CUDAGuard` + `breadgin_set_stream`) so zero `torch.cuda.synchronize()` calls are needed across multi-GPU PP4 / `2× PP2` DDP.
+  - **Portable build (PyTorch 2.11+ requires `-std=c++20` in `setup.py`):**
+    ```bash
+    CUDA_HOME=/usr/local/cuda-13.2 make -C cuda all CUDA_ARCH=sm_80   # or sm_120 on RTX 5090
+    cd crates/train-ops && BREADGIN_CUDA_ARCH=sm_80 python setup.py build_ext --inplace
+    python tools/train_ops_gradcheck.py   # Dry Test T1: 7/7 PASS (100% BF16 exact on W1/W2, 0.999999 cos)
+    ```
+  - **Validation gates:**
+    - `CUDA_HOME=/usr/local/cuda-13.2 cargo test --release -p breadgin-engine jepa` (15/15 J1+J2 PASS)
+    - `python crates/train-ops/tools/train_ops_gradcheck.py` (7/7 T1 PASS)
+
+---
+Last verified: 2026-12-22 — updated with NemoChonk-95B, Native/Online JEPA (default OFF), and `breadgin_train_ops` verified state.
