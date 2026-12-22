@@ -25,6 +25,7 @@ use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -433,6 +434,7 @@ fn read_tensor_f32(
 }
 
 /// Loaded native Rust `NemoChonkJepaHead` (exact FP32 parity with PyTorch `NemoChonkJepaHead`).
+#[derive(Clone)]
 pub struct JepaHead {
     pub dir: PathBuf,
     pub config: JepaConfig,
@@ -573,9 +575,10 @@ impl JepaHead {
         })
     }
 
-    /// Run exact Bilinear Tangent JEPA + Verifier/Spiral forward pass on CPU (`<0.2 ms`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn score(
+    /// Build the joint feature vector `[5*H + 9]` plus the scalar geometry terms
+    /// (frozen encoders + bilinear tangent fiber predictors). Shared by `score`
+    /// and the online shadow micro-trainer (`jepa_online`).
+    pub fn build_features(
         &self,
         z_prompt_mid: &[f32],
         z_prompt_fin: &[f32],
@@ -585,11 +588,10 @@ impl JepaHead {
         z_win_fin: &[f32],
         think_tokens: usize,
         max_new: usize,
-    ) -> JepaScore {
+    ) -> JepaFeatures {
         let d = self.config.hidden_size;
         let h = self.config.latent_dim;
         let r = self.config.fiber_rank;
-        let m = self.config.mlp_hidden;
 
         let mut pm = vec![0.0f32; d];
         let mut pf = vec![0.0f32; d];
@@ -694,8 +696,43 @@ impl JepaHead {
         feat.push(frac_budget);
         feat.push(log_think);
 
+        JepaFeatures {
+            feat,
+            tangent_margin,
+            e_pos,
+            e_neg,
+            cos_win_mid,
+            cos_win_fin,
+            cos_prompt_mid,
+            cos_prompt_fin,
+        }
+    }
+
+    /// Run exact Bilinear Tangent JEPA + Verifier/Spiral forward pass on CPU (`<0.2 ms`).
+    pub fn score(
+        &self,
+        z_prompt_mid: &[f32],
+        z_prompt_fin: &[f32],
+        z_think_mid: &[f32],
+        z_think_fin: &[f32],
+        z_win_mid: &[f32],
+        z_win_fin: &[f32],
+        think_tokens: usize,
+        max_new: usize,
+    ) -> JepaScore {
+        let m = self.config.mlp_hidden;
+        let f = self.build_features(
+            z_prompt_mid,
+            z_prompt_fin,
+            z_think_mid,
+            z_think_fin,
+            z_win_mid,
+            z_win_fin,
+            think_tokens,
+            max_new,
+        );
         let mut h1 = vec![0.0f32; m];
-        self.mlp1.forward(&feat, &mut h1);
+        self.mlp1.forward(&f.feat, &mut h1);
         for v in h1.iter_mut() {
             *v = silu_f32(*v);
         }
@@ -705,14 +742,147 @@ impl JepaHead {
         JepaScore {
             p_success: sigmoid_f32(logits[0]),
             p_spiral: sigmoid_f32(logits[1]),
-            tangent_margin,
-            e_pos,
-            e_neg,
-            cos_win_mid,
-            cos_win_fin,
+            tangent_margin: f.tangent_margin,
+            e_pos: f.e_pos,
+            e_neg: f.e_neg,
+            cos_win_mid: f.cos_win_mid,
+            cos_win_fin: f.cos_win_fin,
             think_tokens,
         }
     }
+
+    /// Clone out the trainable joint-MLP weights (mlp1 + head_out) for the
+    /// online shadow micro-trainer.
+    pub fn mlp_params(&self) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        (
+            self.mlp1.weight.clone(),
+            self.mlp1.bias.clone(),
+            self.head_out.weight.clone(),
+            self.head_out.bias.clone(),
+        )
+    }
+
+    /// Write trained joint-MLP weights back (shape-checked).
+    pub fn set_mlp_params(
+        &mut self,
+        mlp1_w: &[f32],
+        mlp1_b: &[f32],
+        head_w: &[f32],
+        head_b: &[f32],
+    ) -> Result<(), String> {
+        let m = self.config.mlp_hidden;
+        let feat_dim = 5 * self.config.latent_dim + 9;
+        if mlp1_w.len() != m * feat_dim || mlp1_b.len() != m {
+            return Err("set_mlp_params: mlp1 shape mismatch".to_string());
+        }
+        if head_w.len() != 2 * m || head_b.len() != 2 {
+            return Err("set_mlp_params: head_out shape mismatch".to_string());
+        }
+        self.mlp1.weight.copy_from_slice(mlp1_w);
+        self.mlp1.bias.copy_from_slice(mlp1_b);
+        self.head_out.weight.copy_from_slice(head_w);
+        self.head_out.bias.copy_from_slice(head_b);
+        Ok(())
+    }
+
+    /// Serialize every head tensor back to standard safetensors at `path`
+    /// (used by the online shadow trainer to write candidate heads).
+    pub fn save_safetensors_to(&self, path: &Path) -> Result<(), String> {
+        let h = self.config.latent_dim;
+        let d = self.config.hidden_size;
+        let r = self.config.fiber_rank;
+        let m = self.config.mlp_hidden;
+        let specs: Vec<(&str, Vec<usize>, Vec<f32>)> = vec![
+            ("proj_mid.weight", vec![h, d], self.proj_mid.weight.clone()),
+            ("proj_mid.bias", vec![h], self.proj_mid.bias.clone()),
+            ("ln_mid.weight", vec![h], self.ln_mid.weight.clone()),
+            ("ln_mid.bias", vec![h], self.ln_mid.bias.clone()),
+            ("proj_fin.weight", vec![h, d], self.proj_fin.weight.clone()),
+            ("proj_fin.bias", vec![h], self.proj_fin.bias.clone()),
+            ("ln_fin.weight", vec![h], self.ln_fin.weight.clone()),
+            ("ln_fin.bias", vec![h], self.ln_fin.bias.clone()),
+            ("u_pos.weight", vec![r, h], self.u_pos.weight.clone()),
+            ("u_pos.bias", vec![r], self.u_pos.bias.clone()),
+            ("v_pos.weight", vec![r, h], self.v_pos.weight.clone()),
+            ("v_pos.bias", vec![r], self.v_pos.bias.clone()),
+            ("w_pred_pos.weight", vec![h, r], self.w_pred_pos.weight.clone()),
+            ("w_pred_pos.bias", vec![h], self.w_pred_pos.bias.clone()),
+            ("w_skip_pos.weight", vec![h, h], self.w_skip_pos.weight.clone()),
+            ("u_neg.weight", vec![r, h], self.u_neg.weight.clone()),
+            ("u_neg.bias", vec![r], self.u_neg.bias.clone()),
+            ("v_neg.weight", vec![r, h], self.v_neg.weight.clone()),
+            ("v_neg.bias", vec![r], self.v_neg.bias.clone()),
+            ("w_pred_neg.weight", vec![h, r], self.w_pred_neg.weight.clone()),
+            ("w_pred_neg.bias", vec![h], self.w_pred_neg.bias.clone()),
+            ("w_skip_neg.weight", vec![h, h], self.w_skip_neg.weight.clone()),
+            ("mlp1.weight", vec![m, 5 * h + 9], self.mlp1.weight.clone()),
+            ("mlp1.bias", vec![m], self.mlp1.bias.clone()),
+            ("head_out.weight", vec![2, m], self.head_out.weight.clone()),
+            ("head_out.bias", vec![2], self.head_out.bias.clone()),
+        ];
+        write_f32_safetensors(path, &specs)
+    }
+
+    /// Save the full head (safetensors + config JSON) into `dir`.
+    pub fn save_to(&self, dir: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {}", dir.display(), e))?;
+        self.save_safetensors_to(&dir.join("jepa_head.safetensors"))?;
+        let cfg_path = dir.join("jepa_config.json");
+        if self.dir.join("jepa_config.json").is_file() {
+            std::fs::copy(self.dir.join("jepa_config.json"), &cfg_path)
+                .map_err(|e| format!("copy config: {}", e))?;
+        }
+        Ok(())
+    }
+}
+
+/// Feature bundle returned by `JepaHead::build_features`.
+pub struct JepaFeatures {
+    pub feat: Vec<f32>,
+    pub tangent_margin: f32,
+    pub e_pos: f32,
+    pub e_neg: f32,
+    pub cos_win_mid: f32,
+    pub cos_win_fin: f32,
+    pub cos_prompt_mid: f32,
+    pub cos_prompt_fin: f32,
+}
+
+/// Write `(name, shape, f32 values)` tensors as standard safetensors.
+pub fn write_f32_safetensors(
+    path: &Path,
+    specs: &[(&str, Vec<usize>, Vec<f32>)],
+) -> Result<(), String> {
+    let mut header_map = serde_json::Map::new();
+    let mut blob: Vec<u8> = Vec::new();
+    for (name, shape, vals) in specs {
+        let start = blob.len();
+        for v in vals {
+            blob.extend_from_slice(&v.to_le_bytes());
+        }
+        let end = blob.len();
+        header_map.insert(
+            name.to_string(),
+            serde_json::json!({
+                "dtype": "F32",
+                "shape": shape,
+                "data_offsets": [start, end],
+            }),
+        );
+    }
+    let hdr_bytes = serde_json::to_vec(&serde_json::Value::Object(header_map))
+        .map_err(|e| format!("header json: {}", e))?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create dir: {}", e))?;
+        }
+    }
+    let mut f = File::create(path).map_err(|e| format!("create {}: {}", path.display(), e))?;
+    f.write_all(&(hdr_bytes.len() as u64).to_le_bytes())
+        .map_err(|e| format!("write hdr len: {}", e))?;
+    f.write_all(&hdr_bytes).map_err(|e| format!("write hdr: {}", e))?;
+    f.write_all(&blob).map_err(|e| format!("write blob: {}", e))?;
+    Ok(())
 }
 
 /// Shared JEPA runtime holder (swappable via `/v1/jepa/load` & `/v1/jepa/unload`).
@@ -1140,6 +1310,19 @@ impl JepaDecodeTracker {
                 *w = oma * (*w) + a * v;
             }
         }
+    }
+
+    /// Mean-pooled replay snapshots `(z_think_mid, z_think_fin, z_win_mid, z_win_fin)`
+    /// for the privacy-preserving ring buffer (think sums divided by `think_tokens`).
+    pub fn latent_snapshots(&self) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        let inv = if self.think_tokens > 0 {
+            1.0 / (self.think_tokens as f32)
+        } else {
+            0.0
+        };
+        let z_tm: Vec<f32> = self.think_mid_sum.iter().map(|&v| v * inv).collect();
+        let z_tf: Vec<f32> = self.think_fin_sum.iter().map(|&v| v * inv).collect();
+        (z_tm, z_tf, self.win_mid.clone(), self.win_fin.clone())
     }
 
     /// Compute current `JepaScore` right now (used by `GuardedBo2` at checkpoint or periodic check).

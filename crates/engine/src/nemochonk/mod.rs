@@ -7,6 +7,8 @@ pub mod chat;
 pub mod config;
 pub mod cpu_oracle;
 pub mod jepa;
+pub mod jepa_online;
+pub mod jepa_replay;
 pub mod lora;
 pub mod model;
 pub mod pipeline;
