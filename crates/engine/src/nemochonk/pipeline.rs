@@ -2609,6 +2609,23 @@ impl NemoChonkPipeline {
                         accepted_drafts += pushed_this_step.saturating_sub(1);
 
                         if let Some((stop_k, reason)) = stopped_at {
+                            // Feed final step's emitted tokens & latents into JEPA tracker before
+                            // breaking so `closed_think` / `think_tokens` / `z_think_*` are exact.
+                            if let Some(tr) = jepa_tracker.as_mut() {
+                                let mut row_i = 0usize;
+                                let n_obs = pushed_this_step;
+                                if n_obs > 0 {
+                                    self.jepa_taps[sid].consume_decode_rows(n_obs, |m_row, f_row| {
+                                        tr.observe_token(emitted[row_i]);
+                                        tr.accumulate_latent(m_row, f_row);
+                                        row_i += 1;
+                                    });
+                                    while row_i < n_obs {
+                                        tr.observe_token(emitted[row_i]);
+                                        row_i += 1;
+                                    }
+                                }
+                            }
                             if client_cancelled && precomputed_next.is_some() {
                                 // Stage 3 already advanced MTP past_len for the full step -> invalidate prefix cache cleanly
                                 slot.cache_state.live_tokens.clear();

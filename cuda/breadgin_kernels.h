@@ -1171,6 +1171,18 @@ int nemochonk_spec_reject_sample_f32_dev(
     int S, int num_drafts, int V, float temp, float min_p, int top_k, float top_p,
     const uint64_t* d_seeds, int32_t* d_out_toks, int32_t* d_out_accepted);
 
+// Frozen-expert MXFP4 latent-MoE backward dX = dY @ W_e (Part 2A, no dW).
+// `h_sorted_bf16` may be null for pure transposed GEMM (W2 backward); when
+// non-null, fuses the clamped-ReLU^2 derivative in-register (W1 backward).
+int nemochonk_mxfp4_grouped_gemm_dx_bf16(
+    const void* dY_sorted_bf16,
+    const void* h_sorted_bf16,
+    const uint8_t* w_packed,
+    const uint8_t* w_scales,
+    const int32_t* csr_offsets,
+    void* dX_sorted_bf16,
+    int M, int E, int K, int N, float clamp_scale);
+
 #ifdef __cplusplus
 }
 #endif

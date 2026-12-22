@@ -2942,8 +2942,21 @@ function drawAtlas3D(dt) {
     }
 
     // 9. Native Latent JEPA Bilinear Tangent Fiber Arc (Midpoint Slot 38 -> JEPA Prism -> Final Slot 71)
-    if (d && d.jepa && layerCoords.length >= 2) {
-      const jepa = d.jepa;
+    // Completely hidden and non-reactive when JEPA is unloaded or set to `off`.
+    const jepa = (d && d.jepa) ? d.jepa : null;
+    const jepaLoaded = !!(jepa && jepa.loaded);
+    const jepaMode = (jepa && jepa.default_mode ? jepa.default_mode : 'off').toLowerCase();
+    const jepaActive = jepaLoaded && jepaMode !== 'off';
+    if (!jepaActive) {
+      if (atlasState.selectedObj && atlasState.selectedObj._key && atlasState.selectedObj._key.startsWith('jepa-')) {
+        atlasState.selectedObj = null;
+        refreshAtlasNarrator();
+      }
+      if (atlasState.hoveredObj && atlasState.hoveredObj._key && atlasState.hoveredObj._key.startsWith('jepa-')) {
+        atlasState.hoveredObj = null;
+      }
+    }
+    if (jepaActive && layerCoords.length >= 2) {
       const midEntry = layerCoords.find(c => c.l.layer_idx >= 36) || layerCoords[Math.floor(layerCoords.length / 2)];
       const finEntry = layerCoords[layerCoords.length - 1];
       const midX = midEntry.x;
@@ -2951,18 +2964,22 @@ function drawAtlas3D(dt) {
       const jepaX = (midX + finX) * 0.5;
       const jepaY = 3.55 + spread * 0.45;
       const jepaP = project3D(jepaX, jepaY, zCenter, cam, W, H, fov);
-      const jepaLoaded = !!jepa.loaded;
-      const jepaMode = (jepa.default_mode || 'off').toLowerCase();
-      const jepaActive = jepaLoaded && jepaMode !== 'off';
       const sc = jepa.last_score || null;
       const pSuc = sc ? Number(sc.p_success || 0) : 0;
       const pSpi = sc ? Number(sc.p_spiral || 0) : 0;
       const tMargin = sc ? Number(sc.tangent_margin || 0) : 0;
       const thresh = (jepa.config && jepa.config.spiral_thresh) ? jepa.config.spiral_thresh : 0.82;
-      const jepaHot = atlasState.simFlow || (jepaActive && (repActive || (jepa.checks_run || 0) > 0)) || ((jepa.extracts_run || 0) > 0 && repActive);
-      const jepaRgb = !jepaLoaded ? '129,140,248'
-        : (!jepaActive ? '99,102,241'
-        : (pSpi >= thresh ? '244,63,94' : (pSpi >= 0.5 ? '245,158,11' : '34,211,238')));
+      const promoCount = (d.jepa_replay && d.jepa_replay.updates_promoted) ? Number(d.jepa_replay.updates_promoted) : 0;
+      if (atlasState._lastJepaPromoCount === undefined) {
+        atlasState._lastJepaPromoCount = promoCount;
+      } else if (promoCount > atlasState._lastJepaPromoCount) {
+        atlasState._lastJepaPromoCount = promoCount;
+        atlasState._jepaPromoUntil = performance.now() + 4500;
+      }
+      const promoPulse = !!(atlasState._jepaPromoUntil && performance.now() < atlasState._jepaPromoUntil);
+      const jepaHot = atlasState.simFlow || repActive || promoPulse;
+      const jepaRgb = promoPulse ? '16,185,129'
+        : (pSpi >= thresh ? '244,63,94' : (pSpi >= 0.5 ? '245,158,11' : '34,211,238'));
 
       if (jepaP) {
         drawables.push({
@@ -3000,21 +3017,21 @@ function drawAtlas3D(dt) {
               }
             };
 
-            const arcAlpha = jepaHot ? 0.82 : (jepaLoaded ? 0.46 : 0.22);
-            const arcW = jepaHot ? 2.0 : (jepaLoaded ? 1.3 : 0.9);
+            const arcAlpha = jepaHot ? 0.82 : 0.46;
+            const arcW = jepaHot ? 2.0 : 1.3;
             drawArc(midX, 1.85, jepaX, jepaY, jepaY + 0.55, jepaRgb, arcAlpha, arcW, 1.0);
-            drawArc(jepaX, jepaY, finX, 1.85, jepaY + 0.55, jepaLoaded ? '16,185,129' : jepaRgb, arcAlpha, arcW, 1.0);
+            drawArc(jepaX, jepaY, finX, 1.85, jepaY + 0.55, '16,185,129', arcAlpha, arcW, 1.0);
 
             // JEPA Bilinear Tangent Octahedron / Diamond Node
-            const rNode = jepaActive ? 0.72 : 0.52;
+            const rNode = promoPulse ? 0.84 : 0.72;
             const nTop = project3D(jepaX, jepaY + rNode, zCenter, cam, W, H, fov);
             const nBot = project3D(jepaX, jepaY - rNode, zCenter, cam, W, H, fov);
             const nL = project3D(jepaX - rNode * 1.3, jepaY, zCenter, cam, W, H, fov);
             const nR = project3D(jepaX + rNode * 1.3, jepaY, zCenter, cam, W, H, fov);
             if (nTop && nBot && nL && nR) {
-              ctx.fillStyle = `rgba(${jepaRgb},${jepaActive ? 0.28 : 0.1})`;
-              ctx.strokeStyle = `rgba(${jepaRgb},${jepaActive ? 0.95 : 0.45})`;
-              ctx.lineWidth = (jepaActive ? 1.8 : 1.1) * dpr;
+              ctx.fillStyle = `rgba(${jepaRgb},${promoPulse ? 0.42 : 0.28})`;
+              ctx.strokeStyle = `rgba(${jepaRgb},0.95)`;
+              ctx.lineWidth = (promoPulse ? 2.4 : 1.8) * dpr;
               ctx.beginPath();
               ctx.moveTo(nTop.sx, nTop.sy); ctx.lineTo(nR.sx, nR.sy);
               ctx.lineTo(nBot.sx, nBot.sy); ctx.lineTo(nL.sx, nL.sy);
@@ -3025,13 +3042,13 @@ function drawAtlas3D(dt) {
             const pFinTop = project3D(finX, 1.85, zCenter, cam, W, H, fov);
             if (pMidTop) drawGlowDot(ctx, pMidTop.sx, pMidTop.sy, (jepaHot ? 6.5 : 3.5) * dpr, jepaRgb, jepaHot ? 0.95 : 0.45);
             if (pFinTop) drawGlowDot(ctx, pFinTop.sx, pFinTop.sy, (jepaHot ? 6.5 : 3.5) * dpr, '16,185,129', jepaHot ? 0.95 : 0.45);
-            if (jepaHot) drawGlowDot(ctx, jepaP.sx, jepaP.sy, 15 * dpr, jepaRgb, 0.92);
+            if (jepaHot) drawGlowDot(ctx, jepaP.sx, jepaP.sy, (promoPulse ? 20 : 15) * dpr, jepaRgb, 0.92);
             ctx.restore();
 
             if (rIdx === 0) {
-              const modeTxt = jepaLoaded ? jepaMode.toUpperCase() : 'TAP READY';
+              const modeTxt = promoPulse ? 'PROMOTED' : jepaMode.toUpperCase();
               const scTxt = sc ? ` · suc ${(pSuc * 100).toFixed(0)}% / spi ${(pSpi * 100).toFixed(0)}%` : '';
-              const pinCls = !jepaLoaded ? 'idle' : (pSpi >= thresh ? 'amber' : (jepaActive ? 'cyan' : 'idle'));
+              const pinCls = promoPulse ? 'emerald' : (pSpi >= thresh ? 'amber' : 'cyan');
               pins.push({ x: jepaP.sx / dpr, y: jepaP.sy / dpr - 20, cls: pinCls, text: `JEPA L38→L71 · ${modeTxt}${scTxt}` });
             }
           }
@@ -3041,7 +3058,7 @@ function drawAtlas3D(dt) {
           data: {
             _key: `jepa-${rIdx}`,
             meta: `REPLICA ${rIdx} · NATIVE LATENT JEPA (SLOT 38 → SLOT 71)`,
-            title: `Bilinear Tangent JEPA Head (${jepaLoaded ? jepaMode.toUpperCase() : 'UNLOADED · TAPS ARMED'})`,
+            title: `Bilinear Tangent JEPA Head (${jepaMode.toUpperCase()})`,
             desc: `Zero-overhead midpoint tap from XferLink pinned RAM (Slot 38 z_mid) + post-RMSNorm final tap (Slot 71 z_fin). Predicts success/spiral trajectory manifolds on CPU in <0.2 ms for SpiralBreaker [/THINK] injection & 2-replica Guarded-Bo2 pruning.`,
             fact: `Params: ${fmtNum(jepa.num_params || 0)} · Checks: ${fmtNum(jepa.checks_run || 0)} · Breaks: ${(jepa.spiral_breaks_jepa || 0)} JEPA / ${(jepa.spiral_breaks_reserve || 0)} rsv · Bo2 Prunes: ${fmtNum(jepa.bo2_prunes || 0)} · Extracts: ${fmtNum(jepa.extracts_run || 0)}${sc ? ` · Last margin: ${tMargin >= 0 ? '+' : ''}${tMargin.toFixed(3)}` : ''}${d.jepa_replay ? ` · Replay: ${fmtNum(d.jepa_replay.total_records || 0)}/${fmtNum(d.jepa_replay.max_records || 1500)}` : ''}`
           }
@@ -3226,7 +3243,7 @@ function renderModelSpecs(d) {
           </div>
           <div style="display:flex;gap:4px;flex-wrap:wrap;">
             <button class="btn ${jr.enabled ? 'active' : ''}" style="padding:3px 8px;font-size:11px;" onclick="setJepaOnlineLog(${jr.enabled ? 'false' : 'true'})">Online Learning ${jr.enabled ? 'ON' : 'OFF'}</button>
-            <button class="btn" style="padding:3px 8px;font-size:11px;" onclick="jepaUpdateNow()">Update now</button>
+            <button class="btn" style="padding:3px 8px;font-size:11px;" onclick="jepaUpdateNow(this)">Update now</button>
           </div>
         </div>
         <div class="hw-meta" style="font-size:11px;">
@@ -4036,11 +4053,20 @@ async function setJepaOnlineLog(on) {
   } catch (e) {}
 }
 
-async function jepaUpdateNow() {
+let jepaUpdatingBusy = false;
+async function jepaUpdateNow(btn) {
+  if (jepaUpdatingBusy) return;
+  jepaUpdatingBusy = true;
+  const orig = btn ? btn.textContent : 'Update now';
+  if (btn) { btn.disabled = true; btn.textContent = 'Updating…'; }
   try {
-    const r = await fetch('/v1/jepa/update_now', { method: 'POST' });
-    if (r.ok) poll();
-  } catch (e) {}
+    await fetch('/v1/jepa/update_now', { method: 'POST' });
+    await poll();
+  } catch (e) {
+  } finally {
+    jepaUpdatingBusy = false;
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
 }
 
 async function poll() {

@@ -7,7 +7,10 @@
 //   nemochonk_mxfp4_grouped_gemm_dx_bf16 — frozen-expert latent-MoE backward
 //   dX = dY @ W_e ONLY (all 512 routed MXFP4 experts are 100% frozen during
 //   RFT -> backward NEVER computes dW). Single transposed dequant-in-register
-//   FP16-WMMA kernel over CSR groups, launched on the breadgin stream (nc_stream()).
+//   native SM80 BF16-WMMA kernel over CSR groups, launched on the thread-local
+//   breadgin stream (nc_stream()). Using BF16 WMMA preserves full BF16 gradient
+//   dynamic range (1e-38..1e38) and represents every MXFP4 weight (E2M1 * UE8M0)
+//   bit-exactly without FP16 subnormal flushing or overflow.
 //
 //   Inputs (all device pointers):
 //     dY_sorted_bf16  [M, K] bf16 — grad wrt each CSR row's expert output.
@@ -3621,16 +3624,16 @@ extern "C" int nemochonk_moe_mxfp4_clamped_relu2_bf16(
 // ============================================================================
 
 // Natural-order OCP MX FP4 E2M1 decode: 8 nibbles (low -> high) into 4
-// __half2, scaled by the UE8M0 block scale `sc`. The backward dX GEMM
-// contracts ACROSS W rows (the reduction dim is the W row index, not the
-// within-row index), so the forward's pair04 within-row PRMT permutation does
-// not apply and a plain LUT decode is used instead.
-static __device__ __forceinline__ void nc_fp4_nib8_to_h2_natural(uint32_t w, float sc, __half2* dst) {
+// __nv_bfloat162, scaled by the UE8M0 block scale `sc`. Because E2M1 has 2
+// mantissa bits and UE8M0 has an 8-bit exponent, BF16 (7 mantissa bits, 8-bit
+// exponent) represents EVERY MXFP4 weight bit-exactly with zero underflow!
+static __device__ __forceinline__ void nc_fp4_nib8_to_bf162_natural(uint32_t w, float sc, __nv_bfloat162* dst) {
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         float a = c_nc_fp4_lut[w & 0xFu] * sc;
         float b = c_nc_fp4_lut[(w >> 4) & 0xFu] * sc;
-        dst[i] = __floats2half2_rn(a, b);
+        dst[i] = __floats2bfloat162_rn(a, b);
+        w >>= 8;
     }
 }
 
@@ -3647,8 +3650,8 @@ static __device__ __forceinline__ float nc_clamped_relu2_deriv(float h, float cl
 
 // CTA = 128 threads (4 warps), 16 CSR rows x 64 N-cols, K-tile = 32.
 // Grid: (N/64, E) — blockIdx.y = CSR group (= expert); rows looped in chunks
-// of 16. A = dY_eff [M, K] (bf16 in, derivative fused in-register, natural
-// FP16 order); B = W_e [K, N] MXFP4 (dequant-in-register, row_major WMMA
+// of 16. A = dY_eff [M, K] (BF16 in, derivative fused in-register);
+// B = W_e [K, N] MXFP4 (bit-exact BF16 dequant-in-register, row_major WMMA
 // fragment, ldm = 64); FP32 accumulation.
 __global__ void nc_mxfp4_dx_grouped_kernel(
     const __nv_bfloat16* __restrict__ dY_sorted,
@@ -3657,19 +3660,21 @@ __global__ void nc_mxfp4_dx_grouped_kernel(
     const uint8_t* __restrict__ w_scales,
     const int32_t* __restrict__ csr_offsets,
     __nv_bfloat16* __restrict__ dX_sorted,
-    int K, int N, float clamp_scale)
+    int M, int K, int N, float clamp_scale)
 {
     int e = blockIdx.y;
     int m_start = csr_offsets[e];
     int m_end = csr_offsets[e + 1];
+    if (m_start < 0) m_start = 0;
+    if (m_end > M) m_end = M;
     if (m_start >= m_end) return;
     int n0 = blockIdx.x * 64;
 
     int tid = threadIdx.x; // 0..127
     int warp = tid >> 5;
 
-    __shared__ __align__(16) __half s_A[16][32];
-    __shared__ __align__(16) __half s_B[32][64];
+    __shared__ __align__(16) __nv_bfloat16 s_A[16][32];
+    __shared__ __align__(16) __nv_bfloat16 s_B[32][64];
     __shared__ __align__(16) float s_C[16][64];
 
     using namespace nvcuda;
@@ -3680,7 +3685,7 @@ __global__ void nc_mxfp4_dx_grouped_kernel(
     int n_blk = N >> 5;
     const uint8_t* wp_e = w_packed + (size_t)e * (size_t)K * (size_t)half_n;
     const uint8_t* ws_e = w_scales + (size_t)e * (size_t)K * (size_t)n_blk;
-    float inv_cs = 1.0f / clamp_scale;
+    float inv_cs = (clamp_scale > 0.0f) ? (1.0f / clamp_scale) : 0.0f;
 
     for (int m0 = m_start; m0 < m_end; m0 += 16) {
         int m_len = (m_end - m0 < 16) ? (m_end - m0) : 16;
@@ -3688,38 +3693,35 @@ __global__ void nc_mxfp4_dx_grouped_kernel(
 
         for (int b = 0; b < n_blocks; ++b) {
             int k0 = b * 32;
-            // 1. s_A[16][32] <- dY_eff tile (derivative fused), natural FP16 order
+            // 1. s_A[16][32] <- dY_eff tile (derivative fused when h_sorted != nullptr)
             if (tid < 64) {
                 int m = tid >> 2;
                 int c4 = tid & 3;
-                __half2* dst = reinterpret_cast<__half2*>(&s_A[m][c4 * 8]);
                 if (m < m_len) {
                     size_t off = (size_t)(m0 + m) * (size_t)K + (size_t)k0 + (size_t)(c4 * 8);
                     uint4 dy = __ldg(reinterpret_cast<const uint4*>(dY_sorted + off));
-                    const __nv_bfloat162* dyb = reinterpret_cast<const __nv_bfloat162*>(&dy);
                     if (h_sorted != nullptr) {
+                        const __nv_bfloat162* dyb = reinterpret_cast<const __nv_bfloat162*>(&dy);
                         uint4 hh = __ldg(reinterpret_cast<const uint4*>(h_sorted + off));
                         const __nv_bfloat162* hb = reinterpret_cast<const __nv_bfloat162*>(&hh);
+                        __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(&s_A[m][c4 * 8]);
                         #pragma unroll
                         for (int j = 0; j < 4; ++j) {
                             float2 dyf = __bfloat1622float2(dyb[j]);
                             float2 hf = __bfloat1622float2(hb[j]);
                             float d0 = nc_clamped_relu2_deriv(hf.x, clamp_scale, inv_cs);
                             float d1 = nc_clamped_relu2_deriv(hf.y, clamp_scale, inv_cs);
-                            dst[j] = __floats2half2_rn(dyf.x * d0, dyf.y * d1);
+                            dst[j] = __floats2bfloat162_rn(dyf.x * d0, dyf.y * d1);
                         }
                     } else {
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            float2 dyf = __bfloat1622float2(dyb[j]);
-                            dst[j] = __floats2half2_rn(dyf.x, dyf.y);
-                        }
+                        // Direct BF16 uint4 copy (zero conversion overhead).
+                        *reinterpret_cast<uint4*>(&s_A[m][c4 * 8]) = dy;
                     }
                 } else {
                     *reinterpret_cast<uint4*>(&s_A[m][c4 * 8]) = make_uint4(0u, 0u, 0u, 0u);
                 }
             }
-            // 2. s_B[32][64] <- dequant W_e[k0+kl][n0..n0+64), natural order.
+            // 2. s_B[32][64] <- bit-exact BF16 dequant W_e[k0+kl][n0..n0+64), natural order.
             //    4 threads per W row (kl): each loads 8 packed bytes = 16 N
             //    nibbles; N-tiles are 64-aligned, so one UE8M0 scale byte per
             //    (row, 16-nibble half-block): ns 0/1 -> block n0/32, 2/3 -> +1.
@@ -3730,15 +3732,15 @@ __global__ void nc_mxfp4_dx_grouped_kernel(
                 uint2 pack2 = __ldg(reinterpret_cast<const uint2*>(wp_e + row_off));
                 int sb = (n0 >> 5) + (ns >> 1);
                 float sc = nc_ue8m0_to_f32(__ldg(ws_e + (size_t)(k0 + kl) * (size_t)n_blk + (size_t)sb));
-                __half2* dst = reinterpret_cast<__half2*>(&s_B[kl][ns * 16]);
-                nc_fp4_nib8_to_h2_natural(pack2.x, sc, dst);
-                nc_fp4_nib8_to_h2_natural(pack2.y, sc, dst + 4);
+                __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(&s_B[kl][ns * 16]);
+                nc_fp4_nib8_to_bf162_natural(pack2.x, sc, dst);
+                nc_fp4_nib8_to_bf162_natural(pack2.y, sc, dst + 4);
             }
             __syncthreads();
 
-            // 3. 2x FP16 WMMA 16x16x16 per warp (warp owns N-cols [warp*16, +16))
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a0, a1;
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b0, b1;
+            // 3. 2x native SM80 BF16 WMMA 16x16x16 per warp (warp owns N-cols [warp*16, +16))
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a0, a1;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> b0, b1;
             wmma::load_matrix_sync(a0, &s_A[0][0], 32);
             wmma::load_matrix_sync(a1, &s_A[0][16], 32);
             wmma::load_matrix_sync(b0, &s_B[0][warp * 16], 64);
@@ -3771,7 +3773,7 @@ extern "C" int nemochonk_mxfp4_grouped_gemm_dx_bf16(
     if (M <= 0 || E <= 0) return 0;
     if (dY_sorted_bf16 == nullptr || w_packed == nullptr || w_scales == nullptr ||
         csr_offsets == nullptr || dX_sorted_bf16 == nullptr) return -1;
-    if ((K & 31) != 0 || (N & 63) != 0 || clamp_scale <= 0.0f) {
+    if ((K & 31) != 0 || (N & 63) != 0 || (h_sorted_bf16 != nullptr && clamp_scale <= 0.0f)) {
         fprintf(stderr,
             "nemochonk_mxfp4_grouped_gemm_dx: bad dims (M=%d E=%d K=%d N=%d clamp_scale=%g); need K%%32==0, N%%64==0\n",
             M, E, K, N, clamp_scale);
@@ -3783,7 +3785,7 @@ extern "C" int nemochonk_mxfp4_grouped_gemm_dx_bf16(
         h_sorted_bf16 != nullptr ? reinterpret_cast<const __nv_bfloat16*>(h_sorted_bf16) : nullptr,
         w_packed, w_scales, csr_offsets,
         reinterpret_cast<__nv_bfloat16*>(dX_sorted_bf16),
-        K, N, clamp_scale);
+        M, K, N, clamp_scale);
     NC_CHECK_RET(cudaGetLastError());
     return 0;
 }

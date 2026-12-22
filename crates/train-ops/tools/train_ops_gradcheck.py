@@ -43,7 +43,7 @@ import torch.nn.functional as F
 LATENT = 768
 INTER = 512
 TOPK = 10
-N_EXPERTS = 8
+N_EXPERTS = 16
 T = 32
 CLAMP = 16.0
 SEED = 0
@@ -82,7 +82,7 @@ def dequant_mxfp4(packed, scales):
     lut = torch.tensor(FP4_LUT, device=packed.device)
     vals = lut[codes % 8] * torch.where(codes >= 8, -1.0, 1.0)
     sc = torch.pow(2.0, scales.to(torch.float32) - 127.0)
-    return vals.reshape(k, n // 32, 32) * sc.unsqueeze(2)
+    return (vals.reshape(k, n // 32, 32) * sc.unsqueeze(2)).reshape(k, n)
 
 
 class _MXFP4FrozenLinearFn(torch.autograd.Function):
@@ -137,7 +137,9 @@ def main():
     order = torch.argsort(flat_e, stable=True)
     sorted_tok = (order // TOPK).to(torch.int32)
     counts = torch.bincount(flat_e, minlength=N_EXPERTS)
-    csr = torch.cat([torch.zeros(1, dtype=torch.int64), counts.cumsum(0)]).to(torch.int32)
+    csr = torch.cat(
+        [torch.zeros(1, dtype=torch.int64, device=dev), counts.cumsum(0)]
+    ).to(torch.int32)
 
     # dY (grad wrt expert output), BF16 — modest scale keeps the BF16/FP16
     # gradcheck thresholds meaningful
@@ -166,18 +168,45 @@ def main():
         dY_eff[lo:hi] = (dY[lo:hi].float() * deriv).to(torch.bfloat16)
         dX_ref2[lo:hi] = dY_eff[lo:hi].float() @ w_deq[e]
 
-    # path 1: fused derivative (h given)
+    # path 1: fused derivative (h given — W1 backward)
     dX1 = breadgin_train_ops.mxfp4_grouped_gemm_dx(dY, packed, scales, csr, CLAMP, h=h_sorted)
-    torch.cuda.synchronize()
 
-    # path 2: pure GEMM (h=None, derivative pre-applied in torch)
+    # path 2: pure GEMM (h=None — derivative pre-applied in torch)
     dX2 = breadgin_train_ops.mxfp4_grouped_gemm_dx(dY_eff, packed, scales, csr, CLAMP)
-    torch.cuda.synchronize()
+
+    # path 3: small-gradient BF16 dynamic range check (1e-5 scale — would underflow FP16!)
+    dY_small = (torch.randn(M, INTER, device=dev) * 1e-5).to(torch.bfloat16)
+    dX3_ref = torch.empty(M, LATENT, device=dev)
+    for e in range(N_EXPERTS):
+        lo, hi = int(csr[e]), int(csr[e + 1])
+        if lo == hi:
+            continue
+        dX3_ref[lo:hi] = dY_small[lo:hi].float() @ w_deq[e]
+    dX3 = breadgin_train_ops.mxfp4_grouped_gemm_dx(dY_small, packed, scales, csr, CLAMP)
+
+    # path 4: W2 backward shape (K=LATENT=768, N=INTER=512, h=None)
+    w2 = torch.randn(N_EXPERTS, LATENT, INTER, device=dev) * 0.25
+    w2_packed = torch.empty(N_EXPERTS, LATENT, INTER // 2, dtype=torch.uint8, device=dev)
+    w2_scales = torch.empty(N_EXPERTS, LATENT, INTER // 32, dtype=torch.uint8, device=dev)
+    w2_deq = torch.empty_like(w2)
+    for e in range(N_EXPERTS):
+        w2_packed[e], w2_scales[e] = quantize_mxfp4(w2[e])
+        w2_deq[e] = dequant_mxfp4(w2_packed[e], w2_scales[e])
+    dY_w2 = (torch.randn(M, LATENT, device=dev) * 0.05).to(torch.bfloat16)
+    dX4_ref = torch.empty(M, INTER, device=dev)
+    for e in range(N_EXPERTS):
+        lo, hi = int(csr[e]), int(csr[e + 1])
+        if lo == hi:
+            continue
+        dX4_ref[lo:hi] = dY_w2[lo:hi].float() @ w2_deq[e]
+    dX4 = breadgin_train_ops.mxfp4_grouped_gemm_dx(dY_w2, w2_packed, w2_scales, csr, CLAMP)
 
     ok = True
     for name, got, ref in (
-        ("fused-deriv (h given)", dX1, dX_ref),
-        ("pure-GEMM (h=None)", dX2, dX_ref2),
+        ("W1 fused-deriv (h given)", dX1, dX_ref),
+        ("W1 pure-GEMM (h=None)", dX2, dX_ref2),
+        ("W1 small-grad BF16 (1e-5)", dX3, dX3_ref),
+        ("W2 pure-GEMM (K=768,N=512)", dX4, dX4_ref),
     ):
         mad = (got.float() - ref).abs().max().item()
         cos = F.cosine_similarity(got.float().reshape(1, -1), ref.reshape(1, -1)).item()

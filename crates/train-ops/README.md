@@ -47,8 +47,11 @@ dX = breadgin_train_ops.mxfp4_grouped_gemm_dx(
   `2*c*(1-(c/clamp)²)` (c = clamp·tanh(h/clamp), c > 0) into dY, then
   dX = dY_eff @ W_e. `h=None` → pure transposed GEMM (derivative pre-applied).
 - No dW: all 512 routed MXFP4 experts are frozen during RFT.
-- The kernel launches on the breadgin global stream — call
-  `torch.cuda.synchronize()` before reading `dX` outside the engine.
+- The extension activates `c10::cuda::CUDAGuard(dY.device())` and binds the
+  thread-local breadgin stream to PyTorch's current CUDA stream on that device
+  (safe for `2x PP2` multi-GPU DDP; zero manual `torch.cuda.synchronize()`
+  needed between PyTorch ops). Set `BREADGIN_TRAIN_OPS_DEBUG=1` to enable
+  host-side CSR validation (disabled by default to avoid per-layer GPU stalls).
 
 ## T1 dry test (gradcheck)
 

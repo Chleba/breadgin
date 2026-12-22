@@ -175,7 +175,7 @@ enum Cmd {
         /// Native Latent JEPA mode: auto (spiral_breaker if head loaded, else off), off, monitor, spiral_breaker, guarded_bo2
         #[arg(long, env = "NEMOCHONK_JEPA_MODE", default_value = "auto")]
         jepa_mode: String,
-        /// Anonymous latent JEPA replay ring buffer path (default <model_dir>/jepa_replay_ring.bin when --jepa-dir is set)
+        /// Anonymous latent JEPA replay ring buffer path (default <jepa_dir>/jepa_replay_ring.bin)
         #[arg(long, env = "NEMOCHONK_JEPA_REPLAY_PATH")]
         jepa_replay_path: Option<PathBuf>,
         /// Enable online JEPA replay logging at startup (privacy-preserving latent ring buffer, zero raw text)

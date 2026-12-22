@@ -1,6 +1,13 @@
 # Rust build outputs
 /target/
+**/target/
 **/*.rs.bk
+
+# Python bytecode & train-ops build outputs
+**/__pycache__/
+*.pyc
+crates/train-ops/build/
+crates/train-ops/*.so
 
 # CUDA compiled objects & static archives
 cuda/*.o

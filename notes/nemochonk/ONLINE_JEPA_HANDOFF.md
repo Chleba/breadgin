@@ -26,9 +26,9 @@ with the NemoChonk-Nano-95B model + JEPA data). Master plan:
 
 ### Part 2A — frozen-expert MXFP4 backward + pybind scaffold
 - `cuda/nemochonk_kernels.cu` — NEW `nemochonk_mxfp4_grouped_gemm_dx_bf16`
-  (contract in the file-top comment block): transposed dequant-in-register
-  FP16-WMMA `dX = dY @ W_e` over CSR groups with the clamped-ReLU² derivative
-  fused in-register; NO dW (all 512 routed MXFP4 experts frozen).
+  (contract in the file-top comment block): transposed bit-exact dequant-in-register
+  native SM80 BF16-WMMA `dX = dY @ W_e` over CSR groups with the clamped-ReLU²
+  derivative fused in-register; NO dW (all 512 routed MXFP4 experts frozen).
 - `crates/kernels/src/lib.rs` — extern "C" declaration + safe wrapper
   `nemochonk_mxfp4_grouped_gemm_dx` (in the existing nemochonk_* block).
 - `crates/train-ops/` — standalone pybind11 scaffold (NOT in the cargo
@@ -112,8 +112,11 @@ truth; it reads EVERY tensor as f32 via `read_f32_safetensors`):
 - **qwen4 VRAM mutex:** the two `qwen4_layer_trace` full-checkpoint tests are
   serialized behind a static `VRAM_MUTEX` — never run them concurrently with
   qwen4 work on a 32 GiB card (nemochonk tests are unaffected).
-- **breadgin_train_ops stream:** the dx kernel launches on the breadgin global
-  stream — `torch.cuda.synchronize()` before reading `dX` outside the engine.
+- **breadgin_train_ops stream & multi-GPU:** `lib.cpp` activates
+  `CUDAGuard(dY.device())` and binds the thread-local breadgin stream to
+  PyTorch's current CUDA stream on that device (safe for `2x PP2` DDP; no
+  manual `torch.cuda.synchronize()` required). Set `BREADGIN_TRAIN_OPS_DEBUG=1`
+  to enable host-side CSR validation during debugging.
 - **crates/train-ops is standalone:** never add it to the root workspace
   members; root `cargo check` must stay green without torch.
 - Dashboard UI edits go in the `DASHBOARD_HTML` string constant

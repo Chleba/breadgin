@@ -34,9 +34,9 @@ use infer_kit::sandbox::SandboxMode;
 use serde::Deserialize;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_stream::StreamExt as _;
@@ -76,18 +76,25 @@ fn random_jepa_salt() -> [u8; 16] {
     salt
 }
 
+static NC_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_nc_req_id(prefix: &str) -> String {
+    let seq = NC_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{}-{}", prefix, unix_ts(), seq)
+}
+
 /// Encode one mean-pooled latent vector to IEEE f16 bits; missing vectors
-/// become zeros and set the `is_self_sup_only` flag (bit 2).
-fn enc_z(v: &Option<Vec<f32>>) -> ([u16; 3072], bool) {
+/// become zeros.
+fn enc_z(v: &Option<Vec<f32>>) -> [u16; 3072] {
     match v {
         Some(vals) => {
             let mut arr = [0u16; 3072];
             for (slot, x) in arr.iter_mut().zip(vals.iter()) {
                 *slot = f32_to_f16_bits(*x);
             }
-            (arr, false)
+            arr
         }
-        None => ([0u16; 3072], true),
+        None => [0u16; 3072],
     }
 }
 
@@ -115,26 +122,10 @@ fn push_jepa_record(
         lbl.spiral_break,
         lbl.client_cancelled,
     );
-    let mut label_flags: u16 = 0;
-    if y_spiral >= 0 {
-        label_flags |= 1; // has_spiral
-    }
-    if y_success >= 0 {
-        label_flags |= 2; // has_success
-    }
-    let (z_prompt_mid, m1) = enc_z(&lbl.z_prompt_mid);
-    let (z_prompt_fin, m2) = enc_z(&lbl.z_prompt_fin);
-    let (z_think_mid, m3) = enc_z(&lbl.z_think_mid);
-    let (z_think_fin, m4) = enc_z(&lbl.z_think_fin);
-    let (z_win_mid, m5) = enc_z(&lbl.z_win_mid);
-    let (z_win_fin, m6) = enc_z(&lbl.z_win_fin);
-    if m1 || m2 || m3 || m4 || m5 || m6 || y_success < 0 {
-        label_flags |= 4; // is_self_sup_only
-    }
-    let rec = JepaReplayRecord {
+    let mut rec = JepaReplayRecord {
         magic: 0x4A45_5041,
         version: 1,
-        label_flags,
+        label_flags: 0,
         req_hash_u64: hash_request_id(salt, req_id),
         timestamp_s: unix_ts(),
         think_tokens: lbl.think_tokens as u32,
@@ -142,13 +133,14 @@ fn push_jepa_record(
         y_spiral,
         y_success,
         domain_tag,
-        z_prompt_mid,
-        z_prompt_fin,
-        z_think_mid,
-        z_think_fin,
-        z_win_mid,
-        z_win_fin,
+        z_prompt_mid: enc_z(&lbl.z_prompt_mid),
+        z_prompt_fin: enc_z(&lbl.z_prompt_fin),
+        z_think_mid: enc_z(&lbl.z_think_mid),
+        z_think_fin: enc_z(&lbl.z_think_fin),
+        z_win_mid: enc_z(&lbl.z_win_mid),
+        z_win_fin: enc_z(&lbl.z_win_fin),
     };
+    rec.refresh_label_flags();
     buf.push(&rec);
 }
 
@@ -161,9 +153,18 @@ fn jepa_replay_stats_json(buf: &JepaReplayBuffer) -> serde_json::Value {
         "last_update_ts": s.last_update_ts,
         "updates_promoted": s.updates_promoted,
         "updates_rejected": s.updates_rejected,
+        "records_since_update": s.records_since_update,
         "enabled": s.enabled,
         "max_records": s.max_records,
     })
+}
+
+/// RAII drop guard releasing the `jepa_updating` concurrency lock.
+struct ResetAtomicOnDrop(Arc<AtomicBool>);
+impl Drop for ResetAtomicOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 fn jepa_disabled_resp() -> Response {
@@ -481,6 +482,8 @@ struct NcServerState {
     anchor_path: Option<PathBuf>,
     /// Last shadow-gate report (JSON), surfaced via /api/telemetry.
     jepa_last_gate: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
+    /// Concurrency guard preventing overlapping shadow retrains.
+    jepa_updating: Arc<AtomicBool>,
 }
 
 fn default_max_tokens() -> usize {
@@ -938,13 +941,9 @@ async fn nc_jepa_feedback_handler(
     let Some(buf) = st.jepa_replay.clone() else {
         return jepa_disabled_resp();
     };
-    let (y_spiral, y_success) = match req.outcome.trim() {
+    let (y_spiral, y_success) = match req.outcome.trim().to_ascii_lowercase().as_str() {
         "pass" => (None, Some(1i8)),
-        "fail" => (None, Some(0i8)),
-        // "regenerate": leave y_success untouched (None) — the record stays
-        // out of promotion signals until a real pass/fail arrives. (No
-        // exclusion flag exists in the ring-buffer contract yet.)
-        "regenerate" => (None, None),
+        "fail" | "regenerate" => (None, Some(0i8)),
         other => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -983,23 +982,30 @@ async fn nc_jepa_online_log_handler(
         .into_response()
 }
 
-async fn nc_jepa_update_now_handler(State(st): State<NcServerState>) -> Response {
-    let Some(buf) = st.jepa_replay.clone() else {
-        return jepa_disabled_resp();
-    };
-    if !buf.enabled() {
-        return jepa_disabled_resp();
-    }
-    let Some(dir) = st.jepa_dir.clone() else {
-        return (
+async fn run_shadow_update_cycle(
+    pipe: Arc<NemoChonkReplicaPool>,
+    buf: Arc<JepaReplayBuffer>,
+    fallback_dir: Option<PathBuf>,
+    anchor: Option<PathBuf>,
+    last_gate: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
+    updating: Arc<AtomicBool>,
+) -> Result<(bool, serde_json::Value), (StatusCode, String)> {
+    let Some(dir) = pipe.jepa.head().map(|h| h.dir.clone()).or(fallback_dir) else {
+        return Err((
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"ok": false, "error": "no --jepa-dir loaded: nothing to update"})),
-        )
-            .into_response();
+            "no JEPA head loaded (pass --jepa-dir or POST /v1/jepa/load first)".to_string(),
+        ));
     };
-    let anchor = st.anchor_path.clone();
-    let pipe = Arc::clone(&st.pipeline);
-    let last_gate = Arc::clone(&st.jepa_last_gate);
+    if updating
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "JEPA shadow update already in progress".to_string(),
+        ));
+    }
+    let _guard = ResetAtomicOnDrop(updating);
     let dir_for_update = dir.clone();
     let res = tokio::task::spawn_blocking(move || {
         let cfg = JepaOnlineConfig::default();
@@ -1016,33 +1022,53 @@ async fn nc_jepa_update_now_handler(State(st): State<NcServerState>) -> Response
                 "anchor_spi_auroc": report.anchor_spi_auroc,
                 "live_spi_auroc": report.live_spi_auroc,
                 "pass_fpr": report.pass_fpr,
+                "new_spiral_thresh": report.new_spiral_thresh,
+                "promoted_version": report.promoted_version,
             });
             if promoted {
-                // Hot-swap the promoted head through the existing 26 ms path
-                // (zero KV invalidation); keep the current JEPA mode.
+                // Hot-swap the atomically promoted `jepa_head.safetensors` +
+                // recalibrated `jepa_config.json` (26 ms, zero KV invalidation);
+                // keep the current JEPA mode.
                 let pipe_h = Arc::clone(&pipe);
                 let dir_h = dir.clone();
                 match tokio::task::spawn_blocking(move || pipe_h.load_jepa(&dir_h, None)).await {
                     Ok(Ok(hs)) => eprintln!(
-                        "[breadgin:nemochonk] JEPA shadow update PROMOTED → hot-swapped head in {:.1} ms",
-                        hs.load_ms
+                        "[breadgin:nemochonk] JEPA shadow update PROMOTED (v{}) → hot-swapped head in {:.1} ms (spiral_thresh={:.3})",
+                        report.promoted_version.unwrap_or(0),
+                        hs.load_ms,
+                        report.new_spiral_thresh.unwrap_or(0.82),
                     ),
                     Ok(Err(e)) => eprintln!("[breadgin:nemochonk] JEPA hot-swap failed: {}", e),
                     Err(e) => eprintln!("[breadgin:nemochonk] JEPA hot-swap task failed: {}", e),
                 }
             }
             *last_gate.lock().unwrap_or_else(|p| p.into_inner()) = Some(report_json.clone());
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({"ok": promoted, "report": report_json})),
-            )
-                .into_response()
+            Ok((promoted, report_json))
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"ok": false, "error": e.to_string()})),
+        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
+}
+
+async fn nc_jepa_update_now_handler(State(st): State<NcServerState>) -> Response {
+    let Some(buf) = st.jepa_replay.clone() else {
+        return jepa_disabled_resp();
+    };
+    match run_shadow_update_cycle(
+        Arc::clone(&st.pipeline),
+        buf,
+        st.jepa_dir.clone(),
+        st.anchor_path.clone(),
+        Arc::clone(&st.jepa_last_gate),
+        Arc::clone(&st.jepa_updating),
+    )
+    .await
+    {
+        Ok((promoted, report_json)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"ok": promoted, "report": report_json})),
         )
             .into_response(),
+        Err((code, msg)) => (code, Json(serde_json::json!({"ok": false, "error": msg}))).into_response(),
     }
 }
 
@@ -1195,7 +1221,7 @@ async fn nc_chat_completions_handler(
         think_budget: None,
     };
     let model_name = req.model.unwrap_or_else(|| st.served_model_name.clone());
-    let req_id = format!("chatcmpl-nc-{}", unix_ts());
+    let req_id = next_nc_req_id("chatcmpl-nc");
     let created = unix_ts();
     let prompt_tokens = prompt_ids.len();
     let has_tools = req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
@@ -1250,7 +1276,13 @@ async fn nc_chat_completions_handler(
         let req_id_c = req_id.clone();
         let jepa_replay_c = st.jepa_replay.clone();
         let jepa_salt_c = st.jepa_salt;
-        let domain_tag_c: u16 = if has_tools { 1 } else { 0 };
+        let domain_tag_c: u16 = if num_images > 0 {
+            3
+        } else if has_tools {
+            2
+        } else {
+            0
+        };
 
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -1337,8 +1369,21 @@ async fn nc_chat_completions_handler(
                 || tx.is_closed(),
             );
 
-            // If client already disconnected (during prefill or decode), exit cleanly.
+            // If client already disconnected (during prefill or decode), STILL
+            // record any captured replay label (plan §1.3 Row 3: user abort of
+            // runaway thinking >= 2048 tokens) before exiting!
             if tx.is_closed() {
+                if let Ok(out) = &res {
+                    if let Some(lbl) = out.jepa_label.as_ref() {
+                        push_jepa_record(
+                            jepa_replay_c.as_ref(),
+                            &jepa_salt_c,
+                            &req_id_c,
+                            lbl,
+                            domain_tag_c,
+                        );
+                    }
+                }
                 let elapsed_ms = t_req.elapsed().as_millis() as u64;
                 run_guard.finish_path("p0", "done", acc_ids.len(), elapsed_ms, "Client disconnected");
                 run_guard.complete("Client cancelled (slot freed)", acc_ids.len(), 0);
@@ -1452,6 +1497,16 @@ async fn nc_chat_completions_handler(
     let cancel_c = Arc::clone(&cancel_flag);
     let pipe = Arc::clone(&st.pipeline);
     let tok = Arc::clone(&st.tokenizer);
+    let jepa_replay_ns = st.jepa_replay.clone();
+    let jepa_salt_ns = st.jepa_salt;
+    let req_id_ns = req_id.clone();
+    let domain_tag_ns: u16 = if num_images > 0 {
+        3
+    } else if has_tools {
+        2
+    } else {
+        0
+    };
     let gen_res = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let t_req = std::time::Instant::now();
@@ -1544,6 +1599,17 @@ async fn nc_chat_completions_handler(
                     o.gen_ids.len(),
                     o.cached_tokens,
                 );
+                // Record replay inside spawn_blocking so even client-cancelled
+                // non-streaming requests capture §1.3 Row 3 labels.
+                if let Some(lbl) = o.jepa_label.as_ref() {
+                    push_jepa_record(
+                        jepa_replay_ns.as_ref(),
+                        &jepa_salt_ns,
+                        &req_id_ns,
+                        lbl,
+                        domain_tag_ns,
+                    );
+                }
             }
             Err(e) => {
                 run_guard.finish_path("p0", "failed", 0, elapsed_ms, e);
@@ -1564,20 +1630,6 @@ async fn nc_chat_completions_handler(
             } else {
                 out.finish_reason
             };
-            if let Some(lbl) = out.jepa_label.as_ref() {
-                let domain_tag: u16 = if has_tools || finish_reason == "tool_calls" {
-                    1
-                } else {
-                    0
-                };
-                push_jepa_record(
-                    st.jepa_replay.as_ref(),
-                    &st.jepa_salt,
-                    &req_id,
-                    lbl,
-                    domain_tag,
-                );
-            }
             let mut msg_obj = serde_json::json!({
                 "role": "assistant",
                 "content": if clean_content.is_empty() && !calls.is_empty() {
@@ -1662,7 +1714,7 @@ async fn nc_completions_handler(
         think_budget: None,
     };
     let model_name = req.model.unwrap_or_else(|| st.served_model_name.clone());
-    let req_id = format!("cmpl-nc-{}", unix_ts());
+    let req_id = next_nc_req_id("cmpl-nc");
     let prompt_tokens = prompt_ids.len();
     let max_new = req.max_tokens;
     let permit = match st.admission.clone().acquire_owned().await {
@@ -1778,19 +1830,20 @@ pub async fn run_nemochonk_server(
     let eff_max_seq = pipeline.max_seq_per_slot;
     let topo_label = pipeline.topology.label();
     let n_replicas = pipeline.replicas.len();
-    // Anonymous latent replay ring buffer: created ONLY when explicitly
-    // requested (--jepa-replay-path or --jepa-online-log); default path
-    // <model_dir>/jepa_replay_ring.bin when a JEPA head dir is configured.
-    let jepa_replay = if jepa_replay_path.is_some() || jepa_online_log {
+    // Anonymous latent replay ring buffer: created when explicitly requested
+    // (--jepa-replay-path, --jepa-online-log, or --jepa-anchor); default path
+    // <jepa_dir>/jepa_replay_ring.bin (plan §1.2), falling back to <model_dir>.
+    let resolved_jepa_dir = pipeline
+        .jepa
+        .head()
+        .map(|h| h.dir.clone())
+        .or_else(|| jepa_dir.map(|p| p.to_path_buf()));
+    let jepa_replay = if jepa_replay_path.is_some() || jepa_online_log || jepa_anchor.is_some() {
         let path = match jepa_replay_path {
             Some(p) => p.to_path_buf(),
-            None => match jepa_dir {
-                Some(_) => model_dir.join("jepa_replay_ring.bin"),
-                None => {
-                    return Err(
-                        "--jepa-online-log requires --jepa-replay-path or --jepa-dir".to_string(),
-                    )
-                }
+            None => match resolved_jepa_dir.as_deref() {
+                Some(jd) => jd.join("jepa_replay_ring.bin"),
+                None => model_dir.join("jepa_replay_ring.bin"),
             },
         };
         if let Some(parent) = path.parent() {
@@ -1815,19 +1868,66 @@ pub async fn run_nemochonk_server(
         eff_max_seq,
         SandboxMode::Off,
     );
+    let jepa_last_gate: Arc<std::sync::Mutex<Option<serde_json::Value>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let jepa_updating = Arc::new(AtomicBool::new(false));
     let state = NcServerState {
-        pipeline,
+        pipeline: Arc::clone(&pipeline),
         tokenizer,
         dashboard,
         admission: Arc::new(Semaphore::new(num_slots)),
         served_model_name,
         max_seq_len: eff_max_seq,
-        jepa_replay,
+        jepa_replay: jepa_replay.clone(),
         jepa_salt: random_jepa_salt(),
-        jepa_dir: jepa_dir.map(|p| p.to_path_buf()),
+        jepa_dir: resolved_jepa_dir.clone(),
         anchor_path: jepa_anchor.map(|p| p.to_path_buf()),
-        jepa_last_gate: Arc::new(std::sync::Mutex::new(None)),
+        jepa_last_gate: Arc::clone(&jepa_last_gate),
+        jepa_updating: Arc::clone(&jepa_updating),
     };
+
+    // Background idle shadow-retrainer (plan §1.5): automatically triggers
+    // when active_requests == 0 and new_records >= 100 (only if replay + anchor
+    // are both configured and logging is enabled).
+    if let (Some(buf_bg), Some(anchor_bg)) = (jepa_replay, jepa_anchor.map(|p| p.to_path_buf())) {
+        let pipe_bg = Arc::clone(&pipeline);
+        let dir_bg = resolved_jepa_dir;
+        let gate_bg = Arc::clone(&jepa_last_gate);
+        let upd_bg = Arc::clone(&jepa_updating);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                if !buf_bg.enabled()
+                    || pipe_bg.active_requests() > 0
+                    || buf_bg.records_since_update() < 100
+                {
+                    continue;
+                }
+                match run_shadow_update_cycle(
+                    Arc::clone(&pipe_bg),
+                    Arc::clone(&buf_bg),
+                    dir_bg.clone(),
+                    Some(anchor_bg.clone()),
+                    Arc::clone(&gate_bg),
+                    Arc::clone(&upd_bg),
+                )
+                .await
+                {
+                    Ok((promoted, rep)) => eprintln!(
+                        "[breadgin:nemochonk] Auto idle JEPA shadow update: promoted={} reason={}",
+                        promoted,
+                        rep.get("reason").and_then(|v| v.as_str()).unwrap_or("")
+                    ),
+                    Err((_, msg)) => eprintln!(
+                        "[breadgin:nemochonk] Auto idle JEPA shadow update skipped: {}",
+                        msg
+                    ),
+                }
+            }
+        });
+    }
 
     let app = Router::new()
         .route("/", get(|| async { Redirect::temporary("/dashboard") }))
