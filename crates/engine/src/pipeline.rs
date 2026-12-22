@@ -12,6 +12,9 @@
 
 use crate::config::{TextConfig, VisionConfig};
 use crate::dflash2::{DFlash2Cache, DFlash2Model, DFlash2Snapshot};
+// Online-JEPA completion labeling (defined in nemochonk/jepa_replay.rs, kept
+// minimal here: re-export + one Option field on GenerateOutput).
+pub use crate::nemochonk::jepa_replay::JepaCompletionLabel;
 use crate::mtp::{MtpDrafter, MtpSlotState};
 use crate::model::{
     sample_token_with_params, AttnWeights, BatchSlice, DsaLayerState, GdnLayerState, BreadginEngine,
@@ -722,6 +725,9 @@ pub struct GenerateOutput {
     pub spec_steps: usize,
     pub accepted_drafts: usize,
     pub cached_tokens: usize,
+    /// Online-JEPA replay labeling payload — populated ONLY by the NemoChonk
+    /// JEPA decode path when a JEPA head is loaded; `None` everywhere else.
+    pub jepa_label: Option<JepaCompletionLabel>,
 }
 
 #[derive(Clone)]
@@ -2731,6 +2737,7 @@ impl PipelineEngine {
                     spec_steps: spec_steps + out2.spec_steps,
                     accepted_drafts: total_accepted_drafts + out2.accepted_drafts,
                     cached_tokens: pre.cached_tokens,
+                    jepa_label: None,
                 });
             }
         }
@@ -2751,6 +2758,7 @@ impl PipelineEngine {
             spec_steps,
             accepted_drafts: total_accepted_drafts,
             cached_tokens: pre.cached_tokens,
+            jepa_label: None,
         })
     }
 }

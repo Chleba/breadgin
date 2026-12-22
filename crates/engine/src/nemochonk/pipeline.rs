@@ -11,6 +11,9 @@ use crate::nemochonk::jepa::{
     JepaDecodeTracker, JepaHead, JepaMode, JepaRuntime, JepaSlotTap, JepaSpanCollector, JepaStatus,
     SpiralDecision, NEMOCHONK_THINK_END_ID, NEMOCHONK_THINK_START_ID,
 };
+// Completion-labeling exposure for the online JEPA replay ring (defined in
+// jepa_replay.rs, re-exported here + from crate::pipeline for the server).
+pub use crate::nemochonk::jepa_replay::JepaCompletionLabel;
 use crate::nemochonk::lora::{LoraAdapter, LoraStatus};
 use crate::nemochonk::model::{
     run_block_forward_with_side, run_block_forward_batch2_spec_dev, run_block_forward_dev,
@@ -2366,6 +2369,7 @@ impl NemoChonkPipeline {
                 spec_steps: 0,
                 accepted_drafts: 0,
                 cached_tokens: prefill.cached_tokens,
+                jepa_label: None,
             });
         }
 
@@ -2393,6 +2397,10 @@ impl NemoChonkPipeline {
             params.is_greedy() && (params.repetition_penalty - 1.0).abs() <= 1e-4;
         let mut spec_steps = 0usize;
         let mut accepted_drafts = 0usize;
+        // Online-JEPA replay labeling trackers (plan §1.3): client cancellations
+        // and objective spiral breaks, consumed at the final GenerateOutput.
+        let mut client_cancelled_any = false;
+        let mut spiral_break: Option<u8> = None; // 1=jepa, 2=reserve
 
         // Adaptive MTP speculative decoding (greedy OR exact Leviathan stochastic rejection on GPU!)
         let use_mtp = self.has_mtp
@@ -2419,6 +2427,7 @@ impl NemoChonkPipeline {
                 let keep_going = on_tokens(&[next_tok]);
                 if !keep_going {
                     finish_reason = "stop";
+                    client_cancelled_any = true;
                 } else if gen_ids.len() >= max_new {
                     finish_reason = "length";
                 } else {
@@ -2589,6 +2598,7 @@ impl NemoChonkPipeline {
                             if !on_tokens(&[tok]) {
                                 stopped_at = Some((k, "stop"));
                                 client_cancelled = true;
+                                client_cancelled_any = true;
                                 break;
                             }
                             if gen_ids.len() >= max_new {
@@ -2675,6 +2685,11 @@ impl NemoChonkPipeline {
                             && gen_ids.len() + 2 < max_new
                             && slot.meta.seq_len + 4 < self.max_seq_per_slot
                         {
+                            spiral_break = Some(if spiral_dec == SpiralDecision::BreakByReserve {
+                                2
+                            } else {
+                                1
+                            });
                             // Exact KV + MTP-aligned forced [/THINK] injection:
                             // 1) Commit speculative target state up to `slot.meta.seq_len`
                             let mtp_tail = if precomputed_next.is_some() {
@@ -2717,6 +2732,7 @@ impl NemoChonkPipeline {
                                 .fetch_add(1, Ordering::Relaxed);
                             if !on_tokens(&[close_tok]) {
                                 finish_reason = "stop";
+                                client_cancelled_any = true;
                                 break;
                             }
                             if gen_ids.len() >= max_new {
@@ -2796,6 +2812,7 @@ impl NemoChonkPipeline {
 
                 if !on_tokens(&[next_tok]) {
                     finish_reason = "stop";
+                    client_cancelled_any = true;
                     break;
                 }
                 if gen_ids.len() >= max_new || slot.meta.seq_len + 1 >= self.max_seq_per_slot {
@@ -2838,11 +2855,15 @@ impl NemoChonkPipeline {
                             s1_jepa_cancel = true;
                         }
                     }
-                    if !s1_jepa_cancel
-                        && tr.maybe_check_spiral(gen_ids.len(), &self.jepa.telemetry)
-                            != SpiralDecision::Continue
-                    {
-                        s1_force_close = true;
+                    if !s1_jepa_cancel {
+                        let s1_dec = tr.maybe_check_spiral(gen_ids.len(), &self.jepa.telemetry);
+                        if s1_dec == SpiralDecision::BreakByJepa {
+                            s1_force_close = true;
+                            spiral_break = Some(1);
+                        } else if s1_dec == SpiralDecision::BreakByReserve {
+                            s1_force_close = true;
+                            spiral_break = Some(2);
+                        }
                     }
                 }
                 if s1_jepa_cancel {
@@ -2883,6 +2904,28 @@ impl NemoChonkPipeline {
                 .fetch_add(accepted_drafts as u64, Ordering::Relaxed);
         }
 
+        // Online-JEPA replay labeling: populate ONLY when a JEPA head was
+        // loaded (tracker exists) — mean-pooled latents + §1.3 label signals.
+        let jepa_label = jepa_tracker.as_ref().map(|tr| {
+            let (z_tm, z_tf, z_wm, z_wf) = tr.latent_snapshots();
+            JepaCompletionLabel {
+                finish_reason: finish_reason.to_string(),
+                gen_tokens: gen_ids.len(),
+                max_new,
+                think_tokens: tr.think_tokens,
+                closed_think: tr.closed_think,
+                in_think: tr.in_think,
+                spiral_break,
+                client_cancelled: client_cancelled_any,
+                z_prompt_mid: Some(tr.z_prompt_mid.clone()),
+                z_prompt_fin: Some(tr.z_prompt_fin.clone()),
+                z_think_mid: Some(z_tm),
+                z_think_fin: Some(z_tf),
+                z_win_mid: Some(z_wm),
+                z_win_fin: Some(z_wf),
+            }
+        });
+
         Ok(GenerateOutput {
             gen_ids,
             finish_reason,
@@ -2890,6 +2933,7 @@ impl NemoChonkPipeline {
             spec_steps,
             accepted_drafts,
             cached_tokens: prefill.cached_tokens,
+            jepa_label,
         })
     }
 

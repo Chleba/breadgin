@@ -3043,7 +3043,7 @@ function drawAtlas3D(dt) {
             meta: `REPLICA ${rIdx} · NATIVE LATENT JEPA (SLOT 38 → SLOT 71)`,
             title: `Bilinear Tangent JEPA Head (${jepaLoaded ? jepaMode.toUpperCase() : 'UNLOADED · TAPS ARMED'})`,
             desc: `Zero-overhead midpoint tap from XferLink pinned RAM (Slot 38 z_mid) + post-RMSNorm final tap (Slot 71 z_fin). Predicts success/spiral trajectory manifolds on CPU in <0.2 ms for SpiralBreaker [/THINK] injection & 2-replica Guarded-Bo2 pruning.`,
-            fact: `Params: ${fmtNum(jepa.num_params || 0)} · Checks: ${fmtNum(jepa.checks_run || 0)} · Breaks: ${(jepa.spiral_breaks_jepa || 0)} JEPA / ${(jepa.spiral_breaks_reserve || 0)} rsv · Bo2 Prunes: ${fmtNum(jepa.bo2_prunes || 0)} · Extracts: ${fmtNum(jepa.extracts_run || 0)}${sc ? ` · Last margin: ${tMargin >= 0 ? '+' : ''}${tMargin.toFixed(3)}` : ''}`
+            fact: `Params: ${fmtNum(jepa.num_params || 0)} · Checks: ${fmtNum(jepa.checks_run || 0)} · Breaks: ${(jepa.spiral_breaks_jepa || 0)} JEPA / ${(jepa.spiral_breaks_reserve || 0)} rsv · Bo2 Prunes: ${fmtNum(jepa.bo2_prunes || 0)} · Extracts: ${fmtNum(jepa.extracts_run || 0)}${sc ? ` · Last margin: ${tMargin >= 0 ? '+' : ''}${tMargin.toFixed(3)}` : ''}${d.jepa_replay ? ` · Replay: ${fmtNum(d.jepa_replay.total_records || 0)}/${fmtNum(d.jepa_replay.max_records || 1500)}` : ''}`
           }
         });
       }
@@ -3214,6 +3214,26 @@ function renderModelSpecs(d) {
     badgeEl.className = 'stage-badge ' + (jepa.loaded && jMode !== 'off' ? 'prefill' : (lora.loaded ? 'vision' : 'decode'));
 
     const modeBtn = (m, lbl) => `<button class="btn ${jMode === m ? 'active' : ''}" style="padding:3px 8px;font-size:11px;" onclick="setJepaMode('${m}')">${lbl}</button>`;
+    const jr = d.jepa_replay || null;
+    const gate = d.jepa_last_gate || null;
+    const gateLine = gate ? ` · Last gate: <b style="color:${gate.promoted ? 'var(--emerald)' : '#fb7185'};">${gate.promoted ? 'PROMOTED' : 'REJECTED'}</b>${gate.reason ? ` (${esc(String(gate.reason))})` : ''}` : '';
+    const jrBlock = jr ? `
+      <div style="padding:9px 10px;border-radius:10px;background:rgba(16,185,129,0.05);border:1px solid rgba(16,185,129,0.22);display:flex;flex-direction:column;gap:8px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <div style="font-size:12px;font-weight:700;color:var(--emerald);">
+            Online Replay
+            <span style="color:var(--muted);font-weight:500;font-size:11px;">· ${fmtNum(jr.total_records || 0)} / ${fmtNum(jr.max_records || 1500)} records</span>
+          </div>
+          <div style="display:flex;gap:4px;flex-wrap:wrap;">
+            <button class="btn ${jr.enabled ? 'active' : ''}" style="padding:3px 8px;font-size:11px;" onclick="setJepaOnlineLog(${jr.enabled ? 'false' : 'true'})">Online Learning ${jr.enabled ? 'ON' : 'OFF'}</button>
+            <button class="btn" style="padding:3px 8px;font-size:11px;" onclick="jepaUpdateNow()">Update now</button>
+          </div>
+        </div>
+        <div class="hw-meta" style="font-size:11px;">
+          <span>Labeled: spiral <b>${fmtNum(jr.labeled_spiral || 0)}</b> · success <b>${fmtNum(jr.labeled_success || 0)}</b></span>
+          <span>Gate: promoted <b>${fmtNum(jr.updates_promoted || 0)}</b> · rejected <b>${fmtNum(jr.updates_rejected || 0)}</b>${gateLine}</span>
+        </div>
+      </div>` : '';
 
     bodyEl.innerHTML = `
       <div style="padding:9px 10px;border-radius:10px;background:rgba(34,211,238,0.06);border:1px solid rgba(34,211,238,0.22);display:flex;flex-direction:column;gap:8px;">
@@ -3251,6 +3271,7 @@ function renderModelSpecs(d) {
           <span>Bo2: <b>${fmtNum(jepa.bo2_prunes || 0)}</b>/${fmtNum(jepa.bo2_runs || 0)} · Extracts: <b>${fmtNum(jepa.extracts_run || 0)}</b></span>
         </div>
       </div>
+      ${jrBlock}
       <div class="spec-grid" style="grid-template-columns:repeat(2,minmax(0,1fr));">
         <div class="spec-cell">
           <div class="spec-k">Runtime PEFT LoRA Overlay</div>
@@ -4000,6 +4021,24 @@ async function setJepaMode(mode) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ mode }),
     });
+    if (r.ok) poll();
+  } catch (e) {}
+}
+
+async function setJepaOnlineLog(on) {
+  try {
+    const r = await fetch('/v1/jepa/online_log', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: on }),
+    });
+    if (r.ok) poll();
+  } catch (e) {}
+}
+
+async function jepaUpdateNow() {
+  try {
+    const r = await fetch('/v1/jepa/update_now', { method: 'POST' });
     if (r.ok) poll();
   } catch (e) {}
 }

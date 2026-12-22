@@ -175,6 +175,15 @@ enum Cmd {
         /// Native Latent JEPA mode: auto (spiral_breaker if head loaded, else off), off, monitor, spiral_breaker, guarded_bo2
         #[arg(long, env = "NEMOCHONK_JEPA_MODE", default_value = "auto")]
         jepa_mode: String,
+        /// Anonymous latent JEPA replay ring buffer path (default <model_dir>/jepa_replay_ring.bin when --jepa-dir is set)
+        #[arg(long, env = "NEMOCHONK_JEPA_REPLAY_PATH")]
+        jepa_replay_path: Option<PathBuf>,
+        /// Enable online JEPA replay logging at startup (privacy-preserving latent ring buffer, zero raw text)
+        #[arg(long, env = "NEMOCHONK_JEPA_ONLINE_LOG", default_value_t = false)]
+        jepa_online_log: bool,
+        /// Permanent verified offline anchor pack dir for shadow online updates
+        #[arg(long, env = "NEMOCHONK_JEPA_ANCHOR")]
+        jepa_anchor: Option<PathBuf>,
     },
 }
 
@@ -2147,6 +2156,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             model_dir, lora_dir, dflash2_dir, no_dflash2, no_vision, host, port, served_model_name,
             max_seq_len, gpu_memory_utilization, max_num_seqs, max_chunk_tokens, profiler, sandbox,
             drafter, mtp_k, parallel, jepa_dir, jepa_mode,
+            jepa_replay_path, jepa_online_log, jepa_anchor,
         } => {
             if nemochonk_server::is_nemochonk_model_dir(&model_dir) {
                 if no_vision {
@@ -2168,6 +2178,9 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                     gpu_memory_utilization,
                     max_num_seqs,
                     max_chunk_tokens,
+                    jepa_replay_path.as_deref(),
+                    jepa_online_log,
+                    jepa_anchor.as_deref(),
                 )
                 .await;
             }

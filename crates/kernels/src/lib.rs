@@ -973,6 +973,46 @@ extern "C" {
         s: i32, num_drafts: i32, v: i32, temp: f32, min_p: f32, top_k: i32, top_p: f32,
         d_seeds: *const u64, d_out_toks: *mut i32, d_out_accepted: *mut i32,
     ) -> i32;
+
+    /// Part 2A (plan docs/NEMOCHONK_ONLINE_JEPA_AND_TRAINING_PLAN.md §2.2):
+    /// frozen-expert MXFP4 latent-MoE backward dX = dY @ W_e (no dW — all 512
+    /// routed experts frozen). CSR-sorted rows; `h_sorted_bf16` may be null to
+    /// skip the clamped-ReLU^2 local derivative (pure transposed GEMM).
+    /// Contract: see the file-top comment block in cuda/nemochonk_kernels.cu.
+    pub fn nemochonk_mxfp4_grouped_gemm_dx_bf16(
+        dy_sorted_bf16: *const c_void,
+        h_sorted_bf16: *const c_void,
+        w_packed: *const u8,
+        w_scales: *const u8,
+        csr_offsets: *const i32,
+        dx_sorted_bf16: *mut c_void,
+        m: i32, e: i32, k: i32, n: i32, clamp_scale: f32,
+    ) -> i32;
+}
+
+/// Safe wrapper for the Part 2A frozen-expert MXFP4 MoE backward dX kernel
+/// (plan §2.2). `dy_sorted` [M, K] bf16, `h_sorted` [M, K] bf16 (null = skip
+/// derivative), `w_packed` [E, K, N/2] MXFP4, `w_scales` [E, K, N/32] UE8M0,
+/// `csr_offsets` [E+1] i32, `dx_sorted` [M, N] bf16 out. K % 32 == 0,
+/// N % 64 == 0. Runs on the breadgin global stream.
+pub fn nemochonk_mxfp4_grouped_gemm_dx(
+    dy_sorted: *const c_void,
+    h_sorted: *const c_void,
+    w_packed: *const u8,
+    w_scales: *const u8,
+    csr_offsets: *const i32,
+    dx_sorted: *mut c_void,
+    m: i32, e: i32, k: i32, n: i32, clamp_scale: f32,
+) -> Result<(), String> {
+    check(
+        unsafe {
+            nemochonk_mxfp4_grouped_gemm_dx_bf16(
+                dy_sorted, h_sorted, w_packed, w_scales, csr_offsets, dx_sorted,
+                m, e, k, n, clamp_scale,
+            )
+        },
+        "nemochonk_mxfp4_grouped_gemm_dx",
+    )
 }
 
 #[inline]
