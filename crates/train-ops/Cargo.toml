@@ -1,0 +1,16 @@
+[package]
+name = "breadgin-train-ops"
+version = "0.1.0"
+edition = "2021"
+description = "NemoChonk Part 2A scaffold: pybind11 breadgin_train_ops extension (built via torch cpp_extension, NOT cargo — see README.md)"
+publish = false
+
+# Standalone crate: the empty [workspace] table makes this its own workspace
+# root, keeping it OUT of the root breadgin workspace (root Cargo.toml members
+# are explicit) so `cargo check` at the repo root is unaffected. Do NOT add it
+# to the root workspace members — it has no torch dependency on purpose.
+[workspace]
+
+[lib]
+name = "breadgin_train_ops"
+path = "src/lib.rs"
