@@ -337,3 +337,31 @@ breadgine/
 ├── tools/                     # benchmark suites (compare_engines.py, bench_nemochonk_perf.py, k_sweep.sh, losslessness)
 └── evidence/                  # verified benchmark JSONs, sweep summaries & kernel gate reports
 ```
+
+---
+
+## Where to find us
+
+- **Website:** [chdata.cz](https://chdata.cz) (CHD-Data)
+- **LinkedIn:** [Lukáš Franěk (Chleba)](https://www.linkedin.com/in/lukas-franek-82120423/)
+- **GitHub:** [github.com/Chleba](https://github.com/Chleba)
+- **Hugging Face:** [huggingface.co/chleba](https://huggingface.co/chleba)
+
+**Need even more efficiency or dedicated on-premise deployment?** The open release is production-ready. Our enterprise versions at [**CHD-Data**](https://chdata.cz) go further — custom CUDA/Rust inference optimization, Latent JEPA runtime steering and online adaptation tuned to your exact workload, and turn-key local AI deployment so your data never leaves your network. Built for AI labs, inference providers, and enterprises running models at scale. Deployed on your infrastructure, or in the cloud and region you choose. [**Talk to our team → info@chdata.cz**](mailto:info@chdata.cz)
+
+## License
+
+Released under **Apache 2.0** (full text in [LICENSE](LICENSE)).
+
+## Citation
+
+If you use BreadGin in your work, please cite:
+
+```bibtex
+@misc{breadgin_chdata_2026,
+  title     = {BreadGin: Native Rust + CUDA Inference Engine with Latent JEPA},
+  author    = {Fran\v{e}k, Luk\'{a}\v{s} and {CHD-Data}},
+  year      = {2026},
+  url       = {https://github.com/Chleba/breadgin},
+}
+```
