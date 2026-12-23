@@ -215,15 +215,15 @@ design: MoE GEMV changed
 
 ---
 
-## NemoChonk-Nano-95B, Native Latent JEPA, Online JEPA & `breadgin_train_ops` (`feat/nemochonk-jepa`)
+## NemoChonk-Nano-95B, Native Latent JEPA v3 (`B1+B2+B3`), Online JEPA & `breadgin_train_ops` (`feat/nemochonk-jepa-v3`)
 
-Added a third full model family (**NemoChonk-Nano-95B / `breadchonk-nano-95b`**, `mistral_large5`, 72-slot GDP+DSA+Shortcut Latent MXFP4 MoE, `dp2-pp2` across 4× CMP 170HX `sm_80`) plus Native Latent JEPA, Online JEPA (default OFF), and PyTorch training ops (`breadgin_train_ops`).
+Added a third full model family (**NemoChonk-Nano-95B / `breadchonk-nano-95b`**, `mistral_large5`, 72-slot GDP+DSA+Shortcut Latent MXFP4 MoE, `dp2-pp2` across 4× CMP 170HX `sm_80`) plus **Native Latent JEPA v3**, Zero-Label Online JEPA (default OFF), upgraded `/dashboard` & 3D Atlas telemetry, and PyTorch training ops (`breadgin_train_ops`).
 
 ### Key Files & Endpoints
-- **Inference & Native JEPA (`crates/engine/src/nemochonk/`):**
-  - `jepa.rs`: Native FP32 Latent JEPA head tapping 3-stream Wide Residual collapsed states at **Slot 38 (`z_mid[3072]`)** & **Slot 71 (`z_fin[3072]`)** (`< 0.1 ms` overhead), `spiral_breaker` live `[/THINK]` injection, parallel 2-replica `guarded_bo2`, and `POST /v1/jepa/extract` (`~4,500–5,600 tok/s`).
-  - `jepa_replay.rs` & `jepa_online.rs`: Privacy-preserving latent replay ring buffer (zero raw text!) + shadow-gated online JEPA calibration (**15 Rust unit tests J1+J2 PASS**).
-  - **Online JEPA is OFF by default (`--jepa-online-log` defaults to `false`).** Toggle live anytime via `POST /v1/jepa/online_log` `{"enabled": true|false}`, inspect via `GET /v1/jepa/replay/stats`, trigger manual shadow-gated update via `POST /v1/jepa/update_now`, or use the `/dashboard` Live JEPA card + 3D Atlas Slot-38→Slot-71 tangent fiber view.
+- **Inference & Native JEPA v3 (`crates/engine/src/nemochonk/` + `crates/server/src/dashboard.rs`):**
+  - `jepa.rs`: Native FP32 Latent JEPA head tapping 3-stream Wide Residual collapsed states at **Slot 38 (`z_mid[3072]`)** & **Slot 71 (`z_fin[3072]`)** (`< 0.2 ms` overhead), `spiral_breaker` live `[/THINK]` injection, **`latent_rewind` (`B2`, 0 extra VRAM, bit-exact KV+GDP rollback to peak $t^*$ via `prefill_only`)**, parallel 2-replica `guarded_bo2`, live 64-tok **Step-PRM $\Delta U_k$ trajectory**, causal **B3 zero-label temporal physics** (`causal_tortuosity`, `causal_loop_sim`, `causal_vel`, `zero_label_spiral_index`), and `POST /v1/jepa/extract` (`~6,600 tok/s`).
+  - `jepa_replay.rs` & `jepa_online.rs`: Privacy-preserving latent replay ring buffer (zero raw text!) + B3 zero-label temporal SSL fallback labels + shadow-gated online JEPA calibration (**17 Rust unit tests PASS**).
+  - **Online JEPA is OFF by default (`--jepa-online-log` defaults to `false`).** Toggle live anytime via `POST /v1/jepa/online_log` `{"enabled": true|false}`, inspect via `GET /v1/jepa/replay/stats`, trigger manual shadow-gated update via `POST /v1/jepa/update_now`, or use `/dashboard` (live `Step-PRM U(t_k) / ΔU_k` sparkline, `B3` physics gauges, `LatentRewind` mode toggle, `Zero-Label SSL` counter, and 3D Atlas gold peak $t^*$ / red cliff overlay).
   - Full design docs: `docs/NEMOCHONK_ONLINE_JEPA_AND_TRAINING_PLAN.md` & `notes/nemochonk/ONLINE_JEPA_HANDOFF.md`.
 - **Native SM80 Training Ops (`crates/train-ops/` + `cuda/nemochonk_kernels.cu`):**
   - Fused frozen-expert MXFP4 MoE forward (`nemochonk_mxfp4_grouped_gemm_fwd_bf16`, optional fused `clamped_relu2` outputting both `Y_act` & `H_pre` in 1 launch + zero-K-block skip) and backward (`nemochonk_mxfp4_grouped_gemm_dx_bf16`, optional fused `clamped_relu2` derivative + zero-K-block skip; all 512 routed experts frozen -> zero `dW`).
