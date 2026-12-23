@@ -145,6 +145,8 @@ pub struct JepaCompletionLabel {
     /// `Some(1)` = BreakByJepa, `Some(2)` = BreakByReserve, `None` = no break.
     pub spiral_break: Option<u8>,
     pub client_cancelled: bool,
+    /// B3 Zero-Label Temporal SSL pseudo-label (`Some(1)` high-conf spiral, `Some(0)` clean, `None` uncertain).
+    pub zero_label_spiral: Option<i8>,
     pub z_prompt_mid: Option<Vec<f32>>,
     pub z_prompt_fin: Option<Vec<f32>>,
     pub z_think_mid: Option<Vec<f32>>,

@@ -51,6 +51,7 @@ pub enum JepaMode {
     Monitor,
     SpiralBreaker,
     GuardedBo2,
+    LatentRewind,
 }
 
 impl JepaMode {
@@ -62,8 +63,9 @@ impl JepaMode {
                 Ok(JepaMode::SpiralBreaker)
             }
             "guarded_bo2" | "guarded-bo2" | "bo2" | "parallel" => Ok(JepaMode::GuardedBo2),
+            "latent_rewind" | "latent-rewind" | "rewind" => Ok(JepaMode::LatentRewind),
             other => Err(format!(
-                "unsupported jepa_mode '{}' (expected: off, monitor, spiral_breaker, guarded_bo2)",
+                "unsupported jepa_mode '{}' (expected: off, monitor, spiral_breaker, guarded_bo2, latent_rewind)",
                 other
             )),
         }
@@ -75,6 +77,7 @@ impl JepaMode {
             JepaMode::Monitor => "monitor",
             JepaMode::SpiralBreaker => "spiral_breaker",
             JepaMode::GuardedBo2 => "guarded_bo2",
+            JepaMode::LatentRewind => "latent_rewind",
         }
     }
 
@@ -211,6 +214,36 @@ impl JepaScore {
     }
 }
 
+/// Single 64-token checkpoint along a live `[THINK]` latent trajectory (B1 Step-PRM + B3 Physics).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct JepaTrajectoryPoint {
+    pub think_tokens: usize,
+    pub utility: f32,
+    pub delta_u: f32,
+    pub p_success: f32,
+    pub p_spiral: f32,
+    pub tangent_margin: f32,
+    pub causal_tortuosity: f32,
+    pub causal_loop_sim: f32,
+    pub causal_vel: f32,
+    pub is_rewind_anchor: bool,
+    pub is_cliff: bool,
+}
+
+/// Latest causal B3 zero-label temporal physics & B2 rewind state for `/dashboard` & 3D Atlas.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct JepaTemporalPhysics {
+    pub causal_tortuosity: f32,
+    pub causal_loop_sim: f32,
+    pub causal_vel: f32,
+    pub zero_label_spiral_index: f32,
+    pub u_ema: f32,
+    pub delta_u: f32,
+    pub peak_utility: f32,
+    pub peak_think_tokens: usize,
+    pub cliff_drop: f32,
+}
+
 /// Live server telemetry counters for JEPA.
 #[derive(Default)]
 pub struct JepaTelemetry {
@@ -220,7 +253,12 @@ pub struct JepaTelemetry {
     pub bo2_runs: AtomicU64,
     pub bo2_prunes: AtomicU64,
     pub extracts_run: AtomicU64,
+    pub rewinds_triggered: AtomicU64,
+    pub rewinds_rescued: AtomicU64,
+    pub ssl_zero_label_steps: AtomicU64,
     pub last_score: Mutex<Option<JepaScore>>,
+    pub last_physics: Mutex<Option<JepaTemporalPhysics>>,
+    pub trajectory: Mutex<Vec<JepaTrajectoryPoint>>,
 }
 
 /// JSON status returned by `GET /v1/jepa/status` and `/health`.
@@ -238,7 +276,12 @@ pub struct JepaStatus {
     pub bo2_runs: u64,
     pub bo2_prunes: u64,
     pub extracts_run: u64,
+    pub rewinds_triggered: u64,
+    pub rewinds_rescued: u64,
+    pub ssl_zero_label_steps: u64,
     pub last_score: Option<JepaScore>,
+    pub last_physics: Option<JepaTemporalPhysics>,
+    pub trajectory: Vec<JepaTrajectoryPoint>,
 }
 
 /// Dense linear layer `[out_dim, in_dim]` + optional bias `[out_dim]` in FP32.
@@ -708,6 +751,28 @@ impl JepaHead {
         }
     }
 
+    /// Encode a single 64-token block `(z_mid, z_fin)` into a unit-normalized `2*H` latent vector
+    /// matching `jepa_v3_temporal_prm.py::encode_online_block` 1:1 (used for B3 causal temporal physics).
+    pub fn encode_block_unit(&self, z_mid: &[f32], z_fin: &[f32]) -> Vec<f32> {
+        let d = self.config.hidden_size;
+        let h = self.config.latent_dim;
+        let mut bm = vec![0.0f32; d];
+        let mut bf = vec![0.0f32; d];
+        l2_normalize(z_mid, &mut bm);
+        l2_normalize(z_fin, &mut bf);
+        let mut um = vec![0.0f32; h];
+        let mut uf = vec![0.0f32; h];
+        self.proj_mid.forward(&bm, &mut um);
+        self.ln_mid.forward_in_place(&mut um);
+        self.proj_fin.forward(&bf, &mut uf);
+        self.ln_fin.forward_in_place(&mut uf);
+        let mut s = Vec::with_capacity(2 * h);
+        s.extend_from_slice(&um);
+        s.extend_from_slice(&uf);
+        l2_normalize_in_place(&mut s);
+        s
+    }
+
     /// Run exact Bilinear Tangent JEPA + Verifier/Spiral forward pass on CPU (`<0.2 ms`).
     pub fn score(
         &self,
@@ -934,37 +999,37 @@ impl JepaRuntime {
         let guard = self.head.lock().unwrap();
         let mode = *self.default_mode.lock().unwrap();
         let last_score = *self.telemetry.last_score.lock().unwrap();
-        match guard.as_ref() {
-            Some(h) => JepaStatus {
-                loaded: true,
-                jepa_dir: Some(h.dir.display().to_string()),
-                default_mode: mode,
-                num_params: h.num_params,
-                load_ms: h.load_ms,
-                config: Some(h.config.clone()),
-                checks_run: self.telemetry.checks_run.load(Ordering::Relaxed),
-                spiral_breaks_jepa: self.telemetry.spiral_breaks_jepa.load(Ordering::Relaxed),
-                spiral_breaks_reserve: self.telemetry.spiral_breaks_reserve.load(Ordering::Relaxed),
-                bo2_runs: self.telemetry.bo2_runs.load(Ordering::Relaxed),
-                bo2_prunes: self.telemetry.bo2_prunes.load(Ordering::Relaxed),
-                extracts_run: self.telemetry.extracts_run.load(Ordering::Relaxed),
-                last_score,
-            },
-            None => JepaStatus {
-                loaded: false,
-                jepa_dir: None,
-                default_mode: mode,
-                num_params: 0,
-                load_ms: 0.0,
-                config: None,
-                checks_run: self.telemetry.checks_run.load(Ordering::Relaxed),
-                spiral_breaks_jepa: self.telemetry.spiral_breaks_jepa.load(Ordering::Relaxed),
-                spiral_breaks_reserve: self.telemetry.spiral_breaks_reserve.load(Ordering::Relaxed),
-                bo2_runs: self.telemetry.bo2_runs.load(Ordering::Relaxed),
-                bo2_prunes: self.telemetry.bo2_prunes.load(Ordering::Relaxed),
-                extracts_run: self.telemetry.extracts_run.load(Ordering::Relaxed),
-                last_score,
-            },
+        let last_physics = *self.telemetry.last_physics.lock().unwrap();
+        let trajectory = self.telemetry.trajectory.lock().unwrap().clone();
+        let (loaded, jepa_dir, num_params, load_ms, config) = match guard.as_ref() {
+            Some(h) => (
+                true,
+                Some(h.dir.display().to_string()),
+                h.num_params,
+                h.load_ms,
+                Some(h.config.clone()),
+            ),
+            None => (false, None, 0, 0.0, None),
+        };
+        JepaStatus {
+            loaded,
+            jepa_dir,
+            default_mode: mode,
+            num_params,
+            load_ms,
+            config,
+            checks_run: self.telemetry.checks_run.load(Ordering::Relaxed),
+            spiral_breaks_jepa: self.telemetry.spiral_breaks_jepa.load(Ordering::Relaxed),
+            spiral_breaks_reserve: self.telemetry.spiral_breaks_reserve.load(Ordering::Relaxed),
+            bo2_runs: self.telemetry.bo2_runs.load(Ordering::Relaxed),
+            bo2_prunes: self.telemetry.bo2_prunes.load(Ordering::Relaxed),
+            extracts_run: self.telemetry.extracts_run.load(Ordering::Relaxed),
+            rewinds_triggered: self.telemetry.rewinds_triggered.load(Ordering::Relaxed),
+            rewinds_rescued: self.telemetry.rewinds_rescued.load(Ordering::Relaxed),
+            ssl_zero_label_steps: self.telemetry.ssl_zero_label_steps.load(Ordering::Relaxed),
+            last_score,
+            last_physics,
+            trajectory,
         }
     }
 }
@@ -1208,14 +1273,34 @@ impl JepaSlotTap {
 }
 
 /// Decision returned by `JepaDecodeTracker` after each verified decode step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SpiralDecision {
     Continue,
     BreakByJepa,
     BreakByReserve,
+    /// B2 Latent Rewind: roll back KV/GDP state to peak healthy checkpoint `peak_gen_len`!
+    RewindToPeak {
+        peak_gen_len: usize,
+        peak_think_tokens: usize,
+        cliff_drop: f32,
+    },
 }
 
-/// Stateful per-request `[THINK]` trajectory monitor + JEPA Spiral-Breaker state machine.
+/// Lightweight CPU snapshot of `JepaDecodeTracker` at the peak healthy checkpoint `t*` (B2 Rewind).
+#[derive(Clone)]
+struct JepaPeakSnapshot {
+    gen_len: usize,
+    think_tokens: usize,
+    think_mid_sum: Vec<f32>,
+    think_fin_sum: Vec<f32>,
+    win_mid: Vec<f32>,
+    win_fin: Vec<f32>,
+    s_history_len: usize,
+    cum_path: f32,
+    u_ema: f32,
+}
+
+/// Stateful per-request `[THINK]` trajectory monitor + B1 Step-PRM + B2 Latent Rewind + B3 Physics.
 pub struct JepaDecodeTracker {
     pub head: Arc<JepaHead>,
     pub mode: JepaMode,
@@ -1236,7 +1321,24 @@ pub struct JepaDecodeTracker {
 
     next_check_tok: usize,
     consecutive_spiral_hits: usize,
+    consecutive_cliff_hits: usize,
     pub last_score: Option<JepaScore>,
+
+    // B1 Step-PRM + B3 Zero-Label Temporal Physics state (100% causal)
+    s_history: Vec<Vec<f32>>,
+    cum_path: f32,
+    u_ema: f32,
+    u_inited: bool,
+    pub last_physics: Option<JepaTemporalPhysics>,
+    pub cur_gen_len: usize,
+
+    // B2 Latent Rewind state
+    peak_u: f32,
+    peak_snapshot: Option<JepaPeakSnapshot>,
+    pub rewinds_used: usize,
+    pub max_rewinds: usize,
+    pub cliff_thresh: f32,
+    started_trajectory: bool,
 }
 
 impl JepaDecodeTracker {
@@ -1267,8 +1369,27 @@ impl JepaDecodeTracker {
             win_inited: false,
             next_check_tok: next_check,
             consecutive_spiral_hits: 0,
+            consecutive_cliff_hits: 0,
             last_score: None,
+            s_history: Vec::new(),
+            cum_path: 0.0,
+            u_ema: 0.0,
+            u_inited: false,
+            last_physics: None,
+            cur_gen_len: 0,
+            peak_u: f32::NEG_INFINITY,
+            peak_snapshot: None,
+            rewinds_used: 0,
+            max_rewinds: 2,
+            cliff_thresh: 0.28,
+            started_trajectory: false,
         }
+    }
+
+    /// Keep `cur_gen_len` synced with the decode loop so B2 peak snapshots know exact `gen_ids` cut point.
+    #[inline]
+    pub fn set_gen_len(&mut self, gen_len: usize) {
+        self.cur_gen_len = gen_len;
     }
 
     /// Observe one emitted token ID (updates `[THINK]` / `[/THINK]` state machine).
@@ -1325,7 +1446,55 @@ impl JepaDecodeTracker {
         (z_tm, z_tf, self.win_mid.clone(), self.win_fin.clone())
     }
 
-    /// Compute current `JepaScore` right now (used by `GuardedBo2` at checkpoint or periodic check).
+    /// B3 Zero-Label Self-Supervised Spiral Pseudo-Label for Online JEPA (`0.957–0.982` AUROC physics!).
+    /// Returns high-confidence `Some(1)` (spiral) or `Some(0)` (clean) even when no explicit label exists.
+    pub fn zero_label_spiral_label(&self) -> Option<i8> {
+        let phys = self.last_physics?;
+        if self.s_history.len() < 4 {
+            return None;
+        }
+        if phys.zero_label_spiral_index >= 2.85 && phys.causal_loop_sim >= 0.85 {
+            Some(1)
+        } else if self.closed_think && phys.zero_label_spiral_index <= 1.35 {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    /// Apply B2 Latent Rewind back to the saved peak healthy snapshot `t*` after KV/GDP prefill rollback.
+    pub fn apply_rewind(&mut self, telemetry: &JepaTelemetry) -> bool {
+        let snap = match self.peak_snapshot.clone() {
+            Some(s) => s,
+            None => return false,
+        };
+        self.think_tokens = snap.think_tokens;
+        self.think_mid_sum = snap.think_mid_sum;
+        self.think_fin_sum = snap.think_fin_sum;
+        self.win_mid = snap.win_mid;
+        self.win_fin = snap.win_fin;
+        self.s_history.truncate(snap.s_history_len);
+        self.cum_path = snap.cum_path;
+        self.u_ema = snap.u_ema;
+        self.cur_gen_len = snap.gen_len;
+        self.in_think = true;
+        self.closed_think = false;
+        self.consecutive_spiral_hits = 0;
+        self.consecutive_cliff_hits = 0;
+        let check_every = self.head.config.check_every.max(16);
+        self.next_check_tok = self.think_tokens + check_every;
+        self.rewinds_used += 1;
+        telemetry.rewinds_triggered.fetch_add(1, Ordering::Relaxed);
+        // Mark the anchor point in telemetry trajectory for 3D Atlas / Dashboard sparkline!
+        if let Ok(mut traj) = telemetry.trajectory.lock() {
+            if let Some(pt) = traj.iter_mut().rev().find(|p| p.think_tokens <= snap.think_tokens) {
+                pt.is_rewind_anchor = true;
+            }
+        }
+        true
+    }
+
+    /// Compute current `JepaScore` + B1 Step-PRM `Delta U_k` + B3 Causal Temporal Physics (`<0.25 ms`).
     pub fn evaluate_now(&mut self, telemetry: &JepaTelemetry) -> Option<JepaScore> {
         if self.think_tokens == 0 {
             return None;
@@ -1343,18 +1512,131 @@ impl JepaDecodeTracker {
             self.think_tokens,
             self.max_new,
         );
+
+        // B3 Causal Temporal Physics on unit-normalized encoded block `s_k`
+        let s_k = self.head.encode_block_unit(&self.win_mid, &self.win_fin);
+        let mut causal_vel = 0.0f32;
+        let mut causal_tort = 0.0f32;
+        let mut causal_loop = 0.0f32;
+        if let Some(prev) = self.s_history.last() {
+            let dot_prev = dot_f32(&s_k, prev);
+            causal_vel = (1.0 - dot_prev).max(0.0);
+            let mut sq_step = 0.0f32;
+            for (&a, &b) in s_k.iter().zip(prev.iter()) {
+                let df = a - b;
+                sq_step += df * df;
+            }
+            self.cum_path += sq_step.sqrt();
+            if let Some(first) = self.s_history.first() {
+                let mut sq_net = 0.0f32;
+                for (&a, &b) in s_k.iter().zip(first.iter()) {
+                    let df = a - b;
+                    sq_net += df * df;
+                }
+                let net_d = sq_net.sqrt() + 1e-4;
+                causal_tort = (1.0 + self.cum_path / net_d).ln();
+            }
+        }
+        if self.s_history.len() >= 3 {
+            let mut best = f32::NEG_INFINITY;
+            for past in &self.s_history[..self.s_history.len() - 2] {
+                let sim = dot_f32(&s_k, past);
+                if sim > best {
+                    best = sim;
+                }
+            }
+            if best.is_finite() {
+                causal_loop = best;
+            }
+        }
+        self.s_history.push(s_k);
+        let zero_lbl_spi = causal_tort + 1.5 * causal_loop - 1.0 * causal_vel;
+
+        // B1 Step-PRM causal EMA utility & Delta-U_k
+        let u_raw = score.bo2_utility();
+        let prev_u = if self.u_inited { self.u_ema } else { u_raw };
+        let u_now = if self.u_inited {
+            0.5 * u_raw + 0.5 * self.u_ema
+        } else {
+            u_raw
+        };
+        let delta_u = if self.u_inited { u_now - prev_u } else { 0.0 };
+        self.u_ema = u_now;
+        self.u_inited = true;
+
+        // Track peak healthy anchor `t*` for B2 Latent Rewind (after at least 128 think tokens)
+        let mut is_new_peak = false;
+        if self.think_tokens >= 128 && u_now > self.peak_u {
+            self.peak_u = u_now;
+            is_new_peak = true;
+            self.peak_snapshot = Some(JepaPeakSnapshot {
+                gen_len: self.cur_gen_len,
+                think_tokens: self.think_tokens,
+                think_mid_sum: self.think_mid_sum.clone(),
+                think_fin_sum: self.think_fin_sum.clone(),
+                win_mid: self.win_mid.clone(),
+                win_fin: self.win_fin.clone(),
+                s_history_len: self.s_history.len(),
+                cum_path: self.cum_path,
+                u_ema: u_now,
+            });
+        }
+        let cliff_drop = if self.peak_u.is_finite() {
+            (self.peak_u - u_now).max(0.0)
+        } else {
+            0.0
+        };
+        let peak_tok = self.peak_snapshot.as_ref().map(|s| s.think_tokens).unwrap_or(0);
+        let phys = JepaTemporalPhysics {
+            causal_tortuosity: causal_tort,
+            causal_loop_sim: causal_loop,
+            causal_vel,
+            zero_label_spiral_index: zero_lbl_spi,
+            u_ema: u_now,
+            delta_u,
+            peak_utility: if self.peak_u.is_finite() { self.peak_u } else { u_now },
+            peak_think_tokens: peak_tok,
+            cliff_drop,
+        };
+        self.last_physics = Some(phys);
         self.last_score = Some(score);
+
         telemetry.checks_run.fetch_add(1, Ordering::Relaxed);
         *telemetry.last_score.lock().unwrap() = Some(score);
+        *telemetry.last_physics.lock().unwrap() = Some(phys);
+        if let Ok(mut traj) = telemetry.trajectory.lock() {
+            if !self.started_trajectory {
+                traj.clear();
+                self.started_trajectory = true;
+            }
+            traj.push(JepaTrajectoryPoint {
+                think_tokens: self.think_tokens,
+                utility: u_now,
+                delta_u,
+                p_success: score.p_success,
+                p_spiral: score.p_spiral,
+                tangent_margin: score.tangent_margin,
+                causal_tortuosity: causal_tort,
+                causal_loop_sim: causal_loop,
+                causal_vel,
+                is_rewind_anchor: is_new_peak && self.mode == JepaMode::LatentRewind,
+                is_cliff: cliff_drop >= self.cliff_thresh || score.p_spiral >= self.head.config.spiral_thresh,
+            });
+            if traj.len() > 64 {
+                let excess = traj.len() - 64;
+                traj.drain(0..excess);
+            }
+        }
         Some(score)
     }
 
-    /// Check whether we should break out of `[THINK]` right now after emitting `total_gen_tokens`.
+    /// Check whether we should rewind (`B2`) or break out of `[THINK]` right now after emitting `total_gen_tokens`.
     pub fn maybe_check_spiral(
         &mut self,
         total_gen_tokens: usize,
         telemetry: &JepaTelemetry,
     ) -> SpiralDecision {
+        self.cur_gen_len = total_gen_tokens;
         if !self.in_think || self.closed_think {
             return SpiralDecision::Continue;
         }
@@ -1376,8 +1658,37 @@ impl JepaDecodeTracker {
                 } else {
                     self.consecutive_spiral_hits = 0;
                 }
-                if matches!(self.mode, JepaMode::SpiralBreaker | JepaMode::GuardedBo2)
-                    && self.consecutive_spiral_hits >= consecutive_hits
+
+                // B2 Latent Rewind cliff check (only in LatentRewind mode, when past peak by >= 192 tok)
+                let phys = self.last_physics.unwrap_or_default();
+                let past_peak = self.think_tokens >= phys.peak_think_tokens.saturating_add(192);
+                if self.mode == JepaMode::LatentRewind && past_peak && phys.cliff_drop >= self.cliff_thresh {
+                    self.consecutive_cliff_hits += 1;
+                } else {
+                    self.consecutive_cliff_hits = 0;
+                }
+
+                let trigger_rewind = self.mode == JepaMode::LatentRewind
+                    && self.rewinds_used < self.max_rewinds
+                    && (self.consecutive_cliff_hits >= consecutive_hits
+                        || self.consecutive_spiral_hits >= consecutive_hits)
+                    && self.max_new.saturating_sub(total_gen_tokens) > reserve_answer_tokens + 384;
+                if trigger_rewind {
+                    if let Some(ref snap) = self.peak_snapshot {
+                        if snap.gen_len < total_gen_tokens {
+                            return SpiralDecision::RewindToPeak {
+                                peak_gen_len: snap.gen_len,
+                                peak_think_tokens: snap.think_tokens,
+                                cliff_drop: phys.cliff_drop,
+                            };
+                        }
+                    }
+                }
+
+                if matches!(
+                    self.mode,
+                    JepaMode::SpiralBreaker | JepaMode::GuardedBo2 | JepaMode::LatentRewind
+                ) && self.consecutive_spiral_hits >= consecutive_hits
                 {
                     telemetry.spiral_breaks_jepa.fetch_add(1, Ordering::Relaxed);
                     return SpiralDecision::BreakByJepa;
@@ -1386,8 +1697,10 @@ impl JepaDecodeTracker {
         }
 
         // 2. Hard reserve-answer floor (never die inside [THINK] with 0 answer tokens!)
-        if matches!(self.mode, JepaMode::SpiralBreaker | JepaMode::GuardedBo2)
-            && self.max_new >= min_budget_for_reserve
+        if matches!(
+            self.mode,
+            JepaMode::SpiralBreaker | JepaMode::GuardedBo2 | JepaMode::LatentRewind
+        ) && self.max_new >= min_budget_for_reserve
             && self.max_new.saturating_sub(total_gen_tokens) <= reserve_answer_tokens
         {
             let _ = self.evaluate_now(telemetry);
@@ -1437,11 +1750,19 @@ mod tests {
         let feat = 5 * h + 9;
 
         let mut specs: Vec<(&str, Vec<usize>, Vec<f32>)> = vec![
-            ("proj_mid.weight", vec![h, d], vec![0.1; h * d]),
+            (
+                "proj_mid.weight",
+                vec![h, d],
+                (0..h * d).map(|i| 0.1 + 0.03 * ((i % 7) as f32)).collect(),
+            ),
             ("proj_mid.bias", vec![h], vec![0.0; h]),
             ("ln_mid.weight", vec![h], vec![1.0; h]),
             ("ln_mid.bias", vec![h], vec![0.0; h]),
-            ("proj_fin.weight", vec![h, d], vec![0.15; h * d]),
+            (
+                "proj_fin.weight",
+                vec![h, d],
+                (0..h * d).map(|i| 0.15 - 0.02 * ((i % 5) as f32)).collect(),
+            ),
             ("proj_fin.bias", vec![h], vec![0.0; h]),
             ("ln_fin.weight", vec![h], vec![1.0; h]),
             ("ln_fin.bias", vec![h], vec![0.0; h]),
@@ -1583,5 +1904,81 @@ mod tests {
         assert!((zm[0][0] - 6.0).abs() < 0.05);
         // Span (1, 4) fin col 0: mean(100, 200, 300) = 200.0
         assert!((zf[1][0] - 200.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn jepa_b2_latent_rewind_peak_snapshot_and_rollback() {
+        let dir = std::env::temp_dir().join(format!(
+            "breadgin_jepa_rewind_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        write_synthetic_jepa_dir(&dir, 4.0); // high p_spiral -> triggers after min_think_tokens
+        let head = Arc::new(JepaHead::load(&dir).unwrap());
+        let tel = JepaTelemetry::default();
+        let mut tr = JepaDecodeTracker::new(
+            head,
+            JepaMode::LatentRewind,
+            4096,
+            vec![1.0; 8],
+            vec![1.0; 8],
+            true,
+        );
+        // Feed 160 tokens so peak snapshot is captured at >= 128 tok, then spiral hits fire -> RewindToPeak!
+        let mut saw_rewind = None;
+        for step in 1..=260 {
+            let v = vec![0.5 + (step as f32) * 0.001; 8];
+            tr.accumulate_latent(&v, &v);
+            let dec = tr.maybe_check_spiral(step, &tel);
+            if let SpiralDecision::RewindToPeak {
+                peak_gen_len,
+                peak_think_tokens,
+                ..
+            } = dec
+            {
+                saw_rewind = Some((peak_gen_len, peak_think_tokens));
+                break;
+            }
+        }
+        let (p_gen, p_tok) = saw_rewind.expect("LatentRewind must trigger RewindToPeak on spiral");
+        assert!(p_tok >= 128 && p_gen < 260, "peak=({p_gen}, {p_tok})");
+        assert!(tr.apply_rewind(&tel));
+        assert_eq!(tr.rewinds_used, 1);
+        assert_eq!(tr.think_tokens, p_tok);
+        assert_eq!(tel.rewinds_triggered.load(Ordering::Relaxed), 1);
+        let traj = tel.trajectory.lock().unwrap();
+        assert!(traj.iter().any(|p| p.is_rewind_anchor));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jepa_b3_causal_temporal_physics_and_trajectory() {
+        let dir = std::env::temp_dir().join(format!(
+            "breadgin_jepa_b3_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        write_synthetic_jepa_dir(&dir, -2.0);
+        let head = Arc::new(JepaHead::load(&dir).unwrap());
+        let tel = JepaTelemetry::default();
+        let mut tr = JepaDecodeTracker::new(
+            head,
+            JepaMode::Monitor,
+            4096,
+            vec![1.0; 8],
+            vec![1.0; 8],
+            true,
+        );
+        // Feed 160 tokens of identical repeating hidden states -> high causal_loop_sim & low velocity!
+        for step in 1..=160 {
+            let v = vec![1.0, 0.2, -0.3, 0.4, 0.5, -0.1, 0.7, 0.2];
+            tr.accumulate_latent(&v, &v);
+            let _ = tr.maybe_check_spiral(step, &tel);
+        }
+        let phys = tr.last_physics.expect("B3 temporal physics must populate");
+        assert!(phys.causal_vel.is_finite() && phys.causal_vel < 0.05);
+        assert!(phys.causal_loop_sim > 0.95);
+        assert!(!tel.trajectory.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

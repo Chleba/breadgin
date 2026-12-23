@@ -2681,6 +2681,76 @@ impl NemoChonkPipeline {
                             break;
                         }
 
+                        if let SpiralDecision::RewindToPeak {
+                            peak_gen_len, ..
+                        } = spiral_dec
+                        {
+                            if peak_gen_len < gen_ids.len() {
+                                // B2 Latent Rewind (0 extra VRAM, 100% bit-exact KV+GDP rollback via prefill_only!)
+                                gen_ids.truncate(peak_gen_len);
+                                recent.clear();
+                                let tail_lo = gen_ids.len().saturating_sub(64);
+                                recent.extend_from_slice(&gen_ids[tail_lo..]);
+                                let mut rewind_prefix = Vec::with_capacity(prompt_ids.len() + gen_ids.len());
+                                rewind_prefix.extend_from_slice(prompt_ids);
+                                rewind_prefix.extend_from_slice(&gen_ids);
+                                self.reset_slot(&mut slot.meta)?;
+                                slot.cache_state.live_tokens.clear();
+                                slot.committed = false;
+                                slot.prefix_match = PrefixMatch::None;
+                                let want_l = !params.is_greedy() || (params.repetition_penalty - 1.0).abs() > 1e-4;
+                                let rew_pre = self.prefill_only(slot, &rewind_prefix, want_l)?;
+                                if let Some(tr) = jepa_tracker.as_mut() {
+                                    tr.apply_rewind(&self.jepa.telemetry);
+                                    rng_state ^= 0x9E37_79B9_7F4A_7C15u64
+                                        .wrapping_mul((tr.rewinds_used as u64) + 1);
+                                }
+                                let rew_tok = if let Some(ref logits) = rew_pre.first_logits {
+                                    sample_token_with_params(logits, &recent, params, &mut rng_state)
+                                } else if let Some(id) = rew_pre.first_argmax {
+                                    id
+                                } else {
+                                    NEMOCHONK_THINK_END_ID
+                                };
+                                if is_eos(rew_tok) {
+                                    finish_reason = "stop";
+                                    break;
+                                }
+                                gen_ids.push(rew_tok);
+                                recent.push(rew_tok);
+                                if recent.len() > 64 {
+                                    recent.remove(0);
+                                }
+                                if let Some(tr) = jepa_tracker.as_mut() {
+                                    tr.observe_token(rew_tok);
+                                }
+                                cur_k = choose_adaptive_k(ema_acc, ema_rej);
+                                let next_stoch = if !params.is_greedy() {
+                                    Some(make_gpu_sample_cfg(
+                                        params,
+                                        &recent,
+                                        &mut rng_state,
+                                        cur_k,
+                                        false,
+                                        [0; MTP_MAX_DEPTH],
+                                    ))
+                                } else {
+                                    None
+                                };
+                                drafts = self.mtp_draft(
+                                    slot.meta.slot_id,
+                                    &[rew_tok],
+                                    false,
+                                    cur_k,
+                                    next_stoch,
+                                )?;
+                                cur_base = rew_tok;
+                                prev_accept = 0;
+                                sl_tel.cur_k.store(cur_k, Ordering::Relaxed);
+                                continue;
+                            }
+                        }
+
                         if spiral_dec != SpiralDecision::Continue
                             && gen_ids.len() + 2 < max_new
                             && slot.meta.seq_len + 4 < self.max_seq_per_slot
@@ -2857,7 +2927,34 @@ impl NemoChonkPipeline {
                     }
                     if !s1_jepa_cancel {
                         let s1_dec = tr.maybe_check_spiral(gen_ids.len(), &self.jepa.telemetry);
-                        if s1_dec == SpiralDecision::BreakByJepa {
+                        if let SpiralDecision::RewindToPeak { peak_gen_len, .. } = s1_dec {
+                            if peak_gen_len < gen_ids.len() {
+                                gen_ids.truncate(peak_gen_len);
+                                recent.clear();
+                                let tail_lo = gen_ids.len().saturating_sub(64);
+                                recent.extend_from_slice(&gen_ids[tail_lo..]);
+                                let mut rewind_prefix = Vec::with_capacity(prompt_ids.len() + gen_ids.len());
+                                rewind_prefix.extend_from_slice(prompt_ids);
+                                rewind_prefix.extend_from_slice(&gen_ids);
+                                self.reset_slot(&mut slot.meta)?;
+                                slot.cache_state.live_tokens.clear();
+                                slot.committed = false;
+                                slot.prefix_match = PrefixMatch::None;
+                                let want_l = !params.is_greedy() || (params.repetition_penalty - 1.0).abs() > 1e-4;
+                                let rew_pre = self.prefill_only(slot, &rewind_prefix, want_l)?;
+                                tr.apply_rewind(&self.jepa.telemetry);
+                                rng_state ^= 0x9E37_79B9_7F4A_7C15u64
+                                    .wrapping_mul((tr.rewinds_used as u64) + 1);
+                                next_tok = if let Some(ref logits) = rew_pre.first_logits {
+                                    sample_token_with_params(logits, &recent, params, &mut rng_state)
+                                } else if let Some(id) = rew_pre.first_argmax {
+                                    id
+                                } else {
+                                    NEMOCHONK_THINK_END_ID
+                                };
+                                continue;
+                            }
+                        } else if s1_dec == SpiralDecision::BreakByJepa {
                             s1_force_close = true;
                             spiral_break = Some(1);
                         } else if s1_dec == SpiralDecision::BreakByReserve {
@@ -2905,8 +3002,15 @@ impl NemoChonkPipeline {
         }
 
         // Online-JEPA replay labeling: populate ONLY when a JEPA head was
-        // loaded (tracker exists) — mean-pooled latents + §1.3 label signals.
+        // loaded (tracker exists) — mean-pooled latents + §1.3 label signals + B3 zero-label SSL.
         let jepa_label = jepa_tracker.as_ref().map(|tr| {
+            if tr.rewinds_used > 0 && tr.closed_think && finish_reason == "stop" {
+                self.jepa.telemetry.rewinds_rescued.fetch_add(1, Ordering::Relaxed);
+            }
+            let z_lbl_spi = tr.zero_label_spiral_label();
+            if z_lbl_spi.is_some() {
+                self.jepa.telemetry.ssl_zero_label_steps.fetch_add(1, Ordering::Relaxed);
+            }
             let (z_tm, z_tf, z_wm, z_wf) = tr.latent_snapshots();
             JepaCompletionLabel {
                 finish_reason: finish_reason.to_string(),
@@ -2917,6 +3021,7 @@ impl NemoChonkPipeline {
                 in_think: tr.in_think,
                 spiral_break,
                 client_cancelled: client_cancelled_any,
+                zero_label_spiral: z_lbl_spi,
                 z_prompt_mid: Some(tr.z_prompt_mid.clone()),
                 z_prompt_fin: Some(tr.z_prompt_fin.clone()),
                 z_think_mid: Some(z_tm),

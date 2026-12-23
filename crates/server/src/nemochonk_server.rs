@@ -105,7 +105,7 @@ fn push_jepa_record(
     if !buf.enabled() {
         return;
     }
-    let (y_spiral, y_success) = compute_labels(
+    let (mut y_spiral, y_success) = compute_labels(
         &lbl.finish_reason,
         lbl.gen_tokens,
         lbl.max_new,
@@ -115,6 +115,13 @@ fn push_jepa_record(
         lbl.spiral_break,
         lbl.client_cancelled,
     );
+    let mut used_zero_label_ssl = false;
+    if y_spiral < 0 {
+        if let Some(z_spi) = lbl.zero_label_spiral {
+            y_spiral = z_spi;
+            used_zero_label_ssl = true;
+        }
+    }
     let mut label_flags: u16 = 0;
     if y_spiral >= 0 {
         label_flags |= 1; // has_spiral
@@ -128,7 +135,7 @@ fn push_jepa_record(
     let (z_think_fin, m4) = enc_z(&lbl.z_think_fin);
     let (z_win_mid, m5) = enc_z(&lbl.z_win_mid);
     let (z_win_fin, m6) = enc_z(&lbl.z_win_fin);
-    if m1 || m2 || m3 || m4 || m5 || m6 || y_success < 0 {
+    if m1 || m2 || m3 || m4 || m5 || m6 || y_success < 0 || used_zero_label_ssl {
         label_flags |= 4; // is_self_sup_only
     }
     let rec = JepaReplayRecord {

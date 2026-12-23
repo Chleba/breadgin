@@ -3005,6 +3005,20 @@ function drawAtlas3D(dt) {
             drawArc(midX, 1.85, jepaX, jepaY, jepaY + 0.55, jepaRgb, arcAlpha, arcW, 1.0);
             drawArc(jepaX, jepaY, finX, 1.85, jepaY + 0.55, jepaLoaded ? '16,185,129' : jepaRgb, arcAlpha, arcW, 1.0);
 
+            // B2 Latent Rewind 3D Overlay: gold peak t* waypoint + red cliff derailment arc + emerald rescue pulse
+            const traj = Array.isArray(jepa.trajectory) ? jepa.trajectory : [];
+            const hasRewind = (jepa.rewinds_triggered || 0) > 0 || traj.some(pt => pt.is_rewind_anchor);
+            const hasCliff = traj.some(pt => pt.is_cliff);
+            if (jepaLoaded && (jepaMode === 'latent_rewind' || hasRewind || hasCliff)) {
+              if (hasCliff) {
+                drawArc(jepaX, jepaY, finX, 1.85, jepaY + 1.15, '244,63,94', 0.45, 1.2, -0.7);
+              }
+              const starP = project3D(jepaX, jepaY + 1.05, zCenter + 0.25, cam, W, H, fov);
+              if (starP) {
+                drawGlowDot(ctx, starP.sx, starP.sy, (hasRewind ? 8.0 : 5.0) * dpr, '250,204,21', hasRewind ? 0.96 : 0.65);
+              }
+            }
+
             // JEPA Bilinear Tangent Octahedron / Diamond Node
             const rNode = jepaActive ? 0.72 : 0.52;
             const nTop = project3D(jepaX, jepaY + rNode, zCenter, cam, W, H, fov);
@@ -3031,8 +3045,9 @@ function drawAtlas3D(dt) {
             if (rIdx === 0) {
               const modeTxt = jepaLoaded ? jepaMode.toUpperCase() : 'TAP READY';
               const scTxt = sc ? ` · suc ${(pSuc * 100).toFixed(0)}% / spi ${(pSpi * 100).toFixed(0)}%` : '';
+              const rwTxt = (jepa.rewinds_triggered || 0) > 0 ? ` · RW ${jepa.rewinds_rescued || 0}/${jepa.rewinds_triggered}` : '';
               const pinCls = !jepaLoaded ? 'idle' : (pSpi >= thresh ? 'amber' : (jepaActive ? 'cyan' : 'idle'));
-              pins.push({ x: jepaP.sx / dpr, y: jepaP.sy / dpr - 20, cls: pinCls, text: `JEPA L38→L71 · ${modeTxt}${scTxt}` });
+              pins.push({ x: jepaP.sx / dpr, y: jepaP.sy / dpr - 20, cls: pinCls, text: `JEPA L38→L71 · ${modeTxt}${scTxt}${rwTxt}` });
             }
           }
         });
@@ -3040,10 +3055,10 @@ function drawAtlas3D(dt) {
           sx: jepaP.sx / dpr, sy: jepaP.sy / dpr, r: 24, depth: jepaP.depth,
           data: {
             _key: `jepa-${rIdx}`,
-            meta: `REPLICA ${rIdx} · NATIVE LATENT JEPA (SLOT 38 → SLOT 71)`,
-            title: `Bilinear Tangent JEPA Head (${jepaLoaded ? jepaMode.toUpperCase() : 'UNLOADED · TAPS ARMED'})`,
-            desc: `Zero-overhead midpoint tap from XferLink pinned RAM (Slot 38 z_mid) + post-RMSNorm final tap (Slot 71 z_fin). Predicts success/spiral trajectory manifolds on CPU in <0.2 ms for SpiralBreaker [/THINK] injection & 2-replica Guarded-Bo2 pruning.`,
-            fact: `Params: ${fmtNum(jepa.num_params || 0)} · Checks: ${fmtNum(jepa.checks_run || 0)} · Breaks: ${(jepa.spiral_breaks_jepa || 0)} JEPA / ${(jepa.spiral_breaks_reserve || 0)} rsv · Bo2 Prunes: ${fmtNum(jepa.bo2_prunes || 0)} · Extracts: ${fmtNum(jepa.extracts_run || 0)}${sc ? ` · Last margin: ${tMargin >= 0 ? '+' : ''}${tMargin.toFixed(3)}` : ''}${d.jepa_replay ? ` · Replay: ${fmtNum(d.jepa_replay.total_records || 0)}/${fmtNum(d.jepa_replay.max_records || 1500)}` : ''}`
+            meta: `REPLICA ${rIdx} · NATIVE LATENT JEPA v3 (SLOT 38 → SLOT 71)`,
+            title: `Temporal Step-PRM & Latent Rewind JEPA (${jepaLoaded ? jepaMode.toUpperCase() : 'UNLOADED · TAPS ARMED'})`,
+            desc: `Zero-overhead midpoint tap (Slot 38 z_mid) + post-RMSNorm final tap (Slot 71 z_fin). Tracks live 64-tok Step-PRM ΔU_k, B3 zero-label temporal physics (tortuosity/loop-sim/velocity), SpiralBreaker, Guarded-Bo2, and B2 Latent Rewind to peak t*.`,
+            fact: `Params: ${fmtNum(jepa.num_params || 0)} · Checks: ${fmtNum(jepa.checks_run || 0)} · Breaks: ${(jepa.spiral_breaks_jepa || 0)} JEPA / ${(jepa.spiral_breaks_reserve || 0)} rsv · Rewinds: ${fmtNum(jepa.rewinds_rescued || 0)}/${fmtNum(jepa.rewinds_triggered || 0)} · Zero-Label SSL: ${fmtNum(jepa.ssl_zero_label_steps || 0)} · Bo2: ${fmtNum(jepa.bo2_prunes || 0)}/${fmtNum(jepa.bo2_runs || 0)}${sc ? ` · Margin: ${tMargin >= 0 ? '+' : ''}${tMargin.toFixed(3)}` : ''}${d.jepa_replay ? ` · Replay: ${fmtNum(d.jepa_replay.total_records || 0)}/${fmtNum(d.jepa_replay.max_records || 1500)}` : ''}`
           }
         });
       }
@@ -3230,22 +3245,57 @@ function renderModelSpecs(d) {
           </div>
         </div>
         <div class="hw-meta" style="font-size:11px;">
-          <span>Labeled: spiral <b>${fmtNum(jr.labeled_spiral || 0)}</b> · success <b>${fmtNum(jr.labeled_success || 0)}</b></span>
+          <span>Labeled: spiral <b>${fmtNum(jr.labeled_spiral || 0)}</b> · success <b>${fmtNum(jr.labeled_success || 0)}</b> · Zero-Label SSL <b>${fmtNum(jepa.ssl_zero_label_steps || 0)}</b></span>
           <span>Gate: promoted <b>${fmtNum(jr.updates_promoted || 0)}</b> · rejected <b>${fmtNum(jr.updates_rejected || 0)}</b>${gateLine}</span>
         </div>
       </div>` : '';
+
+    const phys = jepa.last_physics || null;
+    const traj = Array.isArray(jepa.trajectory) ? jepa.trajectory : [];
+    const buildPrmSparkline = (pts) => {
+      if (!pts || pts.length < 2) {
+        return `<div style="font-size:10.5px;color:var(--muted);padding:6px 0;">Awaiting 64-tok [THINK] trajectory checkpoints for live Step-PRM ΔU_k sparkline...</div>`;
+      }
+      const W = 320, H = 56, pad = 6;
+      const us = pts.map(p => Number(p.utility || 0));
+      const uMin = Math.min(-0.2, ...us), uMax = Math.max(1.15, ...us);
+      const span = Math.max(0.1, uMax - uMin);
+      const xy = pts.map((p, i) => [
+        pad + (i / Math.max(1, pts.length - 1)) * (W - 2 * pad),
+        H - pad - ((Number(p.utility || 0) - uMin) / span) * (H - 2 * pad),
+        p,
+      ]);
+      const poly = xy.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
+      const dots = xy.map(([x, y, p]) => {
+        if (p.is_rewind_anchor) return `<polygon points="${x.toFixed(1)},${(y-4.5).toFixed(1)} ${(x+4.5).toFixed(1)},${y.toFixed(1)} ${x.toFixed(1)},${(y+4.5).toFixed(1)} ${(x-4.5).toFixed(1)},${y.toFixed(1)}" fill="#facc15" />`;
+        if (p.is_cliff) return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3.2" fill="#f43f5e" />`;
+        return '';
+      }).join('');
+      const lastPt = pts[pts.length - 1];
+      const dU = Number(lastPt.delta_u || 0);
+      return `
+        <div style="display:flex;align-items:center;justify-content:space-between;font-size:10.5px;color:var(--muted);margin-bottom:2px;">
+          <span>Step-PRM U(t_k) Trajectory (${pts.length}×64 tok · <span style="color:#facc15;">◆ peak t*</span> · <span style="color:#f43f5e;">● cliff</span>)</span>
+          <span style="color:${dU >= 0 ? 'var(--emerald)' : '#fb7185'};font-family:ui-monospace,monospace;">ΔU=${dU >= 0 ? '+' : ''}${dU.toFixed(3)}</span>
+        </div>
+        <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:56px;background:rgba(15,23,42,0.55);border-radius:6px;border:1px solid rgba(56,189,248,0.16);">
+          <polyline fill="none" stroke="#22d3ee" stroke-width="1.8" points="${poly}" />
+          ${dots}
+        </svg>`;
+    };
 
     bodyEl.innerHTML = `
       <div style="padding:9px 10px;border-radius:10px;background:rgba(34,211,238,0.06);border:1px solid rgba(34,211,238,0.22);display:flex;flex-direction:column;gap:8px;">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
           <div style="font-size:12px;font-weight:700;color:var(--cyan);">
-            Latent JEPA (Slot 38 z_mid → Slot 71 z_fin)
+            Latent JEPA v3 (Slot 38 z_mid → Slot 71 z_fin)
             <span style="color:var(--muted);font-weight:500;font-size:11px;">${jepa.loaded ? `· ${(jepa.num_params / 1e6).toFixed(2)}M params` : '· Head not loaded'}</span>
           </div>
           <div style="display:flex;gap:4px;flex-wrap:wrap;">
             ${modeBtn('off', 'Off')}
             ${modeBtn('monitor', 'Monitor')}
             ${modeBtn('spiral_breaker', 'SpiralBreaker')}
+            ${modeBtn('latent_rewind', 'LatentRewind')}
             ${modeBtn('guarded_bo2', 'Guarded-Bo2')}
           </div>
         </div>
@@ -3266,8 +3316,27 @@ function renderModelSpecs(d) {
             <div style="font-size:10.5px;color:var(--muted);margin-top:3px;">${sc ? `@ ${sc.think_tokens} think tok` : 'awaiting check'}</div>
           </div>
         </div>
+        <div class="spec-grid" style="grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;">
+          <div class="spec-cell">
+            <div class="spec-k">B3 Tortuosity</div>
+            <div class="spec-v" style="font-size:12px;color:${phys && phys.causal_tortuosity > 1.8 ? '#fb7185' : 'var(--cyan)'};">${phys ? phys.causal_tortuosity.toFixed(2) : '—'}</div>
+          </div>
+          <div class="spec-cell">
+            <div class="spec-k">B3 Loop Sim</div>
+            <div class="spec-v" style="font-size:12px;color:${phys && phys.causal_loop_sim > 0.85 ? '#fb7185' : 'var(--amber)'};">${phys ? phys.causal_loop_sim.toFixed(2) : '—'}</div>
+          </div>
+          <div class="spec-cell">
+            <div class="spec-k">B3 Velocity</div>
+            <div class="spec-v" style="font-size:12px;color:var(--emerald);">${phys ? phys.causal_vel.toFixed(3) : '—'}</div>
+          </div>
+          <div class="spec-cell">
+            <div class="spec-k">B2 Cliff / Rewinds</div>
+            <div class="spec-v" style="font-size:12px;color:#facc15;">${phys ? phys.cliff_drop.toFixed(2) : '—'} · ${fmtNum(jepa.rewinds_rescued || 0)}/${fmtNum(jepa.rewinds_triggered || 0)}</div>
+          </div>
+        </div>
+        <div>${buildPrmSparkline(traj)}</div>
         <div class="hw-meta" style="font-size:11px;">
-          <span>Checks: <b>${fmtNum(jepa.checks_run || 0)}</b> · Breaks: <b>${fmtNum(jepa.spiral_breaks_jepa || 0)}</b> JEPA / <b>${fmtNum(jepa.spiral_breaks_reserve || 0)}</b> rsv</span>
+          <span>Checks: <b>${fmtNum(jepa.checks_run || 0)}</b> · Breaks: <b>${fmtNum(jepa.spiral_breaks_jepa || 0)}</b> JEPA / <b>${fmtNum(jepa.spiral_breaks_reserve || 0)}</b> rsv · Rewinds: <b>${fmtNum(jepa.rewinds_rescued || 0)}</b>/${fmtNum(jepa.rewinds_triggered || 0)}</span>
           <span>Bo2: <b>${fmtNum(jepa.bo2_prunes || 0)}</b>/${fmtNum(jepa.bo2_runs || 0)} · Extracts: <b>${fmtNum(jepa.extracts_run || 0)}</b></span>
         </div>
       </div>
