@@ -343,7 +343,7 @@ breadgine/
 ## Where to find us
 
 - **Website:** [chdata.cz](https://chdata.cz) (CHD-Data)
-- **LinkedIn:** [Lukáš Franěk (Chleba)](https://www.linkedin.com/in/lukas-franek-82120423/)
+- **LinkedIn:** [Lukas Franek (Chleba)](https://www.linkedin.com/in/lukas-franek-82120423/)
 - **GitHub:** [github.com/Chleba](https://github.com/Chleba)
 - **Hugging Face:** [huggingface.co/chleba](https://huggingface.co/chleba)
 
@@ -360,7 +360,7 @@ If you use BreadGin in your work, please cite:
 ```bibtex
 @misc{breadgin_chdata_2026,
   title     = {BreadGin: Native Rust + CUDA Inference Engine with Latent JEPA},
-  author    = {Fran\v{e}k, Luk\'{a}\v{s} and {CHD-Data}},
+  author    = {Lukas Franek and {CHD-Data}},
   year      = {2026},
   url       = {https://github.com/Chleba/breadgin},
 }
