@@ -3228,15 +3228,23 @@ function renderModelSpecs(d) {
     badgeEl.textContent = jepa.loaded ? `JEPA ${jMode.toUpperCase()}` : (lora.loaded ? 'LORA ACTIVE' : 'JEPA TAPS READY');
     badgeEl.className = 'stage-badge ' + (jepa.loaded && jMode !== 'off' ? 'prefill' : (lora.loaded ? 'vision' : 'decode'));
 
-    const modeBtn = (m, lbl) => `<button class="btn ${jMode === m ? 'active' : ''}" style="padding:3px 8px;font-size:11px;" onclick="setJepaMode('${m}')">${lbl}</button>`;
+    const modeBtn = (m, lbl, tip) => `<button class="btn ${jMode === m ? 'active' : ''}" title="${esc(tip)}" style="padding:3px 8px;font-size:11px;" onclick="setJepaMode('${m}')">${lbl}</button>`;
     const jr = d.jepa_replay || null;
     const gate = d.jepa_last_gate || null;
-    const gateLine = gate ? ` · Last gate: <b style="color:${gate.promoted ? 'var(--emerald)' : '#fb7185'};">${gate.promoted ? 'PROMOTED' : 'REJECTED'}</b>${gate.reason ? ` (${esc(String(gate.reason))})` : ''}` : '';
+    const headBase = jepa.jepa_dir ? String(jepa.jepa_dir).split('/').filter(Boolean).pop() : 'none';
+    const onlineVer = jr ? `v${jr.updates_promoted || 0}` : 'v0';
+    const valMeta = (jepa.config && jepa.config.val_success_auroc != null)
+      ? ` · Val suc ${(jepa.config.val_success_auroc * 100).toFixed(1)}% / spi ${((jepa.config.val_spiral_auroc || 0) * 100).toFixed(1)}%`
+      : '';
+    const gateDeltas = gate && gate.anchor_suc_auroc
+      ? ` · Anchor suc ${(gate.anchor_suc_auroc[0]*100).toFixed(1)}%→${(gate.anchor_suc_auroc[1]*100).toFixed(1)}%, spi ${(gate.anchor_spi_auroc[0]*100).toFixed(1)}%→${(gate.anchor_spi_auroc[1]*100).toFixed(1)}%, FPR ${(gate.pass_fpr*100).toFixed(1)}%`
+      : '';
+    const gateLine = gate ? ` · Last gate: <b style="color:${gate.promoted ? 'var(--emerald)' : '#fb7185'};">${gate.promoted ? 'PROMOTED' : 'REJECTED'}</b>${gate.reason ? ` (${esc(String(gate.reason))})` : ''}${gateDeltas}` : '';
     const jrBlock = jr ? `
       <div style="padding:9px 10px;border-radius:10px;background:rgba(16,185,129,0.05);border:1px solid rgba(16,185,129,0.22);display:flex;flex-direction:column;gap:8px;">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
           <div style="font-size:12px;font-weight:700;color:var(--emerald);">
-            Online Replay
+            Online JEPA Replay (${esc(headBase)} · ${onlineVer})
             <span style="color:var(--muted);font-weight:500;font-size:11px;">· ${fmtNum(jr.total_records || 0)} / ${fmtNum(jr.max_records || 1500)} records</span>
           </div>
           <div style="display:flex;gap:4px;flex-wrap:wrap;">
@@ -3288,15 +3296,15 @@ function renderModelSpecs(d) {
       <div style="padding:9px 10px;border-radius:10px;background:rgba(34,211,238,0.06);border:1px solid rgba(34,211,238,0.22);display:flex;flex-direction:column;gap:8px;">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
           <div style="font-size:12px;font-weight:700;color:var(--cyan);">
-            Latent JEPA v3 (Slot 38 z_mid → Slot 71 z_fin)
-            <span style="color:var(--muted);font-weight:500;font-size:11px;">${jepa.loaded ? `· ${(jepa.num_params / 1e6).toFixed(2)}M params` : '· Head not loaded'}</span>
+            Latent JEPA v3 · ${esc(headBase)} (${onlineVer})
+            <span style="color:var(--muted);font-weight:500;font-size:11px;">${jepa.loaded ? `· ${(jepa.num_params / 1e6).toFixed(2)}M params${valMeta}` : '· Head not loaded'}</span>
           </div>
-          <div style="display:flex;gap:4px;flex-wrap:wrap;">
-            ${modeBtn('off', 'Off')}
-            ${modeBtn('monitor', 'Monitor')}
-            ${modeBtn('spiral_breaker', 'SpiralBreaker')}
-            ${modeBtn('latent_rewind', 'LatentRewind')}
-            ${modeBtn('guarded_bo2', 'Guarded-Bo2')}
+          <div style="display:flex;gap:4px;flex-wrap:wrap;" title="Switches live engine inference policy (higher tiers stack all lower features!)">
+            ${modeBtn('off', 'Off', 'Pure baked weights only — zero JEPA intervention')}
+            ${modeBtn('monitor', 'Monitor', 'Observe & stream live JEPA telemetry without altering tokens')}
+            ${modeBtn('spiral_breaker', 'SpiralBreaker', '1x compute: Monitor + forced [/THINK] escape on spirals & budget reserve')}
+            ${modeBtn('latent_rewind', 'LatentRewind', '1x compute + rollback: Monitor + SpiralBreaker + B2 KV/GDP Rewind to peak t*')}
+            ${modeBtn('guarded_bo2', 'Guarded-Bo2 (All)', '2x parallel branches pruned at 768 tok + survivor runs LatentRewind + SpiralBreaker (ALL features combined!)')}
           </div>
         </div>
         <div class="spec-grid" style="grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;">
