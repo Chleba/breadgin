@@ -1622,6 +1622,52 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
   .ev-tag.done { background: rgba(16,185,129,0.16); color: #a7f3d0; }
   .ev-tag.info { background: rgba(100,116,139,0.22); color: #cbd5e1; }
   .ev-msg { color: #dbeafe; word-break: break-word; }
+  .help-pill {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 18px; height: 18px; border-radius: 50%;
+    border: 1px solid rgba(56,189,248,0.45); background: rgba(34,211,238,0.10);
+    color: var(--cyan); font-size: 11px; font-weight: 700; cursor: pointer;
+    margin-left: 4px; vertical-align: middle; line-height: 1; padding: 0;
+  }
+  .help-pill:hover { background: rgba(34,211,238,0.24); border-color: var(--cyan); }
+  .help-backdrop {
+    position: fixed; inset: 0; z-index: 9999; display: none;
+    background: rgba(2, 6, 23, 0.78); backdrop-filter: blur(6px);
+    align-items: center; justify-content: center; padding: 20px;
+  }
+  .help-backdrop.open { display: flex; }
+  .help-modal {
+    width: min(820px, 96vw); max-height: 86vh; overflow: hidden;
+    display: flex; flex-direction: column;
+    background: #0b1224; border: 1px solid rgba(56,189,248,0.35);
+    border-radius: 14px; box-shadow: 0 24px 64px rgba(0,0,0,0.65);
+  }
+  .help-hdr {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 14px 18px; border-bottom: 1px solid rgba(148,163,184,0.16);
+  }
+  .help-tabs {
+    display: flex; gap: 6px; padding: 10px 18px; flex-wrap: wrap;
+    border-bottom: 1px solid rgba(148,163,184,0.12); background: rgba(15,23,42,0.55);
+  }
+  .help-body {
+    padding: 16px 20px; overflow-y: auto; font-size: 13px; line-height: 1.55; color: #cbd5e1;
+  }
+  .help-body h3 { margin: 12px 0 6px; font-size: 13.5px; color: var(--cyan); }
+  .help-body h3:first-child { margin-top: 0; }
+  .help-tbl { width: 100%; border-collapse: collapse; margin: 8px 0 12px; font-size: 12px; }
+  .help-tbl th, .help-tbl td {
+    text-align: left; padding: 7px 9px; border-bottom: 1px solid rgba(148,163,184,0.14); vertical-align: top;
+  }
+  .help-tbl th { color: #94a3b8; font-weight: 600; background: rgba(15,23,42,0.5); }
+  .help-note {
+    padding: 9px 12px; border-radius: 8px; margin: 10px 0;
+    background: rgba(34,211,238,0.07); border: 1px solid rgba(34,211,238,0.25); font-size: 12.2px;
+  }
+  .help-code {
+    font-family: ui-monospace, monospace; font-size: 11.5px; color: #a5f3fc;
+    background: rgba(15,23,42,0.8); padding: 2px 5px; border-radius: 4px;
+  }
 </style>
 </head>
 <body>
@@ -1636,6 +1682,7 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
     </div>
     <div class="pills" id="featurePills"></div>
     <div class="controls">
+      <button class="btn" onclick="openHelpModal('modes')" title="Open JEPA v3 &amp; Dashboard Field Guide">? Guide</button>
       <button id="btnPause" class="btn" onclick="togglePause()">Pause</button>
       <button class="btn" onclick="resetTelemetry()">Reset</button>
     </div>
@@ -1690,7 +1737,7 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
     <div class="atlas-topbar">
       <div>
         <div class="sec-title">
-          <span>Interactive 3D Neural Engine Atlas</span>
+          <span>Interactive 3D Neural Engine Atlas <button class="help-pill" onclick="openHelpModal('atlas')" title="How to read the 3D Atlas &amp; JEPA overlay">?</button></span>
           <span id="atlasModePill" class="stage-badge prefill">LIVE TELEMETRY</span>
         </div>
         <div class="sec-sub" id="atlasSub">Real-time 3D architecture schematic — live GPU stages, replica lanes, mixer plates, MoE expert clouds, Vision ViT &amp; drafter pulses</div>
@@ -3245,6 +3292,7 @@ function renderModelSpecs(d) {
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
           <div style="font-size:12px;font-weight:700;color:var(--emerald);">
             Online JEPA Replay (${esc(headBase)} · ${onlineVer})
+            <button class="help-pill" onclick="openHelpModal('online')" title="How Online JEPA, Zero-Label SSL &amp; the Shadow Gate work">?</button>
             <span style="color:var(--muted);font-weight:500;font-size:11px;">· ${fmtNum(jr.total_records || 0)} / ${fmtNum(jr.max_records || 1500)} records</span>
           </div>
           <div style="display:flex;gap:4px;flex-wrap:wrap;">
@@ -3283,7 +3331,7 @@ function renderModelSpecs(d) {
       const dU = Number(lastPt.delta_u || 0);
       return `
         <div style="display:flex;align-items:center;justify-content:space-between;font-size:10.5px;color:var(--muted);margin-bottom:2px;">
-          <span>Step-PRM U(t_k) Trajectory (${pts.length}×64 tok · <span style="color:#facc15;">◆ peak t*</span> · <span style="color:#f43f5e;">● cliff</span>)</span>
+          <span>Step-PRM U(t_k) Trajectory (${pts.length}×64 tok · <span style="color:#facc15;">◆ peak t*</span> · <span style="color:#f43f5e;">● cliff</span>) <button class="help-pill" onclick="openHelpModal('metrics')" title="How to read Step-PRM U(t_k) &amp; ΔU_k">?</button></span>
           <span style="color:${dU >= 0 ? 'var(--emerald)' : '#fb7185'};font-family:ui-monospace,monospace;">ΔU=${dU >= 0 ? '+' : ''}${dU.toFixed(3)}</span>
         </div>
         <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:56px;background:rgba(15,23,42,0.55);border-radius:6px;border:1px solid rgba(56,189,248,0.16);">
@@ -3297,6 +3345,7 @@ function renderModelSpecs(d) {
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
           <div style="font-size:12px;font-weight:700;color:var(--cyan);">
             Latent JEPA v3 · ${esc(headBase)} (${onlineVer})
+            <button class="help-pill" onclick="openHelpModal('modes')" title="Explain JEPA v3 Modes &amp; Metrics">?</button>
             <span style="color:var(--muted);font-weight:500;font-size:11px;">${jepa.loaded ? `· ${(jepa.num_params / 1e6).toFixed(2)}M params${valMeta}` : '· Head not loaded'}</span>
           </div>
           <div style="display:flex;gap:4px;flex-wrap:wrap;" title="Switches live engine inference policy (higher tiers stack all lower features!)">
@@ -3308,36 +3357,36 @@ function renderModelSpecs(d) {
           </div>
         </div>
         <div class="spec-grid" style="grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;">
-          <div class="spec-cell">
+          <div class="spec-cell" title="Predicted probability that the current [THINK] trajectory will reach a verified correct final answer (higher = healthier).">
             <div class="spec-k">Live p_success</div>
             <div class="spec-v" style="color:var(--emerald);">${sc ? pSucPct.toFixed(1) + '%' : '—'}</div>
             <div class="bar-bg" style="margin-top:4px;"><div class="bar-fill" style="width:${pSucPct.toFixed(1)}%;background:var(--emerald);"></div></div>
           </div>
-          <div class="spec-cell">
+          <div class="spec-cell" title="Predicted probability that the model is looping or spiraling inside [THINK]. Two consecutive checks above threshold trigger Rewind or [/THINK] exit.">
             <div class="spec-k">Live p_spiral (th=${(spiThresh*100).toFixed(0)}%)</div>
             <div class="spec-v" style="color:${pSpiPct >= spiThresh*100 ? '#fb7185' : 'var(--amber)'};">${sc ? pSpiPct.toFixed(1) + '%' : '—'}</div>
             <div class="bar-bg" style="margin-top:4px;"><div class="bar-fill" style="width:${pSpiPct.toFixed(1)}%;background:${pSpiPct >= spiThresh*100 ? '#f43f5e' : 'var(--amber)'};"></div></div>
           </div>
-          <div class="spec-cell">
+          <div class="spec-cell" title="Contrastive Bilinear Tangent Fiber margin (e_pos − e_neg) from Slot 38 to Slot 71. Positive = aligned with solution manifold; negative = diverging.">
             <div class="spec-k">Tangent Margin (e+ − e−)</div>
             <div class="spec-v" style="color:${tanMargin >= 0 ? 'var(--cyan)' : '#fb7185'};">${sc ? (tanMargin >= 0 ? '+' : '') + tanMargin.toFixed(3) : '—'}</div>
             <div style="font-size:10.5px;color:var(--muted);margin-top:3px;">${sc ? `@ ${sc.think_tokens} think tok` : 'awaiting check'}</div>
           </div>
         </div>
         <div class="spec-grid" style="grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;">
-          <div class="spec-cell">
+          <div class="spec-cell" title="B3 Zero-Label Temporal Physics: log(1 + path_length / net_displacement) in latent space. >1.8 means meandering in circles instead of making forward progress.">
             <div class="spec-k">B3 Tortuosity</div>
             <div class="spec-v" style="font-size:12px;color:${phys && phys.causal_tortuosity > 1.8 ? '#fb7185' : 'var(--cyan)'};">${phys ? phys.causal_tortuosity.toFixed(2) : '—'}</div>
           </div>
-          <div class="spec-cell">
+          <div class="spec-cell" title="B3 Zero-Label Temporal Physics: max cosine similarity between the current 64-tok block and earlier blocks (>=3 steps back). >0.85 indicates repeating earlier reasoning.">
             <div class="spec-k">B3 Loop Sim</div>
             <div class="spec-v" style="font-size:12px;color:${phys && phys.causal_loop_sim > 0.85 ? '#fb7185' : 'var(--amber)'};">${phys ? phys.causal_loop_sim.toFixed(2) : '—'}</div>
           </div>
-          <div class="spec-cell">
+          <div class="spec-cell" title="B3 Zero-Label Temporal Physics: 1 − cos(s_k, s_{k-1}). Measures instantaneous semantic progress per 64 tokens; collapses near 0.000 during repetition loops.">
             <div class="spec-k">B3 Velocity</div>
             <div class="spec-v" style="font-size:12px;color:var(--emerald);">${phys ? phys.causal_vel.toFixed(3) : '—'}</div>
           </div>
-          <div class="spec-cell">
+          <div class="spec-cell" title="B2 Latent Rewind: drop from running peak utility U(t*) to current U(t_k) (triggers rewind >=0.28 in LatentRewind / Guarded-Bo2) · rescued / triggered rewinds.">
             <div class="spec-k">B2 Cliff / Rewinds</div>
             <div class="spec-v" style="font-size:12px;color:#facc15;">${phys ? phys.cliff_drop.toFixed(2) : '—'} · ${fmtNum(jepa.rewinds_rescued || 0)}/${fmtNum(jepa.rewinds_triggered || 0)}</div>
           </div>
@@ -4140,7 +4189,103 @@ function animLoop(now) {
 poll();
 setInterval(poll, 500);
 requestAnimationFrame(animLoop);
+
+// Interactive JEPA v3 & Dashboard Field Guide Modal
+const HELP_CONTENT = {
+  modes: `
+    <h3>JEPA Mode Switcher — Live Engine Policy (Not Just a UI Filter!)</h3>
+    <div class="help-note">Clicking any mode button calls <span class="help-code">POST /v1/jepa/mode</span> and changes how BreadGin runs inference immediately (zero restart). <b>Higher tiers automatically stack all lower features together!</b></div>
+    <table class="help-tbl">
+      <tr><th>Mode</th><th>Compute</th><th>Active Stack</th><th>Best For</th></tr>
+      <tr><td><b>Off</b></td><td>1×</td><td>Pure baked model weights only (zero JEPA intervention)</td><td>Pure-weight baseline &amp; reproducible evals</td></tr>
+      <tr><td><b>Monitor</b></td><td>1×</td><td>Streams live telemetry, Step-PRM sparkline, B3 physics &amp; 3D Atlas without altering tokens</td><td>Passive observation</td></tr>
+      <tr><td><b>SpiralBreaker</b></td><td>1×</td><td>Monitor + injects <span class="help-code">[/THINK]</span> on confirmed spirals or budget reserve floor</td><td>Fast coding &amp; math (prevents token-cap truncation)</td></tr>
+      <tr><td><b>LatentRewind</b></td><td>1× (+~150ms on cliff)</td><td><b>Monitor + SpiralBreaker + B2 Latent Rewind</b> — rolls KV/GDP back to peak <span class="help-code">t*</span> (up to 2×) before falling back to SpiralBreaker</td><td><b>Recommended daily default</b> (all single-stream intelligence together)</td></tr>
+      <tr><td><b>Guarded-Bo2 (All)</b></td><td>2× parallel (pruned @ 768 tok)</td><td><b>Monitor + Guarded-Bo2 + LatentRewind + SpiralBreaker</b> — runs 2 branches across both replicas, prunes weaker branch at 768 tok, survivor keeps Rewind + Breaker</td><td>Maximum quality on hard reasoning, debugging &amp; creative 3D</td></tr>
+    </table>
+    <p style="font-size:12px;color:#94a3b8;">Tip: You can also override mode per request via <span class="help-code">"jepa_mode": "off" | "monitor" | "spiral_breaker" | "latent_rewind" | "guarded_bo2"</span> in <span class="help-code">/v1/chat/completions</span>.</p>
+  `,
+  metrics: `
+    <h3>Core JEPA Readouts (Evaluated Every 64 [THINK] Tokens)</h3>
+    <table class="help-tbl">
+      <tr><th>Metric</th><th>What It Measures</th><th>Healthy vs. Warning</th></tr>
+      <tr><td><b>Live p_success</b></td><td>Predicted probability that the current reasoning trace ends in a verified correct answer</td><td>&gt; 65% healthy · &lt; 35% likely off-track</td></tr>
+      <tr><td><b>Live p_spiral</b></td><td>Predicted probability of circular looping or budget-death spiraling</td><td>&lt; 40% clean · 2 consecutive checks ≥ threshold triggers Rewind / <span class="help-code">[/THINK]</span></td></tr>
+      <tr><td><b>Tangent Margin (e+ − e−)</b></td><td>Contrastive Bilinear Tangent Fiber alignment from Slot 38 (<span class="help-code">z_mid</span>) to Slot 71 (<span class="help-code">z_fin</span>)</td><td>Positive (+0.1 to +1.2) = on solution manifold · Negative = diverging</td></tr>
+    </table>
+    <h3>B3 Zero-Label Temporal Physics &amp; B1/B2 Step-PRM Sparkline</h3>
+    <table class="help-tbl">
+      <tr><th>Signal</th><th>Meaning</th><th>How to Read It</th></tr>
+      <tr><td><b>B3 Tortuosity</b></td><td><span class="help-code">ln(1 + path_len / net_disp)</span> in unit latent space (zero labels required!)</td><td>&lt; 1.5 direct progress · &gt; 1.8 meandering in circles</td></tr>
+      <tr><td><b>B3 Loop Sim</b></td><td>Max cosine similarity to earlier 64-tok blocks (≥3 steps back)</td><td>&lt; 0.75 fresh reasoning · &gt; 0.85 revisiting old loops</td></tr>
+      <tr><td><b>B3 Velocity</b></td><td><span class="help-code">1 − cos(s_k, s_{k-1})</span> — instantaneous semantic progress per 64 tok</td><td>&gt; 0.05 moving forward · ~0.000 stuck / repeating</td></tr>
+      <tr><td><b>B2 Cliff / Rewinds</b></td><td>Drop <span class="help-code">U(t*) − U(t_k)</span> from peak healthy state · <span class="help-code">rescued / triggered</span></td><td>Cliff ≥ 0.28 for 2 hits triggers KV/GDP rollback to peak <span class="help-code">t*</span></td></tr>
+      <tr><td><b>Step-PRM Sparkline</b></td><td>Live EMA-smoothed utility <span class="help-code">U(t_k)</span> &amp; step change <span class="help-code">ΔU_k = U_k − U_{k-1}</span></td><td><b style="color:#22d3ee;">Cyan line</b> = U(t_k) · <b style="color:#facc15;">◆ Gold</b> = peak t* anchor · <b style="color:#f43f5e;">● Red</b> = cliff/spiral</td></tr>
+    </table>
+  `,
+  online: `
+    <h3>Progressive Online JEPA — Safe, Private, Shadow-Gated Adaptation</h3>
+    <div class="help-note"><b>Privacy guarantee:</b> <span class="help-code">jepa_replay_ring.bin</span> stores <b>ONLY anonymous pooled float vectors</b> and scalar counts — <b>zero raw prompts, zero completions, zero PII</b>.</div>
+    <h3>How Each Control Works</h3>
+    <table class="help-tbl">
+      <tr><th>Control / Stat</th><th>What It Does</th></tr>
+      <tr><td><b>Online Learning OFF / ON</b></td><td><b>OFF by default</b> at startup. Click to toggle live (<span class="help-code">POST /v1/jepa/online_log</span>). When ON, every completed chat pushes 1 anonymous latent snapshot into the 1,500-slot circular ring buffer.</td></tr>
+      <tr><td><b>Labeled vs. Zero-Label SSL</b></td><td><b>Spiral / Success</b> count objective outcomes (caps, breaks, cancellations, feedback). <b>Zero-Label SSL</b> automatically labels unlabeled chats using B3 temporal physics (0.96–0.98 AUROC spiral geometry!).</td></tr>
+      <tr><td><b>Update now</b></td><td>Runs a ~5–10s CPU shadow micro-update (<span class="help-code">POST /v1/jepa/update_now</span>) mixing <b>50% verified offline Anchor Pack</b> (<span class="help-code">jepa_anchor.safetensors</span>) + <b>50% live replay</b>.</td></tr>
+      <tr><td><b>Shadow Gate &amp; Version (v0→vN)</b></td><td><b>PROMOTED</b> (auto-backs up <span class="help-code">jepa_head.prev.safetensors</span> and bumps <span class="help-code">v0→v1</span>) ONLY IF Anchor Val success &amp; spiral AUROCs stay within tolerance, live spiral AUROC improves, AND Pass FPR ≤ 3.0%. Otherwise safely <b>REJECTED</b>!</td></tr>
+    </table>
+    <h3>Quick Test Recipe</h3>
+    <p>1. Click <b>Online Learning ON</b> · 2. Send normal prompts (code/reasoning/your domain) and watch <b>records</b> &amp; <b>Zero-Label SSL</b> grow · 3. Click <b>Update now</b> to inspect the live before→after Anchor AUROC &amp; FPR gate decision.</p>
+  `,
+  atlas: `
+    <h3>How to Read the Interactive 3D Neural Engine Atlas</h3>
+    <table class="help-tbl">
+      <tr><th>3D Element</th><th>What It Represents</th></tr>
+      <tr><td><b>Replica Lanes &amp; GPU Stages</b></td><td>Your physical <span class="help-code">dp2-pp2</span> replicas (GPUs 0–1 &amp; GPUs 2–3), glowing brighter as prefill/decode tokens flow across stages.</td></tr>
+      <tr><td><b>Mixer Plates &amp; MoE Clouds</b></td><td>72 canonical NemoChonk slots (32 GDP linear attention, 8 Global DSA sparse attention, 28 Shortcut Latent MXFP4 MoE expert clouds with 512 routed experts).</td></tr>
+      <tr><td><b>JEPA Octahedron Prism (Slot 38 → 71)</b></td><td>Elevated diamond prism tapping midpoint <span class="help-code">z_mid</span> (Slot 38) and final <span class="help-code">z_fin</span> (Slot 71). Color shifts <b style="color:#22d3ee;">Cyan</b> (healthy) → <b style="color:#f59e0b;">Amber</b> (elevated) → <b style="color:#f43f5e;">Red</b> (spiral alert).</td></tr>
+      <tr><td><b>Gold Star · Red Arc · Emerald Pulse</b></td><td>In <span class="help-code">LatentRewind</span> / cliff events: <b style="color:#facc15;">Gold star</b> = peak healthy <span class="help-code">t*</span> rewind anchor · <b style="color:#f43f5e;">Elevated red arc</b> = detected cliff/derailment branch · <b style="color:#10b981;">Emerald arc</b> = clean forward/rescued trajectory.</td></tr>
+    </table>
+    <p style="font-size:12px;color:#94a3b8;">Controls: Drag to orbit · Shift/Right-drag to pan · Scroll to zoom · Click any 3D plate or the JEPA prism to inspect live counters.</p>
+  `
+};
+
+let helpCurTab = 'modes';
+function renderHelpTab(tab) {
+  helpCurTab = tab;
+  document.querySelectorAll('.help-tab-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.tab === tab);
+  });
+  const body = document.getElementById('helpModalBody');
+  if (body) body.innerHTML = HELP_CONTENT[tab] || HELP_CONTENT.modes;
+}
+function openHelpModal(tab) {
+  const el = document.getElementById('helpBackdrop');
+  if (!el) return;
+  renderHelpTab(tab || helpCurTab || 'modes');
+  el.classList.add('open');
+}
+function closeHelpModal() {
+  const el = document.getElementById('helpBackdrop');
+  if (el) el.classList.remove('open');
+}
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeHelpModal(); });
 </script>
+<div id="helpBackdrop" class="help-backdrop" onclick="if(event.target===this) closeHelpModal()">
+  <div class="help-modal" role="dialog" aria-modal="true" aria-label="BreadGin JEPA v3 Guide">
+    <div class="help-hdr">
+      <div style="font-size:14px;font-weight:700;color:#e2e8f0;">BreadGin · JEPA v3 &amp; Dashboard Field Guide</div>
+      <button class="btn" style="padding:3px 10px;" onclick="closeHelpModal()">✕ Close</button>
+    </div>
+    <div class="help-tabs">
+      <button class="btn help-tab-btn" data-tab="modes" onclick="renderHelpTab('modes')">1. JEPA Modes</button>
+      <button class="btn help-tab-btn" data-tab="metrics" onclick="renderHelpTab('metrics')">2. Metrics &amp; Step-PRM</button>
+      <button class="btn help-tab-btn" data-tab="online" onclick="renderHelpTab('online')">3. Online JEPA &amp; Gate</button>
+      <button class="btn help-tab-btn" data-tab="atlas" onclick="renderHelpTab('atlas')">4. 3D Atlas Legend</button>
+    </div>
+    <div id="helpModalBody" class="help-body"></div>
+  </div>
+</div>
 </body>
 </html>
 "##;
