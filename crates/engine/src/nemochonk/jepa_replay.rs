@@ -651,6 +651,16 @@ impl JepaReplayBuffer {
         true
     }
 
+    pub fn record_shadow_outcome(&self, promoted: bool) {
+        let mut st = self.inner.lock().unwrap();
+        st.last_update_ts = now_epoch_s();
+        if promoted {
+            st.updates_promoted += 1;
+        } else {
+            st.updates_rejected += 1;
+        }
+    }
+
     pub fn stats(&self) -> ReplayStats {
         let st = self.inner.lock().unwrap();
         let mut labeled_spiral = 0u64;

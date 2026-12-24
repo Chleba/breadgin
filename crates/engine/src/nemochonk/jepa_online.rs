@@ -72,14 +72,14 @@ pub struct JepaOnlineConfig {
 impl Default for JepaOnlineConfig {
     fn default() -> Self {
         Self {
-            lr: 1e-4,
-            dropout: 0.35,
-            weight_decay: 0.08,
+            lr: 1.5e-2,
+            dropout: 0.25,
+            weight_decay: 1e-2,
             min_new_records: 100,
             auroc_tol: 0.005,
             live_spi_threshold: 0.82,
             fpr_cap: 0.03,
-            steps: 14,
+            steps: 32,
             batch_size: 32,
             collapse_reg: 1e-3,
         }
@@ -614,7 +614,7 @@ pub fn shadow_update_now(
     let inc_live_spi = auroc_mannwhitney(&score_pairs(&incumbent, &live_samples, &live_idx, true));
     let cand_live_spi = auroc_mannwhitney(&score_pairs(&candidate, &live_samples, &live_idx, true));
 
-    // Pass FPR at recalibrated spiral threshold on Anchor Val.
+    // Pass FPR at recalibrated spiral threshold on Anchor Val (evaluated on candidate!).
     let pass_idx: Vec<usize> = val_idx
         .iter()
         .copied()
@@ -624,7 +624,7 @@ pub fn shadow_update_now(
         .iter()
         .map(|&i| {
             let s = &anchor_pack.samples[i];
-            incumbent.score(
+            candidate.score(
                 &s.z_pm, &s.z_pf, &s.z_tm, &s.z_tf, &s.z_wm, &s.z_wf, s.think_tokens, s.max_new,
             ).p_spiral
         })
@@ -633,7 +633,7 @@ pub fn shadow_update_now(
         .iter()
         .map(|&i| {
             let s = &anchor_pack.samples[i];
-            incumbent.score(
+            candidate.score(
                 &s.z_pm, &s.z_pf, &s.z_tm, &s.z_tf, &s.z_wm, &s.z_wf, s.think_tokens, s.max_new,
             ).p_spiral
         })
@@ -678,8 +678,8 @@ pub fn shadow_update_now(
         };
     }
 
-    // Promote: backup incumbent, then write the versioned candidate.
-    // (Hot-swap itself is the server's job via load_jepa.)
+    // Promote: backup incumbent, write versioned candidate, AND atomically swap
+    // jepa_head.safetensors so pipe.load_jepa(&dir) hot-reloads the new vN weights!
     let head_path = incumbent_dir.join("jepa_head.safetensors");
     if head_path.is_file() {
         if let Err(e) = std::fs::copy(&head_path, incumbent_dir.join("jepa_head.prev.safetensors"))
@@ -706,6 +706,18 @@ pub fn shadow_update_now(
             pass_fpr,
         };
     }
+    let tmp_head = incumbent_dir.join("jepa_head.tmp.safetensors");
+    if let Err(e) = std::fs::copy(&cand_path, &tmp_head).and_then(|_| std::fs::rename(&tmp_head, &head_path)) {
+        return GateReport {
+            promoted: false,
+            reason: format!("atomic promote failed: {}", e),
+            anchor_suc_auroc: (inc_anchor_suc, cand_anchor_suc),
+            anchor_spi_auroc: (inc_anchor_spi, cand_anchor_spi),
+            live_spi_auroc: (inc_live_spi, cand_live_spi),
+            pass_fpr,
+        };
+    }
+    replay.record_shadow_outcome(true);
 
     GateReport {
         promoted: true,
