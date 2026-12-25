@@ -67,6 +67,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=CUDA_ARCH");
+    println!("cargo:rustc-env=BREADGIN_COMPILED_CUDA_ARCH={}", cuda_arch);
     // GOTCHA: rerun-if-changed keys on the static archive file. A `git
     // checkout` of an older/newer commit may not change the archive's mtime
     // (or may change source without touching it), leaving a STALE binary that

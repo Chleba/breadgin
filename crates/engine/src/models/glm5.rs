@@ -31,15 +31,20 @@ impl ModelFamily for Glm5Family {
 
     fn matches(&self, config: &RootConfig) -> bool {
         // `model_type` is the authoritative family identifier when present.
+        // Real GLM-5.3-Flash HF checkpoints use `"glm5_next"` (Glm5NextConfig),
+        // while synthetic/legacy fixtures use `"glm5"`.
         // Fallback for configs that OMIT model_type entirely: accept when
-        // `architectures` names Glm5 (the real GLM-5.3-Flash checkpoint layout).
+        // `architectures` names Glm5 / Glm5NextForConditionalGeneration.
         // A config with a FOREIGN non-empty model_type must NOT match even if a
         // stale architectures field says Glm5 — strict rejection otherwise.
-        if config.model_type == "glm5" {
+        if config.model_type == "glm5" || config.model_type == "glm5_next" {
             return true;
         }
         if config.model_type.is_empty() {
-            return config.architectures.iter().any(|a| a == "Glm5");
+            return config
+                .architectures
+                .iter()
+                .any(|a| a == "Glm5" || a == "Glm5NextForConditionalGeneration");
         }
         false
     }

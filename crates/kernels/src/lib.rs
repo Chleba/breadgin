@@ -1,6 +1,9 @@
 use std::ffi::c_void;
 use std::ptr;
 
+/// Native CUDA architecture this binary was compiled against (e.g. `"sm_80"` or `"sm_120"`).
+pub const COMPILED_CUDA_ARCH: &str = env!("BREADGIN_COMPILED_CUDA_ARCH");
+
 pub type CublasHandleRaw = *mut c_void;
 pub type CudaStreamRaw = *mut c_void;
 pub type CudaEventRaw = *mut c_void;

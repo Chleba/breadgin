@@ -1760,7 +1760,21 @@ pub async fn run_nemochonk_server(
     jepa_anchor: Option<&Path>,
 ) -> Result<(), String> {
     let served_model_name = if served_model_name.is_empty() {
-        "nemochonk-nano-95b".to_string()
+        let is_breadchonk = model_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_ascii_lowercase().contains("breadchonk"))
+            .unwrap_or(false)
+            || lora_dir
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(|n| n.to_ascii_lowercase().contains("breadchonk"))
+                .unwrap_or(false);
+        if is_breadchonk {
+            "breadchonk-nano-95b".to_string()
+        } else {
+            "nemochonk-nano-95b".to_string()
+        }
     } else {
         served_model_name
     };

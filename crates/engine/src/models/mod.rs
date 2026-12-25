@@ -211,3 +211,76 @@ pub fn load_family_config(model_dir: &Path) -> Result<(RootConfig, Box<dyn Model
     family.validate_config(&config)?;
     Ok((config, family))
 }
+
+/// Family-agnostic metadata returned by [`probe_model_dir`] so callers outside
+/// `breadgin-engine` (such as the interactive CLI scanner) can classify
+/// checkpoints on disk without touching family config internals.
+#[derive(Debug, Clone)]
+pub struct ModelProbeInfo {
+    /// Short family id: `"glm5"`, `"qwen4"`, or `"nemochonk"`.
+    pub family_id: &'static str,
+    pub has_vision: bool,
+    pub has_native_mtp: bool,
+    pub quant_label: String,
+    pub num_layers: usize,
+    pub num_experts: usize,
+}
+
+/// Inspect a directory's config metadata to see if it is a valid BreadGin
+/// checkpoint (GLM-5.3-Flash, Qwen4-35B-A3B, or NemoChonk-Nano-95B).
+/// Callers should separately verify weight shards exist if required.
+pub fn probe_model_dir(model_dir: &Path) -> Option<ModelProbeInfo> {
+    // 1. NemoChonk-Nano-95B (`params.json` + `consolidated.safetensors.index.json`)
+    if model_dir.join("params.json").is_file()
+        && model_dir.join("consolidated.safetensors.index.json").is_file()
+    {
+        let txt = std::fs::read_to_string(model_dir.join("params.json")).ok()?;
+        let cfg: crate::nemochonk::config::NemoChonkConfig = serde_json::from_str(&txt).ok()?;
+        return Some(ModelProbeInfo {
+            family_id: "nemochonk",
+            has_vision: cfg.vision_encoder.is_some(),
+            has_native_mtp: cfg.mtp.is_some(),
+            quant_label: "MXFP4".to_string(),
+            num_layers: cfg.n_layers,
+            num_experts: cfg.moe.num_experts,
+        });
+    }
+
+    // 2. Registered config.json families (GLM-5.3-Flash, Qwen4-35B-A3B)
+    if !model_dir.join("config.json").is_file() {
+        return None;
+    }
+    let (cfg, family) = load_family_config(model_dir).ok()?;
+    let tc = family.engine_text_config(&cfg).unwrap_or_else(|_| cfg.text_config.clone());
+    let family_id = family.id();
+    let has_vision = family_id == "glm5" && cfg.vision_config.is_some();
+    let has_native_mtp = if family_id == "qwen4" {
+        std::fs::read_to_string(model_dir.join("model.safetensors.index.json"))
+            .map(|s| s.contains("\"mtp."))
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    let quant_label = cfg
+        .quantization_config
+        .as_ref()
+        .and_then(|v| v.get("quant_method"))
+        .and_then(|s| s.as_str())
+        .map(|m| {
+            if m.eq_ignore_ascii_case("compressed-tensors") {
+                "W4A16".to_string()
+            } else {
+                m.to_uppercase()
+            }
+        })
+        .unwrap_or_else(|| "W4A16".to_string());
+
+    Some(ModelProbeInfo {
+        family_id,
+        has_vision,
+        has_native_mtp,
+        quant_label,
+        num_layers: tc.num_hidden_layers,
+        num_experts: family.n_routed_experts(&cfg),
+    })
+}

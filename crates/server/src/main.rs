@@ -1,5 +1,6 @@
 mod backend_adapter;
 mod dashboard;
+mod interactive;
 mod nemochonk_server;
 
 use axum::{
@@ -45,11 +46,21 @@ use tokio_stream::wrappers::ReceiverStream;
 #[command(name = "breadgin", about = "BreadGin — Native Rust + CUDA Inference Engine (GLM-5.3-Flash · Qwen4-35B-A3B · NemoChonk-Nano-95B)")]
 struct Cli {
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
-enum Cmd {
+pub(crate) enum Cmd {
+    /// Launch interactive terminal setup (hardware check, disk model scan & option selector)
+    #[command(visible_aliases = ["ui", "wizard", "launch"])]
+    Interactive {
+        /// Additional directories to scan for compatible models, drafters, LoRAs, and JEPA heads
+        #[arg(long = "search-dir", short = 'd')]
+        search_dirs: Vec<PathBuf>,
+        /// Print detected hardware and compatible models on disk without opening the interactive UI
+        #[arg(long, default_value_t = false)]
+        scan_only: bool,
+    },
     /// Run Stage 2 CPU reference oracle vs Stage 3 native SM80 CUDA gates + Stage 5 synthetic fixture
     VerifyGates {
         #[arg(long, env = "BREADGIN_MODEL_DIR", default_value = "./models/GLM-5.3-Flash-W4A16-MTP")]
@@ -1740,9 +1751,60 @@ async fn main() {
             *sc = sc.clone().about(about);
         }
     }
-    let matches = cmd.get_matches();
+    let matches = cmd.clone().get_matches();
     let cli = Cli::from_arg_matches(&matches).expect("valid CLI arguments");
-    if let Err(e) = run_cli(cli).await {
+    let resolved_cmd = match cli.cmd {
+        Some(Cmd::Interactive { search_dirs, scan_only }) => {
+            if scan_only {
+                interactive::print_scan_summary(&search_dirs);
+                return;
+            }
+            if !interactive::tui::is_interactive_tty() {
+                eprintln!("ERROR: interactive mode requires a TTY (use --scan-only to inspect hardware & models non-interactively)");
+                std::process::exit(1);
+            }
+            match interactive::run_interactive_wizard(search_dirs) {
+                Ok(interactive::WizardOutcome::Launch { cmd: chosen, cli_preview }) => {
+                    eprintln!("[breadgin] Launching: {}", cli_preview);
+                    chosen
+                }
+                Ok(interactive::WizardOutcome::PrintOnly { cli_preview }) => {
+                    println!("{}", cli_preview);
+                    return;
+                }
+                Ok(interactive::WizardOutcome::Cancelled) => return,
+                Err(e) => {
+                    eprintln!("ERROR: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some(other) => other,
+        None => {
+            if interactive::tui::is_interactive_tty() {
+                match interactive::run_interactive_wizard(Vec::new()) {
+                    Ok(interactive::WizardOutcome::Launch { cmd: chosen, cli_preview }) => {
+                        eprintln!("[breadgin] Launching: {}", cli_preview);
+                        chosen
+                    }
+                    Ok(interactive::WizardOutcome::PrintOnly { cli_preview }) => {
+                        println!("{}", cli_preview);
+                        return;
+                    }
+                    Ok(interactive::WizardOutcome::Cancelled) => return,
+                    Err(e) => {
+                        eprintln!("ERROR: {}", e);
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                let _ = cmd.print_help();
+                println!();
+                return;
+            }
+        }
+    };
+    if let Err(e) = run_cli(resolved_cmd).await {
         eprintln!("ERROR: {}", e);
         std::process::exit(1);
     }
@@ -1769,8 +1831,9 @@ fn detect_gpu_topology() -> String {
     }
 }
 
-async fn run_cli(cli: Cli) -> Result<(), String> {
-    match cli.cmd {
+async fn run_cli(cmd: Cmd) -> Result<(), String> {
+    match cmd {
+        Cmd::Interactive { .. } => unreachable!("handled in main()"),
         Cmd::VerifyGates { model_dir, device, out } => {
             let report = run_all_kernel_gates(&model_dir, device)?;
             let pretty = serde_json::to_string_pretty(&report).unwrap();
