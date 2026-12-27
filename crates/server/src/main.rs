@@ -2260,6 +2260,8 @@ async fn run_cli(cmd: Cmd) -> Result<(), String> {
                 return qwen4_server::run_qwen4_server(
                     &model_dir,
                     lora_dir.as_deref(),
+                    jepa_dir.as_deref(),
+                    &jepa_mode,
                     df_path.as_deref(),
                     !no_vision,
                     drafter_parsed == Drafter::Mtp,

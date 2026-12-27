@@ -18,8 +18,8 @@ use breadgin_engine::chat::{
     StreamToolParser, ToolArgTypes,
 };
 use breadgin_engine::model::{PlePlacement, SamplingParams};
-use breadgin_engine::nemochonk::jepa::encode_f32_slice_b64;
-use breadgin_engine::qwen4_pool::Qwen4ReplicaPool;
+use breadgin_engine::nemochonk::jepa::{encode_f32_slice_b64, JepaMode};
+use breadgin_engine::qwen4_pool::{Qwen4JepaTraceMeta, Qwen4ReplicaPool};
 use infer_kit::sandbox::SandboxMode;
 use serde::Deserialize;
 use std::convert::Infallible;
@@ -132,6 +132,8 @@ struct Q4ChatReq {
     thinking: Option<serde_json::Value>,
     #[serde(default)]
     chat_template_kwargs: Option<serde_json::Value>,
+    #[serde(default)]
+    jepa_mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -172,6 +174,19 @@ struct Q4JepaExtractReq {
     spans: Vec<[usize; 2]>,
     #[serde(default)]
     format: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Q4JepaModeReq {
+    mode: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Q4JepaLoadReq {
+    #[serde(alias = "jepa_dir", alias = "path")]
+    dir: String,
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 fn default_max_tokens() -> usize {
@@ -231,6 +246,7 @@ async fn q4_health_handler(State(st): State<Q4ServerState>) -> impl IntoResponse
         "mtp_k": st.pool.mtp_k,
         "active_requests": st.pool.active_requests(),
         "lora": st.pool.lora_status(),
+        "jepa": st.pool.jepa_status(),
     }))
 }
 
@@ -317,6 +333,42 @@ async fn q4_lora_unload_handler(State(st): State<Q4ServerState>) -> Response {
         Ok(Err(e)) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+async fn q4_jepa_status_handler(State(st): State<Q4ServerState>) -> impl IntoResponse {
+    Json(st.pool.jepa_status())
+}
+
+async fn q4_jepa_mode_handler(
+    State(st): State<Q4ServerState>,
+    Json(req): Json<Q4JepaModeReq>,
+) -> Response {
+    match JepaMode::parse(&req.mode) {
+        Ok(m) => Json(st.pool.set_jepa_mode(m)).into_response(),
+        Err(e) => err_response(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn q4_jepa_load_handler(
+    State(st): State<Q4ServerState>,
+    Json(req): Json<Q4JepaLoadReq>,
+) -> Response {
+    let dir = std::path::PathBuf::from(req.dir.trim());
+    let mode = match req.mode.as_deref() {
+        Some(m) => match JepaMode::parse(m) {
+            Ok(parsed) => Some(parsed),
+            Err(e) => return err_response(StatusCode::BAD_REQUEST, e),
+        },
+        None => None,
+    };
+    match st.pool.load_jepa(&dir, mode) {
+        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
+        Err(e) => err_response(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn q4_jepa_unload_handler(State(st): State<Q4ServerState>) -> impl IntoResponse {
+    Json(st.pool.unload_jepa())
 }
 
 async fn q4_jepa_extract_handler(
@@ -507,6 +559,19 @@ async fn q4_chat_completions_handler(
     };
     let want_dflash = sampling.is_greedy() && (sampling.repetition_penalty - 1.0).abs() <= 1e-4;
 
+    let jepa_mode_override: Option<JepaMode> = match req.jepa_mode.as_deref() {
+        Some(m) if !m.trim().is_empty() => match JepaMode::parse(m) {
+            Ok(parsed) => Some(parsed),
+            Err(e) => return err_response(StatusCode::BAD_REQUEST, e),
+        },
+        _ => None,
+    };
+    let eff_jepa_active = jepa_mode_override
+        .unwrap_or_else(|| st.pool.jepa.default_mode())
+        .is_active()
+        && st.pool.jepa.head().is_some()
+        && started_think;
+
     if !req.stream {
         let permits_needed = n_choices as u32;
         let permits = match st.admission.clone().acquire_many_owned(permits_needed).await {
@@ -521,6 +586,23 @@ async fn q4_chat_completions_handler(
             let _permits = permits;
             if n_choices <= 1 {
                 let mut lease = pool.acquire_slot_for_prompt(&prompt_ids, want_dflash);
+                if eff_jepa_active {
+                    let (out, jmeta) = pool.generate_slot_with_jepa(
+                        &mut lease,
+                        &prompt_ids,
+                        max_new,
+                        &sampling,
+                        started_think,
+                        jepa_mode_override,
+                        |t| tok.is_eos(t),
+                    )?;
+                    let raw = tok.decode(&out.gen_ids)?;
+                    return Ok::<_, String>((
+                        vec![(raw, out.finish_reason, jmeta)],
+                        out.gen_ids.len(),
+                        out.cached_tokens,
+                    ));
+                }
                 let mut acc_ids: Vec<i32> = Vec::new();
                 let out = pool.generate_slot_with_params(
                     &mut lease,
@@ -541,7 +623,7 @@ async fn q4_chat_completions_handler(
                     },
                 )?;
                 let raw = tok.decode(&out.gen_ids)?;
-                Ok::<_, String>((vec![(raw, out.finish_reason)], out.gen_ids.len(), out.cached_tokens))
+                Ok::<_, String>((vec![(raw, out.finish_reason, None::<Qwen4JepaTraceMeta>)], out.gen_ids.len(), out.cached_tokens))
             } else {
                 // Parallel n > 1 across independent DP replicas!
                 std::thread::scope(|s| {
@@ -563,6 +645,19 @@ async fn q4_chat_completions_handler(
                         );
                         handles.push(s.spawn(move || {
                             let mut lease = pool_r.acquire_slot_for_prompt(pids, want_dflash && ci == 0);
+                            if eff_jepa_active {
+                                let (out, jmeta) = pool_r.generate_slot_with_jepa(
+                                    &mut lease,
+                                    pids,
+                                    max_new,
+                                    &sp,
+                                    started_think,
+                                    jepa_mode_override,
+                                    |t| tok_r.is_eos(t),
+                                )?;
+                                let raw = tok_r.decode(&out.gen_ids)?;
+                                return Ok::<_, String>((raw, out.finish_reason, jmeta, out.gen_ids.len(), out.cached_tokens));
+                            }
                             let mut acc_ids: Vec<i32> = Vec::new();
                             let out = pool_r.generate_slot_with_params(
                                 &mut lease,
@@ -583,16 +678,16 @@ async fn q4_chat_completions_handler(
                                 },
                             )?;
                             let raw = tok_r.decode(&out.gen_ids)?;
-                            Ok::<_, String>((raw, out.finish_reason, out.gen_ids.len(), out.cached_tokens))
+                            Ok::<_, String>((raw, out.finish_reason, None::<Qwen4JepaTraceMeta>, out.gen_ids.len(), out.cached_tokens))
                         }));
                     }
                     let mut pairs = Vec::with_capacity(n_choices);
                     let mut comp_tot = 0usize;
                     let mut cached_tot = 0usize;
                     for h in handles {
-                        let (raw, fin, n_gen, n_cached) =
+                        let (raw, fin, jmeta, n_gen, n_cached) =
                             h.join().map_err(|_| "qwen4 parallel choice panicked".to_string())??;
-                        pairs.push((raw, fin));
+                        pairs.push((raw, fin, jmeta));
                         comp_tot += n_gen;
                         cached_tot += n_cached;
                     }
@@ -604,10 +699,11 @@ async fn q4_chat_completions_handler(
 
         match res {
             Ok(Ok((items, comp_toks, cached_tokens))) => {
+                let first_jepa = items.first().and_then(|(_, _, jm)| jm.clone());
                 let choices: Vec<serde_json::Value> = items
                     .iter()
                     .enumerate()
-                    .map(|(idx, (raw_text, fin))| {
+                    .map(|(idx, (raw_text, fin, jmeta))| {
                         let (trimmed, hit_stop) = if !stops.is_empty() {
                             trim_stop_seq(raw_text, &stops)
                         } else {
@@ -615,7 +711,7 @@ async fn q4_chat_completions_handler(
                         };
                         let eff_fin = if hit_stop { "stop" } else { *fin };
                         let (reasoning, visible) = split_reasoning(&trimmed, started_think);
-                        serde_json::json!({
+                        let mut c = serde_json::json!({
                             "index": idx,
                             "message": {
                                 "role": "assistant",
@@ -623,10 +719,14 @@ async fn q4_chat_completions_handler(
                                 "reasoning_content": reasoning,
                             },
                             "finish_reason": eff_fin,
-                        })
+                        });
+                        if let Some(jm) = jmeta {
+                            c["jepa"] = serde_json::to_value(jm).unwrap_or_default();
+                        }
+                        c
                     })
                     .collect();
-                Json(serde_json::json!({
+                let mut body = serde_json::json!({
                     "id": req_id,
                     "object": "chat.completion",
                     "created": created,
@@ -638,8 +738,11 @@ async fn q4_chat_completions_handler(
                         "total_tokens": prompt_len + comp_toks,
                         "prompt_tokens_details": { "cached_tokens": cached_tokens }
                     }
-                }))
-                .into_response()
+                });
+                if let Some(jm) = first_jepa {
+                    body["jepa"] = serde_json::to_value(jm).unwrap_or_default();
+                }
+                Json(body).into_response()
             }
             Ok(Err(e)) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
             Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -818,6 +921,8 @@ async fn q4_completions_handler(
 pub async fn run_qwen4_server(
     model_dir: &Path,
     lora_dir: Option<&Path>,
+    jepa_dir: Option<&Path>,
+    jepa_mode: &str,
     dflash2_dir: Option<&Path>,
     enable_vision: bool,
     use_mtp: bool,
@@ -834,8 +939,13 @@ pub async fn run_qwen4_server(
 ) -> Result<(), String> {
     let _ = PlePlacement::parse(ple_placement)?;
     std::env::set_var("BREADGIN_PLE_PLACEMENT", ple_placement);
+    let parsed_jepa_mode = if jepa_mode.trim().eq_ignore_ascii_case("auto") || jepa_mode.trim().is_empty() {
+        None
+    } else {
+        Some(JepaMode::parse(jepa_mode)?)
+    };
 
-    let pool = Arc::new(Qwen4ReplicaPool::load_with_options(
+    let pool = Arc::new(Qwen4ReplicaPool::load_with_jepa_options(
         model_dir,
         dflash2_dir,
         enable_vision,
@@ -846,6 +956,8 @@ pub async fn run_qwen4_server(
         max_chunk_tokens,
         gpu_memory_utilization,
         Some(parallel),
+        jepa_dir,
+        parsed_jepa_mode,
     )?);
 
     if let Some(ldir) = lora_dir {
@@ -915,6 +1027,10 @@ pub async fn run_qwen4_server(
         .route("/v1/lora/unload", post(q4_lora_unload_handler))
         .route("/v1/load_lora_adapter", post(q4_lora_load_handler))
         .route("/v1/unload_lora_adapter", post(q4_lora_unload_handler))
+        .route("/v1/jepa/status", get(q4_jepa_status_handler))
+        .route("/v1/jepa/mode", post(q4_jepa_mode_handler))
+        .route("/v1/jepa/load", post(q4_jepa_load_handler))
+        .route("/v1/jepa/unload", post(q4_jepa_unload_handler))
         .route("/v1/jepa/extract", post(q4_jepa_extract_handler))
         .route("/api/telemetry", get(q4_telemetry_handler))
         .route("/api/telemetry/reset", post(q4_telemetry_reset_handler))

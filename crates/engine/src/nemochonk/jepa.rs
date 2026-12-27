@@ -33,6 +33,8 @@ use std::sync::{Arc, Mutex};
 /// Tekken v15 `[THINK]` and `[/THINK]` special token IDs in NemoChonk-Nano-95B.
 pub const NEMOCHONK_THINK_START_ID: i32 = 34;
 pub const NEMOCHONK_THINK_END_ID: i32 = 35;
+pub const QWEN4_THINK_START_ID: i32 = 248_068;
+pub const QWEN4_THINK_END_ID: i32 = 248_069;
 
 /// Encode a little-endian `f32` slice to standard base64 for fast `/v1/jepa/extract` transport.
 pub fn encode_f32_slice_b64(vals: &[f32]) -> String {
@@ -1307,6 +1309,8 @@ pub struct JepaDecodeTracker {
     pub max_new: usize,
     pub z_prompt_mid: Vec<f32>,
     pub z_prompt_fin: Vec<f32>,
+    pub think_start_id: i32,
+    pub think_end_id: i32,
 
     pub in_think: bool,
     pub saw_think_start: bool,
@@ -1358,6 +1362,8 @@ impl JepaDecodeTracker {
             max_new,
             z_prompt_mid,
             z_prompt_fin,
+            think_start_id: NEMOCHONK_THINK_START_ID,
+            think_end_id: NEMOCHONK_THINK_END_ID,
             in_think: prompt_ends_in_think,
             saw_think_start: prompt_ends_in_think,
             closed_think: false,
@@ -1386,6 +1392,13 @@ impl JepaDecodeTracker {
         }
     }
 
+    /// Override the `[THINK]` / `[/THINK]` token IDs for non-NemoChonk families (e.g. Qwen4: 248068/248069).
+    pub fn with_think_ids(mut self, start_id: i32, end_id: i32) -> Self {
+        self.think_start_id = start_id;
+        self.think_end_id = end_id;
+        self
+    }
+
     /// Keep `cur_gen_len` synced with the decode loop so B2 peak snapshots know exact `gen_ids` cut point.
     #[inline]
     pub fn set_gen_len(&mut self, gen_len: usize) {
@@ -1395,14 +1408,32 @@ impl JepaDecodeTracker {
     /// Observe one emitted token ID (updates `[THINK]` / `[/THINK]` state machine).
     #[inline]
     pub fn observe_token(&mut self, tok: i32) {
-        if tok == NEMOCHONK_THINK_START_ID {
+        if tok == self.think_start_id {
             self.in_think = true;
             self.saw_think_start = true;
             self.closed_think = false;
-        } else if tok == NEMOCHONK_THINK_END_ID {
+        } else if tok == self.think_end_id {
             self.in_think = false;
             self.closed_think = true;
         }
+    }
+
+    /// Accumulate a pre-pooled `n_toks`-token thinking block `(m_mean, f_mean)` (used by segmented Qwen4 JEPA).
+    pub fn accumulate_block(&mut self, m_mean: &[f32], f_mean: &[f32], n_toks: usize) {
+        if !self.in_think || n_toks == 0 {
+            return;
+        }
+        let n_f = n_toks as f32;
+        self.think_tokens += n_toks;
+        for (s, &v) in self.think_mid_sum.iter_mut().zip(m_mean.iter()) {
+            *s += v * n_f;
+        }
+        for (s, &v) in self.think_fin_sum.iter_mut().zip(f_mean.iter()) {
+            *s += v * n_f;
+        }
+        self.win_mid.copy_from_slice(m_mean);
+        self.win_fin.copy_from_slice(f_mean);
+        self.win_inited = true;
     }
 
     /// Accumulate one accepted token's `(z_mid, z_fin)` hidden state while inside `[THINK]`.
