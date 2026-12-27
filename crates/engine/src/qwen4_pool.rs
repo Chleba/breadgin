@@ -395,7 +395,7 @@ impl Qwen4ReplicaPool {
         let rep = &self.replicas[pool_lease.replica_idx];
         let prompt_len = prompt_ids.len();
         let stride = head.config.check_every.max(64);
-        let seg_tokens = (stride * 4).max(256); // 256-tok thinking segments between JEPA sweeps
+        let seg_tokens = (stride * 8).max(512); // 512-tok thinking segments (still scores every 64-tok block!)
 
         let mut gen_ids: Vec<i32> = Vec::new();
         let mut cur_params = params.clone();
@@ -410,7 +410,7 @@ impl Qwen4ReplicaPool {
         if eff_mode == JepaMode::GuardedBo2 && max_new > head.config.bo2_eval_tokens + 256 {
             self.jepa.telemetry.bo2_runs.fetch_add(1, Ordering::Relaxed);
             let bo2_len = head.config.bo2_eval_tokens.min(max_new);
-            let mut sp0 = cur_params.clone();
+            let sp0 = cur_params.clone();
             let mut sp1 = cur_params.clone();
             if sp1.is_greedy() {
                 sp1.temperature = 0.7;
@@ -511,9 +511,8 @@ impl Qwen4ReplicaPool {
         let mut total_prefill_ms = 0.0f64;
         let mut total_spec_steps = 0usize;
         let mut total_accepted_drafts = 0usize;
-        let mut hit_eos = false;
 
-        while gen_ids.len() < max_new && !hit_eos {
+        while gen_ids.len() < max_new {
             let rem = max_new - gen_ids.len();
             let in_think_now = tracker.in_think && !tracker.closed_think;
             let step_budget = if in_think_now {
@@ -565,7 +564,6 @@ impl Qwen4ReplicaPool {
                 || (out.finish_reason == "stop" && !saw_close_in_seg)
             {
                 finish_reason = "stop";
-                hit_eos = true;
                 break;
             }
             if gen_ids.len() >= max_new {

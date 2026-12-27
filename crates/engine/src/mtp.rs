@@ -380,6 +380,13 @@ pub struct MtpSlotState {
     /// Pre-draft QSA snapshot (server fused path): taken after each realignment
     /// / begin, consumed by the NEXT verify's rollback (K>=2 partial accept).
     pub snap: Option<MtpStateSnap>,
+    /// Per-slot stochastic draft state for exact Leviathan/Chen rejection sampling at temp > 0.
+    pub d_draft_logits: DeviceBuf,
+    pub d_draft_ids: DeviceBuf,
+    pub d_draft_q_meta: DeviceBuf,
+    pub d_draft_q_tid: DeviceBuf,
+    pub d_sample_scratch: DeviceBuf,
+    pub d_sample_seeds: DeviceBuf,
 }
 
 // Safety: all fields are owned device resources (DeviceBuf/CublasHandle are
@@ -471,6 +478,12 @@ impl MtpDrafter {
             last_s: 1,
             max_seq: self.max_seq,
             snap: None,
+            d_draft_logits: DeviceBuf::alloc(self.dev, 8 * self.vocab * 4)?,
+            d_draft_ids: DeviceBuf::alloc_zeroed(self.dev, 8 * 4)?,
+            d_draft_q_meta: DeviceBuf::alloc_zeroed(self.dev, 8 * 4 * 4)?,
+            d_draft_q_tid: DeviceBuf::alloc_zeroed(self.dev, 8 * 4)?,
+            d_sample_scratch: DeviceBuf::alloc(self.dev, 16 * 36 * 1024)?,
+            d_sample_seeds: DeviceBuf::alloc_zeroed(self.dev, 16 * 8)?,
         })
     }
 
@@ -900,6 +913,82 @@ impl MtpDrafter {
         // Single D2H: all k draft token ids.
         let mut b = vec![0u8; 8 * 4];
         self.sc.arg_hist.copy_to_host(&mut b)?;
+        Ok((0..k)
+            .map(|i| i32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]))
+            .collect())
+    }
+
+    /// Stochastic variant of `draft_k` for exact lossless Leviathan/Chen rejection sampling
+    /// at `temp > 0`. Saves per-step draft logits & filtered `q` metadata in `slot` on GPU
+    /// so `nemochonk_spec_reject_sample_f32_dev` can verify in a single fused kernel!
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_k_sampled(
+        &self,
+        slot: &mut MtpSlotState,
+        anchor: i32,
+        k: usize,
+        temp: f32,
+        min_p: f32,
+        top_k: i32,
+        top_p: f32,
+        seeds: &[u64],
+    ) -> Result<Vec<i32>, String> {
+        assert!((1..=8).contains(&k), "mtp: draft k must be 1..=8");
+        set_device(self.dev)?;
+        let seed_bytes = unsafe {
+            std::slice::from_raw_parts(seeds.as_ptr() as *const u8, k * 8)
+        };
+        slot.d_sample_seeds.copy_from_host_async(seed_bytes)?;
+
+        for i in 0..k {
+            let (tokens, tok_dev) = if i == 0 {
+                (std::slice::from_ref(&anchor), std::ptr::null())
+            } else {
+                let prev_ptr = unsafe { (slot.d_draft_ids.as_ptr() as *const i32).add(i - 1) };
+                ([0i32].as_slice(), prev_ptr as *const c_void)
+            };
+            self.run_layer(slot, tokens, tok_dev)?;
+            self.head_mixer(1)?;
+
+            let dst_logits = unsafe {
+                (slot.d_draft_logits.as_mut_ptr() as *mut f32).add(i * self.vocab)
+            };
+            check(
+                unsafe {
+                    breadgin_kernels::breadgin_memcpy_d2d_async(
+                        dst_logits as *mut c_void,
+                        self.sc.logits.as_ptr(),
+                        self.vocab * 4,
+                    )
+                },
+                "mtp_draft_logits_d2d",
+            )?;
+            let d_seed_i = unsafe { (slot.d_sample_seeds.as_ptr() as *const u64).add(i) };
+            let d_out_i = unsafe { (slot.d_draft_ids.as_mut_ptr() as *mut i32).add(i) };
+            let d_qm_i = unsafe { (slot.d_draft_q_meta.as_mut_ptr() as *mut f32).add(i * 4) };
+            let d_qt_i = unsafe { (slot.d_draft_q_tid.as_mut_ptr() as *mut i32).add(i) };
+            check(
+                unsafe {
+                    breadgin_kernels::nemochonk_sample_batch_f32_dev(
+                        self.sc.logits.as_f32_ptr(),
+                        slot.d_sample_scratch.as_mut_ptr(),
+                        1,
+                        self.vocab as i32,
+                        temp,
+                        min_p,
+                        top_k,
+                        top_p,
+                        d_seed_i,
+                        d_out_i,
+                        d_qm_i,
+                        d_qt_i,
+                    )
+                },
+                "mtp_draft_sample_gpu",
+            )?;
+        }
+        let mut b = vec![0u8; 8 * 4];
+        slot.d_draft_ids.copy_to_host(&mut b)?;
         Ok((0..k)
             .map(|i| i32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]))
             .collect())

@@ -181,10 +181,20 @@ impl LiveTelemetry {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpuSampleParams {
+    pub temp: f32,
+    pub min_p: f32,
+    pub top_k: i32,
+    pub top_p: f32,
+    pub seeds: [u64; 8],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HeadMode {
     None,
     Argmax(usize),
+    SampleGpu(usize, GpuSampleParams),
     FullLogitsLast,
 }
 
@@ -198,6 +208,11 @@ pub enum ForwardReply {
     DoorbellSeq(u64),
     SpecVerifyAndDraft {
         target_preds: Vec<i32>,
+        next_drafts: Vec<i32>,
+    },
+    SpecVerifyAndDraftStochastic {
+        target_preds: Vec<i32>,
+        accepted_drafts: usize,
         next_drafts: Vec<i32>,
     },
     Logits(Vec<f32>),
@@ -304,6 +319,7 @@ enum StageMsg {
         prime_row: usize,
         anchor: i32,
         k: usize,
+        sample_params: Option<GpuSampleParams>,
         reply: SyncSender<Result<Vec<i32>, String>>,
     },
     ReadExpertHist {
@@ -1812,6 +1828,42 @@ impl PipelineEngine {
         Ok(rep)
     }
 
+    fn forward_decode_single_gpu_sample(
+        &self,
+        slot: &mut SlotMeta,
+        token: i32,
+        sp: GpuSampleParams,
+    ) -> Result<i32, String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let job = ForwardJob {
+            slot_id: slot.slot_id,
+            tokens: vec![token],
+            s: 1,
+            past_len: slot.seq_len,
+            pending_accept: 0,
+            speculative_mode: false,
+            capture_aux: false,
+            ingest_aux_prefill: false,
+            advance_df_ctx_only: false,
+            aux_seq: 0,
+            spec_verify_drafts: None,
+            visual_buf: None,
+            visual_splices: Vec::new(),
+            head_mode: HeadMode::SampleGpu(1, sp),
+            doorbell: None,
+            reply: Some(tx),
+        };
+        self.stage0_tx
+            .send(StageMsg::Forward { job, in_ping: 0 })
+            .map_err(|_| "pipeline closed".to_string())?;
+        let rep = rx.recv().map_err(|_| "pipeline reply dropped".to_string())??;
+        slot.seq_len += 1;
+        match rep {
+            ForwardReply::Argmax(v) => Ok(v[0]),
+            _ => Err("unexpected GPU sample decode reply".to_string()),
+        }
+    }
+
     /// Spin-wait on a slot's pinned doorbell until `seq` is published, then
     /// read the argmax token (zero-copy — no cudaStreamSynchronize, no D2H).
     fn doorbell_wait_token(&self, slot_id: usize, seq: u64) -> Result<i32, String> {
@@ -1853,6 +1905,18 @@ impl PipelineEngine {
         anchor: i32,
         k: usize,
     ) -> Result<Vec<i32>, String> {
+        self.mtp_begin_and_draft_ext(slot_id, prompt_ids, prime_row, anchor, k, None)
+    }
+
+    pub fn mtp_begin_and_draft_ext(
+        &self,
+        slot_id: usize,
+        prompt_ids: &[i32],
+        prime_row: usize,
+        anchor: i32,
+        k: usize,
+        sample_params: Option<GpuSampleParams>,
+    ) -> Result<Vec<i32>, String> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.stage3_tx
             .send(StageMsg::MtpBeginAndDraft {
@@ -1861,6 +1925,7 @@ impl PipelineEngine {
                 prime_row,
                 anchor,
                 k,
+                sample_params,
                 reply: tx,
             })
             .map_err(|_| "stage3 closed".to_string())?;
@@ -2176,9 +2241,21 @@ impl PipelineEngine {
         let has_images = pre.has_images;
         let rep_active = (params.repetition_penalty - 1.0).abs() > 1e-4;
         let use_dflash = params.is_greedy() && !rep_active && pre.has_dflash && self.has_dflash2;
-        let use_mtp = params.is_greedy() && !rep_active && self.has_mtp && self.mtp_k > 0;
+        let use_mtp = !rep_active && self.has_mtp && self.mtp_k > 0;
+        let mtp_stochastic = use_mtp && !params.is_greedy();
         let greedy_no_rep = params.is_greedy() && !rep_active;
         let mut rng_state = params.seed.unwrap_or(0x517cc1b727220a95u64);
+        let next_gpu_seeds = |rng: &mut u64| -> [u64; 8] {
+            let mut seeds = [0u64; 8];
+            for s in seeds.iter_mut() {
+                *rng = rng.wrapping_add(0x9e3779b97f4a7c15);
+                let mut z = *rng;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+                *s = z ^ (z >> 31);
+            }
+            seeds
+        };
 
         let mut fed_tokens: Vec<i32> = if !has_images {
             let mut v = Vec::with_capacity(prompt_ids.len() + max_new);
@@ -2216,13 +2293,14 @@ impl PipelineEngine {
             .filter(|k| (1..=7).contains(k));
 
         if use_mtp {
-            // qwen4 native MTP drafter (alternative to DFlash2): the last-stage
-            // worker owns the MtpDrafter + per-slot state; drafting is FUSED into
-            // the verify round-trip (realign + draft in the Argmax reply path),
-            // exactly like the DFlash2 fused path. Fixed K (no adaptive
-            // shortening) so the MTP state's draft ingests always match the
-            // verify block.
-            let first_tok = pre.first_argmax.ok_or("missing first argmax")?;
+            // qwen4 native MTP drafter (supports BOTH greedy lossless argmax AND
+            // exact lossless Leviathan/Chen stochastic rejection sampling at temp > 0!).
+            let first_tok = if mtp_stochastic {
+                let fl = pre.first_logits.as_ref().ok_or("missing first logits for stochastic MTP")?;
+                sample_token_with_params(fl.as_slice(), &gen_ids, params, &mut rng_state)
+            } else {
+                pre.first_argmax.ok_or("missing first argmax")?
+            };
             if is_eos(first_tok) {
                 finish_reason = "stop";
             } else {
@@ -2237,13 +2315,25 @@ impl PipelineEngine {
                 } else {
                     let k_draft = self.mtp_k.max(1);
                     let mut anchor = first_tok;
+                    let init_sp = if mtp_stochastic {
+                        Some(GpuSampleParams {
+                            temp: params.temperature,
+                            min_p: params.min_p,
+                            top_k: params.top_k as i32,
+                            top_p: params.top_p,
+                            seeds: next_gpu_seeds(&mut rng_state),
+                        })
+                    } else {
+                        None
+                    };
                     let t_mb0 = std::time::Instant::now();
-                    let mut drafts = self.mtp_begin_and_draft(
+                    let mut drafts = self.mtp_begin_and_draft_ext(
                         lease.meta.slot_id,
                         prompt_ids,
                         pre.mtp_prime_row,
                         anchor,
                         k_draft,
+                        init_sp,
                     )?;
                     let mut last_draft_ms = t_mb0.elapsed().as_secs_f64() * 1e3;
 
@@ -2272,6 +2362,20 @@ impl PipelineEngine {
                         lease.meta.aux_seq = aux_seq;
                         let (tx, rx) = mpsc::sync_channel(1);
                         let t_verify = std::time::Instant::now();
+                        let head_mode = if mtp_stochastic {
+                            HeadMode::SampleGpu(
+                                b,
+                                GpuSampleParams {
+                                    temp: params.temperature,
+                                    min_p: params.min_p,
+                                    top_k: params.top_k as i32,
+                                    top_p: params.top_p,
+                                    seeds: next_gpu_seeds(&mut rng_state),
+                                },
+                            )
+                        } else {
+                            HeadMode::Argmax(b)
+                        };
                         let job = ForwardJob {
                             slot_id: lease.meta.slot_id,
                             tokens: verify_block.clone(),
@@ -2286,42 +2390,54 @@ impl PipelineEngine {
                             spec_verify_drafts: Some(drafts[..k_ver].to_vec()),
                             visual_buf: None,
                             visual_splices: Vec::new(),
-                            head_mode: HeadMode::Argmax(b),
-                            // Doorbell verify readout: the worker spins on the
-                            // slot doorbell itself before the fused drafter
-                            // realign (replaces copy_to_host + stream.sync).
-                            doorbell: if self.doorbell_enabled { Some(b) } else { None },
+                            head_mode,
+                            doorbell: if !mtp_stochastic && self.doorbell_enabled { Some(b) } else { None },
                             reply: Some(tx),
                         };
                         self.stage0_tx
                             .send(StageMsg::Forward { job, in_ping: 0 })
                             .map_err(|_| "pipeline closed".to_string())?;
-                        let (target_preds, pre_drafted) = match rx
+                        let (target_preds, pre_drafted, stoch_acc) = match rx
                             .recv()
                             .map_err(|_| "verify reply dropped".to_string())??
                         {
                             ForwardReply::SpecVerifyAndDraft { target_preds, next_drafts } => {
-                                (target_preds, Some(next_drafts))
+                                (target_preds, Some(next_drafts), None)
                             }
-                            ForwardReply::Argmax(v) => (v, None),
+                            ForwardReply::SpecVerifyAndDraftStochastic {
+                                target_preds,
+                                accepted_drafts,
+                                next_drafts,
+                            } => (target_preds, Some(next_drafts), Some(accepted_drafts)),
+                            ForwardReply::Argmax(v) => (v, None, None),
                             _ => return Err("unexpected mtp verify reply".to_string()),
                         };
                         let verify_ms = t_verify.elapsed().as_secs_f64() * 1e3;
 
-                        let mut accepted_drafts = 0usize;
-                        let mut emitted = Vec::with_capacity(b);
-                        for i in 0..k_ver {
-                            if target_preds[i] == drafts[i] {
-                                emitted.push(drafts[i]);
-                                accepted_drafts += 1;
-                            } else {
-                                emitted.push(target_preds[i]);
-                                break;
+                        let (accepted_drafts, emitted) = if let Some(acc) = stoch_acc {
+                            let mut em = Vec::with_capacity(acc + 1);
+                            for i in 0..acc {
+                                em.push(drafts[i]);
                             }
-                        }
-                        if accepted_drafts == k_ver {
-                            emitted.push(target_preds[k_ver]);
-                        }
+                            em.push(target_preds[acc]);
+                            (acc, em)
+                        } else {
+                            let mut acc = 0usize;
+                            let mut em = Vec::with_capacity(b);
+                            for i in 0..k_ver {
+                                if target_preds[i] == drafts[i] {
+                                    em.push(drafts[i]);
+                                    acc += 1;
+                                } else {
+                                    em.push(target_preds[i]);
+                                    break;
+                                }
+                            }
+                            if acc == k_ver {
+                                em.push(target_preds[k_ver]);
+                            }
+                            (acc, em)
+                        };
                         total_accepted_drafts += accepted_drafts;
                         if std::env::var("BREADGIN_SPEC_DEBUG").is_ok() {
                             eprintln!(
@@ -2670,6 +2786,61 @@ impl PipelineEngine {
                     }
                 }
             }
+        } else if !rep_active && self.family_id == "qwen4" {
+            // Fast GPU-side stochastic sampling (zero 1 MiB logit D2H + CUDA graph S=1!).
+            let first_logits_ref = pre
+                .first_logits
+                .as_ref()
+                .ok_or("missing full logits for sampling")?;
+            let mut next_tok = sample_token_with_params(
+                first_logits_ref.as_slice(),
+                &gen_ids,
+                params,
+                &mut rng_state,
+            );
+            for step in 0..max_new {
+                if is_eos(next_tok) {
+                    finish_reason = "stop";
+                    break;
+                }
+                if next_tok == END_THINK_TOKEN_ID {
+                    in_think = false;
+                }
+                gen_ids.push(next_tok);
+                self.telemetry.total_generated_tokens.fetch_add(1, Ordering::Relaxed);
+                slot_tel.seq_len.store(lease.meta.seq_len, Ordering::Relaxed);
+                slot_tel.cur_k.store(0, Ordering::Relaxed);
+                slot_tel.last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
+                if gen_ids.len() > 1 {
+                    let dec_s = t_dec.elapsed().as_secs_f64().max(1e-3);
+                    let tps10 = ((gen_ids.len() as f64 / dec_s) * 10.0) as u64;
+                    slot_tel.decode_tps_x10.store(tps10, Ordering::Relaxed);
+                    self.telemetry.last_decode_tps_x10.store(tps10, Ordering::Relaxed);
+                }
+                if !on_new_tokens(&[next_tok]) {
+                    break;
+                }
+                if let Some(cap) = think_cap {
+                    if in_think && (gen_ids.len() >= cap || has_thinking_loop(&gen_ids)) {
+                        forced_close_think = true;
+                        break;
+                    }
+                }
+                if step + 1 < max_new {
+                    let sp = GpuSampleParams {
+                        temp: params.temperature,
+                        min_p: params.min_p,
+                        top_k: params.top_k as i32,
+                        top_p: params.top_p,
+                        seeds: next_gpu_seeds(&mut rng_state),
+                    };
+                    let sampled = self.forward_decode_single_gpu_sample(&mut lease.meta, next_tok, sp)?;
+                    if !has_images {
+                        fed_tokens.push(next_tok);
+                    }
+                    next_tok = sampled;
+                }
+            }
         } else {
             let first_logits_ref = pre
                 .first_logits
@@ -2874,10 +3045,27 @@ fn stage_worker_loop(
     let mut slot_warmed_s1 = vec![false; num_slots];
     let mut slot_warmed_s1_body = vec![false; num_slots];
     let mut slot_warmed_spec = vec![[false; 5]; num_slots];
+    let mut slot_warmed_mtp = vec![[false; 3]; num_slots];
     let mut slot_graphs_s1: Vec<Option<CudaGraphExec>> = (0..num_slots).map(|_| None).collect();
     let mut slot_graphs_s1_body: Vec<Option<CudaGraphExec>> = (0..num_slots).map(|_| None).collect();
     let mut slot_graphs_spec: Vec<[Option<CudaGraphExec>; 5]> =
         (0..num_slots).map(|_| [None, None, None, None, None]).collect();
+    let mut slot_graphs_mtp: Vec<[Option<CudaGraphExec>; 3]> =
+        (0..num_slots).map(|_| [None, None, None]).collect();
+    let (d_gpu_sample_scratch, d_gpu_sample_seeds, d_gpu_sample_out, d_gpu_sample_acc) =
+        if is_last && st.family_id == "qwen4" {
+            match (
+                DeviceBuf::alloc(st.dev, 16 * 36 * 1024),
+                DeviceBuf::alloc_zeroed(st.dev, 16 * 8),
+                DeviceBuf::alloc_zeroed(st.dev, 16 * 4),
+                DeviceBuf::alloc_zeroed(st.dev, 16 * 4),
+            ) {
+                (Ok(a), Ok(b), Ok(c), Ok(d)) => (Some(a), Some(b), Some(c), Some(d)),
+                _ => (None, None, None, None),
+            }
+        } else {
+            (None, None, None, None)
+        };
     let mut batch_warmed: HashSet<(usize, usize, usize, usize)> = HashSet::new();
     let mut batch_graphs: HashMap<(usize, usize, usize, usize), CudaGraphExec> = HashMap::new();
     let mut qwen4_lora = Qwen4LoraState::default();
@@ -3532,6 +3720,7 @@ fn stage_worker_loop(
                 prime_row,
                 anchor,
                 k,
+                sample_params,
                 reply,
             } => {
                 let res = (|| -> Result<Vec<i32>, String> {
@@ -3545,7 +3734,20 @@ fn stage_worker_loop(
                     // Snapshot the post-begin state (pre-draft) so the FIRST
                     // fused verify can roll back the uncommitted draft ingests.
                     let snap = m.snapshot_state(slot)?;
-                    let drafts = m.draft_k(slot, anchor, k)?;
+                    let drafts = if let Some(sp) = sample_params {
+                        m.draft_k_sampled(
+                            slot,
+                            anchor,
+                            k,
+                            sp.temp,
+                            sp.min_p,
+                            sp.top_k,
+                            sp.top_p,
+                            &sp.seeds[..k],
+                        )?
+                    } else {
+                        m.draft_k(slot, anchor, k)?
+                    };
                     slot.snap = Some(snap);
                     Ok(drafts)
                 })();
@@ -3688,7 +3890,7 @@ fn stage_worker_loop(
                     }
 
                     let include_head_argmax = match job.head_mode {
-                        HeadMode::Argmax(n) => Some(n),
+                        HeadMode::Argmax(n) | HeadMode::SampleGpu(n, _) => Some(n),
                         _ => None,
                     };
 
@@ -3729,6 +3931,19 @@ fn stage_worker_loop(
                         } else {
                             None
                         }
+                    } else {
+                        None
+                    };
+                    let mtp_slot = if job.speculative_mode
+                        && !job.capture_aux
+                        && job.visual_buf.is_none()
+                        && include_head_argmax == Some(job.s)
+                        && st.family_id == "qwen4"
+                        && (2..=4).contains(&job.s)
+                        && !no_graph
+                        && dprof_level < 2
+                    {
+                        Some(job.s - 2)
                     } else {
                         None
                     };
@@ -3806,6 +4021,30 @@ fn stage_worker_loop(
                             slot_graphs_spec[sid][si] = Some(g);
                         }
                     }
+                    if let Some(mi) = mtp_slot {
+                        if slot_warmed_mtp[sid][mi] && slot_graphs_mtp[sid][mi].is_none() {
+                            st.stream.sync()?;
+                            let g = capture_graph(&st.stream, || {
+                                BreadginEngine::run_stage_body_raw(
+                                    &st,
+                                    is_first,
+                                    is_last,
+                                    &tc,
+                                    tap_layers.as_deref(),
+                                    &mut slot_states[sid],
+                                    job.s,
+                                    true,
+                                    false,
+                                    Some(job.s),
+                                    0,
+                                    Phase::Decode,
+                                    None,
+                                    None,
+                                )
+                            })?;
+                            slot_graphs_mtp[sid][mi] = Some(g);
+                        }
+                    }
 
                     // 4. Launch graph or eager body
                     let vis_arg = job
@@ -3820,6 +4059,13 @@ fn stage_worker_loop(
                         spec_slot.filter(|&si| slot_graphs_spec[sid][si].is_some())
                     {
                         slot_graphs_spec[sid][si]
+                            .as_ref()
+                            .unwrap()
+                            .launch(&st.stream)?;
+                    } else if let Some(mi) =
+                        mtp_slot.filter(|&mi| slot_graphs_mtp[sid][mi].is_some())
+                    {
+                        slot_graphs_mtp[sid][mi]
                             .as_ref()
                             .unwrap()
                             .launch(&st.stream)?;
@@ -3850,6 +4096,9 @@ fn stage_worker_loop(
                     }
                     if let Some(si) = spec_slot {
                         slot_warmed_spec[sid][si] = true;
+                    }
+                    if let Some(mi) = mtp_slot {
+                        slot_warmed_mtp[sid][mi] = true;
                     }
 
                     // 5. Stage 3 handles local aux tap copy + prefill DFlash2 KV ingest + reply;
@@ -4069,6 +4318,165 @@ fn stage_worker_loop(
                                     }
                                 } else {
                                     ForwardReply::Argmax(ids)
+                                }
+                            }
+                            HeadMode::SampleGpu(n, sp) => {
+                                let d_logits = st.d_logits.as_ref().ok_or("d_logits missing")?;
+                                let d_scratch = d_gpu_sample_scratch
+                                    .as_ref()
+                                    .ok_or("gpu sample scratch missing")?;
+                                let d_seeds = d_gpu_sample_seeds
+                                    .as_ref()
+                                    .ok_or("gpu sample seeds missing")?;
+                                let d_out = d_gpu_sample_out
+                                    .as_ref()
+                                    .ok_or("gpu sample out missing")?;
+                                let d_acc = d_gpu_sample_acc
+                                    .as_ref()
+                                    .ok_or("gpu sample acc missing")?;
+                                let seed_bytes = unsafe {
+                                    std::slice::from_raw_parts(
+                                        sp.seeds.as_ptr() as *const u8,
+                                        n * 8,
+                                    )
+                                };
+                                d_seeds.copy_from_host_async(seed_bytes)?;
+
+                                if let Some(ref ver_drafts) = job.spec_verify_drafts {
+                                    let k_ver = ver_drafts.len();
+                                    let (m, mslot) = match (mtp.as_ref(), slot_mtp_states.get_mut(sid)) {
+                                        (Some(m), Some(ms)) => (m, ms),
+                                        _ => return Err("stochastic spec verify requires MTP drafter".to_string()),
+                                    };
+                                    check(
+                                        unsafe {
+                                            breadgin_kernels::nemochonk_spec_reject_sample_f32_dev(
+                                                d_logits.as_f32_ptr(),
+                                                mslot.d_draft_logits.as_f32_ptr(),
+                                                mslot.d_draft_ids.as_i32_ptr(),
+                                                mslot.d_draft_q_meta.as_f32_ptr(),
+                                                mslot.d_draft_q_tid.as_i32_ptr(),
+                                                d_scratch.as_mut_ptr(),
+                                                n as i32,
+                                                k_ver as i32,
+                                                tc.vocab_size as i32,
+                                                sp.temp,
+                                                sp.min_p,
+                                                sp.top_k,
+                                                sp.top_p,
+                                                d_seeds.as_ptr() as *const u64,
+                                                d_out.as_i32_mut_ptr(),
+                                                d_acc.as_i32_mut_ptr(),
+                                            )
+                                        },
+                                        "q4_spec_reject_sample_gpu",
+                                    )?;
+                                    let mut out_toks = vec![0i32; n];
+                                    let mut acc_flags = vec![0i32; k_ver];
+                                    let out_b = unsafe {
+                                        std::slice::from_raw_parts_mut(
+                                            out_toks.as_mut_ptr() as *mut u8,
+                                            n * 4,
+                                        )
+                                    };
+                                    let acc_b = unsafe {
+                                        std::slice::from_raw_parts_mut(
+                                            acc_flags.as_mut_ptr() as *mut u8,
+                                            k_ver * 4,
+                                        )
+                                    };
+                                    d_out.copy_to_host_async(out_b)?;
+                                    d_acc.copy_to_host_async(acc_b)?;
+                                    st.stream.sync()?;
+
+                                    let mut acc = 0usize;
+                                    while acc < k_ver && acc_flags[acc] != 0 {
+                                        acc += 1;
+                                    }
+                                    let anchor = out_toks[acc];
+                                    let accept_len = acc + 1;
+                                    if st.family_id == "qwen4" {
+                                        if let Some(LayerState::Qwen4Ple(p)) =
+                                            slot_states[sid].get_mut(st.layers.len())
+                                        {
+                                            let eos = tc.eos_token_id.first().copied().unwrap_or(0);
+                                            crate::qwen4_forward::update_ple_host(
+                                                p,
+                                                &job.tokens[..accept_len],
+                                                eos,
+                                            );
+                                        }
+                                    }
+                                    let snap = mslot
+                                        .snap
+                                        .take()
+                                        .ok_or("MTP slot snapshot missing")?;
+                                    if acc == k_ver {
+                                        m.prime_stream(mslot, &st.scratch.streams_a, k_ver, 1)?;
+                                    } else {
+                                        m.restore_state(mslot, &snap)?;
+                                        let mut off = 0usize;
+                                        while off < acc {
+                                            let cnt = (acc - off).min(2);
+                                            m.prime_stream(mslot, &st.scratch.streams_a, off, cnt)?;
+                                            m.ingest_tokens(mslot, &ver_drafts[off..off + cnt])?;
+                                            off += cnt;
+                                        }
+                                        m.prime_stream(mslot, &st.scratch.streams_a, acc, 1)?;
+                                    }
+                                    let new_snap = m.snapshot_state(mslot)?;
+                                    let mut next_seeds = [0u64; 8];
+                                    for i in 0..k_ver {
+                                        next_seeds[i] = sp.seeds[i]
+                                            .wrapping_add((i as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15))
+                                            ^ 0xbf58476d1ce4e5b9;
+                                    }
+                                    let next_drafts = m.draft_k_sampled(
+                                        mslot,
+                                        anchor,
+                                        k_ver,
+                                        sp.temp,
+                                        sp.min_p,
+                                        sp.top_k,
+                                        sp.top_p,
+                                        &next_seeds[..k_ver],
+                                    )?;
+                                    mslot.snap = Some(new_snap);
+                                    ForwardReply::SpecVerifyAndDraftStochastic {
+                                        target_preds: out_toks,
+                                        accepted_drafts: acc,
+                                        next_drafts,
+                                    }
+                                } else {
+                                    check(
+                                        unsafe {
+                                            breadgin_kernels::nemochonk_sample_batch_f32_dev(
+                                                d_logits.as_f32_ptr(),
+                                                d_scratch.as_mut_ptr(),
+                                                n as i32,
+                                                tc.vocab_size as i32,
+                                                sp.temp,
+                                                sp.min_p,
+                                                sp.top_k,
+                                                sp.top_p,
+                                                d_seeds.as_ptr() as *const u64,
+                                                d_out.as_i32_mut_ptr(),
+                                                std::ptr::null_mut(),
+                                                std::ptr::null_mut(),
+                                            )
+                                        },
+                                        "q4_sample_batch_gpu",
+                                    )?;
+                                    let mut out_toks = vec![0i32; n];
+                                    let out_b = unsafe {
+                                        std::slice::from_raw_parts_mut(
+                                            out_toks.as_mut_ptr() as *mut u8,
+                                            n * 4,
+                                        )
+                                    };
+                                    d_out.copy_to_host_async(out_b)?;
+                                    st.stream.sync()?;
+                                    ForwardReply::Argmax(out_toks)
                                 }
                             }
                             HeadMode::FullLogitsLast => {
