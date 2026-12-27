@@ -395,7 +395,7 @@ impl Qwen4ReplicaPool {
         let rep = &self.replicas[pool_lease.replica_idx];
         let prompt_len = prompt_ids.len();
         let stride = head.config.check_every.max(64);
-        let seg_tokens = (stride * 8).max(512); // 512-tok thinking segments (still scores every 64-tok block!)
+        let seg_tokens = (stride * 16).max(1024); // 1024-tok thinking segments (still scores every 64-tok block!)
 
         let mut gen_ids: Vec<i32> = Vec::new();
         let mut cur_params = params.clone();
@@ -523,7 +523,7 @@ impl Qwen4ReplicaPool {
                 } else {
                     rem
                 };
-                let first_seg = head.config.min_think_tokens.max(seg_tokens).min(512);
+                let first_seg = head.config.min_think_tokens.min(seg_tokens).max(1024);
                 let target_seg = if gen_ids.is_empty() { first_seg } else { seg_tokens };
                 target_seg.min(max_before_reserve)
             } else {
