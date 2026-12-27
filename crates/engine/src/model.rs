@@ -12,6 +12,7 @@ use breadgin_profiler::{DeviceMemoryLedger, Phase, Profiler, ProfilerLevel};
 use rand::Rng;
 use std::ffi::c_void;
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 // Optimal 13/11/11/10 partition (Stage 0 has 3 Dense + 10 MoE; Stage 3 has 10 MoE + lm_head + DFlash2 -> +3.8 GiB KV & balanced concurrency!)
@@ -151,6 +152,69 @@ pub struct HcInt8Weights {
     pub inj_s: DeviceBuf,  // [16, hcd/128] bf16 scales
 }
 
+/// Storage placement policy for Qwen4's Layer-1 FP8 PLE n-gram table (~19.07 GiB on real 35B).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlePlacement {
+    /// Automatic: use GPU HBM2e when GPU has >=48 GiB total VRAM and >=ngram_bytes+28 GiB free
+    /// (e.g. 64 GiB CMP 170HX -> 1.5 TB/s HBM gather, zero PCIe stalls); otherwise shared pinned Host RAM
+    /// (e.g. 32 GiB RTX 5090).
+    Auto,
+    /// Force PLE table into GPU VRAM (`DeviceBuf`) on every replica.
+    Vram,
+    /// Force PLE table into pinned Host RAM (`Arc<HostPinnedBuf>`, shared read-only across replicas!).
+    Host,
+}
+
+impl PlePlacement {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "vram" | "hbm" | "gpu" | "device" => Ok(Self::Vram),
+            "host" | "ram" | "uva" | "cpu" => Ok(Self::Host),
+            other => Err(format!("unknown --ple-placement '{}' (expected auto, vram, or host)", other)),
+        }
+    }
+
+    pub fn from_env() -> Self {
+        std::env::var("BREADGIN_PLE_PLACEMENT")
+            .ok()
+            .and_then(|s| Self::parse(&s).ok())
+            .unwrap_or(Self::Auto)
+    }
+}
+
+/// Backing memory for Qwen4's FP8 PLE n-gram lookup table.
+pub enum PleTableStorage {
+    /// Pinned Host RAM (cudaMallocHost, UVA device-visible) — shared across all DP replicas via Arc!
+    HostPinned(Arc<HostPinnedBuf>),
+    /// GPU HBM / VRAM — 1.5 TB/s device-local gather, zero PCIe Gen2x4 stall, zero Host-RAM pressure!
+    DeviceVram(DeviceBuf),
+}
+
+impl PleTableStorage {
+    pub fn as_ptr(&self) -> *const c_void {
+        match self {
+            Self::HostPinned(b) => b.as_ptr(),
+            Self::DeviceVram(b) => b.as_ptr(),
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::HostPinned(b) => b.bytes,
+            Self::DeviceVram(b) => b.bytes,
+        }
+    }
+
+    pub fn is_vram(&self) -> bool {
+        matches!(self, Self::DeviceVram(_))
+    }
+}
+
+/// Process-wide cache of the shared read-only pinned Host-RAM PLE table so multi-GPU DP replicas
+/// running in `Host` mode allocate 19.07 GiB ONCE instead of N x 19.07 GiB!
+static SHARED_HOST_PLE: OnceLock<Mutex<Option<(usize, u64, std::sync::Weak<HostPinnedBuf>)>>> = OnceLock::new();
+
 /// Qwen4 PLE n-gram block (layer index 1 only). ngram table is FP8 E4M3 loaded
 /// as raw bytes.
 pub struct Qwen4PleWeights {
@@ -163,9 +227,8 @@ pub struct Qwen4PleWeights {
     /// Concatenated ngram_embedding shards, FP8 E4M3 bytes as-is
     /// [total_padded_rows, head_dim_per_ngram] (real: [160,003,584, 128];
     /// shards concatenate along dim0 directly — see notes/qwen4/PLE_LAYOUT.md).
-    /// PINNED HOST RAM (cudaMallocHost, UVA device-visible) — zero-copy gathered
-    /// by breadgin_qple_hash_gather; NOT in VRAM (real table ~19 GiB cannot fit).
-    pub ngram_table: HostPinnedBuf,
+    /// Stored in GPU HBM2e (`DeviceVram`) on 64 GiB+ GPUs or shared `HostPinned` UVA RAM on 32 GiB GPUs.
+    pub ngram_table: PleTableStorage,
     pub ngram_rows: usize,
     /// Per-head embedding dim (ple_embed_dim / ngram_heads; real: 128).
     pub row_dim: usize,
@@ -742,22 +805,78 @@ impl LayerWeights {
                 ));
             }
             let ngram_bytes = total_rows * head_dim;
-            // PLE n-gram table lives in PINNED HOST RAM (cudaMallocHost, UVA
-            // device-visible): shards are concatenated with plain host memcpys
-            // (no H2D) and the kernel gathers zero-copy over PCIe. The real
-            // table is ~19 GiB and cannot fit in VRAM alongside the weights.
-            let ngram_table = HostPinnedBuf::alloc(ngram_bytes)?;
-            let mut off = 0usize;
-            for (raw, _len) in &raw_parts {
-                ngram_table.write_at(off, raw)?;
-                off += raw.len();
-            }
-            eprintln!(
-                "[breadgin-engine] qwen4 PLE n-gram table: {} rows x {} FP8 = {:.2} GiB in PINNED HOST RAM (zero-copy gather, not VRAM)",
-                total_rows,
-                head_dim,
-                ngram_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
-            );
+            let ple_policy = PlePlacement::from_env();
+            let (free_vram, total_vram) = mem_get_info(dev)?;
+            const GIB: usize = 1024 * 1024 * 1024;
+            let use_vram = match ple_policy {
+                PlePlacement::Vram => true,
+                PlePlacement::Host => false,
+                PlePlacement::Auto => {
+                    total_vram >= 48 * GIB && free_vram >= ngram_bytes.saturating_add(28 * GIB)
+                }
+            };
+            let ngram_table = if use_vram {
+                let dev_buf = DeviceBuf::alloc(dev, ngram_bytes)?;
+                let mut off = 0usize;
+                for (raw, _len) in &raw_parts {
+                    dev_buf.copy_from_host_at(off, raw)?;
+                    off += raw.len();
+                }
+                eprintln!(
+                    "[breadgin-engine] qwen4 PLE n-gram table (GPU {}): {} rows x {} FP8 = {:.2} GiB in HBM2e VRAM (device-local gather, policy={:?})",
+                    dev,
+                    total_rows,
+                    head_dim,
+                    ngram_bytes as f64 / (GIB as f64),
+                    ple_policy
+                );
+                PleTableStorage::DeviceVram(dev_buf)
+            } else {
+                // Compute a fast fingerprint of the first shard so distinct models (e.g. synth vs real)
+                // never alias the shared pinned host buffer.
+                let mut fp = ngram_bytes as u64;
+                if let Some((first, _)) = raw_parts.first() {
+                    for &b in first.iter().take(256) {
+                        fp = fp.wrapping_mul(131).wrapping_add(b as u64);
+                    }
+                }
+                let cache = SHARED_HOST_PLE.get_or_init(|| Mutex::new(None));
+                let mut guard = cache.lock().unwrap();
+                let reused = guard.as_ref().and_then(|(sz, tag, wk)| {
+                    if *sz == ngram_bytes && *tag == fp {
+                        wk.upgrade()
+                    } else {
+                        None
+                    }
+                });
+                let host_arc = if let Some(arc) = reused {
+                    eprintln!(
+                        "[breadgin-engine] qwen4 PLE n-gram table (GPU {}): REUSING shared {:.2} GiB PINNED HOST RAM table (0 extra host RAM!)",
+                        dev,
+                        ngram_bytes as f64 / (GIB as f64)
+                    );
+                    arc
+                } else {
+                    let buf = HostPinnedBuf::alloc(ngram_bytes)?;
+                    let mut off = 0usize;
+                    for (raw, _len) in &raw_parts {
+                        buf.write_at(off, raw)?;
+                        off += raw.len();
+                    }
+                    let arc = Arc::new(buf);
+                    *guard = Some((ngram_bytes, fp, Arc::downgrade(&arc)));
+                    eprintln!(
+                        "[breadgin-engine] qwen4 PLE n-gram table (GPU {}): {} rows x {} FP8 = {:.2} GiB in PINNED HOST RAM (zero-copy UVA gather, policy={:?})",
+                        dev,
+                        total_rows,
+                        head_dim,
+                        ngram_bytes as f64 / (GIB as f64),
+                        ple_policy
+                    );
+                    arc
+                };
+                PleTableStorage::HostPinned(host_arc)
+            };
             let weight_scale = load_bf16_buf(shards, dev, &format!("{}.ple_embedding.ngram_embedding.weight_scale", pp))?;
             let ple = Qwen4PleWeights {
                 conv1d: load_bf16_buf(shards, dev, &format!("{}.conv1d.weight", pp))?,
@@ -778,8 +897,9 @@ impl LayerWeights {
                 + ple.norm_query.bytes + ple.norm_key.bytes + ple.norm_conv.bytes
                 + ple.weight_scale.bytes + ple.layer_multipliers.bytes
                 + ple.ngram_heads_offsets.bytes + ple.ngram_heads_vocab_sizes.bytes) as u64;
-            // NOTE: ple.ngram_table is deliberately EXCLUDED from fixed_bytes —
-            // it is pinned HOST RAM, not VRAM.
+            if ple.ngram_table.is_vram() {
+                fixed_bytes += ple.ngram_table.bytes() as u64;
+            }
             Some(ple)
         } else {
             None
@@ -1969,6 +2089,7 @@ impl BreadginEngine {
             max_chunk_tokens,
             max_seq_len,
             &DEFAULT_SPLITS_4GPU,
+            &[0, 1, 2, 3],
             4,
             "4 SM80 GPUs",
             "4x CMP 170HX",
@@ -1993,8 +2114,29 @@ impl BreadginEngine {
         max_chunk_tokens: usize,
         max_seq_len: usize,
     ) -> Result<Self, String> {
+        Self::load_1gpu_on_device_with_options(
+            model_dir,
+            dflash2_dir,
+            enable_vision,
+            max_chunk_tokens,
+            max_seq_len,
+            0,
+        )
+    }
+
+    /// Single-GPU load path pinned to an explicit CUDA device `dev` (used by `Qwen4ReplicaPool` `4xDP1`).
+    pub fn load_1gpu_on_device_with_options(
+        model_dir: &Path,
+        dflash2_dir: Option<&Path>,
+        enable_vision: bool,
+        max_chunk_tokens: usize,
+        max_seq_len: usize,
+        dev: i32,
+    ) -> Result<Self, String> {
         let n_layers = crate::models::load_family_config(model_dir)?.0.text_config.num_hidden_layers;
         let splits = [(0usize, n_layers)];
+        let devs = [dev];
+        let desc = format!("GPU {}", dev);
         Self::load_with_splits(
             model_dir,
             dflash2_dir,
@@ -2002,10 +2144,11 @@ impl BreadginEngine {
             max_chunk_tokens,
             max_seq_len,
             &splits,
-            1,
-            "1 CUDA GPU",
-            "1 GPU",
-            "1 GPU",
+            &devs,
+            (dev as usize) + 1,
+            &format!("CUDA device {}", dev),
+            &desc,
+            &desc,
         )
     }
 
@@ -2017,6 +2160,7 @@ impl BreadginEngine {
         max_chunk_tokens: usize,
         max_seq_len: usize,
         splits: &[(usize, usize)],
+        stage_devs: &[i32],
         min_devices: usize,
         min_devices_desc: &str,
         topology_desc: &str,
@@ -2026,6 +2170,9 @@ impl BreadginEngine {
         if (n_dev as usize) < min_devices {
             return Err(format!("expected {}, found {}", min_devices_desc, n_dev));
         }
+        if stage_devs.len() != splits.len() {
+            return Err(format!("stage_devs len {} != splits len {}", stage_devs.len(), splits.len()));
+        }
         let (config, family) = crate::models::load_family_config(model_dir)?;
         // Family view of the engine-facing text config: GLM = identity, qwen4 =
         // its own schema mapped onto the GLM-shaped TextConfig.
@@ -2034,11 +2181,12 @@ impl BreadginEngine {
 
         let t0 = Instant::now();
         eprintln!(
-            "[breadgin-engine] Loading {} W4A16 (Marlin-repacked sm_80, vision={}) across {} (splits={:?})...",
+            "[breadgin-engine] Loading {} W4A16 (Marlin-repacked sm_80, vision={}) across {} (splits={:?}, devs={:?})...",
             family.display_name(),
             enable_vision && config.vision_config.is_some(),
             topology_desc,
-            splits
+            splits,
+            stage_devs
         );
 
         let tc = &config.text_config;
@@ -2047,7 +2195,7 @@ impl BreadginEngine {
         let mut stages = Vec::with_capacity(splits.len());
         // Load stages sequentially so single SATA SSD reads sequentially without 4-way seek thrashing
         for (stage_idx, &(lo, hi)) in splits.iter().enumerate() {
-            let dev = stage_idx as i32;
+            let dev = stage_devs[stage_idx];
             set_device(dev)?;
             set_stream(std::ptr::null_mut())?;
             let (_, total_hbm) = mem_get_info(dev)?;
@@ -2086,6 +2234,12 @@ impl BreadginEngine {
             let aux_taps_in_stage = qwen4_trace_layers()
                 .map(|t| if std::env::var("BREADGIN_Q4_TRACE_INTRA").is_ok() { t.len() * 7 } else { t.len() })
                 .unwrap_or(df_taps_in_stage);
+            // Always reserve >=1 aux tap slot on Qwen4 (~8 MiB) for native JEPA v3 Layer-23 extraction!
+            let aux_taps_in_stage = if family.id() == "qwen4" {
+                aux_taps_in_stage.max(1)
+            } else {
+                aux_taps_in_stage
+            };
             let scratch = DeviceScratch::new(
                 dev,
                 max_chunk_tokens,
@@ -2308,7 +2462,7 @@ impl BreadginEngine {
             Some(c) => eff_max_seq.min(c),
             None => eff_max_seq,
         };
-        if eff_max_seq < 4096 {
+        if max_vram_seq_per_slot < 4096 || eff_max_seq < 64 {
             return Err(format!(
                 "Insufficient VRAM for {} slots at util={:.2} (only {} tokens/slot fit)",
                 slots, util, max_vram_seq_per_slot

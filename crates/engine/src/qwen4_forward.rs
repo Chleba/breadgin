@@ -1689,6 +1689,172 @@ pub fn qwen4_build_spec_snap(st: &StageRunner, tc: &TextConfig) -> Result<Qwen4S
     Ok(Qwen4SpecSnap { layers, ple })
 }
 
+/// Canonical mid-depth JEPA tap layer for Qwen4-35B-A3B (center of proven Blocks 4–6 reasoning peak).
+pub const QWEN4_JEPA_MID_LAYER: usize = 23;
+
+/// Extract exact FP32 mean-pooled `(z_mid[D], z_fin[D])` residual vectors across arbitrary token
+/// spans `(lo, hi)` directly on a single Qwen4 `StageRunner` (skipping `lm_head` for max throughput!).
+///
+/// - `z_mid`: Layer 23 post-layer `hc_count=4` collapsed mean (`st.scratch.aux_slots[0]`)
+/// - `z_fin`: Layer 39 post-`hyper_connection_mixer` collapsed hidden (`st.scratch.normed`)
+///
+/// Returns `(z_mid_spans, z_fin_spans, counts)` matching NemoChonk's `/v1/jepa/extract` contract 1:1.
+pub fn extract_qwen4_jepa_spans_on_stage(
+    st: &StageRunner,
+    tc: &TextConfig,
+    max_chunk_tokens: usize,
+    tokens: &[i32],
+    spans: &[(usize, usize)],
+) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<usize>), String> {
+    if st.family_id != "qwen4" {
+        return Err("extract_qwen4_jepa_spans_on_stage requires a Qwen4 StageRunner".into());
+    }
+    if tokens.is_empty() {
+        return Err("extract_qwen4_jepa_spans: empty token sequence".into());
+    }
+    let d = tc.hidden_size;
+    let n_tok = tokens.len();
+    let max_seq = n_tok.next_multiple_of(64).max(256);
+
+    breadgin_kernels::set_device(st.dev)?;
+    breadgin_kernels::set_stream(st.stream.raw)?;
+
+    let mut stage_states: Vec<LayerState> = Vec::with_capacity(st.layers.len() + 1);
+    for lw in &st.layers {
+        match lw.attn {
+            AttnWeights::Gdn(_) => stage_states.push(LayerState::Gdn(GdnLayerState::new(st.dev, tc)?)),
+            AttnWeights::Qsa(_) => stage_states.push(LayerState::Qsa(QsaLayerState::new(st.dev, max_seq, tc)?)),
+            _ => return Err("q4_jepa: unexpected non-Qwen4 attention kind".into()),
+        }
+    }
+    stage_states.push(LayerState::Qwen4Ple(Qwen4PleState::new(st.dev, tc)?));
+
+    let eos = tc.eos_token_id.first().copied().unwrap_or(0);
+    let max_chunk = max_chunk_tokens.min(n_tok).max(1);
+    let tap_layers = [QWEN4_JEPA_MID_LAYER];
+
+    let mut sums_mid: Vec<Vec<f64>> = vec![vec![0.0f64; d]; spans.len()];
+    let mut sums_fin: Vec<Vec<f64>> = vec![vec![0.0f64; d]; spans.len()];
+    let mut counts: Vec<usize> = vec![0usize; spans.len()];
+
+    let mut raw_mid = vec![0u8; max_chunk * d * 2];
+    let mut raw_fin = vec![0u8; max_chunk * d * 2];
+
+    let mut pos = 0usize;
+    let mut step_id = 0u64;
+    while pos < n_tok {
+        let s = (n_tok - pos).min(max_chunk);
+        let chunk = &tokens[pos..pos + s];
+
+        // Upload chunk tokens & stage PLE n-gram history + step_params `[past, 0]`
+        let d_toks = st.d_tokens.as_ref().ok_or("q4_jepa: d_tokens missing")?;
+        let tok_bytes = unsafe { std::slice::from_raw_parts(chunk.as_ptr() as *const u8, s * 4) };
+        d_toks.copy_from_host_at(0, tok_bytes)?;
+        let step_params = [pos as i32, 0i32];
+        let sp_bytes = unsafe { std::slice::from_raw_parts(step_params.as_ptr() as *const u8, 8) };
+        st.scratch.d_step_params.copy_from_host_at(0, sp_bytes)?;
+
+        if let Some(LayerState::Qwen4Ple(ple_st)) = stage_states.last_mut() {
+            let (planar, _) = build_ple_token_staging(chunk, pos, &ple_st.prev_host, ple_st.toks_since_eos, eos);
+            let q4 = st.scratch.qwen4.as_ref().ok_or("q4_jepa: scratch missing")?;
+            let p_bytes = unsafe { std::slice::from_raw_parts(planar.as_ptr() as *const u8, planar.len() * 4) };
+            q4.ple_toks.copy_from_host_at(0, p_bytes)?;
+            update_ple_host(ple_st, chunk, eos);
+        }
+
+        breadgin_kernels::set_stream(st.stream.raw)?;
+        run_qwen4_stage_body_raw(
+            st,
+            &mut stage_states,
+            tc,
+            s,
+            false,
+            None, // skip lm_head!
+            step_id,
+            Phase::Prefill,
+            Some(&tap_layers),
+            true,
+            None,
+        )?;
+        st.stream.sync()?;
+
+        let chunk_bytes = s * d * 2;
+        check(
+            unsafe {
+                breadgin_kernels::breadgin_memcpy_d2h(
+                    raw_mid.as_mut_ptr() as *mut c_void,
+                    st.scratch.aux_slots[0].as_ptr(),
+                    chunk_bytes,
+                )
+            },
+            "q4_jepa_mid_d2h",
+        )?;
+        check(
+            unsafe {
+                breadgin_kernels::breadgin_memcpy_d2h(
+                    raw_fin.as_mut_ptr() as *mut c_void,
+                    st.scratch.normed.as_ptr(),
+                    chunk_bytes,
+                )
+            },
+            "q4_jepa_fin_d2h",
+        )?;
+
+        let c_lo = pos;
+        let c_hi = pos + s;
+        for (si, &(slo, shi)) in spans.iter().enumerate() {
+            let ov_lo = slo.max(c_lo);
+            let ov_hi = shi.min(c_hi);
+            if ov_lo >= ov_hi {
+                continue;
+            }
+            for t in ov_lo..ov_hi {
+                let rel = t - c_lo;
+                let base = rel * d * 2;
+                let sm = &mut sums_mid[si];
+                let sf = &mut sums_fin[si];
+                for j in 0..d {
+                    let bm = u16::from_le_bytes([raw_mid[base + 2 * j], raw_mid[base + 2 * j + 1]]);
+                    let bf = u16::from_le_bytes([raw_fin[base + 2 * j], raw_fin[base + 2 * j + 1]]);
+                    sm[j] += crate::safetensors::bf16_u16_to_f32(bm) as f64;
+                    sf[j] += crate::safetensors::bf16_u16_to_f32(bf) as f64;
+                }
+                counts[si] += 1;
+            }
+        }
+
+        pos = c_hi;
+        step_id += 1;
+    }
+
+    let mut out_mid = Vec::with_capacity(spans.len());
+    let mut out_fin = Vec::with_capacity(spans.len());
+    for si in 0..spans.len() {
+        let denom = counts[si].max(1) as f64;
+        out_mid.push(sums_mid[si].iter().map(|&v| (v / denom) as f32).collect());
+        out_fin.push(sums_fin[si].iter().map(|&v| (v / denom) as f32).collect());
+    }
+    Ok((out_mid, out_fin, counts))
+}
+
+/// Convenience wrapper over `extract_qwen4_jepa_spans_on_stage` for direct `BreadginEngine` callers.
+pub fn extract_qwen4_jepa_spans(
+    engine: &crate::model::BreadginEngine,
+    tokens: &[i32],
+    spans: &[(usize, usize)],
+) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<usize>), String> {
+    if engine.family.id() != "qwen4" || engine.stages.len() != 1 {
+        return Err("extract_qwen4_jepa_spans requires a single-stage Qwen4 BreadginEngine".into());
+    }
+    extract_qwen4_jepa_spans_on_stage(
+        &engine.stages[0],
+        &engine.config.text_config,
+        engine.max_chunk_tokens,
+        tokens,
+        spans,
+    )
+}
+
 /// Copy the current sequential state (device + PLE host mirror) into `snap`.
 pub fn qwen4_capture_spec_snap(
     _st: &StageRunner,

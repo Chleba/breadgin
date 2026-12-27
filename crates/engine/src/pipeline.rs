@@ -16,6 +16,8 @@ use crate::dflash2::{DFlash2Cache, DFlash2Model, DFlash2Snapshot};
 // minimal here: re-export + one Option field on GenerateOutput).
 pub use crate::nemochonk::jepa_replay::JepaCompletionLabel;
 use crate::mtp::{MtpDrafter, MtpSlotState};
+use crate::qwen4_forward::extract_qwen4_jepa_spans_on_stage;
+use crate::qwen4_lora::{ParsedQwen4Adapter, Qwen4LoraState, Qwen4LoraStatus};
 use crate::model::{
     sample_token_with_params, AttnWeights, BatchSlice, DsaLayerState, GdnLayerState, BreadginEngine,
     KdaLayerState, KdaStateSnapshot, LayerState, MlpWeights, QsaLayerState, SamplingParams,
@@ -310,6 +312,19 @@ enum StageMsg {
     },
     ResetExpertHist {
         ack: Option<SyncSender<Result<(), String>>>,
+    },
+    LoadQwen4Lora {
+        adapter: Arc<ParsedQwen4Adapter>,
+        reply: SyncSender<Result<Qwen4LoraStatus, String>>,
+    },
+    UnloadQwen4Lora {
+        reply: SyncSender<Result<Qwen4LoraStatus, String>>,
+    },
+    ExtractQwen4Jepa {
+        tokens: Vec<i32>,
+        spans: Vec<(usize, usize)>,
+        max_chunk: usize,
+        reply: SyncSender<Result<(Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<usize>), String>>,
     },
     Shutdown,
 }
@@ -1387,6 +1402,55 @@ impl PipelineEngine {
             .map_err(|_| "pipeline closed".to_string())?;
         rx.recv().map_err(|_| "reset expert hist ack dropped".to_string())??;
         Ok(())
+    }
+
+    /// Hot-load a parsed Qwen4 BF16 QSA + Shared-Expert LoRA adapter in-place and invalidate KV caches.
+    pub fn load_qwen4_lora(&self, adapter: Arc<ParsedQwen4Adapter>) -> Result<Qwen4LoraStatus, String> {
+        if self.family_id != "qwen4" {
+            return Err("load_qwen4_lora is only supported for Qwen4 pipelines".to_string());
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.stage0_tx
+            .send(StageMsg::LoadQwen4Lora { adapter, reply: tx })
+            .map_err(|_| "pipeline closed".to_string())?;
+        let status = rx.recv().map_err(|_| "load_qwen4_lora reply dropped".to_string())??;
+        self.pool.invalidate_all_caches();
+        Ok(status)
+    }
+
+    /// Restore untouched base Qwen4 BF16 QSA + Shared-Expert weights and invalidate KV caches.
+    pub fn unload_qwen4_lora(&self) -> Result<Qwen4LoraStatus, String> {
+        if self.family_id != "qwen4" {
+            return Err("unload_qwen4_lora is only supported for Qwen4 pipelines".to_string());
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.stage0_tx
+            .send(StageMsg::UnloadQwen4Lora { reply: tx })
+            .map_err(|_| "pipeline closed".to_string())?;
+        let status = rx.recv().map_err(|_| "unload_qwen4_lora reply dropped".to_string())??;
+        self.pool.invalidate_all_caches();
+        Ok(status)
+    }
+
+    /// Extract Qwen4 Layer-23 (`z_mid`) + Layer-39 (`z_fin`) mean-pooled FP32 latents across spans.
+    pub fn extract_qwen4_jepa(
+        &self,
+        tokens: Vec<i32>,
+        spans: Vec<(usize, usize)>,
+    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<usize>), String> {
+        if self.family_id != "qwen4" {
+            return Err("extract_qwen4_jepa is only supported for Qwen4 pipelines".to_string());
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.stage0_tx
+            .send(StageMsg::ExtractQwen4Jepa {
+                tokens,
+                spans,
+                max_chunk: self.max_chunk_tokens,
+                reply: tx,
+            })
+            .map_err(|_| "pipeline closed".to_string())?;
+        rx.recv().map_err(|_| "extract_qwen4_jepa reply dropped".to_string())?
     }
 
     pub fn acquire_slot(&self) -> SlotLease {
@@ -2816,6 +2880,7 @@ fn stage_worker_loop(
         (0..num_slots).map(|_| [None, None, None, None, None]).collect();
     let mut batch_warmed: HashSet<(usize, usize, usize, usize)> = HashSet::new();
     let mut batch_graphs: HashMap<(usize, usize, usize, usize), CudaGraphExec> = HashMap::new();
+    let mut qwen4_lora = Qwen4LoraState::default();
     let mut out_seq = 0usize;
     let mut deferred: VecDeque<StageMsg> = VecDeque::new();
 
@@ -2954,6 +3019,38 @@ fn stage_worker_loop(
                         let _ = ntx.send(StageMsg::ResetExpertHist { ack });
                     }
                 }
+            }
+            StageMsg::LoadQwen4Lora { adapter, reply } => {
+                let res = qwen4_lora.apply(&st, &adapter);
+                if res.is_ok() {
+                    slot_warmed_s1.fill(false);
+                    slot_warmed_s1_body.fill(false);
+                    slot_warmed_spec.fill([false; 5]);
+                    for g in &mut slot_graphs_s1 { *g = None; }
+                    for g in &mut slot_graphs_s1_body { *g = None; }
+                    for gs in &mut slot_graphs_spec { *gs = [None, None, None, None, None]; }
+                    batch_warmed.clear();
+                    batch_graphs.clear();
+                }
+                let _ = reply.send(res);
+            }
+            StageMsg::UnloadQwen4Lora { reply } => {
+                let res = qwen4_lora.unload(&st).map(|()| qwen4_lora.status.clone());
+                if res.is_ok() {
+                    slot_warmed_s1.fill(false);
+                    slot_warmed_s1_body.fill(false);
+                    slot_warmed_spec.fill([false; 5]);
+                    for g in &mut slot_graphs_s1 { *g = None; }
+                    for g in &mut slot_graphs_s1_body { *g = None; }
+                    for gs in &mut slot_graphs_spec { *gs = [None, None, None, None, None]; }
+                    batch_warmed.clear();
+                    batch_graphs.clear();
+                }
+                let _ = reply.send(res);
+            }
+            StageMsg::ExtractQwen4Jepa { tokens, spans, max_chunk, reply } => {
+                let res = extract_qwen4_jepa_spans_on_stage(&st, &tc, max_chunk, &tokens, &spans);
+                let _ = reply.send(res);
             }
             StageMsg::Shutdown => {
                 if let Some(ref xl) = xfer_link {

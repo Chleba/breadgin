@@ -2,6 +2,7 @@ mod backend_adapter;
 mod dashboard;
 mod interactive;
 mod nemochonk_server;
+mod qwen4_server;
 
 use axum::{
     extract::{DefaultBodyLimit, State},
@@ -177,9 +178,12 @@ pub(crate) enum Cmd {
         /// Sandbox isolation policy for `-verify` / `/v1/code/verify`: auto (Landlock+Seccomp+rlimit), strict, or off
         #[arg(long, env = "BREADGIN_SANDBOX", default_value = "auto")]
         sandbox: String,
-        /// NemoChonk multi-GPU parallelism topology: auto (2x PP2 on 4x64G), pp4, dp2-pp2, or dp4
+        /// Multi-GPU parallelism topology: auto (2xPP2 on NemoChonk, 4xDP1 on Qwen4), pp4, dp2-pp2, dp4, dp2, or dp1
         #[arg(long, env = "NEMOCHONK_PARALLEL", default_value = "auto")]
         parallel: String,
+        /// Qwen4 PLE n-gram table placement: auto (HBM2e VRAM on >=48 GiB GPUs, shared pinned Host RAM otherwise), vram, or host
+        #[arg(long, env = "BREADGIN_PLE_PLACEMENT", default_value = "auto")]
+        ple_placement: String,
         /// Optional native Latent JEPA head directory (contains jepa_head.safetensors + jepa_config.json)
         #[arg(long, env = "NEMOCHONK_JEPA_DIR")]
         jepa_dir: Option<PathBuf>,
@@ -2218,7 +2222,7 @@ async fn run_cli(cmd: Cmd) -> Result<(), String> {
         Cmd::Serve {
             model_dir, lora_dir, dflash2_dir, no_dflash2, no_vision, host, port, served_model_name,
             max_seq_len, gpu_memory_utilization, max_num_seqs, max_chunk_tokens, profiler, sandbox,
-            drafter, mtp_k, parallel, jepa_dir, jepa_mode,
+            drafter, mtp_k, parallel, ple_placement, jepa_dir, jepa_mode,
             jepa_replay_path, jepa_online_log, jepa_anchor,
         } => {
             if nemochonk_server::is_nemochonk_model_dir(&model_dir) {
@@ -2244,6 +2248,31 @@ async fn run_cli(cmd: Cmd) -> Result<(), String> {
                     jepa_replay_path.as_deref(),
                     jepa_online_log,
                     jepa_anchor.as_deref(),
+                )
+                .await;
+            }
+            if qwen4_server::is_qwen4_model_dir(&model_dir) {
+                let drafter_parsed = parse_drafter(&drafter)?;
+                let df_path = match drafter_parsed {
+                    Drafter::Dflash2 => resolve_dflash2_dir(&model_dir, &dflash2_dir, no_dflash2),
+                    _ => None,
+                };
+                return qwen4_server::run_qwen4_server(
+                    &model_dir,
+                    lora_dir.as_deref(),
+                    df_path.as_deref(),
+                    !no_vision,
+                    drafter_parsed == Drafter::Mtp,
+                    mtp_k.max(1),
+                    &parallel,
+                    &ple_placement,
+                    &host,
+                    port,
+                    served_model_name,
+                    max_seq_len,
+                    gpu_memory_utilization,
+                    max_num_seqs,
+                    max_chunk_tokens,
                 )
                 .await;
             }

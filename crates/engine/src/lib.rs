@@ -9,6 +9,8 @@ pub mod model;
 pub mod nemochonk;
 pub mod pipeline;
 pub mod qwen4_forward;
+pub mod qwen4_lora;
+pub mod qwen4_pool;
 pub mod qwen4_tokenizer;
 pub mod safetensors;
 pub mod vision;

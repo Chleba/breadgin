@@ -89,3 +89,24 @@ Zero production `breadwen v7.0` training runs before passing every gate:
 | **Total Engine Upgrade** | Full `breadchonk`-parity Qwen4 `4×DP1` serving + JEPA v3 + fast training stack | **`~1.5 – 2 focused dev days` (~10–13 hrs)** |
 
 *(Shortcut option: Stages 1–3 alone — ~6.5–9 hrs — already give `4×DP1` fast harvesting, `/v1/jepa/extract`, `SpiralBreaker`/`LatentRewind`, and hot-load LoRA eval; Stage 4 can be layered right after or bypassed initially on `4×DP1` PyTorch Triton if desired!)*
+
+---
+
+## 7. Implementation & Verification Log (Stages 1–3 Complete on 4× CMP 170HX `sm_80`)
+
+- **Implemented Modules:**
+  - `crates/engine/src/model.rs`: `PlePlacement` (`auto|vram|host`, `BREADGIN_PLE_PLACEMENT`), `PleTableStorage` (`DeviceVram` on ≥ 48 GiB GPUs + shared `Arc<HostPinnedBuf>` process-wide `Weak` cache in `Host` mode), generalized multi-device single-GPU loader `BreadginEngine::load_1gpu_on_device_with_options(..., dev)`, and reserved Qwen4 `aux_slots[0]` for Layer-23 JEPA tap.
+  - `crates/engine/src/qwen4_pool.rs`: `Qwen4ParallelTopology` (`dp1|dp2|dp4`), `Qwen4ReplicaPool` (least-loaded round-robin routing, parallel multi-GPU `load_lora` / `unload_lora`, and least-loaded `extract_jepa_latents`).
+  - `crates/engine/src/qwen4_forward.rs`: `QWEN4_JEPA_MID_LAYER = 23` and `extract_qwen4_jepa_spans_on_stage` / `extract_qwen4_jepa_spans` (single-pass chunked prefill skipping `lm_head`, returning FP32 mean-pooled `(z_mid[2048], z_fin[2048])` across arbitrary spans).
+  - `crates/engine/src/qwen4_lora.rs`: Standard HF PEFT LoRA parser + parallel BF16 weight-space merger targeting all 40 Global QSA (`self_attn.{q,k,v,o}_proj`) and 120 Shared-Expert (`mlp.shared_expert.{gate,up,down}_proj`, slicing cleanly into fused `gate_up_proj`) matrices with exact CPU BF16 backups for bit-exact reversible `unload()`.
+  - `crates/engine/src/pipeline.rs`: Wired `LoadQwen4Lora`, `UnloadQwen4Lora`, and `ExtractQwen4Jepa` into `StageMsg` & `PipelineEngine` (with automatic KV prefix cache & CUDA graph invalidation on LoRA swap).
+  - `crates/server/src/qwen4_server.rs` + `crates/server/src/main.rs`: Added `--ple-placement auto|vram|host`, automatic Qwen4 `4×DP1` server dispatch, OpenAI `/v1/chat/completions` (SSE + non-streaming + parallel `n > 1`), `/v1/completions`, `/v1/lora/{status,load,unload}` (+ vLLM `/v1/{load,unload}_lora_adapter` aliases), `/v1/jepa/extract` (1:1 NemoChonk JSON/f32_b64 schema), `/health`, `/v1/models`, and `/dashboard`.
+
+- **Verified Hardware & Regression Tests (`4× CMP 170HX`, `sm_80`):**
+  - **Dry Test Q1 (`HBM-PLE == Host-UVA PLE`):** **PASS** (100% bit-identical tokens).
+  - **Dry Test Q2 (`4×DP1` concurrent isolation + shared Host-RAM PLE pointer):** **PASS** (4/4 GPUs matched solo GPU 0 bit-identically; GPU 1 reused GPU 0's `HostPinnedBuf` pointer with 0 extra host RAM).
+  - **Dry Test Q3 (`Qwen4 JEPA v3 Layer-23/39 cross-chunk span parity`):** **PASS** (`z_mid` rel err `3.93e-9`, `z_fin` rel err `3.55e-9` < `1e-6`).
+  - **Dry Test Q4 (`QSA + Shared-Expert rsLoRA merge & reversible unload`):** **PASS** (`220.5 ms` merge, shifted tokens, bit-exact base restore on `unload()`).
+  - **Regression Suites:** `breadgin-engine` JEPA suite PASS, `qwen4_pool` 2/2 PASS, `breadgin` server 12/12 PASS.
+  - **Live `4×DP1` HTTP Smoke Test (`--parallel dp4 --ple-placement vram`):** **100% PASS** (`/health` 4 replicas in `32.5s`, 4× concurrent `/v1/chat/completions`, SSE streaming, `/v1/jepa/extract` `71.5–91.7 ms` for `dim=2048`, `/v1/lora/load` across all 4 GPUs in `350.6 ms` → shifted output → `/v1/lora/unload` → 100% bit-exact restore).
+  - **Installed Release Binary:** `/home/chleba/.local/bin/breadgin` (previous binary backed up to `/home/chleba/.local/bin/breadgin.pre_qwen4_4xdp1`).

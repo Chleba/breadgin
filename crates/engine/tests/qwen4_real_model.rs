@@ -64,7 +64,7 @@ fn qwen4_real_model_load_and_smoke() {
         .expect("layer 1 must carry the PLE block");
     assert_eq!(ple.ngram_rows, 160_003_584, "real padded ngram rows");
     assert_eq!(ple.row_dim, 128, "head_dim_per_ngram = 2048/16");
-    let ple_host_gib = ple.ngram_table.bytes as f64 / GIB;
+    let ple_host_gib = ple.ngram_table.bytes() as f64 / GIB;
 
     // Per-component VRAM breakdown from the loaded weights.
     let mut expert_gib = 0u64;

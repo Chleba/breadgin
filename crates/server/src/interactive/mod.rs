@@ -273,6 +273,7 @@ impl LaunchConfig {
                 profiler: self.profiler.clone(),
                 sandbox: self.sandbox.clone(),
                 parallel: self.parallel.clone(),
+                ple_placement: "auto".to_string(),
                 jepa_dir: self.jepa_dir.clone(),
                 jepa_mode: self.jepa_mode.clone(),
                 jepa_replay_path: None,
