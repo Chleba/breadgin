@@ -133,8 +133,9 @@ cargo build --release --bin breadgin
 BIN_PATH="$ROOT_DIR/target/release/breadgin"
 ok "Built release binary: ${BIN_PATH}"
 
-# Verify embedded native SASS ELF cubin
-if "$CUDA_HOME/bin/cuobjdump" --list-elf "$BIN_PATH" | grep -q "${CUDA_ARCH}.cubin"; then
+# Verify embedded native SASS ELF cubin (capture first to avoid SIGPIPE under pipefail + grep -q)
+ELF_LIST="$("$CUDA_HOME/bin/cuobjdump" --list-elf "$BIN_PATH" 2>&1 || true)"
+if grep -q "${CUDA_ARCH}.cubin" <<<"$ELF_LIST"; then
   ok "Verified embedded native ${CUDA_ARCH} SASS cubin in binary"
 else
   err "Missing ${CUDA_ARCH}.cubin in built binary!"

@@ -15096,7 +15096,8 @@ __global__ void qsa_pool_append_kernel(
     }
     __syncthreads();
     float inv = s_red[0];
-    float wv = __bfloat162float(w[d]);
+    // Qwen4MoeTextRMSNorm (modeling_qwen4_moe.py:94): zero-centered weights -> (1.0 + w)
+    float wv = 1.0f + __bfloat162float(w[d]);
     float normed = mean * inv * wv;      // fp32 math, rounded below
 
     // Group-start cos/sin: rank base_rank (< past -> tail, else this chunk).
@@ -16722,9 +16723,10 @@ extern "C" int breadgin_qsa_split_qgate(
     return 0;
 }
 
-// Per-head plain RMSNorm with WEIGHT-MULTIPLY semantics (w, NOT 1+w —
-// Qwen4MoeTextRMSNorm, modeling:75-101): out = bf16(f32(x) * rsqrt(mean(x^2)+eps)
-// * f32(w)). Single bf16 rounding at the output (transformers op order).
+// Per-head plain RMSNorm with ZERO-CENTERED (1+w) semantics
+// (Qwen4MoeTextRMSNorm, modeling_qwen4_moe.py:75-95):
+// out = bf16(f32(x) * rsqrt(mean(x^2)+eps) * (1.0 + f32(w))).
+// Single bf16 rounding at the output (transformers op order).
 // x/out [S, H*D] bf16 (heads contiguous), w [D] bf16. One thread per head
 // (sequential f32 sum, matching the CPU reference reduction order).
 __global__ void qsa_head_norm_kernel(
@@ -16743,7 +16745,7 @@ __global__ void qsa_head_norm_kernel(
         float inv = rsqrtf(sq / (float)D + eps);
         __nv_bfloat16* op = out + h * (long)D;
         for (int d = 0; d < D; ++d) {
-            float v = __bfloat162float(xp[d]) * inv * __bfloat162float(w[d]);
+            float v = __bfloat162float(xp[d]) * inv * (1.0f + __bfloat162float(w[d]));
             op[d] = __float2bfloat16(v);
         }
     }

@@ -120,7 +120,7 @@ fn cpu_head_norm(x: &[f32], w: &[f32], s: usize, h: usize, d: usize, eps: f32) -
             let sq: f32 = x[base..base + d].iter().map(|v| v * v).sum();
             let inv = 1.0 / (sq / d as f32 + eps).sqrt();
             for dd in 0..d {
-                out[base + dd] = round_bf16(x[base + dd] * inv * w[dd]);
+                out[base + dd] = round_bf16(x[base + dd] * inv * (1.0 + w[dd]));
             }
         }
     }

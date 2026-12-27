@@ -1762,6 +1762,16 @@ pub fn extract_qwen4_jepa_spans_on_stage(
             update_ple_host(ple_st, chunk, eos);
         }
 
+        // Stage exact QSA RoPE cos/sin tables for [pos .. pos + s)
+        {
+            let q4 = st.scratch.qwen4.as_ref().ok_or("q4_jepa: scratch missing")?;
+            let (cos, sin) = qsa_rope_tables(s, pos, st.qwen4_rope_theta);
+            let cb = unsafe { std::slice::from_raw_parts(cos.as_ptr() as *const u8, cos.len() * 4) };
+            let sb = unsafe { std::slice::from_raw_parts(sin.as_ptr() as *const u8, sin.len() * 4) };
+            q4.qsa_cos.copy_from_host_at(0, cb)?;
+            q4.qsa_sin.copy_from_host_at(0, sb)?;
+        }
+
         breadgin_kernels::set_stream(st.stream.raw)?;
         run_qwen4_stage_body_raw(
             st,

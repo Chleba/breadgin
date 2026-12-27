@@ -91,7 +91,7 @@ fn cpu_grouped_rmsnorm(x: &[f32], w: &[f32], c: usize, g: usize, eps: f32) -> Ve
     out
 }
 
-/// Per-head RMSNorm with PLAIN w (breadgin_qsa_head_norm).
+/// Per-head RMSNorm with zero-centered (1 + w) semantics (breadgin_qsa_head_norm).
 fn cpu_head_norm(x: &[f32], w: &[f32], heads: usize, d: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; x.len()];
     for h in 0..heads {
@@ -99,7 +99,7 @@ fn cpu_head_norm(x: &[f32], w: &[f32], heads: usize, d: usize) -> Vec<f32> {
         let sum: f32 = x[base..base + d].iter().map(|v| v * v).sum();
         let inv = 1.0 / (sum / d as f32 + EPS).sqrt();
         for i in 0..d {
-            out[base + i] = round_bf16(x[base + i] * inv * w[i]);
+            out[base + i] = round_bf16(x[base + i] * inv * (1.0 + w[i]));
         }
     }
     out
@@ -298,7 +298,7 @@ fn cpu_pool_append(
         }
         let total_sq = ((warp_sums[0] + warp_sums[1]) + warp_sums[2]) + warp_sums[3];
         let inv = 1.0f32 / (total_sq / ID as f32 + 1e-6f32).sqrt();
-        let normed: Vec<f32> = (0..ID).map(|d| mean[d] * inv * w[d]).collect();
+        let normed: Vec<f32> = (0..ID).map(|d| mean[d] * inv * (1.0 + w[d])).collect();
         let (gcos, gsin): (&[f32], &[f32]) = if base_rank < past {
             let slot = base_rank - (past / GROUP) * GROUP;
             (

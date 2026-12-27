@@ -57,7 +57,7 @@ impl Rng {
 fn cpu_rmsnorm(x: &[f32], w: &[f32], n: usize) -> Vec<f32> {
     let var: f32 = x.iter().map(|v| v * v).sum::<f32>() / n as f32;
     let inv = 1.0 / (var + 1e-6).sqrt();
-    (0..n).map(|d| round_bf16(x[d] * inv * w[d])).collect()
+    (0..n).map(|d| round_bf16(x[d] * inv * (1.0 + w[d]))).collect()
 }
 
 /// cos/sin tables [S, 64] f32, duplicated halves (transformers layout).
@@ -155,7 +155,7 @@ fn cpu_pool_append(
         let inv = 1.0f32 / (total / DI as f32 + 1e-6f32).sqrt();
         // normed kept in fp32 (kernel rounds to bf16 once, below — matching
         // the transformers storage boundary at the pool write).
-        let normed: Vec<f32> = (0..DI).map(|d| mean[d] * inv * w[d]).collect();
+        let normed: Vec<f32> = (0..DI).map(|d| mean[d] * inv * (1.0 + w[d])).collect();
         // group-start rope (first R dims); group start may live in the tail
         let (gcos, gsin): (&[f32], &[f32]) = if base_rank < past {
             let slot = base_rank - (past / GROUP) * GROUP;
