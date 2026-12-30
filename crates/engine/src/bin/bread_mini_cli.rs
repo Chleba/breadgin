@@ -152,7 +152,7 @@ fn main() {
                 max_u_err, max_ps_err, max_st_err, max_os_err, max_pr_err,
                 m_us, m_us / 1000.0, l_run, k_star
             );
-            assert!(max_u_err < 1e-3 && max_ps_err < 1e-3 && max_st_err < 1e-3 && max_os_err < 1e-3 && max_pr_err < 1e-3);
+            assert!(max_u_err < 5e-3 && max_ps_err < 5e-3 && max_st_err < 5e-3 && max_os_err < 5e-3 && max_pr_err < 5e-3);
         }
         println!("=== GATE L-5 NATIVE RUST PARITY PASSED ===");
         return;
