@@ -18,6 +18,7 @@ use breadgin_engine::dory2::chat::{
 };
 use breadgin_engine::dory2::config::{Dory2Config, RecurrentKvMode};
 use breadgin_engine::dory2::pool::{Dory2ReplicaPool, Dory2SamplingParams};
+use breadgin_engine::dory2::trainer::{Dory2TrainConfig, Dory2TrainSample};
 use breadgin_engine::gguf::GgufFile;
 use breadgin_engine::nemochonk::jepa::{JepaHead, JepaMode, JepaRuntime};
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -741,6 +742,66 @@ pub fn run_dory2_generate(
 
 /// Live OpenAI-compatible HTTP/SSE server entrypoint for Dory 2.0-4B (`dp4` / `dp2` / `dp1`).
 #[allow(clippy::too_many_arguments)]
+#[derive(Debug, Deserialize)]
+struct TrainRftStepReq {
+    samples: Vec<Dory2TrainSample>,
+    #[serde(default)]
+    lr: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TrainSaveLoraReq {
+    out_dir: String,
+    #[serde(default = "default_dory2_base_id")]
+    base_model_id: String,
+}
+
+fn default_dory2_base_id() -> String {
+    "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16".to_string()
+}
+
+async fn train_status_handler(State(st): State<Arc<Dory2ServerState>>) -> impl IntoResponse {
+    Json(st.pool.train_status())
+}
+
+async fn train_init_lora_handler(
+    State(st): State<Arc<Dory2ServerState>>,
+    Json(cfg): Json<Dory2TrainConfig>,
+) -> Response {
+    let pool = Arc::clone(&st.pool);
+    match tokio::task::spawn_blocking(move || pool.train_init_lora(cfg)).await {
+        Ok(Ok(status)) => Json(status).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("{}", e)}))).into_response(),
+    }
+}
+
+async fn train_rft_step_handler(
+    State(st): State<Arc<Dory2ServerState>>,
+    Json(req): Json<TrainRftStepReq>,
+) -> Response {
+    let pool = Arc::clone(&st.pool);
+    match tokio::task::spawn_blocking(move || pool.train_rft_step(&req.samples, req.lr)).await {
+        Ok(Ok(rep)) => Json(rep).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("{}", e)}))).into_response(),
+    }
+}
+
+async fn train_save_lora_handler(
+    State(st): State<Arc<Dory2ServerState>>,
+    Json(req): Json<TrainSaveLoraReq>,
+) -> Response {
+    let pool = Arc::clone(&st.pool);
+    let out_dir = PathBuf::from(&req.out_dir);
+    let base_id = req.base_model_id;
+    match tokio::task::spawn_blocking(move || pool.train_save_lora(&out_dir, &base_id)).await {
+        Ok(Ok(saved)) => Json(json!({"status": "saved", "out_dir": saved})).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("{}", e)}))).into_response(),
+    }
+}
+
 pub async fn run_dory2_server(
     model_path: &Path,
     lora_dir: Option<&Path>,
@@ -832,6 +893,10 @@ pub async fn run_dory2_server(
         .route("/v1/lora/unload", post(lora_unload_handler))
         .route("/v1/load_lora_adapter", post(lora_load_handler))
         .route("/v1/unload_lora_adapter", post(lora_unload_handler))
+        .route("/v1/train/status", get(train_status_handler))
+        .route("/v1/train/init_lora", post(train_init_lora_handler))
+        .route("/v1/train/rft_step", post(train_rft_step_handler))
+        .route("/v1/train/save_lora", post(train_save_lora_handler))
         .with_state(state);
 
     let addr = format!("{}:{}", host, port);

@@ -21,6 +21,7 @@ setup(
         CUDAExtension(
             "breadgin_train_ops",
             sources=["src/lib.cpp"],
+            depends=[os.path.join(CUDA_DIR, f"libbreadgin_{ARCH}.a")],
             extra_compile_args={"cxx": ["-O3", "-std=c++20"]},
             extra_link_args=[
                 os.path.join(CUDA_DIR, f"libbreadgin_{ARCH}.a"),

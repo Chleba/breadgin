@@ -34,6 +34,30 @@ extern "C" int nemochonk_mxfp4_grouped_gemm_dx_bf16(
     void* dX_sorted_bf16,
     int M, int E, int K, int N, float clamp_scale);
 
+extern "C" void breadgin_gdp_wy_scratch_sizes(
+    int H, int S_pad, int d_k, int d_v, int num_hh,
+    size_t* out_wy_bytes, size_t* out_du_bytes, size_t* out_partials_bytes, int* out_chunk_toks);
+
+extern "C" int breadgin_gdp_wy_fwd_bf16(
+    const void* q, const void* k, const void* v, const float* g, const float* beta,
+    void* wy_scratch, void* s_ckpt, void* out,
+    int S_pad, int H, int d_k, int d_v, int num_hh);
+
+extern "C" int breadgin_gdp_wy_bwd_bf16(
+    const void* q, const void* k, const void* v, const float* g, const float* beta,
+    const void* s_ckpt, const void* dO,
+    void* wy_scratch, void* dU_rhs_buf, void* partials_buf,
+    void* dQ, void* dK, void* dV, float* dG, float* dBeta,
+    int S_pad, int H, int d_k, int d_v, int num_hh);
+
+extern "C" int breadgin_rmsnorm_bwd_bf16(const void*, const void*, const void*, void*, int, int, float, int);
+extern "C" int breadgin_gated_rmsnorm_bwd_bf16(const void*, const void*, const void*, const void*, void*, void*, int, int, int, float);
+extern "C" int breadgin_causal_conv1d_silu_k4_bwd_bf16(const void*, const void*, const void*, void*, int, int);
+extern "C" int breadgin_causal_gqa_attn_fwd_bf16(const void*, const void*, const void*, void*, float*, int, int, int, float);
+extern "C" int breadgin_causal_gqa_attn_bwd_bf16(const void*, const void*, const void*, const void*, const void*, const float*, float*, void*, void*, void*, int, int, int, float);
+extern "C" int breadgin_ce_loss_bwd_logits_bf16(void*, const int32_t*, const float*, float*, int, int);
+extern "C" int breadgin_lora_merge_bf16(const void*, const float*, const float*, void*, int, int, int, float);
+
 namespace {
 
 void check_csr_host(const torch::Tensor& csr_offsets, int64_t E, int64_t M) {
@@ -166,6 +190,238 @@ torch::Tensor mxfp4_grouped_gemm_dx(
     return dX;
 }
 
+torch::Tensor pad_seq_dim1(const torch::Tensor& x, int64_t S_pad) {
+    if (x.size(1) == S_pad) {
+        return x.contiguous();
+    }
+    auto sizes = x.sizes().vec();
+    sizes[1] = S_pad;
+    torch::Tensor out = torch::zeros(sizes, x.options());
+    out.narrow(1, 0, x.size(1)).copy_(x);
+    return out;
+}
+
+std::tuple<torch::Tensor, torch::Tensor> gdp_wy_fwd(
+    torch::Tensor q,     // [B, S, H, 128] bf16
+    torch::Tensor k,     // [B, S, H, U, 128] bf16
+    torch::Tensor v,     // [B, S, H, U, DV] bf16
+    torch::Tensor g,     // [B, S, H] f32
+    torch::Tensor beta)  // [B, S, H, U] f32
+{
+    TORCH_CHECK(q.is_cuda() && q.dim() == 4 && q.scalar_type() == torch::kBFloat16, "q must be CUDA bf16 [B,S,H,128]");
+    TORCH_CHECK(k.is_cuda() && k.dim() == 5 && k.scalar_type() == torch::kBFloat16, "k must be CUDA bf16 [B,S,H,U,128]");
+    TORCH_CHECK(v.is_cuda() && v.dim() == 5 && v.scalar_type() == torch::kBFloat16, "v must be CUDA bf16 [B,S,H,U,DV]");
+    TORCH_CHECK(g.is_cuda() && g.dim() == 3 && g.scalar_type() == torch::kFloat32, "g must be CUDA f32 [B,S,H]");
+    TORCH_CHECK(beta.is_cuda() && beta.dim() == 4 && beta.scalar_type() == torch::kFloat32, "beta must be CUDA f32 [B,S,H,U]");
+
+    const int64_t B = q.size(0);
+    const int64_t S = q.size(1);
+    const int64_t H = q.size(2);
+    const int64_t dk = q.size(3);
+    const int64_t U = k.size(3);
+    const int64_t dv = v.size(4);
+    TORCH_CHECK(dk == 64 || dk == 128, "gdp_wy_fwd requires d_k in {64, 128}");
+    TORCH_CHECK(k.size(0) == B && k.size(1) == S && k.size(2) == H && k.size(4) == dk, "k shape mismatch");
+    TORCH_CHECK(v.size(0) == B && v.size(1) == S && v.size(2) == H && v.size(3) == U, "v shape mismatch");
+    TORCH_CHECK(g.size(0) == B && g.size(1) == S && g.size(2) == H, "g shape mismatch");
+    TORCH_CHECK(beta.size(0) == B && beta.size(1) == S && beta.size(2) == H && beta.size(3) == U, "beta shape mismatch");
+
+    size_t wy_bytes = 0, du_bytes = 0, part_bytes = 0;
+    int chunk_toks = 0;
+    breadgin_gdp_wy_scratch_sizes((int)H, (int)S, (int)dk, (int)dv, (int)U, &wy_bytes, &du_bytes, &part_bytes, &chunk_toks);
+    TORCH_CHECK(chunk_toks > 0 && wy_bytes > 0, "Unsupported GDP config: U=", U, " dk=", dk, " dv=", dv);
+
+    const int64_t S_pad = ((S + chunk_toks - 1) / chunk_toks) * chunk_toks;
+    const int64_t n_chunks = S_pad / chunk_toks;
+    breadgin_gdp_wy_scratch_sizes((int)H, (int)S_pad, (int)dk, (int)dv, (int)U, &wy_bytes, &du_bytes, &part_bytes, &chunk_toks);
+
+    c10::cuda::CUDAGuard device_guard(q.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(q.get_device()).stream();
+    breadgin_set_stream(reinterpret_cast<void*>(stream));
+
+    torch::Tensor qp = pad_seq_dim1(q, S_pad);
+    torch::Tensor kp = pad_seq_dim1(k, S_pad);
+    torch::Tensor vp = pad_seq_dim1(v, S_pad);
+    torch::Tensor gp = pad_seq_dim1(g, S_pad);
+    torch::Tensor bp = pad_seq_dim1(beta, S_pad);
+
+    auto bf_opts = torch::TensorOptions().dtype(torch::kBFloat16).device(q.device());
+    auto u8_opts = torch::TensorOptions().dtype(torch::kUInt8).device(q.device());
+    torch::Tensor out_pad = torch::empty({B, S_pad, H, dv}, bf_opts);
+    torch::Tensor s_ckpt = torch::empty({B, n_chunks, H, dv, dk}, bf_opts);
+    torch::Tensor wy_scratch = torch::empty({(int64_t)wy_bytes}, u8_opts);
+
+    for (int64_t b = 0; b < B; ++b) {
+        const int rc = breadgin_gdp_wy_fwd_bf16(
+            qp[b].data_ptr(),
+            kp[b].data_ptr(),
+            vp[b].data_ptr(),
+            gp[b].data_ptr<float>(),
+            bp[b].data_ptr<float>(),
+            wy_scratch.data_ptr(),
+            s_ckpt[b].data_ptr(),
+            out_pad[b].data_ptr(),
+            (int)S_pad, (int)H, (int)dk, (int)dv, (int)U);
+        TORCH_CHECK(rc == 0, "breadgin_gdp_wy_fwd_bf16 failed with code ", rc);
+    }
+
+    torch::Tensor out = (S_pad == S) ? out_pad : out_pad.narrow(1, 0, S).contiguous();
+    return std::make_tuple(out, s_ckpt);
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> gdp_wy_bwd(
+    torch::Tensor q,       // [B, S, H, 128] bf16
+    torch::Tensor k,       // [B, S, H, U, 128] bf16
+    torch::Tensor v,       // [B, S, H, U, DV] bf16
+    torch::Tensor g,       // [B, S, H] f32
+    torch::Tensor beta,    // [B, S, H, U] f32
+    torch::Tensor s_ckpt,  // [B, n_chunks, H, DV, 128] bf16
+    torch::Tensor dO)      // [B, S, H, DV] bf16
+{
+    TORCH_CHECK(q.is_cuda() && q.dim() == 4 && q.scalar_type() == torch::kBFloat16, "q must be CUDA bf16 [B,S,H,128]");
+    TORCH_CHECK(dO.is_cuda() && dO.dim() == 4 && dO.scalar_type() == torch::kBFloat16, "dO must be CUDA bf16 [B,S,H,DV]");
+    TORCH_CHECK(s_ckpt.is_cuda() && s_ckpt.dim() == 5 && s_ckpt.scalar_type() == torch::kBFloat16, "s_ckpt must be CUDA bf16");
+
+    const int64_t B = q.size(0);
+    const int64_t S = q.size(1);
+    const int64_t H = q.size(2);
+    const int64_t dk = q.size(3);
+    const int64_t U = k.size(3);
+    const int64_t dv = v.size(4);
+
+    size_t wy_bytes = 0, du_bytes = 0, part_bytes = 0;
+    int chunk_toks = 0;
+    breadgin_gdp_wy_scratch_sizes((int)H, (int)S, (int)dk, (int)dv, (int)U, &wy_bytes, &du_bytes, &part_bytes, &chunk_toks);
+    TORCH_CHECK(chunk_toks > 0 && wy_bytes > 0, "Unsupported GDP config: U=", U, " dk=", dk, " dv=", dv);
+
+    const int64_t S_pad = ((S + chunk_toks - 1) / chunk_toks) * chunk_toks;
+    breadgin_gdp_wy_scratch_sizes((int)H, (int)S_pad, (int)dk, (int)dv, (int)U, &wy_bytes, &du_bytes, &part_bytes, &chunk_toks);
+
+    c10::cuda::CUDAGuard device_guard(q.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(q.get_device()).stream();
+    breadgin_set_stream(reinterpret_cast<void*>(stream));
+
+    torch::Tensor qp = pad_seq_dim1(q, S_pad);
+    torch::Tensor kp = pad_seq_dim1(k, S_pad);
+    torch::Tensor vp = pad_seq_dim1(v, S_pad);
+    torch::Tensor gp = pad_seq_dim1(g, S_pad);
+    torch::Tensor bp = pad_seq_dim1(beta, S_pad);
+    torch::Tensor dop = pad_seq_dim1(dO, S_pad);
+    torch::Tensor sc = s_ckpt.contiguous();
+
+    auto bf_opts = torch::TensorOptions().dtype(torch::kBFloat16).device(q.device());
+    auto f32_opts = torch::TensorOptions().dtype(torch::kFloat32).device(q.device());
+    auto u8_opts = torch::TensorOptions().dtype(torch::kUInt8).device(q.device());
+
+    torch::Tensor dQ_pad = torch::empty({B, S_pad, H, dk}, bf_opts);
+    torch::Tensor dK_pad = torch::empty({B, S_pad, H, U, dk}, bf_opts);
+    torch::Tensor dV_pad = torch::empty({B, S_pad, H, U, dv}, bf_opts);
+    torch::Tensor dG_pad = torch::empty({B, S_pad, H}, f32_opts);
+    torch::Tensor dB_pad = torch::empty({B, S_pad, H, U}, f32_opts);
+
+    torch::Tensor wy_scratch = torch::empty({(int64_t)wy_bytes}, u8_opts);
+    torch::Tensor du_scratch = torch::empty({(int64_t)du_bytes}, u8_opts);
+    torch::Tensor part_scratch = torch::empty({(int64_t)part_bytes}, u8_opts);
+
+    for (int64_t b = 0; b < B; ++b) {
+        const int rc = breadgin_gdp_wy_bwd_bf16(
+            qp[b].data_ptr(),
+            kp[b].data_ptr(),
+            vp[b].data_ptr(),
+            gp[b].data_ptr<float>(),
+            bp[b].data_ptr<float>(),
+            sc[b].data_ptr(),
+            dop[b].data_ptr(),
+            wy_scratch.data_ptr(),
+            du_scratch.data_ptr(),
+            part_scratch.data_ptr(),
+            dQ_pad[b].data_ptr(),
+            dK_pad[b].data_ptr(),
+            dV_pad[b].data_ptr(),
+            dG_pad[b].data_ptr<float>(),
+            dB_pad[b].data_ptr<float>(),
+            (int)S_pad, (int)H, (int)dk, (int)dv, (int)U);
+        TORCH_CHECK(rc == 0, "breadgin_gdp_wy_bwd_bf16 failed with code ", rc);
+    }
+
+    if (S_pad == S) {
+        return std::make_tuple(dQ_pad, dK_pad, dV_pad, dG_pad, dB_pad);
+    }
+    return std::make_tuple(
+        dQ_pad.narrow(1, 0, S).contiguous(),
+        dK_pad.narrow(1, 0, S).contiguous(),
+        dV_pad.narrow(1, 0, S).contiguous(),
+        dG_pad.narrow(1, 0, S).contiguous(),
+        dB_pad.narrow(1, 0, S).contiguous());
+}
+
+// Stage 2B backward primitive bindings (for T2-BWD gradcheck & PyTorch reuse!)
+static void sync_stream(const torch::Tensor& t) {
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(t.get_device()).stream();
+    breadgin_set_stream(reinterpret_cast<void*>(stream));
+}
+
+torch::Tensor rmsnorm_bwd(torch::Tensor dY, torch::Tensor X, torch::Tensor W, double eps) {
+    c10::cuda::CUDAGuard g(X.device()); sync_stream(X);
+    auto dX = torch::empty_like(X);
+    int rc = breadgin_rmsnorm_bwd_bf16(dY.contiguous().data_ptr(), X.contiguous().data_ptr(), W.contiguous().data_ptr(), dX.data_ptr(), (int)X.size(0), (int)X.size(1), (float)eps, 0);
+    TORCH_CHECK(rc == 0, "rmsnorm_bwd failed");
+    return dX;
+}
+
+std::tuple<torch::Tensor, torch::Tensor> gated_rmsnorm_bwd(torch::Tensor dY, torch::Tensor O, torch::Tensor Z, torch::Tensor W, int n_groups, double eps) {
+    c10::cuda::CUDAGuard g(O.device()); sync_stream(O);
+    auto dO = torch::empty_like(O), dZ = torch::empty_like(Z);
+    int rc = breadgin_gated_rmsnorm_bwd_bf16(dY.contiguous().data_ptr(), O.contiguous().data_ptr(), Z.contiguous().data_ptr(), W.contiguous().data_ptr(), dO.data_ptr(), dZ.data_ptr(), (int)O.size(0), n_groups, (int)(O.size(1) / n_groups), (float)eps);
+    TORCH_CHECK(rc == 0, "gated_rmsnorm_bwd failed");
+    return std::make_tuple(dO, dZ);
+}
+
+torch::Tensor causal_conv1d_silu_k4_bwd(torch::Tensor dY, torch::Tensor X, torch::Tensor W) {
+    c10::cuda::CUDAGuard g(X.device()); sync_stream(X);
+    auto dX = torch::empty_like(X);
+    int rc = breadgin_causal_conv1d_silu_k4_bwd_bf16(dY.contiguous().data_ptr(), X.contiguous().data_ptr(), W.contiguous().data_ptr(), dX.data_ptr(), (int)X.size(0), (int)X.size(1));
+    TORCH_CHECK(rc == 0, "causal_conv1d_silu_k4_bwd failed");
+    return dX;
+}
+
+std::tuple<torch::Tensor, torch::Tensor> causal_gqa_attn_fwd(torch::Tensor Q, torch::Tensor K, torch::Tensor V, double scale) {
+    c10::cuda::CUDAGuard g(Q.device()); sync_stream(Q);
+    int S = (int)Q.size(0), Hq = (int)Q.size(1), Hkv = (int)K.size(1);
+    auto O = torch::empty_like(Q);
+    auto LSE = torch::empty({Hq, S}, torch::TensorOptions().dtype(torch::kFloat32).device(Q.device()));
+    int rc = breadgin_causal_gqa_attn_fwd_bf16(Q.contiguous().data_ptr(), K.contiguous().data_ptr(), V.contiguous().data_ptr(), O.data_ptr(), LSE.data_ptr<float>(), S, Hq, Hkv, (float)scale);
+    TORCH_CHECK(rc == 0, "causal_gqa_attn_fwd failed");
+    return std::make_tuple(O, LSE);
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> causal_gqa_attn_bwd(torch::Tensor Q, torch::Tensor K, torch::Tensor V, torch::Tensor O, torch::Tensor dO, torch::Tensor LSE, double scale) {
+    c10::cuda::CUDAGuard g(Q.device()); sync_stream(Q);
+    int S = (int)Q.size(0), Hq = (int)Q.size(1), Hkv = (int)K.size(1);
+    auto dQ = torch::empty_like(Q), dK = torch::empty_like(K), dV = torch::empty_like(V);
+    auto D_sc = torch::empty({Hq, S}, torch::TensorOptions().dtype(torch::kFloat32).device(Q.device()));
+    int rc = breadgin_causal_gqa_attn_bwd_bf16(Q.contiguous().data_ptr(), K.contiguous().data_ptr(), V.contiguous().data_ptr(), O.contiguous().data_ptr(), dO.contiguous().data_ptr(), LSE.contiguous().data_ptr<float>(), D_sc.data_ptr<float>(), dQ.data_ptr(), dK.data_ptr(), dV.data_ptr(), S, Hq, Hkv, (float)scale);
+    TORCH_CHECK(rc == 0, "causal_gqa_attn_bwd failed");
+    return std::make_tuple(dQ, dK, dV);
+}
+
+std::tuple<torch::Tensor, torch::Tensor> ce_loss_bwd_logits(torch::Tensor logits, torch::Tensor labels, torch::Tensor weights) {
+    c10::cuda::CUDAGuard g(logits.device()); sync_stream(logits);
+    auto dLogits = logits.contiguous().clone();
+    auto nll = torch::empty({logits.size(0)}, torch::TensorOptions().dtype(torch::kFloat32).device(logits.device()));
+    int rc = breadgin_ce_loss_bwd_logits_bf16(dLogits.data_ptr(), labels.contiguous().data_ptr<int32_t>(), weights.contiguous().data_ptr<float>(), nll.data_ptr<float>(), (int)logits.size(0), (int)logits.size(1));
+    TORCH_CHECK(rc == 0, "ce_loss_bwd_logits failed");
+    return std::make_tuple(dLogits, nll);
+}
+
+torch::Tensor lora_merge_bf16(torch::Tensor W_base, torch::Tensor A, torch::Tensor B, double scale) {
+    c10::cuda::CUDAGuard g(W_base.device()); sync_stream(W_base);
+    auto W_live = torch::empty_like(W_base);
+    int rc = breadgin_lora_merge_bf16(W_base.contiguous().data_ptr(), A.contiguous().data_ptr<float>(), B.contiguous().data_ptr<float>(), W_live.data_ptr(), (int)W_base.size(0), (int)W_base.size(1), (int)A.size(0), (float)scale);
+    TORCH_CHECK(rc == 0, "lora_merge_bf16 failed");
+    return W_live;
+}
+
 } // namespace
 
 PYBIND11_MODULE(breadgin_train_ops, m) {
@@ -185,4 +441,21 @@ PYBIND11_MODULE(breadgin_train_ops, m) {
           py::arg("dY"), py::arg("W_packed"), py::arg("scales"),
           py::arg("csr_offsets"), py::arg("clamp_scale"), py::arg("h") = py::none(),
           py::arg("validate_csr") = false);
+    m.def("gdp_wy_fwd", &gdp_wy_fwd,
+          "Fused SM80/SM120 Tensor-Core Chunked-WY Gated DeltaProduct forward.\n"
+          "Supports (HH=3, DV=32 Dory2), (HH=3, DV=64 NemoChonk), (HH=1, DV=128 Qwen4), (HH=2, DV=32/64).\n"
+          "Returns (O [B,S,H,DV] bf16, S_ckpt [B,n_chunks,H,DV,128] bf16).",
+          py::arg("q"), py::arg("k"), py::arg("v"), py::arg("g"), py::arg("beta"));
+    m.def("gdp_wy_bwd", &gdp_wy_bwd,
+          "Fused SM80/SM120 Tensor-Core Chunked-WY Gated DeltaProduct exact backward.\n"
+          "Returns (dQ, dK, dV, dG, dBeta) — 100% deterministic (zero atomics).",
+          py::arg("q"), py::arg("k"), py::arg("v"), py::arg("g"), py::arg("beta"),
+          py::arg("s_ckpt"), py::arg("dO"));
+    m.def("rmsnorm_bwd", &rmsnorm_bwd);
+    m.def("gated_rmsnorm_bwd", &gated_rmsnorm_bwd);
+    m.def("causal_conv1d_silu_k4_bwd", &causal_conv1d_silu_k4_bwd);
+    m.def("causal_gqa_attn_fwd", &causal_gqa_attn_fwd);
+    m.def("causal_gqa_attn_bwd", &causal_gqa_attn_bwd);
+    m.def("ce_loss_bwd_logits", &ce_loss_bwd_logits);
+    m.def("lora_merge_bf16", &lora_merge_bf16);
 }

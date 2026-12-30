@@ -11,6 +11,9 @@ use crate::dory2::lora::{
     Dory2LoraStatus, Dory2LoraTarget,
 };
 use crate::dory2::model::{Dory2GpuModel, Dory2SlotState, Dory2SpecHistory};
+use crate::dory2::trainer::{
+    Dory2ReplicaTrainer, Dory2TrainConfig, Dory2TrainSample, Dory2TrainStatus, Dory2TrainStepReport,
+};
 use crate::nemochonk::jepa::{
     encode_f32_slice_b64, JepaDecodeTracker, JepaMode, JepaRuntime, JepaStatus, SpiralDecision,
 };
@@ -217,6 +220,7 @@ struct Dory2Replica {
     target_hist: Option<Dory2SpecHistory>,
     draft_hist: Option<Dory2SpecHistory>,
     patched_lora: Vec<Dory2LoraTarget>,
+    trainer: Option<Dory2ReplicaTrainer>,
 }
 
 pub struct Dory2ReplicaPool {
@@ -235,6 +239,7 @@ pub struct Dory2ReplicaPool {
     base_src: Arc<TensorSource>,
     replicas: Vec<Arc<Mutex<Dory2Replica>>>,
     lora_status: Mutex<Dory2LoraStatus>,
+    train_status: Mutex<Dory2TrainStatus>,
     rr_counter: AtomicUsize,
 }
 
@@ -446,6 +451,7 @@ impl Dory2ReplicaPool {
                         target_hist,
                         draft_hist,
                         patched_lora: Vec::new(),
+                        trainer: None,
                     })
                 }));
             }
@@ -483,6 +489,7 @@ impl Dory2ReplicaPool {
             base_src,
             replicas,
             lora_status: Mutex::new(Dory2LoraStatus::default()),
+            train_status: Mutex::new(Dory2TrainStatus::default()),
             rr_counter: AtomicUsize::new(0),
         })
     }
@@ -1053,5 +1060,198 @@ impl Dory2ReplicaPool {
             elapsed_secs: elapsed,
             jepa_meta,
         })
+    }
+
+    // ========================================================================
+    // Stage 2B: Native Rust+CUDA 4×DP Live LoRA Trainer (Zero-Restart!)
+    // ========================================================================
+
+    pub fn train_status(&self) -> Dory2TrainStatus {
+        self.train_status.lock().unwrap().clone()
+    }
+
+    /// Initialize (or reset) FP32 `rsLoRA` trainer state across all replicas in parallel.
+    pub fn train_init_lora(&self, cfg: Dory2TrainConfig) -> Result<Dory2TrainStatus, String> {
+        let mut guards: Vec<_> = self.replicas.iter().map(|r| r.lock().unwrap()).collect();
+        let results: Vec<Result<Dory2ReplicaTrainer, String>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(guards.len());
+            for (idx, g) in guards.iter().enumerate() {
+                let c = cfg.clone();
+                let m = &g.model;
+                handles.push(s.spawn(move || Dory2ReplicaTrainer::init(m, c, idx == 0)));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut num_targets = 0usize;
+        let mut trainable_params = 0usize;
+        for (g, res) in guards.iter_mut().zip(results.into_iter()) {
+            let tr = res?;
+            num_targets = tr.params.len();
+            trainable_params = tr.trainable_param_count();
+            g.trainer = Some(tr);
+            g.slot.decode_graphs = [None, None, None, None];
+        }
+        let st = Dory2TrainStatus {
+            initialized: true,
+            step: 0,
+            num_targets,
+            trainable_params,
+            r: cfg.r,
+            lora_alpha: cfg.lora_alpha,
+            use_rslora: cfg.use_rslora,
+            lr: cfg.lr,
+            last_loss: None,
+            last_grad_norm: None,
+            last_step_ms: None,
+            total_tokens_trained: 0,
+        };
+        *self.train_status.lock().unwrap() = st.clone();
+        Ok(st)
+    }
+
+    /// Execute one native `N×DP` RFT gradient step across all GPUs, step FP32 AdamW on master,
+    /// live-merge updated BF16 weights onto every replica, and invalidate stale CUDA graphs!
+    pub fn train_rft_step(
+        &self,
+        samples: &[Dory2TrainSample],
+        lr_override: Option<f32>,
+    ) -> Result<Dory2TrainStepReport, String> {
+        if samples.is_empty() {
+            return Err("train_rft_step requires at least 1 sample".into());
+        }
+        let t0 = Instant::now();
+        let mut guards: Vec<_> = self.replicas.iter().map(|r| r.lock().unwrap()).collect();
+        for g in guards.iter() {
+            if g.trainer.is_none() {
+                return Err("trainer not initialized; call POST /v1/train/init_lora first".into());
+            }
+        }
+        let n_rep = guards.len();
+        let n_samples = samples.len();
+        let total_tokens: usize = samples.iter().map(|s| s.input_ids.len()).sum();
+        let inv_n = 1.0f32 / (n_samples as f32);
+
+        // 1. Shard samples round-robin across all replicas and run forward+backward in parallel!
+        let mut shards: Vec<Vec<&Dory2TrainSample>> = vec![Vec::new(); n_rep];
+        for (i, smp) in samples.iter().enumerate() {
+            shards[i % n_rep].push(smp);
+        }
+
+        let per_rep: Vec<Result<(f64, usize, Option<Vec<(Vec<f32>, Vec<f32>)>>), String>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(n_rep);
+            for (g, shard) in guards.iter_mut().zip(shards.into_iter()) {
+                let rep: &mut Dory2Replica = &mut *g;
+                handles.push(s.spawn(move || -> Result<(f64, usize, Option<Vec<(Vec<f32>, Vec<f32>)>>), String> {
+                    if shard.is_empty() {
+                        return Ok((0.0, 0, None));
+                    }
+                    let model = &rep.model;
+                    let tr = rep.trainer.as_mut().unwrap();
+                    tr.zero_grads(model)?;
+                    let mut loss_sum = 0.0f64;
+                    for smp in &shard {
+                        let l = tr.forward_backward_sample(model, smp, inv_n)?;
+                        loss_sum += l as f64;
+                    }
+                    let grads = tr.download_grads_host(model)?;
+                    Ok((loss_sum, shard.len(), Some(grads)))
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        // 2. Sum pre-scaled gradients across active replicas on CPU (`< 8 ms` for 13.2M FP32 params!)
+        let mut avg_grads: Option<Vec<(Vec<f32>, Vec<f32>)>> = None;
+        let mut loss_tot = 0.0f64;
+        let mut count_tot = 0usize;
+        for res in per_rep {
+            let (ls, cnt, g_opt) = res?;
+            loss_tot += ls;
+            count_tot += cnt;
+            if let Some(gs) = g_opt {
+                match avg_grads.as_mut() {
+                    None => avg_grads = Some(gs),
+                    Some(acc) => {
+                        for ((aa, ab), (ga, gb)) in acc.iter_mut().zip(gs.iter()) {
+                            for (x, &y) in aa.iter_mut().zip(ga.iter()) { *x += y; }
+                            for (x, &y) in ab.iter_mut().zip(gb.iter()) { *x += y; }
+                        }
+                    }
+                }
+            }
+        }
+        let avg_grads = avg_grads.ok_or_else(|| "no gradients produced".to_string())?;
+        let mean_loss = (loss_tot / count_tot.max(1) as f64) as f32;
+
+        // 3. Step FP32 AdamW on master replica 0 + broadcast & live-merge BF16 onto all replicas!
+        let next_step = {
+            let st = self.train_status.lock().unwrap();
+            st.step + 1
+        };
+        let (grad_norm, updated_weights, eff_lr) = {
+            let rep0: &mut Dory2Replica = &mut *guards[0];
+            let model = &rep0.model;
+            let tr0 = rep0.trainer.as_mut().unwrap();
+            let lr_used = lr_override.unwrap_or(tr0.cfg.lr);
+            let (gn, w) = tr0.master_adamw_step(model, &avg_grads, next_step, lr_override)?;
+            rep0.slot.decode_graphs = [None, None, None, None];
+            (gn, w, lr_used)
+        };
+
+        if guards.len() > 1 {
+            let w_ref = &updated_weights;
+            let bcast_res: Vec<Result<(), String>> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(guards.len() - 1);
+                for g in guards.iter_mut().skip(1) {
+                    let rep: &mut Dory2Replica = &mut *g;
+                    handles.push(s.spawn(move || -> Result<(), String> {
+                        let model = &rep.model;
+                        let tr = rep.trainer.as_ref().unwrap();
+                        tr.apply_master_weights(model, w_ref)?;
+                        rep.slot.decode_graphs = [None, None, None, None];
+                        Ok(())
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for r in bcast_res {
+                r?;
+            }
+        }
+
+        let step_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let tok_per_sec = (total_tokens as f64) / (step_ms / 1000.0).max(1e-6);
+
+        {
+            let mut st = self.train_status.lock().unwrap();
+            st.step = next_step;
+            st.lr = eff_lr;
+            st.last_loss = Some(mean_loss);
+            st.last_grad_norm = Some(grad_norm);
+            st.last_step_ms = Some(step_ms);
+            st.total_tokens_trained += total_tokens as u64;
+        }
+
+        Ok(Dory2TrainStepReport {
+            step: next_step,
+            loss: mean_loss,
+            grad_norm,
+            num_samples: n_samples,
+            total_tokens,
+            step_ms,
+            tok_per_sec,
+            lr: eff_lr,
+        })
+    }
+
+    /// Export trained LoRA adapter from master replica to standard HuggingFace PEFT format.
+    pub fn train_save_lora(&self, out_dir: &Path, base_model_id: &str) -> Result<String, String> {
+        let g0 = self.replicas[0].lock().unwrap();
+        let tr = g0
+            .trainer
+            .as_ref()
+            .ok_or_else(|| "trainer not initialized".to_string())?;
+        tr.save_peft_adapter(&g0.model, out_dir, base_model_id)?;
+        Ok(out_dir.display().to_string())
     }
 }

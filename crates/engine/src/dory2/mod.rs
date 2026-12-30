@@ -11,4 +11,5 @@ pub mod cpu_oracle;
 pub mod lora;
 pub mod model;
 pub mod pool;
+pub mod trainer;
 pub mod weights;

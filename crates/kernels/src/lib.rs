@@ -1077,6 +1077,128 @@ extern "C" {
         dx_sorted_bf16: *mut c_void,
         m: i32, e: i32, k: i32, n: i32, clamp_scale: f32,
     ) -> i32;
+
+    // ---- Stage 2A/2B Native SM80/SM120 Training Kernels (`gdp_train_kernels.cu` + `train_bwd_kernels.cu`) ----
+    pub fn breadgin_gdp_wy_scratch_sizes(
+        h: i32, s_pad: i32, d_k: i32, d_v: i32, num_hh: i32,
+        out_wy_bytes: *mut usize, out_du_bytes: *mut usize,
+        out_partials_bytes: *mut usize, out_chunk_toks: *mut i32,
+    );
+    pub fn breadgin_gdp_wy_fwd_bf16(
+        q: *const c_void, k: *const c_void, v: *const c_void,
+        g: *const f32, beta: *const f32,
+        wy_scratch: *mut c_void, s_ckpt: *mut c_void, out: *mut c_void,
+        s_pad: i32, h: i32, d_k: i32, d_v: i32, num_hh: i32,
+    ) -> i32;
+    pub fn breadgin_gdp_wy_bwd_bf16(
+        q: *const c_void, k: *const c_void, v: *const c_void,
+        g: *const f32, beta: *const f32,
+        s_ckpt: *const c_void, d_o: *const c_void,
+        wy_scratch: *mut c_void, du_rhs_buf: *mut c_void, partials_buf: *mut c_void,
+        d_q: *mut c_void, d_k_out: *mut c_void, d_v_out: *mut c_void,
+        d_g: *mut f32, d_beta: *mut f32,
+        s_pad: i32, h: i32, d_k: i32, d_v: i32, num_hh: i32,
+    ) -> i32;
+    pub fn breadgin_rmsnorm_bwd_bf16(
+        dy: *const c_void, x: *const c_void, w: *const c_void, dx: *mut c_void,
+        s: i32, d: i32, eps: f32, accumulate: i32,
+    ) -> i32;
+    pub fn breadgin_relu2_bwd_bf16(dy: *const c_void, x: *const c_void, dx: *mut c_void, n: usize) -> i32;
+    pub fn breadgin_gated_rmsnorm_bwd_bf16(
+        dy: *const c_void, o: *const c_void, z: *const c_void, w: *const c_void,
+        d_o: *mut c_void, d_z: *mut c_void, s: i32, n_groups: i32, group_dim: i32, eps: f32,
+    ) -> i32;
+    pub fn breadgin_causal_conv1d_silu_k4_bwd_bf16(
+        dy: *const c_void, x: *const c_void, w: *const c_void, dx: *mut c_void, s: i32, c: i32,
+    ) -> i32;
+    pub fn breadgin_gdp_gates_bwd_bf16(
+        dg: *const f32, dbeta: *const f32,
+        a_raw: *const c_void, b_raw: *const c_void,
+        neg_exp_a: *const f32, dt_bias: *const f32,
+        da_raw: *mut c_void, db_raw: *mut c_void,
+        s: i32, h: i32, hh: i32,
+    ) -> i32;
+    pub fn breadgin_causal_gqa_attn_fwd_bf16(
+        q: *const c_void, k: *const c_void, v: *const c_void,
+        o: *mut c_void, lse: *mut f32, s: i32, hq: i32, hkv: i32, scale: f32,
+    ) -> i32;
+    pub fn breadgin_causal_gqa_attn_bwd_bf16(
+        q: *const c_void, k: *const c_void, v: *const c_void, o: *const c_void, d_o: *const c_void,
+        lse: *const f32, d_scratch: *mut f32,
+        dq: *mut c_void, dk: *mut c_void, dv: *mut c_void,
+        s: i32, hq: i32, hkv: i32, scale: f32,
+    ) -> i32;
+    pub fn breadgin_ce_loss_bwd_logits_bf16(
+        logits_inout: *mut c_void, labels: *const i32, weights: *const f32, out_nll: *mut f32,
+        c: i32, v: i32,
+    ) -> i32;
+    pub fn breadgin_gated_res_bwd_bf16(
+        d_out: *const c_void, gate: *const c_void, dx: *mut c_void, dy: *mut c_void,
+        s: i32, h: i32, add_to_dx: i32,
+    ) -> i32;
+    pub fn breadgin_seam_exit_bwd_bf16(
+        d_out: *const c_void, gate: *const c_void, d_state: *mut c_void, d_new: *mut c_void,
+        s: i32, h: i32,
+    ) -> i32;
+    pub fn breadgin_dory2_state_update_exit_bwd_bf16(
+        d_out: *const c_void, state: *const c_void, x_cur: *const c_void,
+        proj_logits: *const c_void, proj_bias: *const c_void,
+        alpha_softplus: *const f32, exit_gate: *const c_void,
+        d_state: *mut c_void, d_xcur: *mut c_void, d_proj_logits: *mut c_void,
+        s: i32, h: i32,
+    ) -> i32;
+    pub fn breadgin_add_mul_row_vec_bf16(
+        dst: *mut c_void, src: *const c_void, vec: *const c_void, s: i32, d: i32,
+    ) -> i32;
+    pub fn breadgin_state_upd_bwd_bf16(
+        d_out: *const c_void, state: *const c_void, x_cur: *const c_void,
+        proj_out: *const c_void, base_alpha: *const c_void,
+        d_state: *mut c_void, d_xcur: *mut c_void, d_proj_out: *mut c_void,
+        s: i32, h: i32,
+    ) -> i32;
+    pub fn breadgin_adamw_step_f32(
+        param: *mut f32, grad: *const f32, m: *mut f32, v: *mut f32,
+        n: usize, lr: f32, beta1: f32, beta2: f32, eps: f32,
+        wd: f32, grad_scale: f32, step: i32,
+    ) -> i32;
+    pub fn breadgin_axpy_bf16(dst: *mut c_void, src: *const c_void, n: usize, alpha: f32) -> i32;
+    pub fn breadgin_gemm_bf16_nn(
+        cublas_handle: CublasHandleRaw, a: *const c_void, b: *const c_void, c: *mut c_void,
+        m: i32, n: i32, k: i32, alpha: f32, beta: f32,
+    ) -> i32;
+    pub fn breadgin_gemm_bf16_tn_f32(
+        cublas_handle: CublasHandleRaw, a: *const c_void, b: *const c_void, c: *mut f32,
+        m: i32, n: i32, k: i32, alpha: f32, beta: f32,
+    ) -> i32;
+    pub fn breadgin_gemm_bf16_nt(
+        cublas_handle: CublasHandleRaw, a: *const c_void, b: *const c_void, c: *mut c_void,
+        m: i32, n: i32, k: i32, alpha: f32, beta: f32,
+    ) -> i32;
+    pub fn breadgin_f32_to_bf16(src: *const f32, dst: *mut c_void, n: usize) -> i32;
+    pub fn breadgin_lora_merge_bf16(
+        w_base: *const c_void, a_f32: *const f32, b_f32: *const f32, w_live: *mut c_void,
+        out_dim: i32, in_dim: i32, r: i32, scale: f32,
+    ) -> i32;
+    pub fn breadgin_concat3_rows_bf16(
+        a: *const c_void, da: i32, b: *const c_void, db: i32, c: *const c_void, dc: i32,
+        out: *mut c_void, s: i32,
+    ) -> i32;
+    pub fn breadgin_concat4_rows_bf16(
+        a: *const c_void, da: i32, b: *const c_void, db: i32, c: *const c_void, dc: i32,
+        d: *const c_void, dd: i32, out: *mut c_void, s: i32,
+    ) -> i32;
+    pub fn breadgin_dory2_gdp_unpack_rep_bf16(
+        conv_out: *const c_void, v_out: *mut c_void, k_out: *mut c_void, q_out: *mut c_void,
+        s: i32, m: i32, hv: i32, dv: i32, hk: i32, dk: i32,
+    ) -> i32;
+    pub fn breadgin_dory2_gdp_pack_rep_bwd_bf16(
+        dv: *const c_void, dk: *const c_void, dq: *const c_void, d_conv_out: *mut c_void,
+        s: i32, m: i32, hv: i32, dv_dim: i32, hk: i32, dk_dim: i32,
+    ) -> i32;
+    pub fn breadgin_mul_row_vec_bf16(
+        src: *const c_void, vec: *const c_void, dst: *mut c_void, s: i32, d: i32,
+    ) -> i32;
+    pub fn breadgin_sum_sq_f32(x: *const f32, out_sum_scalar: *mut f32, n: usize) -> i32;
 }
 
 /// Safe wrapper for the Part 2A frozen-expert MXFP4 MoE backward dX kernel

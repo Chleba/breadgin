@@ -18,7 +18,9 @@ NVCC_FLAGS = -arch=$(CUDA_ARCH) -O3 -Xcompiler -fPIC -std=c++17
 
 NEMOCHONK_OBJ = nemochonk_kernels_$(ARCH_TAG).o
 DORY2_OBJ = dory2_kernels_$(ARCH_TAG).o
-OBJS = $(OBJ) $(NEMOCHONK_OBJ) $(DORY2_OBJ)
+GDP_TRAIN_OBJ = gdp_train_kernels_$(ARCH_TAG).o
+TRAIN_BWD_OBJ = train_bwd_kernels_$(ARCH_TAG).o
+OBJS = $(OBJ) $(NEMOCHONK_OBJ) $(DORY2_OBJ) $(GDP_TRAIN_OBJ) $(TRAIN_BWD_OBJ)
 
 all: $(LIB_NAME) verify_elf
 
@@ -31,6 +33,12 @@ $(NEMOCHONK_OBJ): nemochonk_kernels.cu breadgin_kernels.h
 $(DORY2_OBJ): dory2_kernels.cu breadgin_kernels.h
 	$(NVCC) $(NVCC_FLAGS) -c dory2_kernels.cu -o $@
 
+$(GDP_TRAIN_OBJ): gdp_train_kernels.cu breadgin_kernels.h
+	$(NVCC) $(NVCC_FLAGS) -c gdp_train_kernels.cu -o $@
+
+$(TRAIN_BWD_OBJ): train_bwd_kernels.cu breadgin_kernels.h
+	$(NVCC) $(NVCC_FLAGS) -c train_bwd_kernels.cu -o $@
+
 $(LIB_NAME): $(OBJS)
 	$(AR) rcs $@ $^
 
@@ -42,4 +50,4 @@ verify_elf: $(OBJS)
 	done
 
 clean:
-	rm -f breadgin_kernels_*.o nemochonk_kernels_*.o dory2_kernels_*.o $(LIB_NAME)
+	rm -f breadgin_kernels_*.o nemochonk_kernels_*.o dory2_kernels_*.o gdp_train_kernels_*.o train_bwd_kernels_*.o $(LIB_NAME)
