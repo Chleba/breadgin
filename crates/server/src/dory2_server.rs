@@ -142,6 +142,8 @@ struct ChatReq {
     enable_thinking: Option<bool>,
     #[serde(default)]
     medium_effort: Option<bool>,
+    #[serde(default)]
+    loop_halt_tol: Option<f32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -169,6 +171,8 @@ struct CompReq {
     vllm_xargs: Option<Value>,
     #[serde(default)]
     jepa_mode: Option<String>,
+    #[serde(default)]
+    loop_halt_tol: Option<f32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -181,6 +185,8 @@ struct JepaExtractReq {
     spans: Vec<[usize; 2]>,
     #[serde(default)]
     num_loops: Option<usize>,
+    #[serde(default)]
+    include_loops: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -329,6 +335,7 @@ async fn chat_completions_handler(
         repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
         seed: req.seed,
         stop_token_ids: vec![DORY2_IM_END_ID],
+        loop_halt_tol: req.loop_halt_tol.unwrap_or(0.0).max(0.0),
     };
 
     let req_id = format!("chatcmpl-dory2-{}", unix_secs());
@@ -477,6 +484,7 @@ async fn completions_handler(
         repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
         seed: req.seed,
         stop_token_ids: vec![DORY2_IM_END_ID],
+        loop_halt_tol: req.loop_halt_tol.unwrap_or(0.0).max(0.0),
     };
     let thinking_started = prompt_ids.contains(&breadgin_engine::dory2::chat::DORY2_THINK_START_ID)
         && !prompt_ids.ends_with(&[breadgin_engine::dory2::chat::DORY2_THINK_END_ID]);
@@ -550,8 +558,9 @@ async fn jepa_extract_handler(
     let pool = Arc::clone(&st.pool);
     let n_toks = token_ids.len();
     let k = req.num_loops;
+    let inc_loops = req.include_loops;
     let t0 = std::time::Instant::now();
-    let res = tokio::task::spawn_blocking(move || pool.extract_jepa_spans(&token_ids, k, &spans)).await;
+    let res = tokio::task::spawn_blocking(move || pool.extract_jepa_spans_ex(&token_ids, k, &spans, inc_loops)).await;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     match res {
         Ok(Ok(extracted)) => {

@@ -71,6 +71,8 @@ pub struct Dory2SamplingParams {
     pub repetition_penalty: f32,
     pub seed: Option<u64>,
     pub stop_token_ids: Vec<u32>,
+    /// Optional adaptive per-token loop convergence threshold (`0.0` = disabled / fixed `k`).
+    pub loop_halt_tol: f32,
 }
 
 impl Default for Dory2SamplingParams {
@@ -83,6 +85,7 @@ impl Default for Dory2SamplingParams {
             repetition_penalty: 1.0,
             seed: None,
             stop_token_ids: vec![DORY2_IM_END_ID],
+            loop_halt_tol: 0.0,
         }
     }
 }
@@ -121,6 +124,12 @@ pub struct Dory2JepaSpanExtract {
     pub count: usize,
     pub z_mid_b64: String,
     pub z_fin_b64: String,
+    /// Per-loop mean-pooled states `z^(1)..z^(k)` (populated when `include_loops == true`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub z_loops_b64: Vec<String>,
+    /// Relative loop-to-loop convergence deltas `||z^(l)-z^(l-1)|| / ||z^(l)||` for `l=1..k-1`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub loop_deltas: Vec<f32>,
 }
 
 /// Lock-free live telemetry counters for Dory 2.0 (`/api/telemetry` & `/dashboard`).
@@ -538,13 +547,23 @@ impl Dory2ReplicaPool {
         Ok(st)
     }
 
-    /// Extract mean-pooled `(z_mid[3072], z_fin[3072])` over requested `[start, end)` token spans
-    /// in a single prefill pass (`POST /v1/jepa/extract`).
+    /// Extract mean-pooled `(z_mid[3072], z_fin[3072])` (and optional per-loop `z_loops[0..k]`)
+    /// over requested `[start, end)` token spans in a single prefill pass (`POST /v1/jepa/extract`).
     pub fn extract_jepa_spans(
         &self,
         token_ids: &[u32],
         num_loops: Option<usize>,
         spans: &[(usize, usize)],
+    ) -> Result<Vec<Dory2JepaSpanExtract>, String> {
+        self.extract_jepa_spans_ex(token_ids, num_loops, spans, false)
+    }
+
+    pub fn extract_jepa_spans_ex(
+        &self,
+        token_ids: &[u32],
+        num_loops: Option<usize>,
+        spans: &[(usize, usize)],
+        include_loops: bool,
     ) -> Result<Vec<Dory2JepaSpanExtract>, String> {
         let k = num_loops.unwrap_or(self.default_loops).clamp(1, self.config.n_recurrent_loops);
         let rep_arc = self.pick_replica();
@@ -554,7 +573,7 @@ impl Dory2ReplicaPool {
         rep_ref.slot.reset()?;
         let out = rep_ref
             .model
-            .forward_tokens(&mut rep_ref.slot, token_ids, k, false, true)?;
+            .forward_tokens_ex(&mut rep_ref.slot, token_ids, k, false, true, include_loops, 0.0)?;
         let h = self.config.hidden_size;
         let n = token_ids.len();
 
@@ -565,6 +584,8 @@ impl Dory2ReplicaPool {
             let cnt = e - s;
             let mut zm = vec![0.0f32; h];
             let mut zf = vec![0.0f32; h];
+            let mut z_loops_b64 = Vec::new();
+            let mut loop_deltas = Vec::new();
             if cnt > 0 {
                 for t in s..e {
                     for i in 0..h {
@@ -577,6 +598,32 @@ impl Dory2ReplicaPool {
                     zm[i] *= inv;
                     zf[i] *= inv;
                 }
+                if include_loops && !out.z_loops.is_empty() {
+                    let mut prev_mean: Option<Vec<f32>> = None;
+                    for lp_toks in &out.z_loops {
+                        let mut zl = vec![0.0f32; h];
+                        for t in s..e {
+                            for i in 0..h {
+                                zl[i] += lp_toks[t][i];
+                            }
+                        }
+                        for i in 0..h {
+                            zl[i] *= inv;
+                        }
+                        if let Some(pm) = &prev_mean {
+                            let mut d2 = 0.0f64;
+                            let mut n2 = 0.0f64;
+                            for i in 0..h {
+                                let d = (zl[i] - pm[i]) as f64;
+                                d2 += d * d;
+                                n2 += (zl[i] as f64) * (zl[i] as f64);
+                            }
+                            loop_deltas.push((d2.sqrt() / (n2.sqrt() + 1e-6)) as f32);
+                        }
+                        z_loops_b64.push(encode_f32_slice_b64(&zl));
+                        prev_mean = Some(zl);
+                    }
+                }
             }
             results.push(Dory2JepaSpanExtract {
                 start: s,
@@ -584,6 +631,8 @@ impl Dory2ReplicaPool {
                 count: cnt,
                 z_mid_b64: encode_f32_slice_b64(&zm),
                 z_fin_b64: encode_f32_slice_b64(&zf),
+                z_loops_b64,
+                loop_deltas,
             });
         }
         Ok(results)
@@ -679,6 +728,7 @@ impl Dory2ReplicaPool {
             && self.kv_mode == RecurrentKvMode::PerLoop
             && sampling.temperature <= 1e-6
             && (sampling.repetition_penalty - 1.0).abs() <= 1e-6
+            && sampling.loop_halt_tol <= 0.0
             && !capture_jepa
             && rep_ref.draft_slot.is_some()
             && rep_ref.target_hist.is_some()
@@ -930,10 +980,23 @@ impl Dory2ReplicaPool {
             }
 
             let t_st = Instant::now();
-            let out = rep_ref
-                .model
-                .forward_tokens(&mut rep_ref.slot, &[tok], k, true, capture_jepa)?;
+            let out = rep_ref.model.forward_tokens_ex(
+                &mut rep_ref.slot,
+                &[tok],
+                k,
+                true,
+                capture_jepa,
+                false,
+                sampling.loop_halt_tol,
+            )?;
             let st_us = t_st.elapsed().as_micros() as u64;
+            if sampling.loop_halt_tol > 0.0 && out.loops_used != k && out.loops_used >= 1 && out.loops_used <= 4 {
+                // Re-attribute this token from nominal k to actual halted loop depth!
+                if k >= 1 && k <= 4 {
+                    self.telemetry.loops_tokens[k - 1].fetch_sub(1, Ordering::Relaxed);
+                }
+                self.telemetry.loops_tokens[out.loops_used - 1].fetch_add(1, Ordering::Relaxed);
+            }
             self.telemetry.replica_steps[ridx].fetch_add(1, Ordering::Relaxed);
             self.telemetry.replica_last_step_us[ridx].store(st_us, Ordering::Relaxed);
             self.telemetry.replica_last_active_ms[ridx].store(now_epoch_ms(), Ordering::Relaxed);

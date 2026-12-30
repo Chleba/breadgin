@@ -376,6 +376,10 @@ pub struct Dory2ForwardOut {
     pub z_mid: Vec<Vec<f32>>,
     /// Per-token detached `norm_f[H]` (populated only when `capture_jepa == true`).
     pub z_fin: Vec<Vec<f32>>,
+    /// Optional per-loop detached states `z_loops[loop_idx][tok][H]` (populated only when `capture_loops == true`).
+    pub z_loops: Vec<Vec<Vec<f32>>>,
+    /// Actual loop depth selected for the output block (`1..=num_loops`, <= `num_loops` when adaptive halt triggers).
+    pub loops_used: usize,
 }
 
 /// Complete single-GPU Dory 2.0-4B engine.
@@ -1264,6 +1268,8 @@ impl Dory2GpuModel {
             last_logits: Some(logits),
             z_mid,
             z_fin,
+            z_loops: Vec::new(),
+            loops_used: num_loops,
         })
     }
 
@@ -1481,6 +1487,22 @@ impl Dory2GpuModel {
         compute_logits: bool,
         capture_jepa: bool,
     ) -> Result<Dory2ForwardOut, String> {
+        self.forward_tokens_ex(slot, tokens, num_loops, compute_logits, capture_jepa, false, 0.0)
+    }
+
+    /// Extended forward pass supporting per-loop latent trajectory capture (`z_loops[0..k]`)
+    /// and adaptive per-token loop halting / zero-cost loop selection (`halt_tol > 0.0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_tokens_ex(
+        &mut self,
+        slot: &mut Dory2SlotState,
+        tokens: &[u32],
+        num_loops: usize,
+        compute_logits: bool,
+        capture_jepa: bool,
+        capture_loops: bool,
+        halt_tol: f32,
+    ) -> Result<Dory2ForwardOut, String> {
         if tokens.is_empty() {
             return Err("forward_tokens: empty token slice".to_string());
         }
@@ -1499,8 +1521,14 @@ impl Dory2GpuModel {
             ));
         }
 
-        // Fast CUDA-graphed path for single-token decode!
-        if tokens.len() == 1 && compute_logits && self.use_cuda_graphs && num_loops <= 4 {
+        // Fast CUDA-graphed path for single-token decode (when loop capture & adaptive halt are OFF)!
+        if tokens.len() == 1
+            && compute_logits
+            && self.use_cuda_graphs
+            && num_loops <= 4
+            && !capture_loops
+            && halt_tol <= 0.0
+        {
             return self.forward_decode_s1_graphed(slot, tokens[0], num_loops, capture_jepa);
         }
 
@@ -1510,7 +1538,13 @@ impl Dory2GpuModel {
 
         let mut all_z_mid: Vec<Vec<f32>> = Vec::new();
         let mut all_z_fin: Vec<Vec<f32>> = Vec::new();
+        let mut all_z_loops: Vec<Vec<Vec<f32>>> = if capture_loops {
+            (0..num_loops).map(|_| Vec::new()).collect()
+        } else {
+            Vec::new()
+        };
         let mut last_logits: Option<Vec<f32>> = None;
+        let mut final_loops_used = num_loops;
 
         let total = tokens.len();
         let mut offset = 0usize;
@@ -1568,9 +1602,15 @@ impl Dory2GpuModel {
                 &self.stream,
             )?;
 
-            // 2. Recurrent block executed `num_loops` times
+            // 2. Recurrent block executed `num_loops` times (with optional per-loop capture & adaptive halting)
             let rec_start = self.config.n_input_layers;
             let rec_end = rec_start + self.config.n_recurrent_layers;
+            let can_early_break = s == 1 && halt_tol > 0.0 && num_loops >= 2 && slot.layout.kv_mode == RecurrentKvMode::LastLoop;
+            let can_zero_cost_select = s == 1 && halt_tol > 0.0 && num_loops >= 2 && slot.layout.kv_mode == RecurrentKvMode::PerLoop;
+            let mut prev_state_f32: Option<Vec<f32>> = None;
+            let mut selected_state_bf16: Option<Vec<u8>> = None;
+            let mut used_loops = num_loops;
+
             for loop_idx in 0..num_loops {
                 let row = Dory2Config::loop_table_row(num_loops, loop_idx);
                 // loop_in = state + h_in
@@ -1661,7 +1701,46 @@ impl Dory2GpuModel {
                     },
                     "state_update_exit",
                 )?;
+
+                if capture_loops || can_early_break || can_zero_cost_select {
+                    self.stream.sync()?;
+                    let mut buf = vec![0u8; s * h * 2];
+                    self.scratch.state.copy_to_host(&mut buf)?;
+                    let cur_f = bf16_bytes_to_f32_vec(&buf);
+                    if capture_loops {
+                        for t in 0..s {
+                            all_z_loops[loop_idx].push(cur_f[t * h..(t + 1) * h].to_vec());
+                        }
+                    }
+                    if (can_early_break || can_zero_cost_select) && selected_state_bf16.is_none() {
+                        if let Some(prev) = &prev_state_f32 {
+                            let mut diff_sq = 0.0f64;
+                            let mut norm_sq = 0.0f64;
+                            for i in 0..h {
+                                let d = (cur_f[i] - prev[i]) as f64;
+                                diff_sq += d * d;
+                                norm_sq += (cur_f[i] as f64) * (cur_f[i] as f64);
+                            }
+                            let rel_delta = (diff_sq.sqrt() / (norm_sq.sqrt() + 1e-6)) as f32;
+                            if rel_delta <= halt_tol {
+                                used_loops = loop_idx + 1;
+                                if can_early_break {
+                                    break;
+                                } else {
+                                    // PerLoop KV safety: keep advancing remaining loop caches, then zero-cost select z^(k*)!
+                                    selected_state_bf16 = Some(buf);
+                                }
+                            }
+                        }
+                        prev_state_f32 = Some(cur_f);
+                    }
+                }
             }
+
+            if let Some(sel_buf) = selected_state_bf16 {
+                self.scratch.state.copy_from_host_async(&sel_buf)?;
+            }
+            final_loops_used = used_loops;
 
             // Capture z_mid = state_k if requested
             if capture_jepa {
@@ -1674,8 +1753,8 @@ impl Dory2GpuModel {
                 }
             }
 
-            // 3. Output block (conditioned on step == num_loops)
-            let out_row = Dory2Config::loop_table_row(num_loops, num_loops);
+            // 3. Output block (conditioned on step == used_loops)
+            let out_row = Dory2Config::loop_table_row(used_loops, used_loops);
             for p in rec_end..self.config.num_hidden_layers {
                 self.run_sublayer_gpu(
                     p,
@@ -1757,6 +1836,8 @@ impl Dory2GpuModel {
             last_logits,
             z_mid: all_z_mid,
             z_fin: all_z_fin,
+            z_loops: all_z_loops,
+            loops_used: final_loops_used,
         })
     }
 }
