@@ -864,6 +864,166 @@ impl BreadMiniEngine {
 
         (z_mid_trace, z_fin_trace)
     }
+
+    /// Adaptive per-token forward pass driven by Native `MoJEPA` halting + zero-cost `z^(k*)` rewind.
+    ///
+    /// Runs loops `1..=r_max`, updates the KV-cache slots for every executed loop, calls `MoJEPA`
+    /// causally after each loop, halts early when converged, and rewinds directly to saved `state^(k*)`
+    /// before executing `Coda -> LM Head`. Returns `(loops_run, best_k_star)`.
+    pub fn forward_token_adaptive(
+        &self,
+        token_id: usize,
+        r_max: usize,
+        st: &mut BreadMiniState,
+        mojepa: &MoJepaExecutive,
+        succ_thresh: f32,
+        prem_max: f32,
+        osc_thresh: f32,
+        min_loops: usize,
+    ) -> (usize, usize) {
+        assert!(r_max <= st.max_loops, "r_max exceeds KV-cache max_loops");
+        let d = self.cfg.d_model;
+        let c = self.cfg.mhc_streams;
+        let pos = st.cur_pos;
+
+        // 1. Embed + broadcast
+        let emb_row = &self.embed[token_id * d..(token_id + 1) * d];
+        for i in 0..c {
+            st.state[i * d..(i + 1) * d].copy_from_slice(emb_row);
+        }
+
+        // 2. Prelude
+        for (bi, blk) in self.prelude.iter().enumerate() {
+            self.run_mhc_block(
+                blk,
+                &mut st.kv_prelude[bi],
+                pos,
+                &mut st.state,
+                &mut st.scratch_x,
+                &mut st.scratch_norm,
+                &mut st.scratch_q,
+                &mut st.scratch_k,
+                &mut st.scratch_v,
+                &mut st.scratch_attn_y,
+                &mut st.scratch_proj,
+                &mut st.scratch_ff1,
+                &mut st.scratch_ffg,
+                &mut st.scratch_scores,
+                &mut st.scratch_mix,
+            );
+        }
+        st.s_pre.copy_from_slice(&st.state);
+
+        let mut z0 = vec![0.0f32; d];
+        self.collapse_streams(&st.s_pre, &mut z0);
+        let mut z_mid_trace = vec![z0.clone()];
+        let mut z_fin_trace = vec![z0];
+        let mut saved_states: Vec<Vec<f32>> = Vec::with_capacity(r_max);
+
+        let mid_idx = (self.cfg.n_core_layers / 2).saturating_sub(1);
+        let mut best_k = 1usize;
+        let mut best_u = f32::NEG_INFINITY;
+        let mut loops_run = 0usize;
+
+        for loop_idx in 0..r_max {
+            for i in 0..c {
+                let off = i * d;
+                for j in 0..d {
+                    st.scratch_x[j] = st.state[off + j] + self.alpha_inj * st.s_pre[off + j];
+                }
+                rms_norm_into(&st.scratch_x, &self.loop_in_norm_w, 1e-6, &mut st.state[off..off + d]);
+            }
+
+            let mut z_mid = vec![0.0f32; d];
+            for (bi, blk) in self.core.iter().enumerate() {
+                self.run_mhc_block(
+                    blk,
+                    &mut st.kv_core[loop_idx][bi],
+                    pos,
+                    &mut st.state,
+                    &mut st.scratch_x,
+                    &mut st.scratch_norm,
+                    &mut st.scratch_q,
+                    &mut st.scratch_k,
+                    &mut st.scratch_v,
+                    &mut st.scratch_attn_y,
+                    &mut st.scratch_proj,
+                    &mut st.scratch_ff1,
+                    &mut st.scratch_ffg,
+                    &mut st.scratch_scores,
+                    &mut st.scratch_mix,
+                );
+                if bi == mid_idx {
+                    self.collapse_streams(&st.state, &mut z_mid);
+                }
+            }
+            let mut z_fin = vec![0.0f32; d];
+            self.collapse_streams(&st.state, &mut z_fin);
+            z_mid_trace.push(z_mid);
+            z_fin_trace.push(z_fin);
+            saved_states.push(st.state.clone());
+
+            let k = loop_idx + 1;
+            loops_run = k;
+            let mout = mojepa.forward(&z_mid_trace, &z_fin_trace);
+            let u_k = mout.utility[k];
+            let ps = mout.p_succ[k];
+            let pst = mout.p_stall[k];
+            let po = mout.p_oscillate[k];
+            let pp = mout.p_premature[k];
+
+            let is_osc = k > 1 && po > osc_thresh;
+            if k == 1 || (!is_osc && u_k >= best_u - 0.02) {
+                if k == 1 || u_k > best_u {
+                    best_u = u_k;
+                }
+                best_k = k;
+            }
+            if k >= min_loops {
+                let ready = ps >= succ_thresh && pp <= prem_max;
+                let stall_or_osc = k >= min_loops.max(2) && pp <= prem_max && (pst >= 0.80 || po >= osc_thresh);
+                if ready || stall_or_osc {
+                    break;
+                }
+            }
+        }
+
+        // Zero-cost Latent Rewind: select saved state^(best_k)
+        st.state.copy_from_slice(&saved_states[best_k - 1]);
+
+        // Coda + Final norm + LM head
+        for (bi, blk) in self.coda.iter().enumerate() {
+            self.run_mhc_block(
+                blk,
+                &mut st.kv_coda[bi],
+                pos,
+                &mut st.state,
+                &mut st.scratch_x,
+                &mut st.scratch_norm,
+                &mut st.scratch_q,
+                &mut st.scratch_k,
+                &mut st.scratch_v,
+                &mut st.scratch_attn_y,
+                &mut st.scratch_proj,
+                &mut st.scratch_ff1,
+                &mut st.scratch_ffg,
+                &mut st.scratch_scores,
+                &mut st.scratch_mix,
+            );
+        }
+
+        self.collapse_streams(&st.state, &mut st.scratch_x);
+        rms_norm_into(&st.scratch_x, &self.final_norm_w, 1e-6, &mut st.h_out);
+        let head_w = if self.lm_head.is_empty() {
+            &self.embed
+        } else {
+            &self.lm_head
+        };
+        matvec(head_w, &st.h_out, self.cfg.vocab_size, d, &mut st.logits);
+        st.cur_pos += 1;
+
+        (loops_run, best_k)
+    }
 }
 
 // ============================================================================

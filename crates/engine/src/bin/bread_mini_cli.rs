@@ -5,10 +5,12 @@
 //!   cargo run --release --bin bread_mini_cli -- --model-dir /path/to/bread_mini_v02_export --prompt "Hello" --loops 4
 
 use breadgin_engine::bread_mini::{
-    cosine_similarity, select_best_loop_with_rewind, BreadMiniEngine, BreadMiniState,
-    MoJepaExecutive,
+    cosine_similarity, select_best_loop_with_rewind, softmax_inplace, BreadMiniEngine,
+    BreadMiniState, MoJepaExecutive,
 };
+use rand::Rng;
 use serde::Deserialize;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -33,13 +35,51 @@ struct GoldenParity {
     mojepa: Option<GoldenMoJepa>,
 }
 
+fn sample_token(logits: &[f32], temp: f32, top_p: f32, rng: &mut impl Rng) -> usize {
+    if temp <= 1e-4 {
+        return logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .map(|(k, _)| k)
+            .unwrap_or(0);
+    }
+    let mut probs: Vec<f32> = logits.iter().map(|&x| x / temp).collect();
+    softmax_inplace(&mut probs);
+    let mut idx: Vec<usize> = (0..probs.len()).collect();
+    idx.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap());
+    let mut cdf = 0.0f32;
+    let mut keep = 0usize;
+    for &i in &idx {
+        cdf += probs[i];
+        keep += 1;
+        if cdf >= top_p {
+            break;
+        }
+    }
+    let r: f32 = rng.gen::<f32>() * cdf;
+    let mut acc = 0.0f32;
+    for &i in &idx[..keep] {
+        acc += probs[i];
+        if acc >= r {
+            return i;
+        }
+    }
+    idx[0]
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut model_dir = PathBuf::new();
     let mut verify_parity = false;
+    let mut mojepa_auto = false;
+    let mut repl = false;
     let mut prompt: Option<String> = None;
     let mut loops: usize = 4;
-    let mut max_tokens: usize = 64;
+    let mut r_max: usize = 8;
+    let mut max_tokens: usize = 96;
+    let mut temp: f32 = 0.0;
+    let mut top_p: f32 = 0.9;
 
     let mut i = 1;
     while i < args.len() {
@@ -49,6 +89,8 @@ fn main() {
                 model_dir = PathBuf::from(&args[i]);
             }
             "--verify-parity" => verify_parity = true,
+            "--mojepa-auto" => mojepa_auto = true,
+            "--repl" => repl = true,
             "--prompt" => {
                 i += 1;
                 prompt = Some(args[i].clone());
@@ -57,9 +99,21 @@ fn main() {
                 i += 1;
                 loops = args[i].parse().expect("invalid --loops");
             }
+            "--r-max" => {
+                i += 1;
+                r_max = args[i].parse().expect("invalid --r-max");
+            }
             "--max-tokens" => {
                 i += 1;
                 max_tokens = args[i].parse().expect("invalid --max-tokens");
+            }
+            "--temp" => {
+                i += 1;
+                temp = args[i].parse().expect("invalid --temp");
+            }
+            "--top-p" => {
+                i += 1;
+                top_p = args[i].parse().expect("invalid --top-p");
             }
             other => panic!("Unknown arg: {}", other),
         }
@@ -67,7 +121,7 @@ fn main() {
     }
 
     if model_dir.as_os_str().is_empty() {
-        eprintln!("Usage: bread_mini_cli --model-dir <dir> [--verify-parity | --prompt <text>]");
+        eprintln!("Usage: bread_mini_cli --model-dir <dir> [--verify-parity | --prompt <text> | --repl] [--mojepa-auto] [--loops N] [--temp T]");
         std::process::exit(1);
     }
 
@@ -158,46 +212,80 @@ fn main() {
         return;
     }
 
-    if let Some(p_txt) = prompt {
+    let run_reply = |p_txt: &str, use_auto: bool, fixed_loops: usize| {
         let tok_path = model_dir.join("tokenizer.json");
         let tok = tokenizers::Tokenizer::from_file(&tok_path).expect("load tokenizer.json");
         let formatted = format!("<|user|>\n{}\n<|assistant|>\n", p_txt);
         let enc = tok.encode(formatted, false).expect("encode prompt");
-        let mut st = BreadMiniState::new(&engine.cfg, loops.max(8), 2048);
+        let mut st = BreadMiniState::new(&engine.cfg, fixed_loops.max(r_max).max(8), 2048);
+        let mut rng = rand::thread_rng();
 
         let t_prefill = Instant::now();
         for &tid in enc.get_ids() {
-            engine.forward_token(tid as usize, loops, &mut st, false);
+            engine.forward_token(tid as usize, fixed_loops, &mut st, false);
         }
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
         let eot_id = tok.token_to_id("<|endoftext|>").unwrap_or(0) as usize;
         let user_id = tok.token_to_id("<|user|>").unwrap_or(2) as usize;
         let mut gen_ids: Vec<u32> = Vec::new();
+        let mut total_loops = 0usize;
+        let mut rewinds = 0usize;
         let t_gen = Instant::now();
         for _ in 0..max_tokens {
-            let nxt = st
-                .logits
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-                .map(|(k, _)| k)
-                .unwrap();
+            let nxt = sample_token(&st.logits, temp, top_p, &mut rng);
             if nxt == eot_id || nxt == user_id {
                 break;
             }
             gen_ids.push(nxt as u32);
-            engine.forward_token(nxt, loops, &mut st, false);
+            if use_auto {
+                if let Some(ref m) = mojepa {
+                    let (lr, ks) = engine.forward_token_adaptive(nxt, r_max, &mut st, m, 0.55, 0.20, 0.65, 2);
+                    total_loops += lr;
+                    if ks < lr {
+                        rewinds += 1;
+                    }
+                } else {
+                    engine.forward_token(nxt, fixed_loops, &mut st, false);
+                    total_loops += fixed_loops;
+                }
+            } else {
+                engine.forward_token(nxt, fixed_loops, &mut st, false);
+                total_loops += fixed_loops;
+            }
         }
         let gen_s = t_gen.elapsed().as_secs_f64().max(1e-6);
         let reply = tok.decode(&gen_ids, false).unwrap_or_default();
         println!("{}", reply);
+        let avg_l = total_loops as f64 / gen_ids.len().max(1) as f64;
         eprintln!(
-            "[breadgin native CPU: prefill={} tok ({:.1}ms) | decode={} tok ({:.1} tok/s)]",
+            "[breadgin native CPU: prefill={} tok ({:.1}ms) | decode={} tok ({:.1} tok/s) | avg_loops={:.2} | rewinds={}]",
             enc.len(),
             prefill_ms,
             gen_ids.len(),
-            gen_ids.len() as f64 / gen_s
+            gen_ids.len() as f64 / gen_s,
+            avg_l,
+            rewinds
         );
+    };
+
+    if let Some(ref p_txt) = prompt {
+        run_reply(p_txt, mojepa_auto, loops);
+    } else if repl {
+        println!("Native Rust bread-mini REPL (type /quit to exit):");
+        let stdin = io::stdin();
+        loop {
+            print!("\nYou> ");
+            let _ = io::stdout().flush();
+            let mut line = String::new();
+            if stdin.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed == "/quit" || trimmed == "/exit" {
+                break;
+            }
+            run_reply(trimmed, mojepa_auto, loops);
+        }
     }
 }
