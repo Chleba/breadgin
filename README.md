@@ -1,13 +1,14 @@
 # BreadGin
 
 **Native Rust + CUDA inference engine for Ampere (`sm_80`) & Blackwell (`sm_120`).**
-Zero-Python, single compiled `breadgin` binary with native SASS kernels (no PTX fallback) supporting **three model families** — auto-detected from `--model-dir` with zero configuration:
+Zero-Python, single compiled `breadgin` binary with native SASS kernels (no PTX fallback) supporting **four model families** — auto-detected from `--model-dir` with zero configuration:
 
 | Family | Architecture | Tested Hardware | Peak Decode / Concurrency |
 |---|---|---|---|
 | **GLM-5.3-Flash** | 45L W4A16 INT4 Marlin MoE (288E) · 34 KDA / 11 DSA · 4-stream mHC · 24L Vision ViT · DFlash2 `K=7` | 4× NVIDIA CMP 170HX 64 GiB (`sm_80`, PCIe Gen2 ×4) | **118.0 tok/s** (128K) · **266.8 tok/s** (4u agg) |
 | **NemoChonk-Nano-95B** *(Mistral 5 Nano)* | 95.2B / 6.7B active · 40-block **MXFP4 E2M1** Shortcut-MoE (512E) · 32 GDP / 8 DSA · 30L Pixtral ViT · MTP-3 + W4 Draft · **`2× PP2` / `PP4` / `4× DP1`** · Live PEFT LoRA | 4× NVIDIA CMP 170HX 64 GiB (`sm_80`, PCIe Gen2 ×4) | **126.9–141.7 tok/s** (B=1) · **435.1 tok/s** (4u agg, `2× PP2`) |
 | **Qwen4-35B-A3B** | 35B / 3B active · 40L W4A16 MoE (256E) · 30 GDN / 10 QSA · 19.07 GiB Pin-RAM UVA PLE · Native MTP / DFlash2 | 1× NVIDIA RTX 5090 32 GiB (`sm_120`) | **141.4 tok/s** (MTP `K=2`) · **141.6 tok/s** (DFlash2 `K=3`) |
+| **NVIDIA Dory 2.0-4B** *(`Breadory2.0-4B` · Looped)* | 4.12B dense BF16 · 14 in + `24 × k` (`k=1..4`) + 14 out (`52–124` virtual L) · GDP + Mamba-2 + GQA · **Safetensors + GGUF v3** · **`4× DP1`** · Live Native Rust+CUDA Trainer | 4× NVIDIA CMP 170HX 64 GiB (`sm_80`, PCIe Gen2 ×4) | **140.5 / 101.1 / 64.1 tok/s** (1 GPU) · **551.8 / 398.7 / 253.8 tok/s** (`4× DP1`, `k=1/2/4`) |
 
 <p align="center">
   <img src="assets/breadgin_banner.png" alt="BreadGin — Native Rust + CUDA Inference Engine" width="960">
@@ -15,8 +16,9 @@ Zero-Python, single compiled `breadgin` binary with native SASS kernels (no PTX 
 
 ## Highlights
 
-- **Zero Python runtime:** A single compiled `breadgin` binary with native `sm_80` / `sm_120` SASS cubins (`cuobjdump` verified) serving an OpenAI-compatible HTTP/SSE API (`/v1/models` with canonical `capabilities`, `/v1/chat/completions` with text, `image_url`, reasoning effort, and streaming tool calls, `/v1/completions`, `/v1/lora/*`, `/v1/code/verify`).
-- **Interactive Terminal Launcher (`breadgin`):** Running `breadgin` with no arguments opens a zero-bloat terminal wizard that probes local GPUs/VRAM/RAM/CUDA SASS compatibility, scans disk in ~15 ms for compatible models (GLM-5.3-Flash, NemoChonk/BreadChonk-Nano-95B, Qwen4-35B-A3B) plus companion DFlash2 drafters, PEFT LoRAs, and Latent JEPA heads, pre-fills optimal options for your hardware, and launches directly or prints the exact CLI command.
+- **Zero Python runtime:** A single compiled `breadgin` binary with native `sm_80` / `sm_120` SASS cubins (`cuobjdump` verified) serving an OpenAI-compatible HTTP/SSE API (`/v1/models` with canonical `capabilities`, `/v1/chat/completions` with text, `image_url`, reasoning effort, dynamic `num_loops`, and streaming tool calls, `/v1/completions`, `/v1/lora/*`, `/v1/train/*`, `/v1/code/verify`).
+- **Interactive Terminal Launcher (`breadgin`):** Running `breadgin` with no arguments opens a zero-bloat terminal wizard that probes local GPUs/VRAM/RAM/CUDA SASS compatibility, scans disk in ~15 ms for compatible models (GLM-5.3-Flash, NemoChonk/BreadChonk-Nano-95B, Qwen4-35B-A3B, NVIDIA Dory 2.0 / Breadory2.0-4B Safetensors & GGUF) plus companion DFlash2 drafters, PEFT LoRAs, and Latent JEPA heads, pre-fills optimal options for your hardware, and launches directly or prints the exact CLI command.
+- **Native Multi-Family Training Acceleration (`Stage 2A` `breadgin_train_ops` + `Stage 2B` Live `4× DP` Rust+CUDA Trainer):** Shared SM80/SM120 Tensor-Core Chunked-WY GDP (`21×–36.5×` faster GDP) & BF16 WMMA MXFP4 MoE (`14.9×`) PyTorch ops deliver **`9.4×–9.5×`** end-to-end speedup on Dory 2.0-4B (`~13×` w/ DPO ref-cache), **`~9×`** on NemoChonk-95B (`3.02s/trace` PP2), and **`10×`** on Qwen4 GDN — plus a zero-restart native Rust+CUDA `4× DP` LoRA trainer directly inside `breadgin serve` (`/v1/train/*`, `1.13s / 1.63s / 2.67s` at `S=2048 k=1/2/4` on 1 GPU, `4× DP` parallel).
 - **Live Web Dashboard + Interactive 3D Neural Engine Atlas (`/dashboard`):** Zero-CDN self-contained real-time telemetry studio featuring an interactive 3D architecture viewer for every model family & topology (`2× PP2`, `PP4`, `4× DP1`, `1× GPU`), live GPU stage activation waves, MoE routed-expert heatmaps (256E / 288E / 512E), live PEFT LoRA hot-swap monitor, concurrent KV & prefix-cache inspector, and request orchestrator.
 - **Lossless speculative decoding across all three families:** `DFlash2 K=7` (GLM), `MTP-3 + W4 Group-32 __dp4a Draft LM Head` with exact GPU Leviathan rejection sampling (NemoChonk), and native `MTP K=2` / `DFlash2 K=3` (Qwen4) — byte-identical greedy output vs plain decoding.
 - **Full-VRAM auto KV sizing up to 1M (`1,048,576`) context:** Auto-sizes per-slot KV capacity via `--gpu-memory-utilization` (e.g. `3.34M` KV tokens on GLM, `4× 1M` on NemoChonk `2× PP2` or `8× 1M = 8.39M` KV tokens on `PP4`).
@@ -309,6 +311,70 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 
 ---
 
+## Model 4: NVIDIA Dory 2.0-4B / `Breadory2.0-4B` (`sm_80` · 4× CMP 170HX)
+
+4.12B dense BF16 **Looped Transformer** (`14` input + `24` recurrent × `k` + `14` output = **`52 / 76 / 100 / 124` virtual layers** for `k = 1..4`) combining **3-Householder GDP** linear attention, **Mamba-2 SSD**, **GQA**, and **SwiGLU**, with zero-config auto-detection for both **HuggingFace Safetensors** (`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16`, [`chleba/Breadory2.0-4B`](https://huggingface.co/chleba/Breadory2.0-4B)) and **GGUF v3** (`Q4_K_M`, `Q8_0`, `BF16`, `F16`).
+
+Runs `4× DP1` (one full independent replica per GPU, zero PCIe hops) with `S==1` CUDA Graphs, per-request dynamic `"num_loops": 1..4`, `per_loop` / `shared` KV cache modes, opt-in `loop_draft` speculative decoding (using `k=1` early exit to draft for `k>1`), per-loop JEPA hidden-state taps + adaptive halting, live `/dashboard` + 3D Atlas looped-core visualization, and live native Rust+CUDA LoRA training (`/v1/train/*`).
+
+### Benchmarks — Dory 2.0-4B / `Breadory2.0-4B` (4× CMP 170HX `sm_80`, CUDA Graphs ON)
+
+| Loop Depth `k` (Virtual Layers) | 1 GPU Decode (`S=1`) | **`4× DP1` Aggregate** | Notes |
+|---|---:|---:|---|
+| **`k = 1`** (`52` layers) | **140.5 tok/s** | **551.8 tok/s** | Fastest single-pass depth |
+| **`k = 2`** (`76` layers · default) | **101.1 tok/s** | **398.7 tok/s** | Default reasoning depth |
+| **`k = 4`** (`124` layers) | **64.1 tok/s** | **253.8 tok/s** | Deepest recurrent pass (`+40%` rel canary lift on `Breadory2.0-4B`) |
+
+### Examples — Dory 2.0-4B / `Breadory2.0-4B`
+
+```bash
+# 1. Serve Breadory2.0-4B (Safetensors or GGUF) in 4x DP1 mode with CUDA Graphs
+hf download chleba/Breadory2.0-4B --local-dir ./models/Breadory2.0-4B
+breadgin serve \
+  --model-dir ./models/Breadory2.0-4B \
+  --served-model-name Breadory2.0-4B \
+  --parallel dp4 \
+  --dory2-loops 2 \
+  --dory2-kv-mode per_loop \
+  --max-seq-len 32768 \
+  --host 0.0.0.0 --port 8000
+
+# 2. Override loop depth dynamically per request (k = 1..4)
+curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "Breadory2.0-4B",
+  "num_loops": 4,
+  "temperature": 0.6, "max_tokens": 2048,
+  "messages": [{"role": "user", "content": "Prove that sqrt(2) is irrational and formalize each step."}]
+}'
+```
+
+---
+
+## Native Training Acceleration (`Stage 2A` `breadgin_train_ops` + `Stage 2B` Live `4× DP` Rust Trainer)
+
+BreadGin also exposes its native SM80/SM120 Tensor-Core CUDA kernels for **high-speed LoRA post-training** across all supported architectures — both as a drop-in PyTorch C++ extension (**Stage 2A**) and as a zero-restart Rust+CUDA live trainer directly inside `breadgin serve` (**Stage 2B**):
+
+| Stage & Component | Covered Families | Verified Speedup & Parity |
+|---|---|---|
+| **Stage 2A — `breadgin_train_ops` (`cuda/gdp_train_kernels.cu` + `cuda/nemochonk_kernels.cu`)** | **Dory 2.0-4B** (`HH=3, DK=64, DV=32`), **NemoChonk-95B** (`HH=3, DK=128, DV=64` + 512E MXFP4 MoE), **Qwen4-35B** (`HH=1, DK=128, DV=128` GDN) | **`21×–36.5×`** GDP fwd+bwd · **`14.9×`** BF16 WMMA MXFP4 MoE · **`9.4×–9.5×`** Dory 2.0 end-to-end (`S=2048`: `1.05s / 1.60s / 2.77s` at `k=1/2/4`, `~13×` w/ DPO ref-cache) · **`~9×`** NemoChonk-95B (`3.02s/trace` PP2, `~6s/step` `2×PP2` DDP) · **`10×`** Qwen4 GDN · `7/7` `T1-GDP` + `7/7` `T1` MXFP4 gradchecks (`cos = 0.99999+`, 100% bit-deterministic) |
+| **Stage 2B — Live Native Rust+CUDA `4× DP` Trainer (`cuda/train_bwd_kernels.cu` + `crates/engine/src/dory2/trainer.rs`)** | **Dory 2.0-4B** (`70` BF16 `attn_mlp` LoRA targets, shared backward kernel library reusable for NemoChonk/Qwen4) | **`8.8×–9.8×`** faster on 1 GPU (`T2-RUST` `S=2048`: **`1.13s / 1.63s / 2.67s`** at `k=1/2/4`) · **`4× DP`** parallel across 4 GPUs · **zero-restart** live weight merge (`100%` bit-exact) · **`11/11`** `T2-BWD` gradchecks (`cos = 0.999998–1.000000`) · exports standard HuggingFace PEFT `rsLoRA` (`"task_type": "CAUSAL_LM"`) |
+
+```bash
+# Build & verify Stage 2A PyTorch ops (sm_80 or sm_120)
+CUDA_HOME=/usr/local/cuda-13.2 make -C cuda all CUDA_ARCH=sm_80
+cd crates/train-ops && BREADGIN_CUDA_ARCH=sm_80 python setup.py build_ext --inplace
+python tools/train_ops_gradcheck.py && python tools/gdp_train_gradcheck.py && python tools/train_bwd_gradcheck.py
+
+# Stage 2B live zero-restart Rust+CUDA LoRA training on a running breadgin Dory 2.0 server
+curl -s -X POST http://127.0.0.1:8000/v1/train/init_lora -H 'Content-Type: application/json' \
+  -d '{"rank": 24, "alpha": 48.0, "lr": 3e-5, "recurrent_lr_scale": 0.5}'
+curl -s http://127.0.0.1:8000/v1/train/status
+curl -s -X POST http://127.0.0.1:8000/v1/train/save_lora -H 'Content-Type: application/json' \
+  -d '{"output_dir": "./checkpoints/dory2_live_lora"}'
+```
+
+---
+
 ## Wrapper Script, Endpoints & Key Environment Variables
 
 Convenience wrapper (`./serve.sh` auto-detects model family when `SERVED_MODEL_NAME` is unset):
@@ -323,6 +389,7 @@ MODEL_DIR=./models/GLM-5.3-Flash-W4A16-MTP MAX_SEQ_LEN=1048576 MAX_NUM_SEQS=3 ./
 - `GET /health` · `GET /v1/models` — Health & canonical `capabilities` metadata
 - `POST /v1/chat/completions` · `POST /v1/completions` — OpenAI-compatible text, vision (`image_url`), reasoning & streaming tool calling
 - `GET /v1/lora/status` · `POST /v1/lora/load` · `POST /v1/lora/unload` (plus vLLM aliases `/v1/load_lora_adapter`, `/v1/unload_lora_adapter`) — Live NemoChonk PEFT LoRA hot-swap
+- `POST /v1/train/init_lora` · `POST /v1/train/rft_step` · `POST /v1/train/save_lora` · `GET /v1/train/status` — Live zero-restart native Rust+CUDA `4× DP` LoRA trainer (Dory 2.0)
 - `POST /v1/code/verify` · `GET /v1/profiler/dashboard` — GLM execution verifier & op profiler
 
 **Key Environment Variables:**
@@ -343,13 +410,17 @@ breadgine/
 │   ├── Makefile               # auto-detecting nvcc + cuobjdump native SASS build
 │   ├── breadgin_kernels.cu    # native sm_80/sm_120 kernels (Marlin MoE, KDA, DSA, GDN, QSA, PLE, mHC, DFlash2, MTP)
 │   ├── nemochonk_kernels.cu   # native sm_80 NemoChonk kernels (MXFP4 PRMT/WMMA MoE, WY GDP, DSA-MQA, W4 draft, Pixtral ViT)
+│   ├── dory2_kernels.cu       # native sm_80 Dory 2.0 looped-transformer kernels (Mamba-2 SSD, GDP, GQA, GGUF dequant)
+│   ├── gdp_train_kernels.cu   # Stage 2A multi-family SM80/SM120 Tensor-Core Chunked-WY GDP fwd+bwd (Dory2/NemoChonk/Qwen4)
+│   ├── train_bwd_kernels.cu   # Stage 2B shared SM80/SM120 backward kernel library (RMSNorm, RoPE, SwiGLU, FlashGQA, Mamba-2, AdamW, LoRA merge)
 │   └── breadgin_kernels.h     # C FFI header
 ├── crates/
 │   ├── infer-kit/             # model/HW-agnostic test-time compute, Landlock+Seccomp sandbox & live orchestrator
 │   ├── kernels/               # breadgin-kernels — Rust FFI bindings + auto-CUDA build.rs
-│   ├── engine/                # breadgin-engine — loaders, pipelines, replica pool, CUDA Graphs, drafters, vision, CPU oracles
+│   ├── train-ops/             # breadgin_train_ops — PyTorch C++ extension exposing MXFP4 MoE, GDP & backward kernels + gradchecks
+│   ├── engine/                # breadgin-engine — loaders, pipelines, replica pools, CUDA Graphs, drafters, vision, native Stage 2B trainer
 │   ├── profiler/              # breadgin-profiler — zero-overhead op profiler & HTML exporter
-│   └── server/                # breadgin — CLI + interactive launcher + Axum OpenAI servers + live /dashboard & 3D Atlas
+│   └── server/                # breadgin — CLI + interactive launcher + Axum OpenAI/Train servers + live /dashboard & 3D Atlas
 ├── docs/                      # NemoChonk specs/plans/LoRA + intelligence roadmap + dashboard.gif
 ├── notes/qwen4/               # Qwen4 design docs (GDN/QSA/PLE/MTP math, parity recipes, perf roadmap)
 ├── tools/                     # benchmark suites (compare_engines.py, bench_nemochonk_perf.py, k_sweep.sh, losslessness)

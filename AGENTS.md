@@ -2,8 +2,8 @@
 
 Version: v0.1.0 (see CHANGELOG.md). This is the official release version; the Cargo workspace version (`version = "0.1.0"` under `[workspace.package]` in Cargo.toml) is already aligned.
 
-Project: `breadgin` — native Rust + CUDA inference engine for TWO model families. Zero-Python.
-OpenAI-compatible HTTP/SSE server + live web dashboard.
+Project: `breadgin` — native Rust + CUDA inference & live LoRA training engine for FOUR model families (`GLM-5.3-Flash`, `Qwen4-35B-A3B`, `NemoChonk-Nano-95B`, and `NVIDIA Dory 2.0-4B`). Zero-Python.
+OpenAI-compatible HTTP/SSE server + live web dashboard & 3D Neural Engine Atlas.
 
 - **GLM-5.3-Flash** (sm_80, 4× CMP 170HX 64 GiB, PCIe Gen2 ×4, P2P disabled): W4A16 INT4 MoE +
   hybrid KDA/DSA + mHC + native vision ViT + DFlash2 block-diffusion speculative decoding,
@@ -240,4 +240,36 @@ Added a third full model family (**NemoChonk-Nano-95B / `breadchonk-nano-95b`**,
     - `python crates/train-ops/tools/train_ops_gradcheck.py` (7/7 T1 PASS)
 
 ---
-Last verified: 2026-12-22 — updated with NemoChonk-95B, Native/Online JEPA (default OFF), and `breadgin_train_ops` verified state.
+
+## NVIDIA Dory 2.0-4B (`dory2`), Stage 2A Multi-Family GDP Ops & Stage 2B Native Rust+CUDA `4×DP` Trainer (`feat/dory2-engine`)
+
+Added a fourth full model family (**NVIDIA Dory 2.0-4B / `Breadory2.0-4B`**, `dory2`, 4.12B dense BF16 looped transformer `14 + 24×k + 14` = `52..124` virtual layers, GDP + Mamba-2 SSD + GQA + SwiGLU, Safetensors + GGUF v3, `4×DP1` on 4× CMP 170HX `sm_80`), **Stage 2A** multi-family Tensor-Core Chunked-WY GDP training kernels (`breadgin_train_ops`), and **Stage 2B** native Rust+CUDA `4×DP` live LoRA trainer directly inside `breadgin serve`.
+
+### Key Files & Endpoints
+- **Dory 2.0 Inference (`crates/engine/src/dory2/` + `cuda/dory2_kernels.cu` + `crates/server/src/dory2_server.rs`):**
+  - `config.rs`, `gguf.rs`, `model.rs`, `pool.rs`: Auto-detects HuggingFace Safetensors and GGUF v3 (`Q4_K_M`/`Q8_0`/`BF16`/`F16`), runs `4×DP1` across 4 GPUs with `S==1` CUDA Graphs (`140.5 / 101.1 / 64.1 tok/s` on 1 GPU; **`551.8 / 398.7 / 253.8 tok/s` `4×DP1`** at `k=1/2/4`), supports per-request `"num_loops": 1..4`, `--dory2-kv-mode per_loop|shared`, opt-in `loop_draft` speculative decoding, per-loop JEPA hidden-state taps (`POST /v1/jepa/extract`), adaptive halting, and live `/dashboard` + 3D Atlas looped-core telemetry.
+- **Stage 2A Multi-Family SM80/SM120 Training Ops (`cuda/gdp_train_kernels.cu` + `crates/train-ops/`):**
+  - Templated `<HH, DK, DV>` Tensor-Core Chunked-WY GDP forward & backward (`nemochonk_gdp_chunked_wy_fwd_bf16`, `nemochonk_gdp_chunked_wy_bwd_bf16`) supporting **Dory 2.0** (`HH=3, DK=64, DV=32`), **NemoChonk-95B** (`HH=3, DK=128, DV=64`), **Qwen4-35B GDN** (`HH=1, DK=128, DV=128`), and `HH=2` configs.
+  - **CRITICAL:** `crates/train-ops/setup.py` includes `depends=[os.path.join(CUDA_DIR, f"libbreadgin_{ARCH}.a")]` and `-std=c++20` so `breadgin_train_ops.so` always re-links when static CUDA archives change. Also check `/home/chleba/nemo-venv/lib/python*/site-packages/breadgin_train_ops.pth` points to `/home/chleba/breadgin/crates/train-ops`!
+  - **Verified gains:** **`21×–36.5×`** GDP fwd+bwd; **`9.4×–9.5×`** Dory 2.0 end-to-end (`S=2048`: `1.05s / 1.60s / 2.77s` at `k=1/2/4`, `-2.4 GiB` VRAM, `70-LoRA grad_cos = 0.999701`); **`23.5×`** GDP + `12.2–14.9×` MXFP4 on NemoChonk-95B (`3.02s/trace` PP2 = `~6s/step` `2×PP2` DDP, `~9×` vs original PP4); **`10×`** Qwen4 GDN.
+- **Stage 2B Shared Backward Kernels & Native Rust+CUDA `4×DP` Live Trainer (`cuda/train_bwd_kernels.cu` + `crates/engine/src/dory2/trainer.rs` + `pool.rs` + `dory2_server.rs`):**
+  - `cuda/train_bwd_kernels.cu`: Shared SM80/SM120 backward kernel library (RMSNorm bwd, partial RoPE bwd, SwiGLU bwd, Conv1d+SiLU bwd, Flash GQA bwd, Mamba-2 SSD chunked bwd, Cross-Entropy + per-token weighted CE + DPO log-prob bwd, fused FP32 AdamW, bit-exact GPU LoRA merge/unmerge `breadgin_axpy_bf16`). Reusable for future NemoChonk/Qwen4 native Rust trainers.
+  - `crates/engine/src/dory2/trainer.rs`: Full `rsLoRA` (`70` `attn_mlp` BF16 targets, `0.5×` recurrent-layer LR damping `L14..L37`), layer activation checkpointing across loops `k=1..4`, chunked LM-head CE, `4×DP` parallel `rft_step` (`std::thread::scope` across all 4 replicas + host-side FP32 grad all-reduce + broadcast), live weight merge/unmerge without server restart, and standard HuggingFace PEFT export (`"task_type": "CAUSAL_LM"`).
+  - **Live HTTP Training Endpoints (`dory2_server.rs`):** `POST /v1/train/init_lora`, `POST /v1/train/rft_step` (RFT + optional DPO pairs + per-token weights), `POST /v1/train/save_lora`, `GET /v1/train/status`.
+  - **Verified timings (`T2-RUST`, `S=2048` on 1 GPU):** **`1.13s / 1.63s / 2.67s`** at `k=1/2/4` (**`8.8×–9.8×`** faster than PyTorch baseline, `4×DP` parallel across 4 GPUs).
+
+### Validation Gates (Dory 2.0 + Stage 2A + Stage 2B)
+```bash
+CUDA_HOME=/usr/local/cuda-13.2 make -C cuda all CUDA_ARCH=sm_80
+cd crates/train-ops && BREADGIN_CUDA_ARCH=sm_80 python setup.py build_ext --inplace
+python tools/train_ops_gradcheck.py     # Dry Test T1 (MXFP4 MoE): 7/7 PASS
+python tools/gdp_train_gradcheck.py     # Dry Test T1-GDP (Dory2/NemoChonk/Qwen4): 7/7 PASS
+python tools/train_bwd_gradcheck.py     # Dry Test T2-BWD (shared backward ops): 11/11 PASS
+cd /home/chleba/breadgin
+CUDA_HOME=/usr/local/cuda-13.2 cargo test --release -p breadgin-engine --test dory2_parity
+CUDA_HOME=/usr/local/cuda-13.2 cargo test --release -p breadgin-engine jepa
+CUDA_HOME=/usr/local/cuda-13.2 cargo test --release -p breadgin-engine --test dory2_stage2b_trainer -- --ignored --nocapture
+```
+
+---
+Last verified: 2026-12-30 — updated with Dory 2.0-4B (`dory2`), Stage 2A multi-family GDP training ops (`breadgin_train_ops`), and Stage 2B native Rust+CUDA `4×DP` live trainer.
