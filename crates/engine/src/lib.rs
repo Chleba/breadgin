@@ -1,3 +1,4 @@
+pub mod bread_mini;
 pub mod chat;
 pub mod config;
 pub mod cpu_oracle;
