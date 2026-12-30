@@ -977,6 +977,92 @@ extern "C" {
         d_seeds: *const u64, d_out_toks: *mut i32, d_out_accepted: *mut i32,
     ) -> i32;
 
+    // ---- Dory 2.0-4B (`dory2`) native SM80 kernels ----
+    pub fn dory2_embed_lookup_bf16(
+        embed_w_bf16: *const c_void, d_token_ids: *const i32, out_bf16: *mut c_void, s: i32, d: i32,
+    ) -> i32;
+    pub fn dory2_relu2_bf16(x_bf16: *const c_void, out_bf16: *mut c_void, n_elems: i32) -> i32;
+    pub fn dory2_add_bf16(a_bf16: *const c_void, b_bf16: *const c_void, out_bf16: *mut c_void, n_elems: i32) -> i32;
+    pub fn dory2_vec_mul_row_bf16(
+        x_bf16: *const c_void, vec_bf16: *const c_void, out_bf16: *mut c_void, s: i32, r: i32,
+    ) -> i32;
+    pub fn dory2_rmsnorm_film_bf16(
+        x_bf16: *const c_void, norm_w_bf16: *const c_void,
+        scale_bf16: *const c_void, shift_bf16: *const c_void,
+        out_bf16: *mut c_void, s: i32, d: i32, eps: f32,
+    ) -> i32;
+    pub fn dory2_seam_entry_bf16(
+        loop_input_bf16: *const c_void, h_in_bf16: *const c_void, entry_norm_bf16: *const c_void,
+        entry_scale_bf16: *const c_void, entry_shift_bf16: *const c_void, input_mix_bf16: *const c_void,
+        out_bf16: *mut c_void, s: i32, d: i32, eps: f32,
+    ) -> i32;
+    pub fn dory2_residual_gate_add_bf16(
+        residual_bf16: *const c_void, branch_bf16: *const c_void, gate_bf16: *const c_void,
+        out_bf16: *mut c_void, s: i32, d: i32,
+    ) -> i32;
+    pub fn dory2_state_update_exit_bf16(
+        state_bf16: *const c_void, x_cur_bf16: *const c_void,
+        proj_logits_bf16: *const c_void, proj_bias_bf16: *const c_void,
+        alpha_softplus_f32: *const f32, exit_gate_bf16: *const c_void,
+        out_state_bf16: *mut c_void, s: i32, d: i32,
+    ) -> i32;
+    pub fn dory2_split_gdp_in_bf16(
+        fused_bf16: *const c_void, z_out_bf16: *mut c_void, conv_in_bf16: *mut c_void,
+        b_raw_bf16: *mut c_void, a_raw_bf16: *mut c_void,
+        s: i32, vd: i32, conv_dim: i32, m_hv: i32, hv: i32,
+    ) -> i32;
+    pub fn dory2_gdp_gates_f32(
+        a_raw_bf16: *const c_void, b_raw_bf16: *const c_void,
+        neg_exp_a_f32: *const f32, dt_bias_f32: *const f32,
+        g_out_f32: *mut f32, beta_out_f32: *mut f32,
+        s: i32, hv: i32, num_hh: i32,
+    ) -> i32;
+    pub fn dory2_gdp_conv_split_l2norm_bf16(
+        conv_out_bf16: *const c_void, v_out_bf16: *mut c_void, k_hat_bf16: *mut c_void, q_hat_bf16: *mut c_void,
+        s: i32, m: i32, hv: i32, dv: i32, hk: i32, dk: i32,
+    ) -> i32;
+    pub fn dory2_gdp_recurrent_dk64_dv32_bf16(
+        q_hat_bf16: *const c_void, k_hat_bf16: *const c_void, v_bf16: *const c_void,
+        g_f32: *const f32, beta_f32: *const f32,
+        state_f32: *mut f32, out_bf16: *mut c_void,
+        s: i32, hv: i32, hk: i32, num_hh: i32,
+    ) -> i32;
+    pub fn dory2_gdp_wy_prefill_dk64_dv32_bf16(
+        q_hat_bf16: *const c_void, k_hat_bf16: *const c_void, v_bf16: *const c_void,
+        g_f32: *const f32, beta_f32: *const f32,
+        state_f32: *mut f32, wy_scratch: *mut c_void, wy_max_chunks: i32, out_bf16: *mut c_void,
+        s: i32, hv: i32, hk: i32, num_hh: i32,
+    ) -> i32;
+    pub fn dory2_gdp_wy_chunk_bytes() -> usize;
+    pub fn dory2_split_gqa_qkv_append_bf16(
+        qkv_bf16: *const c_void, q_out_bf16: *mut c_void, k_cache_bf16: *mut c_void, v_cache_bf16: *mut c_void,
+        s: i32, start_pos: i32, q_dim: i32, kv_dim: i32,
+    ) -> i32;
+    pub fn dory2_gqa_nope_attn_bf16(
+        q_bf16: *const c_void, k_cache_bf16: *const c_void, v_cache_bf16: *const c_void,
+        out_bf16: *mut c_void, split_scratch_f32: *mut f32,
+        s: i32, start_pos: i32, nq: i32, nkv: i32, hd: i32, scale: f32,
+    ) -> i32;
+    pub fn dory2_split_gqa_qkv_append_dev_bf16(
+        qkv_bf16: *const c_void, q_out_bf16: *mut c_void, k_cache_bf16: *mut c_void, v_cache_bf16: *mut c_void,
+        s: i32, d_start_pos: *const i32, q_dim: i32, kv_dim: i32,
+    ) -> i32;
+    pub fn dory2_gqa_nope_decode_dev_bf16(
+        q_bf16: *const c_void, k_cache_bf16: *const c_void, v_cache_bf16: *const c_void,
+        out_bf16: *mut c_void, split_scratch_f32: *mut f32,
+        d_start_pos: *const i32, nq: i32, nkv: i32, hd: i32, scale: f32,
+    ) -> i32;
+    pub fn dory2_conv1d_silu_k4_spec_bf16(
+        x_in_bf16: *const c_void, weight_bf16: *const c_void, state_in_bf16: *const c_void,
+        x_out_bf16: *mut c_void, state_hist_bf16: *mut c_void, s: i32, c: i32,
+    ) -> i32;
+    pub fn dory2_gdp_recurrent_spec_dk64_dv32_bf16(
+        q_hat_bf16: *const c_void, k_hat_bf16: *const c_void, v_bf16: *const c_void,
+        g_f32: *const f32, beta_f32: *const f32,
+        state_in_f32: *const f32, state_hist_f32: *mut f32, out_bf16: *mut c_void,
+        s: i32, hv: i32, hk: i32, num_hh: i32,
+    ) -> i32;
+
     /// Part 2A (plan docs/NEMOCHONK_ONLINE_JEPA_AND_TRAINING_PLAN.md §2.2):
     /// frozen-expert MXFP4 latent-MoE backward dX = dY @ W_e (no dW — all 512
     /// routed experts frozen). CSR-sorted rows; `h_sorted_bf16` may be null to

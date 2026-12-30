@@ -76,6 +76,7 @@ fn main() {
     // crates/engine/src/lib.rs` (or `cargo clean -p breadgin-kernels -p breadgin-engine`).
     println!("cargo:rerun-if-changed={}", cuda_dir.join("breadgin_kernels.cu").display());
     println!("cargo:rerun-if-changed={}", cuda_dir.join("nemochonk_kernels.cu").display());
+    println!("cargo:rerun-if-changed={}", cuda_dir.join("dory2_kernels.cu").display());
     println!("cargo:rerun-if-changed={}", cuda_dir.join("breadgin_kernels.h").display());
     println!("cargo:rerun-if-changed={}", cuda_dir.join("Makefile").display());
     println!("cargo:rerun-if-changed={}", cuda_dir.join(format!("lib{}.a", lib_name)).display());

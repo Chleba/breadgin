@@ -4,6 +4,8 @@
 //! Zero hot-path decode overhead: GPU expert histograms are only read (~8 us/GPU) when a dashboard
 //! client has actively polled within the last 5 seconds, and `nvidia-smi` runs on a 1.5s background timer.
 
+use breadgin_engine::dory2::config::Dory2LayerKind;
+use breadgin_engine::dory2::pool::Dory2ReplicaPool;
 use breadgin_engine::nemochonk::jepa::JepaStatus;
 use breadgin_engine::nemochonk::lora::LoraStatus;
 use breadgin_engine::nemochonk::pool::NemoChonkReplicaPool;
@@ -128,6 +130,19 @@ pub struct ExpertMatrixSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct Dory2TelemetryExtra {
+    pub default_loops: usize,
+    pub kv_mode: String,
+    pub spec_k: usize,
+    pub cuda_graphs: bool,
+    pub loops_requests: [u64; 4],
+    pub loops_tokens: [u64; 4],
+    pub spec_drafted: u64,
+    pub spec_accepted: u64,
+    pub spec_acceptance_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct TelemetryPayload {
     pub now_ms: u64,
     pub uptime_s: u64,
@@ -189,6 +204,8 @@ pub struct TelemetryPayload {
     pub replica_experts: Vec<ExpertMatrixSnapshot>,
     pub orchestration: OrchestrationSnapshot,
     pub sandbox: SandboxStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dory2: Option<Dory2TelemetryExtra>,
 }
 
 struct SamplerState {
@@ -207,73 +224,121 @@ struct SamplerState {
 enum DashboardSource {
     Glm(Arc<PipelineEngine>),
     NemoChonk(Arc<NemoChonkReplicaPool>),
+    Dory2(Arc<Dory2ReplicaPool>),
 }
 
 impl DashboardSource {
-    fn telemetry(&self) -> &Arc<LiveTelemetry> {
+    fn total_generated_tokens(&self) -> u64 {
         match self {
-            Self::Glm(p) => &p.telemetry,
-            Self::NemoChonk(p) => &p.telemetry,
+            Self::Glm(p) => p.telemetry.total_generated_tokens.load(Ordering::Relaxed),
+            Self::NemoChonk(p) => p.telemetry.total_generated_tokens.load(Ordering::Relaxed),
+            Self::Dory2(p) => p.telemetry.decode_tokens.load(Ordering::Relaxed),
+        }
+    }
+    fn total_prefilled_tokens(&self) -> u64 {
+        match self {
+            Self::Glm(p) => p.telemetry.total_prefilled_tokens.load(Ordering::Relaxed),
+            Self::NemoChonk(p) => p.telemetry.total_prefilled_tokens.load(Ordering::Relaxed),
+            Self::Dory2(p) => p.telemetry.total_prefilled_tokens.load(Ordering::Relaxed),
+        }
+    }
+    fn layers_meta(&self) -> Vec<LayerMeta> {
+        match self {
+            Self::Glm(p) => p.telemetry.layers_meta.clone(),
+            Self::NemoChonk(p) => p.telemetry.layers_meta.clone(),
+            Self::Dory2(p) => p
+                .config
+                .layer_types
+                .iter()
+                .enumerate()
+                .map(|(i, k)| LayerMeta {
+                    layer_idx: i,
+                    gpu_id: p.replica_devs.first().copied().unwrap_or(0),
+                    attn_type: match k {
+                        Dory2LayerKind::LinearAttention => "gdp",
+                        Dory2LayerKind::FullAttention => "gqa",
+                        Dory2LayerKind::Mlp => "mlp",
+                    },
+                    mlp_type: match k {
+                        Dory2LayerKind::Mlp => "dense",
+                        _ => "none",
+                    },
+                    n_experts: 0,
+                })
+                .collect(),
         }
     }
     fn active_requests(&self) -> usize {
         match self {
             Self::Glm(p) => p.active_requests(),
             Self::NemoChonk(p) => p.active_requests(),
+            Self::Dory2(p) => p.active_requests(),
         }
     }
     fn slot_cache_lengths(&self) -> Vec<(usize, usize, usize)> {
         match self {
             Self::Glm(p) => p.slot_cache_lengths(),
             Self::NemoChonk(p) => p.slot_cache_lengths(),
+            Self::Dory2(p) => vec![(0, 0, 0); p.replica_devs.len()],
         }
     }
     fn read_expert_hist_by_replica(&self) -> Result<Vec<Vec<(usize, Vec<u32>)>>, String> {
         match self {
             Self::Glm(p) => Ok(vec![p.read_expert_hist()?]),
             Self::NemoChonk(p) => p.read_expert_hist_by_replica(),
+            Self::Dory2(_) => Ok(Vec::new()),
         }
     }
     fn reset_telemetry(&self) -> Result<(), String> {
         match self {
             Self::Glm(p) => p.reset_telemetry(),
             Self::NemoChonk(p) => p.reset_telemetry(),
+            Self::Dory2(p) => {
+                p.reset_telemetry();
+                Ok(())
+            }
         }
     }
     fn num_slots(&self) -> usize {
         match self {
             Self::Glm(p) => p.num_slots,
             Self::NemoChonk(p) => p.num_slots,
+            Self::Dory2(p) => p.replica_devs.len().max(1),
         }
     }
     fn max_seq_per_slot(&self) -> usize {
         match self {
             Self::Glm(p) => p.max_seq_per_slot,
             Self::NemoChonk(p) => p.max_seq_per_slot,
+            Self::Dory2(p) => p.max_seq_len,
         }
     }
     fn total_kv_tokens(&self) -> usize {
         match self {
             Self::Glm(p) => p.total_kv_tokens,
             Self::NemoChonk(p) => p.num_slots * p.max_seq_per_slot,
+            Self::Dory2(p) => p.replica_devs.len().max(1) * p.max_seq_len,
         }
     }
     fn spec_enabled(&self) -> bool {
         match self {
             Self::Glm(p) => p.has_dflash2 || p.has_mtp,
             Self::NemoChonk(p) => p.has_mtp,
+            Self::Dory2(p) => p.spec_k > 0,
         }
     }
     fn vision_enabled(&self) -> bool {
         match self {
             Self::Glm(p) => p.vision_cfg.is_some(),
             Self::NemoChonk(p) => p.has_vision,
+            Self::Dory2(_) => false,
         }
     }
     fn n_routed_experts(&self) -> usize {
         match self {
             Self::Glm(p) => p.tc.n_routed_experts.max(1),
             Self::NemoChonk(p) => p.config.moe.num_experts.max(1),
+            Self::Dory2(_) => 0,
         }
     }
     fn family_id(&self) -> &'static str {
@@ -281,6 +346,7 @@ impl DashboardSource {
             Self::Glm(p) if p.family_id == "qwen4" => "qwen4",
             Self::Glm(_) => "glm5",
             Self::NemoChonk(_) => "nemochonk",
+            Self::Dory2(_) => "dory2",
         }
     }
     fn topology_label(&self) -> String {
@@ -306,24 +372,35 @@ impl DashboardSource {
                     "1x GPU".to_string()
                 }
             }
+            Self::Dory2(p) => {
+                let nr = p.replica_devs.len().max(1);
+                if nr > 1 {
+                    format!("{}x DP1", nr)
+                } else {
+                    "1x GPU".to_string()
+                }
+            }
         }
     }
     fn pp_depth(&self) -> usize {
         match self {
             Self::Glm(p) => p.telemetry.stages_meta.len().max(1),
             Self::NemoChonk(p) => p.replica_devs.first().map(|d| d.len()).unwrap_or(1).max(1),
+            Self::Dory2(_) => 1,
         }
     }
     fn num_replicas(&self) -> usize {
         match self {
             Self::Glm(_) => 1,
             Self::NemoChonk(p) => p.replicas.len().max(1),
+            Self::Dory2(p) => p.replica_devs.len().max(1),
         }
     }
     fn slots_per_replica(&self) -> usize {
         match self {
             Self::Glm(p) => p.num_slots.max(1),
             Self::NemoChonk(p) => p.slots_per_replica.max(1),
+            Self::Dory2(_) => 1,
         }
     }
     fn replicas_snapshot(&self) -> Vec<ReplicaLiveSnapshot> {
@@ -379,18 +456,47 @@ impl DashboardSource {
                     })
                     .collect()
             }
+            Self::Dory2(p) => p
+                .replica_devs
+                .iter()
+                .enumerate()
+                .map(|(r_idx, &dev)| ReplicaLiveSnapshot {
+                    replica_idx: r_idx,
+                    label: format!("Replica {} (DP1 · GPU {})", r_idx, dev),
+                    gpu_ids: vec![dev],
+                    stage_indices: vec![r_idx],
+                    slot_start: r_idx,
+                    slot_end: r_idx + 1,
+                    active_requests: p.telemetry.replica_active[r_idx].load(Ordering::Relaxed) as usize,
+                    slots_capacity: 1,
+                })
+                .collect(),
         }
     }
     fn lora_status(&self) -> Option<LoraStatus> {
         match self {
             Self::Glm(_) => None,
             Self::NemoChonk(p) => Some(p.lora_status()),
+            Self::Dory2(p) => {
+                let d = p.lora_status();
+                Some(LoraStatus {
+                    loaded: d.loaded,
+                    adapter_dir: d.adapter_dir,
+                    num_targets: d.num_targets,
+                    total_lora_params: 0,
+                    ranks: if d.r > 0 { vec![d.r] } else { Vec::new() },
+                    use_rslora: d.use_rslora,
+                    stage_counts: [d.num_targets, 0, 0, 0],
+                    load_ms: 0.0,
+                })
+            }
         }
     }
     fn jepa_status(&self) -> Option<JepaStatus> {
         match self {
             Self::Glm(_) => None,
             Self::NemoChonk(p) => Some(p.jepa_status()),
+            Self::Dory2(p) => Some(p.jepa_status()),
         }
     }
     fn model_specs(&self) -> ModelArchSpecs {
@@ -491,6 +597,36 @@ impl DashboardSource {
                     supports_lora: true,
                 }
             }
+            Self::Dory2(p) => {
+                let n_layers = p.config.num_hidden_layers;
+                let n_gdp = p.config.layer_types.iter().filter(|k| matches!(k, Dory2LayerKind::LinearAttention)).count();
+                let n_gqa = p.config.layer_types.iter().filter(|k| matches!(k, Dory2LayerKind::FullAttention)).count();
+                let n_mlp = p.config.layer_types.iter().filter(|k| matches!(k, Dory2LayerKind::Mlp)).count();
+                ModelArchSpecs {
+                    family_display: "Dory 2.0-4B (Looped Transformer)".to_string(),
+                    total_params: "4.12B dense (52–124 virtual layers via k=1..4)".to_string(),
+                    precision: "Pure BF16 (Safetensors & GGUF v3)".to_string(),
+                    hidden_size: p.config.hidden_size,
+                    vocab_size: p.config.vocab_size,
+                    num_layers: n_layers,
+                    num_arch_slots: p.config.n_input_layers + p.config.n_recurrent_layers * p.default_loops + p.config.n_output_layers,
+                    mixer_summary: format!("{} GDP (3-HH) + {} NoPE GQA + {} ReLU² MLP", n_gdp, n_gqa, n_mlp),
+                    moe_summary: format!("Dense Looped (14 in + 24 rec × k={} + 14 out · {:?})", p.default_loops, p.kv_mode),
+                    vision_summary: "Text-Only".to_string(),
+                    spec_summary: if p.spec_k > 0 {
+                        format!("Native LoopDraft K={} (k=1 → k=2..4)", p.spec_k)
+                    } else {
+                        "Disabled".to_string()
+                    },
+                    extra_feature: format!(
+                        "{} · CUDA Graphs {} · Latent JEPA v3 + Live PEFT LoRA",
+                        self.topology_label(),
+                        if p.use_cuda_graphs { "ON" } else { "OFF" }
+                    ),
+                    supports_intelligence_tiers: false,
+                    supports_lora: true,
+                }
+            }
         }
     }
     fn spec_label(&self) -> &'static str {
@@ -498,6 +634,7 @@ impl DashboardSource {
             Self::Glm(p) if p.has_mtp => "MTP",
             Self::Glm(_) => "DFlash2 K=7",
             Self::NemoChonk(_) => "MTP-3",
+            Self::Dory2(_) => "LoopDraft",
         }
     }
     fn arch_subtitle(&self) -> String {
@@ -507,6 +644,12 @@ impl DashboardSource {
             Self::NemoChonk(_) => format!(
                 "{} replica pool across GDP linear attention, Global DSA MQA, 512-expert MXFP4 Shortcut-MoE, Pixtral ViT & MTP-3",
                 self.topology_label()
+            ),
+            Self::Dory2(p) => format!(
+                "{} replica pool · Dory 2.0-4B Looped Transformer (14 in + 24 rec × k={} + 14 out) · 23 GDP + 23 ReLU² MLP + 6 NoPE GQA · {}",
+                self.topology_label(),
+                p.default_loops,
+                if p.spec_k > 0 { format!("LoopDraft K={}", p.spec_k) } else { "Plain Decode".to_string() }
             ),
         }
     }
@@ -553,6 +696,20 @@ impl DashboardHub {
         )
     }
 
+    pub fn start_dory2(
+        pool: Arc<Dory2ReplicaPool>,
+        served_model_name: String,
+        max_seq_len: usize,
+        sandbox_mode: SandboxMode,
+    ) -> Arc<Self> {
+        Self::start_with_source(
+            DashboardSource::Dory2(pool),
+            served_model_name,
+            max_seq_len,
+            sandbox_mode,
+        )
+    }
+
     fn start_with_source(
         source: DashboardSource,
         served_model_name: String,
@@ -561,8 +718,7 @@ impl DashboardHub {
     ) -> Arc<Self> {
         let n_experts = source.n_routed_experts();
         let moe_layer_ids: Vec<usize> = source
-            .telemetry()
-            .layers_meta
+            .layers_meta()
             .iter()
             .filter(|l| l.n_experts > 0)
             .map(|l| l.layer_idx)
@@ -625,8 +781,8 @@ impl DashboardHub {
             let _ = thread::Builder::new()
                 .name("breadgin-tel-sampler".into())
                 .spawn(move || {
-                    let mut prev_gen = src.telemetry().total_generated_tokens.load(Ordering::Relaxed);
-                    let mut prev_pre = src.telemetry().total_prefilled_tokens.load(Ordering::Relaxed);
+                    let mut prev_gen = src.total_generated_tokens();
+                    let mut prev_pre = src.total_prefilled_tokens();
                     let mut prev_t = std::time::Instant::now();
                     while !stop.load(Ordering::Relaxed) {
                         thread::sleep(Duration::from_millis(500));
@@ -634,8 +790,8 @@ impl DashboardHub {
                         prev_t = std::time::Instant::now();
                         let now_ms = now_epoch_ms();
 
-                        let cur_gen = src.telemetry().total_generated_tokens.load(Ordering::Relaxed);
-                        let cur_pre = src.telemetry().total_prefilled_tokens.load(Ordering::Relaxed);
+                        let cur_gen = src.total_generated_tokens();
+                        let cur_pre = src.total_prefilled_tokens();
                         let d_gen = cur_gen.saturating_sub(prev_gen);
                         let d_pre = cur_pre.saturating_sub(prev_pre);
                         prev_gen = cur_gen;
@@ -670,7 +826,9 @@ impl DashboardHub {
                         });
 
                         if let Some(rep_rows) = new_hist {
-                            update_expert_snapshots(&mut g, rep_rows, &moe_layer_ids, n_experts, now_ms);
+                            if !moe_layer_ids.is_empty() && n_experts > 0 {
+                                update_expert_snapshots(&mut g, rep_rows, &moe_layer_ids, n_experts, now_ms);
+                            }
                         }
                     }
                 });
@@ -700,7 +858,9 @@ impl DashboardHub {
         // If the browser just opened the page and no histogram has been read in >1s, grab one right away!
         let need_fresh_hist = {
             let g = self.sampler.lock().unwrap();
-            now_ms.saturating_sub(g.last_hist_read_ms) > 1000
+            g.last_experts.num_layers > 0
+                && g.last_experts.num_experts > 0
+                && now_ms.saturating_sub(g.last_hist_read_ms) > 1000
         };
         if need_fresh_hist {
             if let Ok(rep_rows) = self.source.read_expert_hist_by_replica() {
@@ -711,11 +871,213 @@ impl DashboardHub {
             }
         }
 
-        let tel = self.source.telemetry();
         let active_reqs = self.source.active_requests();
-        let cache_lens = self.source.slot_cache_lengths();
-
         let pp_depth = self.source.pp_depth();
+        let (live_dec, live_pre, peak_dec, history, experts, replica_experts) = {
+            let g = self.sampler.lock().unwrap();
+            (
+                (g.live_decode_tps * 10.0).round() / 10.0,
+                (g.live_prefill_tps * 10.0).round() / 10.0,
+                (g.peak_decode_tps * 10.0).round() / 10.0,
+                g.history.iter().cloned().collect(),
+                g.last_experts.clone(),
+                g.last_rep_experts.clone(),
+            )
+        };
+        let gpus = self.gpu_hw.lock().unwrap().clone();
+        let total_vram_used_gib = (gpus.iter().map(|g| g.mem_used_mib).sum::<u64>() as f64) / 1024.0;
+        let total_vram_capacity_gib =
+            (gpus.iter().map(|g| g.mem_total_mib).sum::<u64>() as f64) / 1024.0;
+        let total_gpu_power_w = gpus.iter().map(|g| g.power_w).sum::<f64>();
+        let avg_gpu_temp_c = if gpus.is_empty() {
+            0.0
+        } else {
+            gpus.iter().map(|g| g.temp_c as f64).sum::<f64>() / (gpus.len() as f64)
+        };
+        let max_gpu_temp_c = gpus.iter().map(|g| g.temp_c).max().unwrap_or(0);
+        let avg_gpu_util_pct = if gpus.is_empty() {
+            0.0
+        } else {
+            gpus.iter().map(|g| g.util_pct as f64).sum::<f64>() / (gpus.len() as f64)
+        };
+
+        if let DashboardSource::Dory2(pool) = &self.source {
+            let dt = &pool.telemetry;
+            let n_layers = pool.config.num_hidden_layers;
+            let stages: Vec<StageLiveSnapshot> = pool
+                .replica_devs
+                .iter()
+                .enumerate()
+                .map(|(i, &gpu_id)| {
+                    let last_ms = dt.replica_last_active_ms[i].load(Ordering::Relaxed);
+                    let rep_act = dt.replica_active[i].load(Ordering::Relaxed) > 0;
+                    let active_now = rep_act || now_ms.saturating_sub(last_ms) <= 900;
+                    let phase_code = if active_now {
+                        dt.replica_phase[i].load(Ordering::Relaxed)
+                    } else {
+                        0
+                    };
+                    StageLiveSnapshot {
+                        gpu_id,
+                        replica_idx: i,
+                        stage_in_replica: 0,
+                        pp_depth: 1,
+                        layer_start: 0,
+                        layer_end: n_layers,
+                        fixed_gib: 8.24,
+                        experts_gib: 0.0,
+                        total_hbm_gib: 64.0,
+                        has_vision: false,
+                        has_dflash2: pool.spec_k > 0,
+                        phase: match phase_code {
+                            1 => "prefill",
+                            2 => "decode",
+                            _ => "idle",
+                        },
+                        active_now,
+                        tokens_processed: dt.replica_tokens[i].load(Ordering::Relaxed),
+                        steps: dt.replica_steps[i].load(Ordering::Relaxed),
+                        last_batch_s: if active_now { 1 } else { 0 },
+                        last_step_ms: (dt.replica_last_step_us[i].load(Ordering::Relaxed) as f64) / 1000.0,
+                        last_active_ms: last_ms,
+                    }
+                })
+                .collect();
+            let slots: Vec<SlotLiveSnapshot> = pool
+                .replica_devs
+                .iter()
+                .enumerate()
+                .map(|(i, _)| {
+                    let phase_code = dt.replica_phase[i].load(Ordering::Relaxed);
+                    SlotLiveSnapshot {
+                        slot_id: i,
+                        replica_idx: i,
+                        phase: match phase_code {
+                            1 => "prefill",
+                            2 => "decode",
+                            _ => "idle",
+                        },
+                        seq_len: dt.replica_seq_len[i].load(Ordering::Relaxed),
+                        max_seq: pool.max_seq_len,
+                        cached_tokens: 0,
+                        cur_k: pool.spec_k,
+                        decode_tps: (dt.replica_last_tps_x10[i].load(Ordering::Relaxed) as f64) / 10.0,
+                        last_hit_kind: "Fresh",
+                        live_cache_len: 0,
+                        ckpt0_cache_len: 0,
+                        ckpt1_cache_len: 0,
+                    }
+                })
+                .collect();
+
+            let spec_rounds = dt.spec_rounds.load(Ordering::Relaxed);
+            let spec_drafted = dt.spec_drafted.load(Ordering::Relaxed);
+            let spec_accepted = dt.spec_accepted.load(Ordering::Relaxed);
+            let spec_mean = if spec_rounds > 0 {
+                1.0 + (spec_accepted as f64 / spec_rounds as f64)
+            } else {
+                0.0
+            };
+            let spec_acc_pct = if spec_drafted > 0 {
+                ((spec_accepted as f64 / spec_drafted as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            let spec_active = now_ms.saturating_sub(dt.spec_last_active_ms.load(Ordering::Relaxed)) <= 900;
+            let loops_requests = [
+                dt.loops_requests[0].load(Ordering::Relaxed),
+                dt.loops_requests[1].load(Ordering::Relaxed),
+                dt.loops_requests[2].load(Ordering::Relaxed),
+                dt.loops_requests[3].load(Ordering::Relaxed),
+            ];
+            let loops_tokens = [
+                dt.loops_tokens[0].load(Ordering::Relaxed),
+                dt.loops_tokens[1].load(Ordering::Relaxed),
+                dt.loops_tokens[2].load(Ordering::Relaxed),
+                dt.loops_tokens[3].load(Ordering::Relaxed),
+            ];
+
+            return TelemetryPayload {
+                now_ms,
+                uptime_s: now_ms.saturating_sub(dt.started_epoch_ms) / 1000,
+                family_id: self.source.family_id(),
+                topology_label: self.source.topology_label(),
+                pp_depth: 1,
+                num_replicas: self.source.num_replicas(),
+                model_name: self.served_model_name.clone(),
+                spec_label: self.source.spec_label(),
+                arch_subtitle: self.source.arch_subtitle(),
+                model_specs: self.source.model_specs(),
+                lora: self.source.lora_status(),
+                jepa: self.source.jepa_status(),
+                replicas: self.source.replicas_snapshot(),
+                max_seq_len: self.max_seq_len,
+                num_slots: self.source.num_slots(),
+                total_kv_tokens: self.source.total_kv_tokens(),
+                dflash2_enabled: self.source.spec_enabled(),
+                vision_enabled: false,
+                active_requests: active_reqs,
+                live_decode_tps: live_dec,
+                live_prefill_tps: live_pre,
+                peak_decode_tps: peak_dec,
+                last_decode_tps: (dt.last_decode_tok_s_x100.load(Ordering::Relaxed) as f64) / 100.0,
+                last_prefill_tps: (dt.last_prefill_tps_x10.load(Ordering::Relaxed) as f64) / 10.0,
+                last_ttft_ms: (dt.last_ttft_ms_x10.load(Ordering::Relaxed) as f64) / 10.0,
+                total_requests: dt.total_requests.load(Ordering::Relaxed),
+                total_prompt_tokens: dt.prompt_tokens.load(Ordering::Relaxed),
+                total_prefilled_tokens: dt.total_prefilled_tokens.load(Ordering::Relaxed),
+                total_cached_tokens: 0,
+                total_generated_tokens: dt.decode_tokens.load(Ordering::Relaxed),
+                cache_hits_live: 0,
+                cache_hits_ckpt0: 0,
+                cache_hits_ckpt1: 0,
+                cache_misses: dt.total_requests.load(Ordering::Relaxed),
+                dflash2_steps: spec_rounds,
+                dflash2_accepted_drafts: spec_accepted,
+                dflash2_mean_tok_per_step: (spec_mean * 100.0).round() / 100.0,
+                dflash2_active_now: spec_active,
+                vision_images_encoded: 0,
+                vision_last_ms: 0.0,
+                vision_active_now: false,
+                deep_requests: 0,
+                deep_candidates_run: 0,
+                deep_consensus_skips: 0,
+                deep_refinements: 0,
+                total_vram_used_gib: (total_vram_used_gib * 10.0).round() / 10.0,
+                total_vram_capacity_gib: (total_vram_capacity_gib * 10.0).round() / 10.0,
+                total_gpu_power_w: (total_gpu_power_w * 10.0).round() / 10.0,
+                avg_gpu_temp_c: (avg_gpu_temp_c * 10.0).round() / 10.0,
+                max_gpu_temp_c,
+                avg_gpu_util_pct: (avg_gpu_util_pct * 10.0).round() / 10.0,
+                layers: self.source.layers_meta(),
+                stages,
+                slots,
+                gpus,
+                history,
+                experts,
+                replica_experts,
+                orchestration: self.orchestrator.snapshot(now_ms),
+                sandbox: detect_sandbox_status(self.sandbox_mode),
+                dory2: Some(Dory2TelemetryExtra {
+                    default_loops: pool.default_loops,
+                    kv_mode: format!("{:?}", pool.kv_mode),
+                    spec_k: pool.spec_k,
+                    cuda_graphs: pool.use_cuda_graphs,
+                    loops_requests,
+                    loops_tokens,
+                    spec_drafted,
+                    spec_accepted,
+                    spec_acceptance_pct: spec_acc_pct,
+                }),
+            };
+        }
+
+        let tel: &Arc<LiveTelemetry> = match &self.source {
+            DashboardSource::Glm(p) => &p.telemetry,
+            DashboardSource::NemoChonk(p) => &p.telemetry,
+            DashboardSource::Dory2(_) => unreachable!(),
+        };
+        let cache_lens = self.source.slot_cache_lengths();
         let slots_per_rep = self.source.slots_per_replica();
         let stages: Vec<StageLiveSnapshot> = tel
             .stages_meta
@@ -803,34 +1165,6 @@ impl DashboardHub {
         let df_active = now_ms.saturating_sub(tel.dflash2_last_active_ms.load(Ordering::Relaxed)) <= 900;
         let vis_active = now_ms.saturating_sub(tel.vision_last_active_ms.load(Ordering::Relaxed)) <= 1500;
 
-        let (live_dec, live_pre, peak_dec, history, experts, replica_experts) = {
-            let g = self.sampler.lock().unwrap();
-            (
-                (g.live_decode_tps * 10.0).round() / 10.0,
-                (g.live_prefill_tps * 10.0).round() / 10.0,
-                (g.peak_decode_tps * 10.0).round() / 10.0,
-                g.history.iter().cloned().collect(),
-                g.last_experts.clone(),
-                g.last_rep_experts.clone(),
-            )
-        };
-        let gpus = self.gpu_hw.lock().unwrap().clone();
-        let total_vram_used_gib = (gpus.iter().map(|g| g.mem_used_mib).sum::<u64>() as f64) / 1024.0;
-        let total_vram_capacity_gib =
-            (gpus.iter().map(|g| g.mem_total_mib).sum::<u64>() as f64) / 1024.0;
-        let total_gpu_power_w = gpus.iter().map(|g| g.power_w).sum::<f64>();
-        let avg_gpu_temp_c = if gpus.is_empty() {
-            0.0
-        } else {
-            gpus.iter().map(|g| g.temp_c as f64).sum::<f64>() / (gpus.len() as f64)
-        };
-        let max_gpu_temp_c = gpus.iter().map(|g| g.temp_c).max().unwrap_or(0);
-        let avg_gpu_util_pct = if gpus.is_empty() {
-            0.0
-        } else {
-            gpus.iter().map(|g| g.util_pct as f64).sum::<f64>() / (gpus.len() as f64)
-        };
-
         TelemetryPayload {
             now_ms,
             uptime_s: now_ms.saturating_sub(tel.started_epoch_ms) / 1000,
@@ -892,6 +1226,7 @@ impl DashboardHub {
             replica_experts,
             orchestration: self.orchestrator.snapshot(now_ms),
             sandbox: detect_sandbox_status(self.sandbox_mode),
+            dory2: None,
         }
     }
 
@@ -1748,6 +2083,7 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
         <button class="scene-tab" data-scene="nemochonk_pp4" onclick="setAtlasScene('nemochonk_pp4')">NemoChonk PP4</button>
         <button class="scene-tab" data-scene="glm5_pp4" onclick="setAtlasScene('glm5_pp4')">GLM-5.3 PP4</button>
         <button class="scene-tab" data-scene="qwen4_1gpu" onclick="setAtlasScene('qwen4_1gpu')">Qwen4 1×GPU</button>
+        <button class="scene-tab" data-scene="dory2_dp4" onclick="setAtlasScene('dory2_dp4')">Dory 2.0 4×DP1</button>
       </div>
       <div class="controls">
         <label class="slider-wrap">
@@ -2190,6 +2526,31 @@ const ATLAS_MODELS = {
     chips: ['35B / 3B Active', '1× RTX 5090 (22.1 GiB)', '30 GDN + 10 QSA', '19.07 GiB UVA PLE', 'MTP K=2 (141.4 tok/s)', 'Doorbell Decode'],
     simple: 'All 40 layers fit on a single Blackwell GPU (22.12 GiB VRAM) with zero PCIe pipeline hops. Below Layer 1 floats the 19.07 GiB FP8 PLE N-Gram Embedding Bank in pinned host RAM streaming over UVA.',
     tech: 'Sync-free doorbell decode loop (67.5 → 118.5 tok/s plain, 141.4 tok/s lossless MTP K=2), grouped GDN in-proj GEMMs, warp-per-index QSA decode attention, register-dequant MoE GEMV for S≤8.'
+  },
+  dory2_dp4: {
+    id: 'dory2', topo: '4x DP1', title: 'Dory 2.0-4B · 4× DP1 Looped Transformer',
+    subtitle: '4 independent 1-GPU replicas (GPU 0–3, 8.24 GiB BF16 each) · 52 physical layers (14 in + 24 rec × k=1..4 + 14 out) · 23 GDP + 23 ReLU² MLP + 6 NoPE GQA · LoopDraft K=3',
+    replicas: [
+      { idx: 0, label: 'Replica 0 (DP1 · GPU 0)', gpus: [0], splits: [[0, 52]] },
+      { idx: 1, label: 'Replica 1 (DP1 · GPU 1)', gpus: [1], splits: [[0, 52]] },
+      { idx: 2, label: 'Replica 2 (DP1 · GPU 2)', gpus: [2], splits: [[0, 52]] },
+      { idx: 3, label: 'Replica 3 (DP1 · GPU 3)', gpus: [3], splits: [[0, 52]] },
+    ],
+    layers: (() => {
+      const gqa = new Set([5, 12, 19, 26, 33, 42]);
+      const arr = [];
+      for (let i = 0; i < 52; i++) {
+        const isGqa = gqa.has(i);
+        const isMlp = !isGqa && (i % 2 === 1);
+        arr.push({ layer_idx: i, attn_type: isGqa ? 'gqa' : (isMlp ? 'mlp' : 'gdp'), mlp_type: isMlp ? 'dense' : 'none', n_experts: 0 });
+      }
+      return arr;
+    })(),
+    linearLabel: 'GDP (3-HH Linear)', sparseLabel: 'NoPE GQA Full Attn', moeLabel: 'Dense Looped Core (24 × k)',
+    visionLabel: 'Text-Only', specLabel: 'LoopDraft K=3 (k=1→k)', hasPle: false, hasLora: true,
+    chips: ['4.12B Dense BF16', '4× DP1 (0 PCIe Hops)', '52–124 Virtual Layers', 'CUDA Graphs + LoopDraft', 'Safetensors & GGUF v3', 'JEPA v3 + Live LoRA'],
+    simple: 'Four independent 8.24 GiB BF16 replicas run across GPUs 0–3 with zero cross-GPU hops. Its 24 middle layers loop k=1..4 times (52–124 virtual layers) with self-speculative k=1 → k=2..4 LoopDraft verification.',
+    tech: 'Pure BF16 (8.24 GiB) loaded from Safetensors or GGUF v3. 23 GDP (3-HH WY prefill + recurrent decode) + 23 ReLU² MLPs + 6 NoPE GQA (split-K decode), CUDA-graphed S=1, O(1) GDP state commit for lossless LoopDraft.'
   }
 };
 ATLAS_MODELS.nemochonk_pp4.layers = ATLAS_MODELS.nemochonk_pp2.layers;
@@ -2270,7 +2631,11 @@ function getActiveAtlasConfig() {
   const d = lastData;
   if (!d) return { ...ATLAS_MODELS.nemochonk_pp2, isLive: true, liveData: null };
   const fid = d.family_id || 'nemochonk';
-  const base = fid === 'glm5' ? ATLAS_MODELS.glm5_pp4 : (fid === 'qwen4' ? ATLAS_MODELS.qwen4_1gpu : ATLAS_MODELS.nemochonk_pp2);
+  const base = fid === 'glm5'
+    ? ATLAS_MODELS.glm5_pp4
+    : (fid === 'qwen4'
+        ? ATLAS_MODELS.qwen4_1gpu
+        : (fid === 'dory2' ? ATLAS_MODELS.dory2_dp4 : ATLAS_MODELS.nemochonk_pp2));
   const reps = (d.replicas && d.replicas.length) ? d.replicas.map(r => {
     const stObjs = (r.stage_indices || []).map(si => d.stages[si]).filter(Boolean);
     return {
@@ -2296,7 +2661,7 @@ function getActiveAtlasConfig() {
     layers: (d.layers && d.layers.length) ? d.layers : base.layers,
     visionLabel: d.vision_enabled ? (fid === 'nemochonk' ? '30L Pixtral ViT' : '24L BF16 ViT') : 'Vision Off',
     specLabel: d.dflash2_enabled ? (d.spec_label || base.specLabel) : 'Spec Off',
-    hasLora: fid === 'nemochonk',
+    hasLora: fid === 'nemochonk' || fid === 'dory2',
     loraLoaded: !!(d.lora && d.lora.loaded),
     chips: [
       specs.total_params || d.model_name,
@@ -3271,7 +3636,9 @@ function renderModelSpecs(d) {
     const tanMargin = sc ? Number(sc.tangent_margin || 0) : 0;
 
     titleEl.textContent = 'Native Latent JEPA & PEFT LoRA Control';
-    subEl.textContent = 'Live Slot-38→Slot-71 Tangent JEPA (SpiralBreaker / Guarded-Bo2) + zero-restart BF16 LoRA merge';
+    subEl.textContent = d.family_id === 'dory2'
+      ? 'Live Loop-State → Norm-F Tangent JEPA (z_mid[3072] → z_fin[3072]) + zero-restart BF16 LoRA merge'
+      : 'Live Slot-38→Slot-71 Tangent JEPA (SpiralBreaker / Guarded-Bo2) + zero-restart BF16 LoRA merge';
     badgeEl.textContent = jepa.loaded ? `JEPA ${jMode.toUpperCase()}` : (lora.loaded ? 'LORA ACTIVE' : 'JEPA TAPS READY');
     badgeEl.className = 'stage-badge ' + (jepa.loaded && jMode !== 'off' ? 'prefill' : (lora.loaded ? 'vision' : 'decode'));
 
@@ -3482,7 +3849,9 @@ function renderPipeline(d) {
       if (st.has_dflash2) {
         const specModLabel = d.family_id === 'nemochonk'
           ? 'MTP-3 + W4 Draft LM'
-          : (d.spec_label === 'MTP' ? 'Native MTP Drafter' : 'DFlash2 Drafter (5L, K=7)');
+          : (d.family_id === 'dory2'
+              ? `LoopDraft K=${(d.dory2 && d.dory2.spec_k) || 3} (k=1→k)`
+              : (d.spec_label === 'MTP' ? 'Native MTP Drafter' : 'DFlash2 Drafter (5L, K=7)'));
         modHtml += `<div class="mod-pill ${d.dflash2_active_now ? 'lit-violet' : ''}">
           <span>${specModLabel}</span>
           <span>${d.dflash2_mean_tok_per_step.toFixed(2)} tok/step</span>
@@ -3497,7 +3866,7 @@ function renderPipeline(d) {
         const mlpLow = (l.mlp_type || '').toLowerCase();
         const cls = [
           'ltile',
-          attnUp === 'DSA' ? 'dsa' : (attnUp === 'QSA' ? 'qsa' : ''),
+          attnUp === 'DSA' ? 'dsa' : ((attnUp === 'QSA' || attnUp === 'GQA') ? 'qsa' : ''),
           mlpLow === 'dense' ? 'dense' : '',
           pulseCls
         ].filter(Boolean).join(' ');
@@ -3729,12 +4098,35 @@ function renderOrchestrator(d) {
 }
 
 function renderTopExperts(d) {
+  const el = document.getElementById('topExpList');
+  if (d.family_id === 'dory2' && d.dory2) {
+    const d2 = d.dory2;
+    const reqs = d2.loops_requests || [0, 0, 0, 0];
+    const toks = d2.loops_tokens || [0, 0, 0, 0];
+    const maxTok = Math.max(1, ...toks);
+    let html = [1, 2, 3, 4].map(k => {
+      const r = reqs[k - 1] || 0;
+      const t = toks[k - 1] || 0;
+      const pct = t > 0 ? Math.max(6, (t / maxTok) * 100) : 0;
+      const vLayers = 28 + 24 * k;
+      return `<div class="exp-row">
+        <span class="exp-tag">k=${k} (${vLayers}L)</span>
+        <div class="exp-bar-bg"><div class="exp-bar" style="width:${pct.toFixed(1)}%"></div></div>
+        <span style="text-align:right;color:${t > 0 ? 'var(--cyan)' : 'var(--muted)'}">${fmtNum(t)} tok · ${r} req</span>
+      </div>`;
+    }).join('');
+    html += `<div class="hw-meta" style="margin-top:8px;font-size:11px;">
+      <span>LoopDraft K=${d2.spec_k} · Acc: <b>${(d2.spec_acceptance_pct || 0).toFixed(1)}%</b> (${fmtNum(d2.spec_accepted)}/${fmtNum(d2.spec_drafted)})</span>
+      <span>Graphs: <b>${d2.cuda_graphs ? 'ON' : 'OFF'}</b> · KV: <b>${esc(d2.kv_mode)}</b></span>
+    </div>`;
+    el.innerHTML = html;
+    return;
+  }
   const ex = getSelectedExperts(d);
   if (!ex) return;
   const list = heatMode === 'live'
     ? (ex.top_live.length ? ex.top_live : ex.top_total)
     : ex.top_total;
-  const el = document.getElementById('topExpList');
   if (!list || !list.length) {
     el.innerHTML = '<div class="sec-sub">Send a request to watch routed experts fire in real time.</div>';
     return;
@@ -3790,8 +4182,50 @@ function colorForHeat(t) {
 
 function drawExpertCanvas() {
   const c = document.getElementById('expertCanvas');
+  if (!c) return;
+  if (lastData && lastData.family_id === 'dory2' && lastData.dory2) {
+    const d2 = lastData.dory2;
+    const dpr = window.devicePixelRatio || 1;
+    const rect = c.getBoundingClientRect();
+    const W = Math.max(300, Math.floor(rect.width * dpr));
+    const H = Math.max(180, Math.floor(rect.height * dpr));
+    if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
+    const ctx = c.getContext('2d');
+    ctx.clearRect(0, 0, W, H);
+    const toks = d2.loops_tokens || [0, 0, 0, 0];
+    const reqs = d2.loops_requests || [0, 0, 0, 0];
+    const maxV = Math.max(1, ...toks);
+    const padL = 68 * dpr, padR = 24 * dpr, padT = 24 * dpr, padB = 24 * dpr;
+    const gw = W - padL - padR, gh = H - padT - padB;
+    const rowH = gh / 4;
+    const colors = ['#22d3ee', '#38bdf8', '#a855f7', '#10b981'];
+    ctx.font = `${11 * dpr}px ui-monospace, monospace`;
+    for (let i = 0; i < 4; i++) {
+      const y = padT + i * rowH + rowH * 0.16;
+      const bh = rowH * 0.62;
+      const bw = Math.max(toks[i] > 0 ? 6 * dpr : 0, (toks[i] / maxV) * gw);
+      ctx.fillStyle = 'rgba(148,163,184,0.12)';
+      ctx.fillRect(padL, y, gw, bh);
+      if (bw > 0) {
+        ctx.fillStyle = colors[i];
+        ctx.fillRect(padL, y, bw, bh);
+      }
+      ctx.fillStyle = '#e2e8f0';
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`k=${i + 1} (${28 + 24 * (i + 1)}L)`, padL - 8 * dpr, y + bh / 2);
+      ctx.fillStyle = '#94a3b8';
+      ctx.textAlign = 'left';
+      ctx.fillText(`${toks[i]} tok · ${reqs[i]} req`, padL + Math.min(bw + 8 * dpr, gw - 120 * dpr), y + bh / 2);
+    }
+    ctx.fillStyle = '#94a3b8';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText(`Dense Looped Core (Dory 2.0-4B) · LoopDraft K=${d2.spec_k} · Acc ${(d2.spec_acceptance_pct || 0).toFixed(1)}% · Graphs ${d2.cuda_graphs ? 'ON' : 'OFF'}`, padL, 5 * dpr);
+    return;
+  }
   const ex = getSelectedExperts(lastData);
-  if (!c || !ex) return;
+  if (!ex) return;
   const nl = ex.num_layers, ne = ex.num_experts;
   if (!nl || !ne) return;
 
@@ -3979,6 +4413,15 @@ function updateDims(d) {
     const lastL = (ex.layer_ids && ex.layer_ids.length) ? ex.layer_ids[ex.layer_ids.length - 1] : (ex.first_layer + ex.num_layers - 1);
     const axes = document.getElementById('dimsAxes');
     if (axes) axes.textContent = `X-axis: Experts E0 → E${ex.num_experts - 1} · Y-axis: Routed Layers L${firstL} → L${lastL}`;
+  } else if (d.family_id === 'dory2' && d.dory2) {
+    const layers = document.getElementById('dimsLayers');
+    if (layers) layers.textContent = `52 Physical (${28 + 24 * d.dory2.default_loops} Virtual @ k=${d.dory2.default_loops})`;
+    const moe = document.getElementById('dimsMoe');
+    if (moe) moe.textContent = `Dense Looped Core (23 GDP + 23 ReLU² MLP + 6 GQA)`;
+    const axes = document.getElementById('dimsAxes');
+    if (axes) axes.textContent = `Per-Loop Decode Breakdown (k=1..4) · LoopDraft K=${d.dory2.spec_k} · CUDA Graphs ${d.dory2.cuda_graphs ? 'ON' : 'OFF'}`;
+    const hm = document.getElementById('heatMeta');
+    if (hm) hm.textContent = `Dense Looped Architecture · 4.12B BF16 · Default k=${d.dory2.default_loops} (${d.dory2.kv_mode}) · LoopDraft ${(d.dory2.spec_acceptance_pct || 0).toFixed(1)}% acc`;
   }
 }
 
@@ -4022,7 +4465,7 @@ function updateUI(d) {
   document.getElementById('kDfMean').textContent = d.dflash2_mean_tok_per_step.toFixed(2);
   document.getElementById('kDfSteps').textContent = fmtNum(d.dflash2_steps);
   document.getElementById('kDfAcc').textContent = fmtNum(d.dflash2_accepted_drafts);
-  const maxK = d.family_id === 'glm5' ? 7 : (d.family_id === 'qwen4' ? 2 : 3);
+  const maxK = d.family_id === 'glm5' ? 7 : (d.family_id === 'qwen4' ? 2 : (d.dory2 ? Math.max(1, d.dory2.spec_k || 3) : 3));
   const accPct = d.dflash2_steps > 0 ? Math.min(100, ((d.dflash2_accepted_drafts / (d.dflash2_steps * maxK)) * 100)) : 0;
   document.getElementById('kSpecAccPct').textContent = d.dflash2_steps > 0 ? `${accPct.toFixed(0)}% acc` : 'idle';
 
@@ -4116,7 +4559,7 @@ const expCanvas = document.getElementById('expertCanvas');
 const tip = document.getElementById('tooltip');
 expCanvas.addEventListener('mousemove', ev => {
   const ex = getSelectedExperts(lastData);
-  if (!ex) return;
+  if (!ex || !ex.num_layers || !ex.num_experts) return;
   const rect = expCanvas.getBoundingClientRect();
   const x = ev.clientX - rect.left, y = ev.clientY - rect.top;
   const padL = 36, padT = 8, padR = 8, padB = 18;

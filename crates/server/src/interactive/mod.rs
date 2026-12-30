@@ -279,6 +279,8 @@ impl LaunchConfig {
                 jepa_replay_path: None,
                 jepa_online_log: self.jepa_online_log,
                 jepa_anchor: None,
+                dory2_loops: 2,
+                dory2_kv_mode: "per_loop".to_string(),
             },
             RunMode::Generate => {
                 let images = if self.image_path.trim().is_empty() {
@@ -302,6 +304,8 @@ impl LaunchConfig {
                     temperature: self.temperature,
                     top_p: self.top_p,
                     max_seq_len: self.max_seq_len.max(512),
+                    dory2_loops: 2,
+                    dory2_kv_mode: "per_loop".to_string(),
                     profiler: self.profiler.clone(),
                     report_html: None,
                     report_jsonl: None,
@@ -313,6 +317,8 @@ impl LaunchConfig {
                 no_dflash2,
                 decode_tokens: self.decode_tokens,
                 max_seq_len: self.max_seq_len.max(512),
+                dory2_loops: 2,
+                dory2_kv_mode: "per_loop".to_string(),
                 out: PathBuf::from(&self.report_out),
                 html_out: PathBuf::from("./evidence/profiler-dashboard.html"),
                 jsonl_out: PathBuf::from("./evidence/profiler-trace.jsonl"),

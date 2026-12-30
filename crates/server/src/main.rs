@@ -1,5 +1,6 @@
 mod backend_adapter;
 mod dashboard;
+mod dory2_server;
 mod interactive;
 mod nemochonk_server;
 mod qwen4_server;
@@ -108,6 +109,12 @@ pub(crate) enum Cmd {
         top_p: f32,
         #[arg(long, default_value_t = 4096)]
         max_seq_len: usize,
+        /// Dory 2.0 default recurrent loop count (1..=4)
+        #[arg(long, default_value_t = 2)]
+        dory2_loops: usize,
+        /// Dory 2.0 recurrent KV cache mode: per_loop (default) or last_loop
+        #[arg(long, default_value = "per_loop")]
+        dory2_kv_mode: String,
         #[arg(long, default_value = "off")]
         profiler: String,
         #[arg(long)]
@@ -127,6 +134,12 @@ pub(crate) enum Cmd {
         decode_tokens: usize,
         #[arg(long, default_value_t = 4096)]
         max_seq_len: usize,
+        /// Dory 2.0 default recurrent loop count (1..=4)
+        #[arg(long, default_value_t = 2)]
+        dory2_loops: usize,
+        /// Dory 2.0 recurrent KV cache mode: per_loop (default) or last_loop
+        #[arg(long, default_value = "per_loop")]
+        dory2_kv_mode: String,
         #[arg(long, default_value = "./evidence/bench-report.json")]
         out: PathBuf,
         #[arg(long, default_value = "./evidence/profiler-dashboard.html")]
@@ -199,6 +212,12 @@ pub(crate) enum Cmd {
         /// Permanent verified offline anchor pack dir for shadow online updates
         #[arg(long, env = "NEMOCHONK_JEPA_ANCHOR")]
         jepa_anchor: Option<PathBuf>,
+        /// Dory 2.0 default recurrent loop count (1..=4)
+        #[arg(long, env = "BREADGIN_DORY2_LOOPS", default_value_t = 2)]
+        dory2_loops: usize,
+        /// Dory 2.0 recurrent KV cache mode: per_loop (default) or last_loop
+        #[arg(long, env = "BREADGIN_DORY2_KV_MODE", default_value = "per_loop")]
+        dory2_kv_mode: String,
     },
 }
 
@@ -1851,8 +1870,23 @@ async fn run_cli(cmd: Cmd) -> Result<(), String> {
         }
         Cmd::Generate {
             model_dir, lora_dir, dflash2_dir, no_dflash2, no_vision, images, prompt, chat, thinking, max_tokens,
-            temperature, top_p, max_seq_len, profiler, report_html, report_jsonl, drafter, mtp_k,
+            temperature, top_p, max_seq_len, dory2_loops, dory2_kv_mode, profiler, report_html, report_jsonl, drafter, mtp_k,
         } => {
+            if dory2_server::is_dory2_model_path(&model_dir) {
+                return dory2_server::run_dory2_generate(
+                    &model_dir,
+                    lora_dir.as_deref(),
+                    prompt,
+                    chat,
+                    thinking,
+                    max_tokens,
+                    temperature,
+                    top_p,
+                    max_seq_len,
+                    dory2_loops,
+                    &dory2_kv_mode,
+                );
+            }
             if nemochonk_server::is_nemochonk_model_dir(&model_dir) {
                 if no_vision {
                     std::env::set_var("NEMOCHONK_NO_VISION", "1");
@@ -2010,7 +2044,7 @@ async fn run_cli(cmd: Cmd) -> Result<(), String> {
             if let Some(jp) = report_jsonl { prof.export_jsonl(&jp).map_err(|e| e.to_string())?; }
             Ok(())
         }
-        Cmd::Bench { model_dir, dflash2_dir, no_dflash2, decode_tokens, max_seq_len, out, html_out, jsonl_out } => {
+        Cmd::Bench { model_dir, dflash2_dir, no_dflash2, decode_tokens, max_seq_len, out, html_out, jsonl_out, .. } => {
             let df_path = resolve_dflash2_dir(&model_dir, &dflash2_dir, no_dflash2);
             let df_opt = df_path.as_deref();
             let engine = load_engine_auto(&model_dir, df_opt, true, 64, max_seq_len)?;
@@ -2223,8 +2257,25 @@ async fn run_cli(cmd: Cmd) -> Result<(), String> {
             model_dir, lora_dir, dflash2_dir, no_dflash2, no_vision, host, port, served_model_name,
             max_seq_len, gpu_memory_utilization, max_num_seqs, max_chunk_tokens, profiler, sandbox,
             drafter, mtp_k, parallel, ple_placement, jepa_dir, jepa_mode,
-            jepa_replay_path, jepa_online_log, jepa_anchor,
+            jepa_replay_path, jepa_online_log, jepa_anchor, dory2_loops, dory2_kv_mode,
         } => {
+            if dory2_server::is_dory2_model_path(&model_dir) {
+                return dory2_server::run_dory2_server(
+                    &model_dir,
+                    lora_dir.as_deref(),
+                    jepa_dir.as_deref(),
+                    &jepa_mode,
+                    &parallel,
+                    &host,
+                    port,
+                    served_model_name,
+                    max_seq_len,
+                    max_chunk_tokens,
+                    dory2_loops,
+                    &dory2_kv_mode,
+                )
+                .await;
+            }
             if nemochonk_server::is_nemochonk_model_dir(&model_dir) {
                 if no_vision {
                     std::env::set_var("NEMOCHONK_NO_VISION", "1");

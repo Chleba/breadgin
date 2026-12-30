@@ -1171,6 +1171,77 @@ int nemochonk_spec_reject_sample_f32_dev(
     int S, int num_drafts, int V, float temp, float min_p, int top_k, float top_p,
     const uint64_t* d_seeds, int32_t* d_out_toks, int32_t* d_out_accepted);
 
+// ============================================================================
+// Dory 2.0-4B (`dory2`) Native SM80 Kernels (`cuda/dory2_kernels.cu`)
+// ============================================================================
+int dory2_embed_lookup_bf16(
+    const void* embed_w_bf16, const int32_t* d_token_ids, void* out_bf16, int S, int D);
+int dory2_relu2_bf16(const void* x_bf16, void* out_bf16, int n_elems);
+int dory2_add_bf16(const void* a_bf16, const void* b_bf16, void* out_bf16, int n_elems);
+int dory2_vec_mul_row_bf16(
+    const void* x_bf16, const void* vec_bf16, void* out_bf16, int S, int R);
+int dory2_rmsnorm_film_bf16(
+    const void* x_bf16, const void* norm_w_bf16,
+    const void* scale_bf16, const void* shift_bf16,
+    void* out_bf16, int S, int D, float eps);
+int dory2_seam_entry_bf16(
+    const void* loop_input_bf16, const void* h_in_bf16, const void* entry_norm_bf16,
+    const void* entry_scale_bf16, const void* entry_shift_bf16, const void* input_mix_bf16,
+    void* out_bf16, int S, int D, float eps);
+int dory2_residual_gate_add_bf16(
+    const void* residual_bf16, const void* branch_bf16, const void* gate_bf16,
+    void* out_bf16, int S, int D);
+int dory2_state_update_exit_bf16(
+    const void* state_bf16, const void* x_cur_bf16,
+    const void* proj_logits_bf16, const void* proj_bias_bf16,
+    const float* alpha_softplus_f32, const void* exit_gate_bf16,
+    void* out_state_bf16, int S, int D);
+int dory2_split_gdp_in_bf16(
+    const void* fused_bf16, void* z_out_bf16, void* conv_in_bf16,
+    void* b_raw_bf16, void* a_raw_bf16,
+    int S, int vd, int conv_dim, int m_hv, int hv);
+int dory2_gdp_gates_f32(
+    const void* a_raw_bf16, const void* b_raw_bf16,
+    const float* neg_exp_a_f32, const float* dt_bias_f32,
+    float* g_out_f32, float* beta_out_f32,
+    int S, int hv, int num_hh);
+int dory2_gdp_conv_split_l2norm_bf16(
+    const void* conv_out_bf16, void* v_out_bf16, void* k_hat_bf16, void* q_hat_bf16,
+    int S, int m, int hv, int dv, int hk, int dk);
+int dory2_gdp_recurrent_dk64_dv32_bf16(
+    const void* q_hat_bf16, const void* k_hat_bf16, const void* v_bf16,
+    const float* g_f32, const float* beta_f32,
+    float* state_f32, void* out_bf16,
+    int S, int hv, int hk, int num_hh);
+int dory2_gdp_wy_prefill_dk64_dv32_bf16(
+    const void* q_hat_bf16, const void* k_hat_bf16, const void* v_bf16,
+    const float* g_f32, const float* beta_f32,
+    float* state_f32, void* wy_scratch, int wy_max_chunks, void* out_bf16,
+    int S, int hv, int hk, int num_hh);
+size_t dory2_gdp_wy_chunk_bytes();
+int dory2_split_gqa_qkv_append_bf16(
+    const void* qkv_bf16, void* q_out_bf16, void* k_cache_bf16, void* v_cache_bf16,
+    int S, int start_pos, int q_dim, int kv_dim);
+int dory2_gqa_nope_attn_bf16(
+    const void* q_bf16, const void* k_cache_bf16, const void* v_cache_bf16,
+    void* out_bf16, float* split_scratch_f32,
+    int S, int start_pos, int nq, int nkv, int hd, float scale);
+int dory2_split_gqa_qkv_append_dev_bf16(
+    const void* qkv_bf16, void* q_out_bf16, void* k_cache_bf16, void* v_cache_bf16,
+    int S, const int32_t* d_start_pos, int q_dim, int kv_dim);
+int dory2_gqa_nope_decode_dev_bf16(
+    const void* q_bf16, const void* k_cache_bf16, const void* v_cache_bf16,
+    void* out_bf16, float* split_scratch_f32,
+    const int32_t* d_start_pos, int nq, int nkv, int hd, float scale);
+int dory2_conv1d_silu_k4_spec_bf16(
+    const void* x_in_bf16, const void* weight_bf16, const void* state_in_bf16,
+    void* x_out_bf16, void* state_hist_bf16, int S, int C);
+int dory2_gdp_recurrent_spec_dk64_dv32_bf16(
+    const void* q_hat_bf16, const void* k_hat_bf16, const void* v_bf16,
+    const float* g_f32, const float* beta_f32,
+    const float* state_in_f32, float* state_hist_f32, void* out_bf16,
+    int S, int hv, int hk, int num_hh);
+
 #ifdef __cplusplus
 }
 #endif

@@ -35,6 +35,8 @@ pub const NEMOCHONK_THINK_START_ID: i32 = 34;
 pub const NEMOCHONK_THINK_END_ID: i32 = 35;
 pub const QWEN4_THINK_START_ID: i32 = 248_068;
 pub const QWEN4_THINK_END_ID: i32 = 248_069;
+pub const DORY2_THINK_START_ID: i32 = 12;
+pub const DORY2_THINK_END_ID: i32 = 13;
 
 /// Encode a little-endian `f32` slice to standard base64 for fast `/v1/jepa/extract` transport.
 pub fn encode_f32_slice_b64(vals: &[f32]) -> String {
