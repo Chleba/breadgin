@@ -1768,8 +1768,8 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
   .ltile.dsa { border-color: rgba(167,139,250,0.48); background: rgba(88,28,135,0.26); }
   .ltile.qsa { border-color: rgba(232,121,249,0.48); background: rgba(112,26,117,0.26); }
   .ltile.dense { border-color: rgba(245,158,11,0.45); background: rgba(120,53,15,0.24); }
-  .ltile.pulse-prefill { border-color: rgba(34,211,238,0.85); animation: layerWaveCyan 0.85s ease-in-out infinite; animation-delay: calc(var(--li) * 28ms); }
-  .ltile.pulse-decode { border-color: rgba(16,185,129,0.88); animation: layerWaveGreen 0.55s ease-in-out infinite; animation-delay: calc(var(--li) * 18ms); }
+  .ltile.pulse-prefill { border-color: rgba(34,211,238,0.85); animation: layerWaveCyan 0.85s ease-in-out infinite; animation-delay: calc(var(--li) * var(--step-ms, 18ms)); }
+  .ltile.pulse-decode { border-color: rgba(16,185,129,0.88); animation: layerWaveGreen 0.50s ease-in-out infinite; animation-delay: calc(var(--li) * var(--step-ms, 18ms)); }
   @keyframes layerWaveCyan {
     0%, 100% { background: rgba(34,211,238,0.10); box-shadow: none; }
     45% { background: rgba(34,211,238,0.38); box-shadow: 0 0 11px rgba(34,211,238,0.48); }
@@ -2190,10 +2190,10 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
     <div class="card">
       <div class="sec-head">
         <div>
-          <div class="sec-title">MoE Routed Expert Matrix (<span id="dimsMoe">—</span>)</div>
-          <div class="sec-sub">GPU-native zero-sync atomic counters inside CUDA Graphs (aggregated across all replicas) · Hover any cell</div>
+          <div class="sec-title" id="moeCardTitle">MoE Routed Expert Matrix (<span id="dimsMoe">—</span>)</div>
+          <div class="sec-sub" id="moeCardSub">GPU-native zero-sync atomic counters inside CUDA Graphs (aggregated across all replicas) · Hover any cell</div>
         </div>
-        <div class="controls">
+        <div class="controls" id="moeCardControls">
           <span id="heatReplicaTabs" style="display:inline-flex;gap:5px;"></span>
           <button id="modeLive" class="btn active" onclick="setHeatMode('live')">Live Pulse</button>
           <button id="modeCum" class="btn" onclick="setHeatMode('cum')">Cumulative</button>
@@ -2212,7 +2212,7 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
       <div class="sec-head">
         <div>
           <div class="sec-title" id="topExpTitle">Top Active Experts (Live)</div>
-          <div class="sec-sub">Hottest layer/expert pairs firing across the cluster</div>
+          <div class="sec-sub" id="topExpSub">Hottest layer/expert pairs firing across the cluster</div>
         </div>
       </div>
       <div class="exp-list" id="topExpList">
@@ -3861,17 +3861,21 @@ function renderPipeline(d) {
       // FIXED FOR 2x PP2 / 4x DP1: select layers by stage's layer_start..layer_end range
       // instead of LayerMeta.gpu_id (which only held Replica 0 GPUs!).
       const stageLayers = (d.layers || []).filter(l => l.layer_idx >= st.layer_start && l.layer_idx < st.layer_end);
+      // Scale wave stagger so all layers (e.g. 52 on Dory 2.0) sweep cleanly within the 500ms poll cycle!
+      const stepMs = Math.max(4, Math.min(18, Math.floor(320 / Math.max(1, stageLayers.length))));
       const tiles = stageLayers.map((l, li) => {
         const attnUp = (l.attn_type || '').toUpperCase();
         const mlpLow = (l.mlp_type || '').toLowerCase();
+        const isDoryRec = d.family_id === 'dory2' && l.layer_idx >= 14 && l.layer_idx < 38;
         const cls = [
           'ltile',
           attnUp === 'DSA' ? 'dsa' : ((attnUp === 'QSA' || attnUp === 'GQA') ? 'qsa' : ''),
           mlpLow === 'dense' ? 'dense' : '',
           pulseCls
         ].filter(Boolean).join(' ');
-        const title = `Slot/Layer L${l.layer_idx} · Replica ${rep.replica_idx} · GPU ${st.gpu_id} · ${attnUp} + ${l.mlp_type}${l.n_experts ? ' (' + l.n_experts + 'E)' : ''}`;
-        return `<div class="${cls}" style="--li:${li}" title="${title}">
+        const zone = d.family_id === 'dory2' ? (l.layer_idx < 14 ? 'Input' : (l.layer_idx < 38 ? 'Recurrent ×k' : 'Output')) : '';
+        const title = `Slot/Layer L${l.layer_idx}${zone ? ' [' + zone + ']' : ''} · Replica ${rep.replica_idx} · GPU ${st.gpu_id} · ${attnUp} + ${l.mlp_type}${l.n_experts ? ' (' + l.n_experts + 'E)' : ''}`;
+        return `<div class="${cls}" style="--li:${li};--step-ms:${stepMs}ms;${isDoryRec ? 'box-shadow:inset 0 0 0 1px rgba(168,85,247,0.42);' : ''}" title="${title}">
           <div class="lid">L${l.layer_idx}</div>
           <div class="ltag">${attnUp}</div>
         </div>`;
@@ -4416,8 +4420,16 @@ function updateDims(d) {
   } else if (d.family_id === 'dory2' && d.dory2) {
     const layers = document.getElementById('dimsLayers');
     if (layers) layers.textContent = `52 Physical (${28 + 24 * d.dory2.default_loops} Virtual @ k=${d.dory2.default_loops})`;
-    const moe = document.getElementById('dimsMoe');
-    if (moe) moe.textContent = `Dense Looped Core (23 GDP + 23 ReLU² MLP + 6 GQA)`;
+    const mt = document.getElementById('moeCardTitle');
+    if (mt) mt.innerHTML = `Recurrent Loop Distribution — Dense Model (<span id="dimsMoe">No MoE · 0 Experts</span>)`;
+    const ms = document.getElementById('moeCardSub');
+    if (ms) ms.textContent = `Dory 2.0-4B is a dense looped transformer (23 GDP + 23 ReLU² MLP + 6 NoPE GQA) · Per-loop k=1..4 token share`;
+    const mc = document.getElementById('moeCardControls');
+    if (mc) mc.style.display = 'none';
+    const tt = document.getElementById('topExpTitle');
+    if (tt) tt.textContent = 'Loop Depth & Speculation Breakdown';
+    const ts = document.getElementById('topExpSub');
+    if (ts) ts.textContent = 'Live token & request counts across k=1..4 (52..124 virtual layers) + CUDA Graphs & LoopDraft';
     const axes = document.getElementById('dimsAxes');
     if (axes) axes.textContent = `Per-Loop Decode Breakdown (k=1..4) · LoopDraft K=${d.dory2.spec_k} · CUDA Graphs ${d.dory2.cuda_graphs ? 'ON' : 'OFF'}`;
     const hm = document.getElementById('heatMeta');
