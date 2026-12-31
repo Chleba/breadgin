@@ -6,6 +6,7 @@
 
 use breadgin_engine::dory2::config::Dory2LayerKind;
 use breadgin_engine::dory2::pool::Dory2ReplicaPool;
+use breadgin_engine::dory2::trainer::Dory2TrainStatus;
 use breadgin_engine::nemochonk::jepa::JepaStatus;
 use breadgin_engine::nemochonk::lora::LoraStatus;
 use breadgin_engine::nemochonk::pool::NemoChonkReplicaPool;
@@ -140,6 +141,7 @@ pub struct Dory2TelemetryExtra {
     pub spec_drafted: u64,
     pub spec_accepted: u64,
     pub spec_acceptance_pct: f64,
+    pub train_status: Option<Dory2TrainStatus>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1068,6 +1070,7 @@ impl DashboardHub {
                     spec_drafted,
                     spec_accepted,
                     spec_acceptance_pct: spec_acc_pct,
+                    train_status: Some(pool.train_status()),
                 }),
             };
         }
@@ -2165,6 +2168,18 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
       </div>
       <div id="specialtyBody" style="display:flex;flex-direction:column;gap:9px;"></div>
     </div>
+  </section>
+
+  <!-- Native Stage 2A / 2B Training Telemetry Strip -->
+  <section class="card" id="trainStripCard">
+    <div class="sec-head">
+      <div>
+        <div class="sec-title">Native JEPA-RSI Training Telemetry <span id="trainModeBadge" class="stage-badge">Stage 2A/2B</span></div>
+        <div class="sec-sub" id="trainStripSub">Live Stage 2B Rust+CUDA trainer status (Dory 2.0) &amp; Stage 2A PyTorch+breadgin_train_ops dashboard link (NemoChonk / Qwen4)</div>
+      </div>
+      <a id="trainDashLink" class="btn" href="http://localhost:8088/dashboard" target="_blank" rel="noopener" style="text-decoration:none;font-size:11.5px;">Open Live Training Dashboard (:8088) ↗</a>
+    </div>
+    <div id="trainStripBody" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;font-size:12px;font-variant-numeric:tabular-nums;"></div>
   </section>
 
   <!-- Replica-Grouped Multi-GPU Pipeline & Live Layer Activations -->
@@ -4628,8 +4643,40 @@ async function poll() {
   if (paused) return;
   try {
     const r = await fetch('/api/telemetry');
-    if (r.ok) updateUI(await r.json());
+    if (r.ok) {
+      const payload = await r.json();
+      updateUI(payload);
+      renderTrainStrip(payload);
+    }
   } catch (e) {}
+}
+
+function renderTrainStrip(d) {
+  const link = document.getElementById('trainDashLink');
+  if (link) link.href = `${window.location.protocol}//${window.location.hostname}:8088/dashboard`;
+  const badge = document.getElementById('trainModeBadge');
+  const body = document.getElementById('trainStripBody');
+  if (!body) return;
+  const ts = d.dory2 && d.dory2.train_status ? d.dory2.train_status : null;
+  if (ts && ts.initialized) {
+    if (badge) { badge.textContent = `Stage 2B LIVE · Step ${ts.step}`; badge.className = 'stage-badge prefill'; }
+    const stepMs = ts.last_step_ms ? `${Number(ts.last_step_ms).toFixed(0)} ms` : '—';
+    const loss = ts.last_loss !== null && ts.last_loss !== undefined ? Number(ts.last_loss).toFixed(4) : '—';
+    const gn = ts.last_grad_norm !== null && ts.last_grad_norm !== undefined ? Number(ts.last_grad_norm).toFixed(3) : '—';
+    body.innerHTML = `
+      <div style="background:#080f1d;border:1px solid #17233a;border-radius:9px;padding:8px 10px;"><div style="color:var(--muted);font-size:10.5px;">STEP / LR</div><div style="font-size:16px;font-weight:700;color:var(--cyan);">${ts.step} · ${Number(ts.lr).toExponential(1)}</div></div>
+      <div style="background:#080f1d;border:1px solid #17233a;border-radius:9px;padding:8px 10px;"><div style="color:var(--muted);font-size:10.5px;">LAST LOSS / GRAD NORM</div><div style="font-size:16px;font-weight:700;color:var(--emerald);">${loss} · ${gn}</div></div>
+      <div style="background:#080f1d;border:1px solid #17233a;border-radius:9px;padding:8px 10px;"><div style="color:var(--muted);font-size:10.5px;">STEP TIME / TOKENS</div><div style="font-size:16px;font-weight:700;color:var(--amber);">${stepMs} · ${Number(ts.total_tokens_trained||0).toLocaleString()}</div></div>
+      <div style="background:#080f1d;border:1px solid #17233a;border-radius:9px;padding:8px 10px;"><div style="color:var(--muted);font-size:10.5px;">rsLoRA TARGETS</div><div style="font-size:16px;font-weight:700;color:var(--violet);">${ts.num_targets} (${(ts.trainable_params/1e6).toFixed(2)}M · r=${ts.r})</div></div>
+    `;
+  } else {
+    if (badge) { badge.textContent = d.family_id === 'dory2' ? 'Stage 2B Ready' : 'Stage 2A Ops Ready'; badge.className = 'stage-badge'; }
+    body.innerHTML = `
+      <div style="background:#080f1d;border:1px solid #17233a;border-radius:9px;padding:8px 10px;"><div style="color:var(--muted);font-size:10.5px;">STAGE 2A KERNELS</div><div style="font-size:13px;font-weight:700;color:var(--emerald);">MXFP4 WMMA (14.9×) · SM80 GDP (23.5×)</div></div>
+      <div style="background:#080f1d;border:1px solid #17233a;border-radius:9px;padding:8px 10px;"><div style="color:var(--muted);font-size:10.5px;">LIVE PYTORCH MONITOR</div><div style="font-size:13px;font-weight:700;color:var(--cyan);">Auto-served on :8088 during RFT/DPO</div></div>
+      <div style="background:#080f1d;border:1px solid #17233a;border-radius:9px;padding:8px 10px;"><div style="color:var(--muted);font-size:10.5px;">STAGE 2B NATIVE RUST</div><div style="font-size:13px;font-weight:700;color:var(--muted);">${d.family_id === 'dory2' ? 'POST /v1/train/init_lora to start' : 'Available on Dory 2.0-4B'}</div></div>
+    `;
+  }
 }
 
 let lastAnimTs = performance.now();
