@@ -597,6 +597,47 @@ extern "C" {
         table_fp8: *const c_void, weight_scale_bf16: *const c_void,
         out_bf16: *mut c_void, s: i32, heads: i32, heads_per_block: i32, row_dim: i32,
     ) -> i32;
+    pub fn breadgin_qple_hash_gather_bf16(
+        tok_cur: *const i32, tok_prev1: *const i32, tok_prev2: *const i32,
+        multipliers: *const u64, head_sizes: *const u64, head_offsets: *const u64,
+        table_bf16: *const c_void, out_bf16: *mut c_void,
+        s: i32, heads: i32, heads_per_block: i32, row_dim: i32,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn breadgin_qple_hash_gather_i8(
+        tok_cur: *const i32, tok_prev1: *const i32, tok_prev2: *const i32,
+        multipliers: *const u64, head_sizes: *const u64, head_offsets: *const u64,
+        table_i8: *const c_void, row_scales_bf16: *const c_void,
+        out_bf16: *mut c_void, s: i32, heads: i32, heads_per_block: i32, row_dim: i32,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn breadgin_agnes_moe_bf16_gemv(
+        x_bf16: *const c_void,
+        d_topk_idx: *const i32,
+        d_topk_w: *const f32,
+        gate_up_bf16: *const c_void,
+        down_bf16: *const c_void,
+        scratch_inter_bf16: *mut c_void,
+        y_acc_f32: *mut f32,
+        s: i32, topk: i32, hidden_size: i32, moe_inter_size: i32,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn breadgin_agnes_moe_i8_gemv(
+        x_bf16: *const c_void,
+        d_topk_idx: *const i32,
+        d_topk_w: *const f32,
+        gate_up_i8: *const c_void,
+        gate_up_s: *const c_void,
+        down_i8: *const c_void,
+        down_s: *const c_void,
+        scratch_inter_bf16: *mut c_void,
+        y_acc_f32: *mut f32,
+        s: i32, topk: i32, hidden_size: i32, moe_inter_size: i32,
+    ) -> i32;
+    pub fn breadgin_qsa_rope_tables_gpu(
+        d_past: *const i32, cos_out: *mut f32, sin_out: *mut f32, s: i32, theta: f64,
+    ) -> i32;
+    pub fn breadgin_write_ple_toks_small(dst: *mut i32, n: i32, host_src: *const i32) -> i32;
     pub fn breadgin_qple_gate_value(
         key_normed_bf16: *const c_void, query_normed_bf16: *const c_void,
         value_bf16: *const c_void, gated_bf16: *mut c_void,

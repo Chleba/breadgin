@@ -17,6 +17,43 @@ use std::time::Instant;
 
 // Optimal 13/11/11/10 partition (Stage 0 has 3 Dense + 10 MoE; Stage 3 has 10 MoE + lm_head + DFlash2 -> +3.8 GiB KV & balanced concurrency!)
 pub const DEFAULT_SPLITS_4GPU: [(usize, usize); 4] = [(0, 13), (13, 24), (24, 35), (35, 45)];
+/// Balanced 4-GPU PP4 split for Agnes-3.1-Flash (48L + PLE at Layer 1):
+/// GPU 0 holds Layers 0..8 (~13.8 GB + 0.6 GB embed + 38.2 GB BF16 PLE = ~53 GB, 11 GiB free;
+/// or ~28 GB in BREADGIN_AGNES_INT8=1), GPUs 1..3 hold 13/13/14 layers (~23-25 GB BF16).
+pub const DEFAULT_SPLITS_AGNES_4GPU: [(usize, usize); 4] = [(0, 8), (8, 21), (21, 34), (34, 48)];
+/// Balanced 2-GPU PP2 split for Agnes-3.1-Flash in INT8 mode (`BREADGIN_AGNES_INT8=1`, `2xPP2` DP2):
+/// Compute-balanced from [decodeprof3]: GPU 0 holds Layers 0..26 + 19.37 GiB INT8 PLE (~43.4 GiB, 8.7 ms);
+/// GPU 1 holds Layers 26..48 + lm_head + MTP (~25.5 GiB, 8.7 ms).
+pub const DEFAULT_SPLITS_AGNES_2GPU: [(usize, usize); 2] = [(0, 26), (26, 48)];
+
+/// Master toggle for Agnes-3.1-Flash load-time W8A16 INT8 acceleration (GDN + HC + Routed MoE + PLE).
+pub fn agnes_int8_master() -> bool {
+    std::env::var("BREADGIN_AGNES_INT8").map_or(false, |v| v == "1")
+}
+
+fn env_flag_or(key: &str, default_val: bool) -> bool {
+    match std::env::var(key) {
+        Ok(v) if v == "1" => true,
+        Ok(v) if v == "0" => false,
+        _ => default_val,
+    }
+}
+
+pub fn hc_int8_enabled() -> bool {
+    env_flag_or("BREADGIN_HC_INT8", agnes_int8_master())
+}
+
+pub fn gdn_int8_enabled() -> bool {
+    env_flag_or("BREADGIN_GDN_INT8", agnes_int8_master())
+}
+
+pub fn agnes_moe_int8_enabled() -> bool {
+    env_flag_or("BREADGIN_AGNES_MOE_INT8", agnes_int8_master())
+}
+
+pub fn agnes_ple_int8_enabled() -> bool {
+    env_flag_or("BREADGIN_AGNES_PLE_INT8", agnes_int8_master())
+}
 pub const MAX_SPEC_BLOCK: usize = 8;
 
 /// Side-stream overlap handle for running MoE shared expert concurrently with routed experts (CUDA-Graph compatible!).
@@ -232,8 +269,12 @@ pub struct Qwen4PleWeights {
     pub ngram_rows: usize,
     /// Per-head embedding dim (ple_embed_dim / ngram_heads; real: 128).
     pub row_dim: usize,
-    /// ngram_embedding.weight_scale BF16 [1] (FP8 table dequant scale).
-    pub weight_scale: DeviceBuf,
+    /// True when PLE n-gram table is raw BF16 (Agnes-3.1-Flash); false when FP8 E4M3 (Qwen4) or INT8.
+    pub is_bf16: bool,
+    /// True when BF16 PLE was quantized at load to per-row INT8 (`weight_scale` holds `[ngram_rows]` BF16 scales).
+    pub is_i8: bool,
+    /// ngram_embedding.weight_scale BF16 ([1] for FP8, [ngram_rows] for INT8, None for raw BF16).
+    pub weight_scale: Option<DeviceBuf>,
     pub layer_multipliers: DeviceBuf,       // [ngram_size] I64
     pub ngram_heads_offsets: DeviceBuf,     // [ngram_heads] I64
     pub ngram_heads_vocab_sizes: DeviceBuf, // [ngram_heads] I64
@@ -275,6 +316,17 @@ pub struct MoeWeights {
     pub shared_gate: Option<DeviceBuf>,
     pub shared: DenseMlpWeights,
     pub experts: Vec<W4ExpertWeights>,
+    /// Optional fused 3D BF16 routed experts (Agnes-3.1-Flash):
+    /// gate_up [E, 2*inter, hidden] BF16, down [E, hidden, inter] BF16.
+    pub bf16_gate_up: Option<DeviceBuf>,
+    pub bf16_down: Option<DeviceBuf>,
+    /// Optional W8A16 group-128 INT8 routed experts (Agnes-3.1-Flash `BREADGIN_AGNES_INT8=1`):
+    /// gate_up_i8 [E, 2*inter, hidden] int8 + gate_up_s [E, 2*inter, hidden/128] bf16,
+    /// down_i8    [E, hidden, inter] int8   + down_s    [E, hidden, inter/128] bf16.
+    pub bf16_gate_up_i8: Option<DeviceBuf>,
+    pub bf16_gate_up_s: Option<DeviceBuf>,
+    pub bf16_down_i8: Option<DeviceBuf>,
+    pub bf16_down_s: Option<DeviceBuf>,
     // Device pointer tables [288] for ZERO-SYNC GPU-driven all-8-experts W4A16 dispatch!
     pub d_gate_p_ptrs: DeviceBuf,
     pub d_gate_s_ptrs: DeviceBuf,
@@ -579,6 +631,12 @@ impl LayerWeights {
                 shared_gate: None,
                 shared,
                 experts,
+                bf16_gate_up: None,
+                bf16_down: None,
+                bf16_gate_up_i8: None,
+                bf16_gate_up_s: None,
+                bf16_down_i8: None,
+                bf16_down_s: None,
                 d_gate_p_ptrs,
                 d_gate_s_ptrs,
                 d_up_p_ptrs,
@@ -650,7 +708,7 @@ impl LayerWeights {
             // prefill keeps reading the BF16 originals -> dual format, ~+330
             // MiB over the 40 layers x 2 chains (documented, accepted). The
             // top-level mixer is not loaded here and stays BF16.
-            if std::env::var("BREADGIN_HC_INT8").map_or(false, |v| v == "1") {
+            if hc_int8_enabled() {
                 let n_low = qc.hc_lowrank;                  // 256
                 let k_hcd = qc.hc_count * qc.hidden_size;   // 8192
                 let quant = |w: &DeviceBuf, n: usize, k: usize, op: &str| -> Result<(DeviceBuf, DeviceBuf), String> {
@@ -702,7 +760,7 @@ impl LayerWeights {
                 // use (the decode call site re-checks the flag); prefill keeps
                 // reading the BF16 originals -> dual format, ~+0.9 GB VRAM
                 // over the 30 GDN layers (documented, accepted for phase 1).
-                let int8 = if std::env::var("BREADGIN_GDN_INT8").map_or(false, |v| v == "1") {
+                let int8 = if gdn_int8_enabled() {
                     let d = tc.hidden_size;
                     let n_qkv = tc.linear_num_heads * tc.linear_head_dim;
                     let val_dim = tc.gdn_value_heads * tc.linear_head_dim;
@@ -777,16 +835,21 @@ impl LayerWeights {
                 .collect();
             let mut total_rows = 0usize;
             let mut raw_parts: Vec<(&[u8], usize)> = Vec::new();
-            for name in &shard_names {
+            let mut ple_is_bf16 = false;
+            for (si, name) in shard_names.iter().enumerate() {
                 let (raw, meta) = shards.get_bytes(name)?;
-                if meta.dtype != "F8_E4M3" {
-                    return Err(format!("qwen4: {} dtype {} != F8_E4M3", name, meta.dtype));
+                if si == 0 {
+                    ple_is_bf16 = meta.dtype == "BF16";
+                }
+                let expected_dt = if ple_is_bf16 { "BF16" } else { "F8_E4M3" };
+                if meta.dtype != expected_dt {
+                    return Err(format!("qwen4/agnes: {} dtype {} != {}", name, meta.dtype, expected_dt));
                 }
                 let rows = meta.shape.first().copied().unwrap_or(0);
                 let dim = meta.shape.get(1).copied().unwrap_or(0);
                 if dim != head_dim {
                     return Err(format!(
-                        "qwen4: {} dim {} != head_dim_per_ngram {} (ple_embed_dim {}/ngram_heads {})",
+                        "qwen4/agnes: {} dim {} != head_dim_per_ngram {} (ple_embed_dim {}/ngram_heads {})",
                         name,
                         dim,
                         head_dim,
@@ -799,42 +862,88 @@ impl LayerWeights {
             }
             if total_rows % qc.ngram_vocab_divisor() != 0 {
                 return Err(format!(
-                    "qwen4: ngram rows {} not divisible by make_ngram_vocab_size_divisible_by {}",
+                    "qwen4/agnes: ngram rows {} not divisible by make_ngram_vocab_size_divisible_by {}",
                     total_rows,
                     qc.ngram_vocab_divisor()
                 ));
             }
-            let ngram_bytes = total_rows * head_dim;
+            let ple_want_i8 = ple_is_bf16 && agnes_ple_int8_enabled();
+            let elem_bytes = if ple_is_bf16 && !ple_want_i8 { 2usize } else { 1usize };
+            let ngram_bytes = total_rows * head_dim * elem_bytes;
             let ple_policy = PlePlacement::from_env();
             let (free_vram, total_vram) = mem_get_info(dev)?;
             const GIB: usize = 1024 * 1024 * 1024;
+            let min_headroom_gib = if ple_want_i8 { 16 * GIB } else if ple_is_bf16 { 10 * GIB } else { 28 * GIB };
             let use_vram = match ple_policy {
                 PlePlacement::Vram => true,
                 PlePlacement::Host => false,
                 PlePlacement::Auto => {
-                    total_vram >= 48 * GIB && free_vram >= ngram_bytes.saturating_add(28 * GIB)
+                    total_vram >= 48 * GIB && free_vram >= ngram_bytes.saturating_add(min_headroom_gib)
                 }
             };
+            let ple_is_i8 = ple_want_i8 && use_vram;
+            let dtype_label = if ple_is_i8 { "INT8(per-row)" } else if ple_is_bf16 { "BF16" } else { "FP8" };
+            let mut ple_i8_scales: Option<DeviceBuf> = None;
             let ngram_table = if use_vram {
-                let dev_buf = DeviceBuf::alloc(dev, ngram_bytes)?;
-                let mut off = 0usize;
-                for (raw, _len) in &raw_parts {
-                    dev_buf.copy_from_host_at(off, raw)?;
-                    off += raw.len();
+                if ple_is_i8 {
+                    let dev_i8 = DeviceBuf::alloc(dev, total_rows * head_dim)?;
+                    let dev_s = DeviceBuf::alloc(dev, total_rows * 2)?;
+                    let max_part_bytes = raw_parts.iter().map(|(_, len)| *len).max().unwrap_or(0);
+                    let tmp_bf16 = DeviceBuf::alloc(dev, max_part_bytes)?;
+                    let mut row_off = 0usize;
+                    for (raw, len) in &raw_parts {
+                        let part_rows = len / (head_dim * 2);
+                        tmp_bf16.copy_from_host_at(0, raw)?;
+                        check(
+                            unsafe {
+                                breadgin_kernels::breadgin_qgdn_quant_i8(
+                                    tmp_bf16.as_ptr(),
+                                    (dev_i8.as_mut_ptr() as *mut u8).add(row_off * head_dim) as *mut c_void,
+                                    (dev_s.as_mut_ptr() as *mut u8).add(row_off * 2) as *mut c_void,
+                                    part_rows as i32,
+                                    head_dim as i32,
+                                )
+                            },
+                            "agnes_ple_quant_i8",
+                        )?;
+                        row_off += part_rows;
+                    }
+                    sync_device()?;
+                    drop(tmp_bf16);
+                    eprintln!(
+                        "[breadgin-engine] qwen4/agnes PLE n-gram table (GPU {}): {} rows x {} {} = {:.2} GiB + {:.2} GiB scales in HBM2e VRAM (policy={:?})",
+                        dev,
+                        total_rows,
+                        head_dim,
+                        dtype_label,
+                        dev_i8.bytes as f64 / (GIB as f64),
+                        dev_s.bytes as f64 / (GIB as f64),
+                        ple_policy
+                    );
+                    ple_i8_scales = Some(dev_s);
+                    PleTableStorage::DeviceVram(dev_i8)
+                } else {
+                    let dev_buf = DeviceBuf::alloc(dev, ngram_bytes)?;
+                    let mut off = 0usize;
+                    for (raw, _len) in &raw_parts {
+                        dev_buf.copy_from_host_at(off, raw)?;
+                        off += raw.len();
+                    }
+                    eprintln!(
+                        "[breadgin-engine] qwen4/agnes PLE n-gram table (GPU {}): {} rows x {} {} = {:.2} GiB in HBM2e VRAM (device-local gather, policy={:?})",
+                        dev,
+                        total_rows,
+                        head_dim,
+                        dtype_label,
+                        ngram_bytes as f64 / (GIB as f64),
+                        ple_policy
+                    );
+                    PleTableStorage::DeviceVram(dev_buf)
                 }
-                eprintln!(
-                    "[breadgin-engine] qwen4 PLE n-gram table (GPU {}): {} rows x {} FP8 = {:.2} GiB in HBM2e VRAM (device-local gather, policy={:?})",
-                    dev,
-                    total_rows,
-                    head_dim,
-                    ngram_bytes as f64 / (GIB as f64),
-                    ple_policy
-                );
-                PleTableStorage::DeviceVram(dev_buf)
             } else {
-                // Compute a fast fingerprint of the first shard so distinct models (e.g. synth vs real)
-                // never alias the shared pinned host buffer.
-                let mut fp = ngram_bytes as u64;
+                // Host-pinned fallback always keeps original checkpoint dtype (BF16 or FP8).
+                let host_bytes: usize = raw_parts.iter().map(|(_, l)| *l).sum();
+                let mut fp = host_bytes as u64;
                 if let Some((first, _)) = raw_parts.first() {
                     for &b in first.iter().take(256) {
                         fp = fp.wrapping_mul(131).wrapping_add(b as u64);
@@ -843,7 +952,7 @@ impl LayerWeights {
                 let cache = SHARED_HOST_PLE.get_or_init(|| Mutex::new(None));
                 let mut guard = cache.lock().unwrap();
                 let reused = guard.as_ref().and_then(|(sz, tag, wk)| {
-                    if *sz == ngram_bytes && *tag == fp {
+                    if *sz == host_bytes && *tag == fp {
                         wk.upgrade()
                     } else {
                         None
@@ -851,33 +960,40 @@ impl LayerWeights {
                 });
                 let host_arc = if let Some(arc) = reused {
                     eprintln!(
-                        "[breadgin-engine] qwen4 PLE n-gram table (GPU {}): REUSING shared {:.2} GiB PINNED HOST RAM table (0 extra host RAM!)",
+                        "[breadgin-engine] qwen4/agnes PLE n-gram table (GPU {}): REUSING shared {:.2} GiB PINNED HOST RAM table (0 extra host RAM!)",
                         dev,
-                        ngram_bytes as f64 / (GIB as f64)
+                        host_bytes as f64 / (GIB as f64)
                     );
                     arc
                 } else {
-                    let buf = HostPinnedBuf::alloc(ngram_bytes)?;
+                    let buf = HostPinnedBuf::alloc(host_bytes)?;
                     let mut off = 0usize;
                     for (raw, _len) in &raw_parts {
                         buf.write_at(off, raw)?;
                         off += raw.len();
                     }
                     let arc = Arc::new(buf);
-                    *guard = Some((ngram_bytes, fp, Arc::downgrade(&arc)));
+                    *guard = Some((host_bytes, fp, Arc::downgrade(&arc)));
                     eprintln!(
-                        "[breadgin-engine] qwen4 PLE n-gram table (GPU {}): {} rows x {} FP8 = {:.2} GiB in PINNED HOST RAM (zero-copy UVA gather, policy={:?})",
+                        "[breadgin-engine] qwen4/agnes PLE n-gram table (GPU {}): {} rows x {} {} = {:.2} GiB in PINNED HOST RAM (zero-copy UVA gather, policy={:?})",
                         dev,
                         total_rows,
                         head_dim,
-                        ngram_bytes as f64 / (GIB as f64),
+                        if ple_is_bf16 { "BF16" } else { "FP8" },
+                        host_bytes as f64 / (GIB as f64),
                         ple_policy
                     );
                     arc
                 };
                 PleTableStorage::HostPinned(host_arc)
             };
-            let weight_scale = load_bf16_buf(shards, dev, &format!("{}.ple_embedding.ngram_embedding.weight_scale", pp))?;
+            let weight_scale = if ple_is_i8 {
+                ple_i8_scales
+            } else if ple_is_bf16 {
+                None
+            } else {
+                Some(load_bf16_buf(shards, dev, &format!("{}.ple_embedding.ngram_embedding.weight_scale", pp))?)
+            };
             let ple = Qwen4PleWeights {
                 conv1d: load_bf16_buf(shards, dev, &format!("{}.conv1d.weight", pp))?,
                 key_proj: load_bf16_buf(shards, dev, &format!("{}.key_proj.weight", pp))?,
@@ -888,6 +1004,8 @@ impl LayerWeights {
                 ngram_table,
                 ngram_rows: total_rows,
                 row_dim: head_dim,
+                is_bf16: ple_is_bf16 && !ple_is_i8,
+                is_i8: ple_is_i8,
                 weight_scale,
                 layer_multipliers: load_i64_buf(shards, dev, &format!("{}.ple_embedding.layer_multipliers", pp))?,
                 ngram_heads_offsets: load_i64_buf(shards, dev, &format!("{}.ple_embedding.ngram_heads_offsets", pp))?,
@@ -895,7 +1013,8 @@ impl LayerWeights {
             };
             fixed_bytes += (ple.conv1d.bytes + ple.key_proj.bytes + ple.value_proj.bytes
                 + ple.norm_query.bytes + ple.norm_key.bytes + ple.norm_conv.bytes
-                + ple.weight_scale.bytes + ple.layer_multipliers.bytes
+                + ple.weight_scale.as_ref().map(|b| b.bytes).unwrap_or(0)
+                + ple.layer_multipliers.bytes
                 + ple.ngram_heads_offsets.bytes + ple.ngram_heads_vocab_sizes.bytes) as u64;
             if ple.ngram_table.is_vram() {
                 fixed_bytes += ple.ngram_table.bytes() as u64;
@@ -922,80 +1041,173 @@ impl LayerWeights {
         fixed_bytes += (router_weight.bytes + shared.gate_up_proj.bytes
             + shared.down_proj.bytes + shared_gate.bytes) as u64;
 
-        let mut experts = Vec::with_capacity(qc.num_experts);
-        let mut gp_ptrs = Vec::with_capacity(qc.num_experts);
-        let mut gs_ptrs = Vec::with_capacity(qc.num_experts);
-        let mut up_ptrs = Vec::with_capacity(qc.num_experts);
-        let mut us_ptrs = Vec::with_capacity(qc.num_experts);
-        let mut dp_ptrs = Vec::with_capacity(qc.num_experts);
-        let mut ds_ptrs = Vec::with_capacity(qc.num_experts);
+        let bf16_gu_name = format!("{}.experts.gate_up_proj", mp);
+        let bf16_dn_name = format!("{}.experts.down_proj", mp);
+        let mlp = if shards.has(&bf16_gu_name) && shards.has(&bf16_dn_name) {
+            // Agnes-3.1-Flash native BF16 fused 3D routed experts:
+            // gate_up_proj [E, 2*inter, hidden] BF16, down_proj [E, hidden, inter] BF16.
+            let dummy = || DeviceBuf::alloc_zeroed(dev, 16);
+            let d_expert_hist = DeviceBuf::alloc_zeroed(dev, qc.num_experts * 4)?;
+            if agnes_moe_int8_enabled() {
+                let n_gu = qc.num_experts * 2 * qc.moe_intermediate_size;
+                let k_gu = qc.hidden_size;
+                let n_dn = qc.num_experts * qc.hidden_size;
+                let k_dn = qc.moe_intermediate_size;
+                let quant_drop = |name: &str, n: usize, k: usize, op: &str| -> Result<(DeviceBuf, DeviceBuf), String> {
+                    let w_bf16 = load_bf16_buf(shards, dev, name)?;
+                    let q = DeviceBuf::alloc(dev, n * k)?;
+                    let s = DeviceBuf::alloc(dev, n * (k / 128) * 2)?;
+                    check(
+                        unsafe {
+                            breadgin_kernels::breadgin_qgdn_quant_i8(
+                                w_bf16.as_ptr(),
+                                q.as_mut_ptr(),
+                                s.as_mut_ptr(),
+                                n as i32,
+                                k as i32,
+                            )
+                        },
+                        op,
+                    )?;
+                    sync_device()?;
+                    drop(w_bf16);
+                    Ok((q, s))
+                };
+                let (gu_i8, gu_s) = quant_drop(&bf16_gu_name, n_gu, k_gu, "agnes_moe_quant_gu")?;
+                let (dn_i8, dn_s) = quant_drop(&bf16_dn_name, n_dn, k_dn, "agnes_moe_quant_dn")?;
+                let tot = (gu_i8.bytes + gu_s.bytes + dn_i8.bytes + dn_s.bytes) as u64;
+                expert_bytes += tot;
+                let single_expert_bytes = tot / qc.num_experts.max(1) as u64;
+                MlpWeights::Moe(MoeWeights {
+                    router_weight,
+                    router_bias: None,
+                    shared_gate: Some(shared_gate),
+                    shared,
+                    experts: Vec::new(),
+                    bf16_gate_up: None,
+                    bf16_down: None,
+                    bf16_gate_up_i8: Some(gu_i8),
+                    bf16_gate_up_s: Some(gu_s),
+                    bf16_down_i8: Some(dn_i8),
+                    bf16_down_s: Some(dn_s),
+                    d_gate_p_ptrs: dummy()?,
+                    d_gate_s_ptrs: dummy()?,
+                    d_up_p_ptrs: dummy()?,
+                    d_up_s_ptrs: dummy()?,
+                    d_down_p_ptrs: dummy()?,
+                    d_down_s_ptrs: dummy()?,
+                    d_expert_hist,
+                    single_expert_bytes,
+                })
+            } else {
+                let gu = load_bf16_buf(shards, dev, &bf16_gu_name)?;
+                let dn = load_bf16_buf(shards, dev, &bf16_dn_name)?;
+                expert_bytes += (gu.bytes + dn.bytes) as u64;
+                let single_expert_bytes = ((gu.bytes + dn.bytes) / qc.num_experts.max(1)) as u64;
+                MlpWeights::Moe(MoeWeights {
+                    router_weight,
+                    router_bias: None,
+                    shared_gate: Some(shared_gate),
+                    shared,
+                    experts: Vec::new(),
+                    bf16_gate_up: Some(gu),
+                    bf16_down: Some(dn),
+                    bf16_gate_up_i8: None,
+                    bf16_gate_up_s: None,
+                    bf16_down_i8: None,
+                    bf16_down_s: None,
+                    d_gate_p_ptrs: dummy()?,
+                    d_gate_s_ptrs: dummy()?,
+                    d_up_p_ptrs: dummy()?,
+                    d_up_s_ptrs: dummy()?,
+                    d_down_p_ptrs: dummy()?,
+                    d_down_s_ptrs: dummy()?,
+                    d_expert_hist,
+                    single_expert_bytes,
+                })
+            }
+        } else {
+            let mut experts = Vec::with_capacity(qc.num_experts);
+            let mut gp_ptrs = Vec::with_capacity(qc.num_experts);
+            let mut gs_ptrs = Vec::with_capacity(qc.num_experts);
+            let mut up_ptrs = Vec::with_capacity(qc.num_experts);
+            let mut us_ptrs = Vec::with_capacity(qc.num_experts);
+            let mut dp_ptrs = Vec::with_capacity(qc.num_experts);
+            let mut ds_ptrs = Vec::with_capacity(qc.num_experts);
 
-        let max_p_bytes = (qc.hidden_size * qc.moe_intermediate_size) / 2;
-        let max_s_bytes = (qc.hidden_size.max(qc.moe_intermediate_size))
-            * (qc.hidden_size.max(qc.moe_intermediate_size) / 128) * 2;
-        let tmp_p = DeviceBuf::alloc(dev, max_p_bytes)?;
-        let tmp_s = DeviceBuf::alloc(dev, max_s_bytes)?;
+            let max_p_bytes = (qc.hidden_size * qc.moe_intermediate_size) / 2;
+            let max_s_bytes = (qc.hidden_size.max(qc.moe_intermediate_size))
+                * (qc.hidden_size.max(qc.moe_intermediate_size) / 128) * 2;
+            let tmp_p = DeviceBuf::alloc(dev, max_p_bytes)?;
+            let tmp_s = DeviceBuf::alloc(dev, max_s_bytes)?;
 
-        for e in 0..qc.num_experts {
-            let ep = format!("{}.experts.{}", mp, e);
-            // Real checkpoint layout: per-expert gate/up/down, packed I32 [N, K/8],
-            // scale BF16 [N, K/128], shape I64 [2]. Marlin constraints N%16==0,
-            // K%128==0 hold for N,K in {512, 2048}.
-            let (gate_packed, gate_scale) = load_marlin_w4(
-                shards, dev,
-                &format!("{}.gate_proj.weight_packed", ep),
-                &format!("{}.gate_proj.weight_scale", ep),
-                qc.moe_intermediate_size, qc.hidden_size, &tmp_p, &tmp_s,
-            )?;
-            let (up_packed, up_scale) = load_marlin_w4(
-                shards, dev,
-                &format!("{}.up_proj.weight_packed", ep),
-                &format!("{}.up_proj.weight_scale", ep),
-                qc.moe_intermediate_size, qc.hidden_size, &tmp_p, &tmp_s,
-            )?;
-            let (down_packed, down_scale) = load_marlin_w4(
-                shards, dev,
-                &format!("{}.down_proj.weight_packed", ep),
-                &format!("{}.down_proj.weight_scale", ep),
-                qc.hidden_size, qc.moe_intermediate_size, &tmp_p, &tmp_s,
-            )?;
-            let ew = W4ExpertWeights {
-                gate_packed, gate_scale, up_packed, up_scale, down_packed, down_scale,
-            };
-            gp_ptrs.push(ew.gate_packed.as_ptr());
-            gs_ptrs.push(ew.gate_scale.as_ptr());
-            up_ptrs.push(ew.up_packed.as_ptr());
-            us_ptrs.push(ew.up_scale.as_ptr());
-            dp_ptrs.push(ew.down_packed.as_ptr());
-            ds_ptrs.push(ew.down_scale.as_ptr());
-            expert_bytes += ew.byte_size();
-            experts.push(ew);
-        }
-        sync_device()?;
-        let single_expert_bytes = experts.first().map(|e| e.byte_size()).unwrap_or(0);
-        let d_gate_p_ptrs = DeviceBuf::from_ptrs(dev, &gp_ptrs)?;
-        let d_gate_s_ptrs = DeviceBuf::from_ptrs(dev, &gs_ptrs)?;
-        let d_up_p_ptrs = DeviceBuf::from_ptrs(dev, &up_ptrs)?;
-        let d_up_s_ptrs = DeviceBuf::from_ptrs(dev, &us_ptrs)?;
-        let d_down_p_ptrs = DeviceBuf::from_ptrs(dev, &dp_ptrs)?;
-        let d_down_s_ptrs = DeviceBuf::from_ptrs(dev, &ds_ptrs)?;
-        let d_expert_hist = DeviceBuf::alloc_zeroed(dev, qc.num_experts * 4)?;
+            for e in 0..qc.num_experts {
+                let ep = format!("{}.experts.{}", mp, e);
+                // Real checkpoint layout: per-expert gate/up/down, packed I32 [N, K/8],
+                // scale BF16 [N, K/128], shape I64 [2]. Marlin constraints N%16==0,
+                // K%128==0 hold for N,K in {512, 2048}.
+                let (gate_packed, gate_scale) = load_marlin_w4(
+                    shards, dev,
+                    &format!("{}.gate_proj.weight_packed", ep),
+                    &format!("{}.gate_proj.weight_scale", ep),
+                    qc.moe_intermediate_size, qc.hidden_size, &tmp_p, &tmp_s,
+                )?;
+                let (up_packed, up_scale) = load_marlin_w4(
+                    shards, dev,
+                    &format!("{}.up_proj.weight_packed", ep),
+                    &format!("{}.up_proj.weight_scale", ep),
+                    qc.moe_intermediate_size, qc.hidden_size, &tmp_p, &tmp_s,
+                )?;
+                let (down_packed, down_scale) = load_marlin_w4(
+                    shards, dev,
+                    &format!("{}.down_proj.weight_packed", ep),
+                    &format!("{}.down_proj.weight_scale", ep),
+                    qc.hidden_size, qc.moe_intermediate_size, &tmp_p, &tmp_s,
+                )?;
+                let ew = W4ExpertWeights {
+                    gate_packed, gate_scale, up_packed, up_scale, down_packed, down_scale,
+                };
+                gp_ptrs.push(ew.gate_packed.as_ptr());
+                gs_ptrs.push(ew.gate_scale.as_ptr());
+                up_ptrs.push(ew.up_packed.as_ptr());
+                us_ptrs.push(ew.up_scale.as_ptr());
+                dp_ptrs.push(ew.down_packed.as_ptr());
+                ds_ptrs.push(ew.down_scale.as_ptr());
+                expert_bytes += ew.byte_size();
+                experts.push(ew);
+            }
+            sync_device()?;
+            let single_expert_bytes = experts.first().map(|e| e.byte_size()).unwrap_or(0);
+            let d_gate_p_ptrs = DeviceBuf::from_ptrs(dev, &gp_ptrs)?;
+            let d_gate_s_ptrs = DeviceBuf::from_ptrs(dev, &gs_ptrs)?;
+            let d_up_p_ptrs = DeviceBuf::from_ptrs(dev, &up_ptrs)?;
+            let d_up_s_ptrs = DeviceBuf::from_ptrs(dev, &us_ptrs)?;
+            let d_down_p_ptrs = DeviceBuf::from_ptrs(dev, &dp_ptrs)?;
+            let d_down_s_ptrs = DeviceBuf::from_ptrs(dev, &ds_ptrs)?;
+            let d_expert_hist = DeviceBuf::alloc_zeroed(dev, qc.num_experts * 4)?;
 
-        let mlp = MlpWeights::Moe(MoeWeights {
-            router_weight,
-            router_bias: None, // qwen4 router has no e_score_correction_bias
-            shared_gate: Some(shared_gate),
-            shared,
-            experts,
-            d_gate_p_ptrs,
-            d_gate_s_ptrs,
-            d_up_p_ptrs,
-            d_up_s_ptrs,
-            d_down_p_ptrs,
-            d_down_s_ptrs,
-            d_expert_hist,
-            single_expert_bytes,
-        });
+            MlpWeights::Moe(MoeWeights {
+                router_weight,
+                router_bias: None, // qwen4 router has no e_score_correction_bias
+                shared_gate: Some(shared_gate),
+                shared,
+                experts,
+                bf16_gate_up: None,
+                bf16_down: None,
+                bf16_gate_up_i8: None,
+                bf16_gate_up_s: None,
+                bf16_down_i8: None,
+                bf16_down_s: None,
+                d_gate_p_ptrs,
+                d_gate_s_ptrs,
+                d_up_p_ptrs,
+                d_up_s_ptrs,
+                d_down_p_ptrs,
+                d_down_s_ptrs,
+                d_expert_hist,
+                single_expert_bytes,
+            })
+        };
         let _ = tc;
         let _ = hc_w;
 
@@ -2075,12 +2287,13 @@ impl BreadginEngine {
         Self::load_4gpu_with_options(model_dir, dflash2_dir, true, max_chunk_tokens, max_seq_len)
     }
 
-    pub fn load_4gpu_with_options(
+    pub fn load_2gpu_agnes_with_options(
         model_dir: &Path,
         dflash2_dir: Option<&Path>,
         enable_vision: bool,
         max_chunk_tokens: usize,
         max_seq_len: usize,
+        devs: [i32; 2],
     ) -> Result<Self, String> {
         Self::load_with_splits(
             model_dir,
@@ -2088,7 +2301,36 @@ impl BreadginEngine {
             enable_vision,
             max_chunk_tokens,
             max_seq_len,
-            &DEFAULT_SPLITS_4GPU,
+            &DEFAULT_SPLITS_AGNES_2GPU,
+            &devs,
+            2,
+            "2-GPU Agnes PP2",
+            "2-GPU PP2",
+            "2-GPU PP2",
+        )
+    }
+
+    pub fn load_4gpu_with_options(
+        model_dir: &Path,
+        dflash2_dir: Option<&Path>,
+        enable_vision: bool,
+        max_chunk_tokens: usize,
+        max_seq_len: usize,
+    ) -> Result<Self, String> {
+        let (cfg_probe, fam_probe) = crate::models::load_family_config(model_dir)?;
+        let tc_probe = fam_probe.engine_text_config(&cfg_probe)?;
+        let splits: &[(usize, usize)] = if fam_probe.id() == "qwen4" && tc_probe.num_hidden_layers == 48 {
+            &DEFAULT_SPLITS_AGNES_4GPU
+        } else {
+            &DEFAULT_SPLITS_4GPU
+        };
+        Self::load_with_splits(
+            model_dir,
+            dflash2_dir,
+            enable_vision,
+            max_chunk_tokens,
+            max_seq_len,
+            splits,
             &[0, 1, 2, 3],
             4,
             "4 SM80 GPUs",
@@ -2290,9 +2532,9 @@ impl BreadginEngine {
                 (None, None, None, None)
             };
 
-            // Family-specific top-level tensors (qwen4: hyper_connection_mixer)
-            // ride along with the embed/head stage.
-            let top_level_extras = if include_embed {
+            // Family-specific top-level tensors (qwen4/agnes: hyper_connection_mixer)
+            // live on the head stage (which is also stage 0 in 1-GPU mode).
+            let top_level_extras = if include_head {
                 let extras = family.load_top_level_extras(&shards, dev)?;
                 fixed_bytes += extras.iter().map(|(_, b)| b.bytes as u64).sum::<u64>();
                 extras
@@ -2730,18 +2972,12 @@ impl BreadginEngine {
         let d_i = tc.hidden_size as i32;
         let h_i = tc.hc_mult as i32;
 
-        // Non-GLM families dispatch to their own stage body. Qwen4 is a
-        // single-GPU single-stage model: the qwen4 body owns embedding,
-        // layers, and head end-to-end.
+        // Non-GLM families dispatch to their own stage body (supports both 1-GPU DP1 and 4-GPU PP4).
         if st.family_id != "glm5" {
-            if !is_first_stage || !is_last_stage {
-                return Err(format!(
-                    "{} forward requires a single-stage (1-GPU) pipeline",
-                    st.family_id
-                ));
-            }
             return crate::qwen4_forward::run_qwen4_stage_body_raw(
                 st,
+                is_first_stage,
+                is_last_stage,
                 stage_states,
                 tc,
                 s,
@@ -3261,30 +3497,28 @@ impl BreadginEngine {
             // cos/sin tables for absolute positions past..past+s.
             if st.family_id == "qwen4" {
                 if let Some(q4) = st.scratch.qwen4.as_ref() {
-                    let n_layers = st.layers.len();
-                    if let LayerState::Qwen4Ple(p) = &mut cache.stage_states[stage_idx][n_layers] {
-                        let eos = tc.eos_token_id.first().copied().unwrap_or(0);
-                        let (staging, _) = crate::qwen4_forward::build_ple_token_staging(
-                            tokens,
-                            past_len,
-                            &p.prev_host,
-                            p.toks_since_eos,
-                            eos,
-                        );
-                        if std::env::var("BREADGIN_Q4_DEBUG_PLE").is_ok() {
-                            eprintln!("[ple-debug] past={past_len} prev_host={:?} since_eos={} tokens={:?} staging={:?}",
-                                p.prev_host, p.toks_since_eos, tokens, staging);
-                        }
-                        let sb: &[u8] = unsafe {
-                            std::slice::from_raw_parts(staging.as_ptr() as *const u8, staging.len() * 4)
-                        };
-                        q4.ple_toks.copy_from_host_async(sb)?;
-                        // Speculative passes leave the host mirror at the
-                        // committed prefix (the verify block's tokens are only
-                        // folded in by step_dflash2_greedy after acceptance —
-                        // deferred commit, mirroring the device conv hist).
-                        if !speculative_mode {
-                            crate::qwen4_forward::update_ple_host(p, tokens, eos);
+                    if st.layers.iter().any(|l| l.qwen4_ple.is_some()) {
+                        let n_layers = st.layers.len();
+                        if let LayerState::Qwen4Ple(p) = &mut cache.stage_states[stage_idx][n_layers] {
+                            let eos = tc.eos_token_id.first().copied().unwrap_or(0);
+                            let (staging, _) = crate::qwen4_forward::build_ple_token_staging(
+                                tokens,
+                                past_len,
+                                &p.prev_host,
+                                p.toks_since_eos,
+                                eos,
+                            );
+                            if std::env::var("BREADGIN_Q4_DEBUG_PLE").is_ok() {
+                                eprintln!("[ple-debug] past={past_len} prev_host={:?} since_eos={} tokens={:?} staging={:?}",
+                                    p.prev_host, p.toks_since_eos, tokens, staging);
+                            }
+                            let sb: &[u8] = unsafe {
+                                std::slice::from_raw_parts(staging.as_ptr() as *const u8, staging.len() * 4)
+                            };
+                            q4.ple_toks.copy_from_host_async(sb)?;
+                            if !speculative_mode {
+                                crate::qwen4_forward::update_ple_host(p, tokens, eos);
+                            }
                         }
                     }
                     let (cos, sin) =
@@ -3923,17 +4157,29 @@ impl BreadginEngine {
         if self.family.id() != "qwen4" {
             return Err("mtp drafter is qwen4-only".to_string());
         }
-        let st = self.stages.first().ok_or("no stages")?;
-        let embed = st.embed_tokens.as_ref().ok_or("stage embed_tokens missing")?;
-        let lm_head = st.lm_head.as_ref().ok_or("stage lm_head missing")?;
-        let drafter = MtpDrafter::load(
-            model_dir,
-            st.dev,
-            &self.config.text_config,
-            max_seq,
-            embed,
-            lm_head,
-        )?;
+        let last_st = self.stages.last().ok_or("no stages")?;
+        let lm_head = last_st.lm_head.as_ref().ok_or("last stage lm_head missing")?;
+        let drafter = if self.stages.len() == 1 {
+            let embed = last_st.embed_tokens.as_ref().ok_or("stage embed_tokens missing")?;
+            MtpDrafter::load(
+                model_dir,
+                last_st.dev,
+                &self.config.text_config,
+                max_seq,
+                embed,
+                lm_head,
+            )?
+        } else {
+            // Multi-stage PP2/PP4 (Agnes-3.1-Flash): MTP runs on last_st.dev alongside lm_head & streams_a,
+            // owning a local copy of embed_tokens (~600 MB) since P2P is disabled.
+            MtpDrafter::load_owned_embed(
+                model_dir,
+                last_st.dev,
+                &self.config.text_config,
+                max_seq,
+                lm_head,
+            )?
+        };
         self.mtp = Some(drafter);
         Ok(())
     }

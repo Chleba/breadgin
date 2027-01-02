@@ -16,7 +16,7 @@ use crate::dflash2::{DFlash2Cache, DFlash2Model, DFlash2Snapshot};
 // minimal here: re-export + one Option field on GenerateOutput).
 pub use crate::nemochonk::jepa_replay::JepaCompletionLabel;
 use crate::mtp::{MtpDrafter, MtpSlotState};
-use crate::qwen4_forward::extract_qwen4_jepa_spans_on_stage;
+use crate::qwen4_forward::{extract_qwen4_jepa_spans_on_stage, run_qwen4_jepa_stage, Qwen4JepaStageOut, QWEN4_JEPA_MID_LAYER};
 use crate::qwen4_lora::{ParsedQwen4Adapter, Qwen4LoraState, Qwen4LoraStatus};
 use crate::model::{
     sample_token_with_params, AttnWeights, BatchSlice, DsaLayerState, GdnLayerState, BreadginEngine,
@@ -341,6 +341,14 @@ enum StageMsg {
         spans: Vec<(usize, usize)>,
         max_chunk: usize,
         reply: SyncSender<Result<(Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<usize>), String>>,
+    },
+    RunQwen4JepaStage {
+        tokens: Vec<i32>,
+        in_streams: Option<Vec<Vec<u8>>>,
+        spans: Vec<(usize, usize)>,
+        max_chunk: usize,
+        tap_layer: usize,
+        reply: SyncSender<Result<Qwen4JepaStageOut, String>>,
     },
     Shutdown,
 }
@@ -798,6 +806,7 @@ pub struct PipelineEngine {
     pub mtp_k: usize,
     stage0_tx: SyncSender<StageMsg>,
     stage3_tx: SyncSender<StageMsg>,
+    stage_txs: Vec<SyncSender<StageMsg>>,
     pool: Arc<SlotPool>,
     active_requests: Arc<AtomicUsize>,
     next_aux_seq: AtomicU64,
@@ -1362,6 +1371,7 @@ impl PipelineEngine {
             mtp_k: 2,
             stage0_tx,
             stage3_tx,
+            stage_txs,
             pool: Arc::new(SlotPool::new(num_slots)),
             active_requests,
             next_aux_seq: AtomicU64::new(1),
@@ -1420,53 +1430,100 @@ impl PipelineEngine {
         Ok(())
     }
 
-    /// Hot-load a parsed Qwen4 BF16 QSA + Shared-Expert LoRA adapter in-place and invalidate KV caches.
+    /// Hot-load a parsed Qwen4/Agnes BF16 LoRA adapter across all stages and invalidate KV caches.
     pub fn load_qwen4_lora(&self, adapter: Arc<ParsedQwen4Adapter>) -> Result<Qwen4LoraStatus, String> {
         if self.family_id != "qwen4" {
-            return Err("load_qwen4_lora is only supported for Qwen4 pipelines".to_string());
+            return Err("load_qwen4_lora is only supported for Qwen4/Agnes pipelines".to_string());
         }
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.stage0_tx
-            .send(StageMsg::LoadQwen4Lora { adapter, reply: tx })
-            .map_err(|_| "pipeline closed".to_string())?;
-        let status = rx.recv().map_err(|_| "load_qwen4_lora reply dropped".to_string())??;
+        let mut last_status = Qwen4LoraStatus::default();
+        let mut total_ms = 0.0f64;
+        for st_tx in &self.stage_txs {
+            let (tx, rx) = mpsc::sync_channel(1);
+            st_tx
+                .send(StageMsg::LoadQwen4Lora { adapter: Arc::clone(&adapter), reply: tx })
+                .map_err(|_| "pipeline closed".to_string())?;
+            let st = rx.recv().map_err(|_| "load_qwen4_lora reply dropped".to_string())??;
+            total_ms += st.load_ms;
+            last_status = st;
+        }
+        last_status.load_ms = total_ms;
         self.pool.invalidate_all_caches();
-        Ok(status)
+        Ok(last_status)
     }
 
-    /// Restore untouched base Qwen4 BF16 QSA + Shared-Expert weights and invalidate KV caches.
+    /// Restore untouched base Qwen4/Agnes BF16 weights across all stages and invalidate KV caches.
     pub fn unload_qwen4_lora(&self) -> Result<Qwen4LoraStatus, String> {
         if self.family_id != "qwen4" {
-            return Err("unload_qwen4_lora is only supported for Qwen4 pipelines".to_string());
+            return Err("unload_qwen4_lora is only supported for Qwen4/Agnes pipelines".to_string());
         }
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.stage0_tx
-            .send(StageMsg::UnloadQwen4Lora { reply: tx })
-            .map_err(|_| "pipeline closed".to_string())?;
-        let status = rx.recv().map_err(|_| "unload_qwen4_lora reply dropped".to_string())??;
+        let mut last_status = Qwen4LoraStatus::default();
+        for st_tx in &self.stage_txs {
+            let (tx, rx) = mpsc::sync_channel(1);
+            st_tx
+                .send(StageMsg::UnloadQwen4Lora { reply: tx })
+                .map_err(|_| "pipeline closed".to_string())?;
+            last_status = rx.recv().map_err(|_| "unload_qwen4_lora reply dropped".to_string())??;
+        }
         self.pool.invalidate_all_caches();
-        Ok(status)
+        Ok(last_status)
     }
 
-    /// Extract Qwen4 Layer-23 (`z_mid`) + Layer-39 (`z_fin`) mean-pooled FP32 latents across spans.
+    /// Extract Qwen4/Agnes Layer-23 (`z_mid`) + Final (`z_fin`) mean-pooled FP32 latents across spans
+    /// (supports both 1-stage DP1 and multi-stage PP4 pipelines).
     pub fn extract_qwen4_jepa(
         &self,
         tokens: Vec<i32>,
         spans: Vec<(usize, usize)>,
     ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<usize>), String> {
         if self.family_id != "qwen4" {
-            return Err("extract_qwen4_jepa is only supported for Qwen4 pipelines".to_string());
+            return Err("extract_qwen4_jepa is only supported for Qwen4/Agnes pipelines".to_string());
         }
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.stage0_tx
-            .send(StageMsg::ExtractQwen4Jepa {
-                tokens,
-                spans,
-                max_chunk: self.max_chunk_tokens,
-                reply: tx,
-            })
-            .map_err(|_| "pipeline closed".to_string())?;
-        rx.recv().map_err(|_| "extract_qwen4_jepa reply dropped".to_string())?
+        if self.stage_txs.len() == 1 {
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.stage0_tx
+                .send(StageMsg::ExtractQwen4Jepa {
+                    tokens,
+                    spans,
+                    max_chunk: self.max_chunk_tokens,
+                    reply: tx,
+                })
+                .map_err(|_| "pipeline closed".to_string())?;
+            return rx.recv().map_err(|_| "extract_qwen4_jepa reply dropped".to_string())?;
+        }
+        let mut streams: Option<Vec<Vec<u8>>> = None;
+        let mut mid_res: Option<(Vec<Vec<f64>>, Vec<usize>)> = None;
+        let mut fin_res: Option<(Vec<Vec<f64>>, Vec<usize>)> = None;
+        for st_tx in &self.stage_txs {
+            let (tx, rx) = mpsc::sync_channel(1);
+            st_tx
+                .send(StageMsg::RunQwen4JepaStage {
+                    tokens: tokens.clone(),
+                    in_streams: streams.take(),
+                    spans: spans.clone(),
+                    max_chunk: self.max_chunk_tokens,
+                    tap_layer: QWEN4_JEPA_MID_LAYER,
+                    reply: tx,
+                })
+                .map_err(|_| "pipeline closed".to_string())?;
+            let out = rx.recv().map_err(|_| "run_qwen4_jepa_stage reply dropped".to_string())??;
+            streams = Some(out.out_streams);
+            if out.mid_sums.is_some() {
+                mid_res = out.mid_sums;
+            }
+            if out.fin_sums.is_some() {
+                fin_res = out.fin_sums;
+            }
+        }
+        let (sums_mid, counts) = mid_res.ok_or("extract_qwen4_jepa: mid tap layer not found on any stage")?;
+        let (sums_fin, _) = fin_res.ok_or("extract_qwen4_jepa: final stage missing")?;
+        let mut out_mid = Vec::with_capacity(spans.len());
+        let mut out_fin = Vec::with_capacity(spans.len());
+        for si in 0..spans.len() {
+            let denom = counts[si].max(1) as f64;
+            out_mid.push(sums_mid[si].iter().map(|&v| (v / denom) as f32).collect());
+            out_fin.push(sums_fin[si].iter().map(|&v| (v / denom) as f32).collect());
+        }
+        Ok((out_mid, out_fin, counts))
     }
 
     pub fn acquire_slot(&self) -> SlotLease {
@@ -3240,6 +3297,20 @@ fn stage_worker_loop(
                 let res = extract_qwen4_jepa_spans_on_stage(&st, &tc, max_chunk, &tokens, &spans);
                 let _ = reply.send(res);
             }
+            StageMsg::RunQwen4JepaStage { tokens, in_streams, spans, max_chunk, tap_layer, reply } => {
+                let res = run_qwen4_jepa_stage(
+                    &st,
+                    is_first,
+                    is_last,
+                    &tc,
+                    max_chunk,
+                    &tokens,
+                    in_streams.as_deref(),
+                    &spans,
+                    tap_layer,
+                );
+                let _ = reply.send(res);
+            }
             StageMsg::Shutdown => {
                 if let Some(ref xl) = xfer_link {
                     let _ = xl.tx.send(None);
@@ -3852,40 +3923,54 @@ fn stage_worker_loop(
                     if st.family_id == "qwen4" {
                         let sid0 = job.slot_id;
                         if let Some(q4) = st.scratch.qwen4.as_ref() {
-                            let n_layers = st.layers.len();
-                            if let LayerState::Qwen4Ple(p) = &mut slot_states[sid0][n_layers] {
-                                let eos = tc.eos_token_id.first().copied().unwrap_or(0);
-                                let (staging, _) = crate::qwen4_forward::build_ple_token_staging(
-                                    &job.tokens,
-                                    job.past_len,
-                                    &p.prev_host,
-                                    p.toks_since_eos,
-                                    eos,
-                                );
-                                let sb: &[u8] = unsafe {
-                                    std::slice::from_raw_parts(staging.as_ptr() as *const u8, staging.len() * 4)
-                                };
-                                q4.ple_toks.copy_from_host_async(sb)?;
-                                // Speculative verify passes leave the host mirror
-                                // at the committed prefix (the verify block's
-                                // tokens are only folded in at acceptance time —
-                                // deferred commit, mirroring the device conv
-                                // hist).
-                                if !job.speculative_mode {
-                                    crate::qwen4_forward::update_ple_host(p, &job.tokens, eos);
+                            let has_ple = st.layers.iter().any(|l| l.qwen4_ple.is_some());
+                            if has_ple {
+                                let n_layers = st.layers.len();
+                                if let LayerState::Qwen4Ple(p) = &mut slot_states[sid0][n_layers] {
+                                    let eos = tc.eos_token_id.first().copied().unwrap_or(0);
+                                    let (staging, _) = crate::qwen4_forward::build_ple_token_staging(
+                                        &job.tokens,
+                                        job.past_len,
+                                        &p.prev_host,
+                                        p.toks_since_eos,
+                                        eos,
+                                    );
+                                    if staging.len() <= 24 {
+                                        check(
+                                            unsafe {
+                                                breadgin_kernels::breadgin_write_ple_toks_small(
+                                                    q4.ple_toks.as_i32_mut_ptr(),
+                                                    staging.len() as i32,
+                                                    staging.as_ptr(),
+                                                )
+                                            },
+                                            "pipe_write_ple_toks_small",
+                                        )?;
+                                    } else {
+                                        let sb: &[u8] = unsafe {
+                                            std::slice::from_raw_parts(staging.as_ptr() as *const u8, staging.len() * 4)
+                                        };
+                                        q4.ple_toks.copy_from_host_async(sb)?;
+                                    }
+                                    if !job.speculative_mode {
+                                        crate::qwen4_forward::update_ple_host(p, &job.tokens, eos);
+                                    }
                                 }
                             }
-                            let (cos, sin) = crate::qwen4_forward::qsa_rope_tables(
-                                job.s,
-                                job.past_len,
-                                st.qwen4_rope_theta,
-                            );
-                            let (cb, sb2) = unsafe { (
-                                std::slice::from_raw_parts(cos.as_ptr() as *const u8, cos.len() * 4),
-                                std::slice::from_raw_parts(sin.as_ptr() as *const u8, sin.len() * 4),
-                            ) };
-                            q4.qsa_cos.copy_from_host_async(cb)?;
-                            q4.qsa_sin.copy_from_host_async(sb2)?;
+                            // Zero-sync on-GPU QSA RoPE table computation (replaces pageable host Vec H2D copy
+                            // that stalled host threads across all PP2/PP4 stages on every decode token!).
+                            check(
+                                unsafe {
+                                    breadgin_kernels::breadgin_qsa_rope_tables_gpu(
+                                        st.scratch.d_step_params.as_i32_ptr(),
+                                        q4.qsa_cos.as_f32_mut_ptr(),
+                                        q4.qsa_sin.as_f32_mut_ptr(),
+                                        job.s as i32,
+                                        st.qwen4_rope_theta,
+                                    )
+                                },
+                                "pipe_qsa_rope_gpu",
+                            )?;
                         }
                     }
 

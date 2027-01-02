@@ -344,7 +344,7 @@ fn hc_mix_chain(
     // re-baselined by design.
     let hc_int8_on = s <= 8
         && hc.int8.is_some()
-        && std::env::var("BREADGIN_HC_INT8").map_or(false, |v| v == "1");
+        && crate::model::hc_int8_enabled();
     if hc_int8_on {
         let q8 = hc.int8.as_ref().unwrap();
         let has_inj = hc.block_inject.is_some() && inj.is_some();
@@ -496,7 +496,7 @@ fn run_gdn_forward(
     // byte-identically. Decode/verify only (s <= 8); prefill keeps cuBLAS BF16.
     let gdn_int8_on = s <= 8
         && g.int8.is_some()
-        && std::env::var("BREADGIN_GDN_INT8").map_or(false, |v| v == "1");
+        && crate::model::gdn_int8_enabled();
     // BREADGIN_GDN_PROJ_GROUP (decode-perf DP2c): the four in-projection GEMMs
     // in ONE launch (bit-identical per-row math; see breadgin_qgdn_proj_grouped).
     // Default ON (CLI gate: byte-identical output vs the 4-launch path;
@@ -1066,6 +1066,52 @@ fn run_qwen4_moe_forward(
     // deterministic 3x); M4 transformers parity re-validated with GEMV on
     // (max abs 0.0191 @ N=5 / 0.0162 @ N=8 <= 2e-2, argmax 4715 both sides).
     p3_begin!("moe_routed");
+    if let (Some(gu_i8), Some(gu_s), Some(dn_i8), Some(dn_s)) = (
+        &moe.bf16_gate_up_i8,
+        &moe.bf16_gate_up_s,
+        &moe.bf16_down_i8,
+        &moe.bf16_down_s,
+    ) {
+        check(
+            unsafe {
+                breadgin_kernels::breadgin_agnes_moe_i8_gemv(
+                    x.as_ptr(),
+                    sc.moe_topk_idx.as_i32_ptr(),
+                    sc.moe_topk_w.as_f32_ptr(),
+                    gu_i8.as_ptr(),
+                    gu_s.as_ptr(),
+                    dn_i8.as_ptr(),
+                    dn_s.as_ptr(),
+                    sc.moe_inter_f16.as_mut_ptr(),
+                    sc.moe_acc_f32.as_f32_mut_ptr(),
+                    s as i32,
+                    k as i32,
+                    d as i32,
+                    tc.moe_intermediate_size as i32,
+                )
+            },
+            "agnes_moe_i8_gemv",
+        )?;
+    } else if let (Some(bf16_gu), Some(bf16_dn)) = (&moe.bf16_gate_up, &moe.bf16_down) {
+        check(
+            unsafe {
+                breadgin_kernels::breadgin_agnes_moe_bf16_gemv(
+                    x.as_ptr(),
+                    sc.moe_topk_idx.as_i32_ptr(),
+                    sc.moe_topk_w.as_f32_ptr(),
+                    bf16_gu.as_ptr(),
+                    bf16_dn.as_ptr(),
+                    sc.moe_inter_f16.as_mut_ptr(),
+                    sc.moe_acc_f32.as_f32_mut_ptr(),
+                    s as i32,
+                    k as i32,
+                    d as i32,
+                    tc.moe_intermediate_size as i32,
+                )
+            },
+            "agnes_moe_bf16_gemv",
+        )?;
+    } else {
     let moe_gemv = s <= 8
         && std::env::var("BREADGIN_MOE_GEMV").map_or(true, |v| v != "0");
     // Lever 1 (decode-perf campaign): persistent fused MoE decode kernel —
@@ -1162,6 +1208,7 @@ fn run_qwen4_moe_forward(
         "q4_moe_marlin",
     )?;
     }
+    }
     p3_end!();
 
     // Shared expert (BF16 MLP) + sigmoid gate combine (modeling:735-741).
@@ -1224,21 +1271,66 @@ fn run_ple_forward(
     let hpb = 8usize;
     let rd = 128usize;
 
-    check(
-        unsafe {
-            breadgin_kernels::breadgin_qple_hash_gather(
-                q4.ple_toks.as_i32_ptr(),
-                q4.ple_toks.as_i32_ptr().add(s),
-                q4.ple_toks.as_i32_ptr().add(2 * s),
-                ple.layer_multipliers.as_ptr() as *const u64,
-                ple.ngram_heads_vocab_sizes.as_ptr() as *const u64,
-                ple.ngram_heads_offsets.as_ptr() as *const u64,
-                ple.ngram_table.as_ptr(), ple.weight_scale.as_ptr(),
-                q4.ple_emb.as_mut_ptr(), s as i32, n_heads as i32, hpb as i32, rd as i32,
-            )
-        },
-        "q4_ple_hash",
-    )?;
+    if ple.is_i8 {
+        let ws = ple.weight_scale.as_ref().ok_or("agnes: INT8 PLE missing row scales")?;
+        check(
+            unsafe {
+                breadgin_kernels::breadgin_qple_hash_gather_i8(
+                    q4.ple_toks.as_i32_ptr(),
+                    q4.ple_toks.as_i32_ptr().add(s),
+                    q4.ple_toks.as_i32_ptr().add(2 * s),
+                    ple.layer_multipliers.as_ptr() as *const u64,
+                    ple.ngram_heads_vocab_sizes.as_ptr() as *const u64,
+                    ple.ngram_heads_offsets.as_ptr() as *const u64,
+                    ple.ngram_table.as_ptr(),
+                    ws.as_ptr(),
+                    q4.ple_emb.as_mut_ptr(),
+                    s as i32,
+                    n_heads as i32,
+                    hpb as i32,
+                    rd as i32,
+                )
+            },
+            "agnes_ple_hash_i8",
+        )?;
+    } else if ple.is_bf16 {
+        check(
+            unsafe {
+                breadgin_kernels::breadgin_qple_hash_gather_bf16(
+                    q4.ple_toks.as_i32_ptr(),
+                    q4.ple_toks.as_i32_ptr().add(s),
+                    q4.ple_toks.as_i32_ptr().add(2 * s),
+                    ple.layer_multipliers.as_ptr() as *const u64,
+                    ple.ngram_heads_vocab_sizes.as_ptr() as *const u64,
+                    ple.ngram_heads_offsets.as_ptr() as *const u64,
+                    ple.ngram_table.as_ptr(),
+                    q4.ple_emb.as_mut_ptr(),
+                    s as i32,
+                    n_heads as i32,
+                    hpb as i32,
+                    rd as i32,
+                )
+            },
+            "agnes_ple_hash_bf16",
+        )?;
+    } else {
+        let ws = ple.weight_scale.as_ref().ok_or("qwen4: FP8 PLE missing weight_scale")?;
+        check(
+            unsafe {
+                breadgin_kernels::breadgin_qple_hash_gather(
+                    q4.ple_toks.as_i32_ptr(),
+                    q4.ple_toks.as_i32_ptr().add(s),
+                    q4.ple_toks.as_i32_ptr().add(2 * s),
+                    ple.layer_multipliers.as_ptr() as *const u64,
+                    ple.ngram_heads_vocab_sizes.as_ptr() as *const u64,
+                    ple.ngram_heads_offsets.as_ptr() as *const u64,
+                    ple.ngram_table.as_ptr(), ws.as_ptr(),
+                    q4.ple_emb.as_mut_ptr(), s as i32, n_heads as i32, hpb as i32, rd as i32,
+                )
+            },
+            "q4_ple_hash",
+        )?;
+    }
     lin(cublas, &q4.ple_emb, &ple.key_proj, &q4.ple_key, s, hcd, d, "q4_ple_key")?;
     check(
         unsafe { breadgin_kernels::breadgin_qhc_norm(q4.ple_key.as_ptr(), ple.norm_key.as_ptr(), q4.hc_normed.as_mut_ptr(), s as i32, hcd as i32, d as i32, eps) },
@@ -1294,12 +1386,13 @@ fn run_ple_forward(
     Ok(())
 }
 
-/// The qwen4 stage body (single stage). Mirrors `run_stage_body_raw`'s role:
-/// embedding -> layers -> mixer head. `stage_states` holds one Gdn/Qsa state
-/// per layer PLUS one trailing `LayerState::Qwen4Ple` (the layer-1 PLE state).
+/// The qwen4/agnes stage body (supports both 1-GPU DP1 and multi-GPU PP4).
+/// `stage_states` holds one Gdn/Qsa state per layer PLUS one trailing `LayerState::Qwen4Ple`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_qwen4_stage_body_raw(
     st: &StageRunner,
+    is_first_stage: bool,
+    is_last_stage: bool,
     stage_states: &mut [LayerState],
     tc: &TextConfig,
     s: usize,
@@ -1366,18 +1459,21 @@ pub fn run_qwen4_stage_body_raw(
     };
 
     // Embedding + branch-major expansion (hidden.repeat(1,1,hc_count),
-    // modeling:1662) into the hyper stream.
-    p3_begin!("embed");
-    let d_toks = st.d_tokens.as_ref().unwrap();
-    check(
-        unsafe { breadgin_kernels::breadgin_embedding_bf16(st.embed_tokens.as_ref().unwrap().as_ptr(), d_toks.as_i32_ptr(), sc.collapsed.as_mut_ptr(), s_i, d_i) },
-        "q4_embed",
-    )?;
-    check(
-        unsafe { breadgin_kernels::breadgin_mhc_expand_bf16(sc.collapsed.as_ptr(), sc.streams_a.as_mut_ptr(), s_i, hc_i, d_i) },
-        "q4_expand",
-    )?;
-    p3_end!();
+    // modeling:1662) into the hyper stream (stage 0 only; downstream PP stages
+    // receive `sc.streams_a` directly from the previous stage).
+    if is_first_stage {
+        p3_begin!("embed");
+        let d_toks = st.d_tokens.as_ref().unwrap();
+        check(
+            unsafe { breadgin_kernels::breadgin_embedding_bf16(st.embed_tokens.as_ref().unwrap().as_ptr(), d_toks.as_i32_ptr(), sc.collapsed.as_mut_ptr(), s_i, d_i) },
+            "q4_embed",
+        )?;
+        check(
+            unsafe { breadgin_kernels::breadgin_mhc_expand_bf16(sc.collapsed.as_ptr(), sc.streams_a.as_mut_ptr(), s_i, hc_i, d_i) },
+            "q4_expand",
+        )?;
+        p3_end!();
+    }
 
     for (li, lw) in st.layers.iter().enumerate() {
         prof_mark!();
@@ -1510,11 +1606,8 @@ pub fn run_qwen4_stage_body_raw(
         }
     }
 
-    // ---- head: hyper_connection_mixer (use_combine=false) -> lm_head ----
-    // Final mixed hidden goes to `sc.normed` (GLM convention) so the shared
-    // forward_tokens tail (lm_head outside the stage body) works unchanged;
-    // argmax goes to st.d_logits/st.d_argmax_ids (graph-safe fixed addresses,
-    // read back by forward_tokens_greedy).
+    // ---- head: hyper_connection_mixer (use_combine=false) -> lm_head (last stage only) ----
+    if is_last_stage {
     let mixer = qwen4_mixer_weights(st)?;
     p3_begin!("head_mixer");
     hc_mix_chain(st, tc, &mixer, &sc.streams_a, &q4.hc_normed, &q4.hc_low, &q4.hc_mixw, &sc.normed, None, &q4.hc_inv_rms, &q4.hc_part, s)?;
@@ -1568,6 +1661,7 @@ pub fn run_qwen4_stage_body_raw(
             "q4_argmax",
         )?;
         p3_end!();
+    }
     }
     if prof3 {
         st.stream.sync()?;
@@ -1775,6 +1869,8 @@ pub fn extract_qwen4_jepa_spans_on_stage(
         breadgin_kernels::set_stream(st.stream.raw)?;
         run_qwen4_stage_body_raw(
             st,
+            true,
+            true,
             &mut stage_states,
             tc,
             s,
@@ -1845,6 +1941,207 @@ pub fn extract_qwen4_jepa_spans_on_stage(
         out_fin.push(sums_fin[si].iter().map(|&v| (v / denom) as f32).collect());
     }
     Ok((out_mid, out_fin, counts))
+}
+
+/// Result of running one pipeline stage in multi-stage PP4 `/v1/jepa/extract`.
+pub struct Qwen4JepaStageOut {
+    pub out_streams: Vec<Vec<u8>>,
+    pub mid_sums: Option<(Vec<Vec<f64>>, Vec<usize>)>,
+    pub fin_sums: Option<(Vec<Vec<f64>>, Vec<usize>)>,
+}
+
+/// Run one stage (`is_first` / `is_last`) of multi-stage PP4 JEPA extraction over all chunks of `tokens`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_qwen4_jepa_stage(
+    st: &StageRunner,
+    is_first: bool,
+    is_last: bool,
+    tc: &TextConfig,
+    max_chunk_tokens: usize,
+    tokens: &[i32],
+    in_streams: Option<&[Vec<u8>]>,
+    spans: &[(usize, usize)],
+    tap_layer: usize,
+) -> Result<Qwen4JepaStageOut, String> {
+    if st.family_id != "qwen4" {
+        return Err("run_qwen4_jepa_stage requires a Qwen4/Agnes StageRunner".into());
+    }
+    if tokens.is_empty() {
+        return Err("run_qwen4_jepa_stage: empty token sequence".into());
+    }
+    let d = tc.hidden_size;
+    let hcd = tc.hc_mult * d;
+    let n_tok = tokens.len();
+    let max_seq = n_tok.next_multiple_of(64).max(256);
+
+    breadgin_kernels::set_device(st.dev)?;
+    breadgin_kernels::set_stream(st.stream.raw)?;
+
+    let mut stage_states: Vec<LayerState> = Vec::with_capacity(st.layers.len() + 1);
+    for lw in &st.layers {
+        match lw.attn {
+            AttnWeights::Gdn(_) => stage_states.push(LayerState::Gdn(GdnLayerState::new(st.dev, tc)?)),
+            AttnWeights::Qsa(_) => stage_states.push(LayerState::Qsa(QsaLayerState::new(st.dev, max_seq, tc)?)),
+            _ => return Err("q4_jepa_pp: unexpected non-Qwen4 attention kind".into()),
+        }
+    }
+    stage_states.push(LayerState::Qwen4Ple(Qwen4PleState::new(st.dev, tc)?));
+
+    let has_ple = st.layers.iter().any(|l| l.qwen4_ple.is_some());
+    let has_tap = st.layers.iter().any(|l| l.layer_idx == tap_layer);
+    let eos = tc.eos_token_id.first().copied().unwrap_or(0);
+    let max_chunk = max_chunk_tokens.min(n_tok).max(1);
+    let tap_layers = [tap_layer];
+
+    let mut sums_mid: Vec<Vec<f64>> = if has_tap { vec![vec![0.0f64; d]; spans.len()] } else { Vec::new() };
+    let mut cnt_mid: Vec<usize> = if has_tap { vec![0usize; spans.len()] } else { Vec::new() };
+    let mut sums_fin: Vec<Vec<f64>> = if is_last { vec![vec![0.0f64; d]; spans.len()] } else { Vec::new() };
+    let mut cnt_fin: Vec<usize> = if is_last { vec![0usize; spans.len()] } else { Vec::new() };
+
+    let mut raw_mid = if has_tap { vec![0u8; max_chunk * d * 2] } else { Vec::new() };
+    let mut raw_fin = if is_last { vec![0u8; max_chunk * d * 2] } else { Vec::new() };
+    let mut out_streams: Vec<Vec<u8>> = Vec::new();
+
+    let mut pos = 0usize;
+    let mut chunk_idx = 0usize;
+    let mut step_id = 0u64;
+    while pos < n_tok {
+        let s = (n_tok - pos).min(max_chunk);
+        let chunk = &tokens[pos..pos + s];
+
+        if is_first {
+            let d_toks = st.d_tokens.as_ref().ok_or("q4_jepa_pp: d_tokens missing")?;
+            let tok_bytes = unsafe { std::slice::from_raw_parts(chunk.as_ptr() as *const u8, s * 4) };
+            d_toks.copy_from_host_at(0, tok_bytes)?;
+        } else {
+            let buf = in_streams
+                .and_then(|v| v.get(chunk_idx))
+                .ok_or("q4_jepa_pp: missing incoming stream chunk")?;
+            st.scratch.streams_a.copy_from_host_at(0, buf)?;
+        }
+
+        let step_params = [pos as i32, 0i32];
+        let sp_bytes = unsafe { std::slice::from_raw_parts(step_params.as_ptr() as *const u8, 8) };
+        st.scratch.d_step_params.copy_from_host_at(0, sp_bytes)?;
+
+        if has_ple {
+            if let Some(LayerState::Qwen4Ple(ple_st)) = stage_states.last_mut() {
+                let (planar, _) = build_ple_token_staging(chunk, pos, &ple_st.prev_host, ple_st.toks_since_eos, eos);
+                let q4 = st.scratch.qwen4.as_ref().ok_or("q4_jepa_pp: scratch missing")?;
+                let p_bytes = unsafe { std::slice::from_raw_parts(planar.as_ptr() as *const u8, planar.len() * 4) };
+                q4.ple_toks.copy_from_host_at(0, p_bytes)?;
+                update_ple_host(ple_st, chunk, eos);
+            }
+        }
+
+        {
+            let q4 = st.scratch.qwen4.as_ref().ok_or("q4_jepa_pp: scratch missing")?;
+            let (cos, sin) = qsa_rope_tables(s, pos, st.qwen4_rope_theta);
+            let cb = unsafe { std::slice::from_raw_parts(cos.as_ptr() as *const u8, cos.len() * 4) };
+            let sb = unsafe { std::slice::from_raw_parts(sin.as_ptr() as *const u8, sin.len() * 4) };
+            q4.qsa_cos.copy_from_host_at(0, cb)?;
+            q4.qsa_sin.copy_from_host_at(0, sb)?;
+        }
+
+        breadgin_kernels::set_stream(st.stream.raw)?;
+        run_qwen4_stage_body_raw(
+            st,
+            is_first,
+            is_last,
+            &mut stage_states,
+            tc,
+            s,
+            false,
+            None,
+            step_id,
+            Phase::Prefill,
+            if has_tap { Some(&tap_layers) } else { None },
+            has_tap,
+            None,
+        )?;
+        st.stream.sync()?;
+
+        if !is_last {
+            let mut sbuf = vec![0u8; s * hcd * 2];
+            check(
+                unsafe {
+                    breadgin_kernels::breadgin_memcpy_d2h(
+                        sbuf.as_mut_ptr() as *mut c_void,
+                        st.scratch.streams_a.as_ptr(),
+                        sbuf.len(),
+                    )
+                },
+                "q4_jepa_pp_streams_d2h",
+            )?;
+            out_streams.push(sbuf);
+        }
+
+        let c_lo = pos;
+        let c_hi = pos + s;
+        let chunk_bytes = s * d * 2;
+        if has_tap {
+            check(
+                unsafe {
+                    breadgin_kernels::breadgin_memcpy_d2h(
+                        raw_mid.as_mut_ptr() as *mut c_void,
+                        st.scratch.aux_slots[0].as_ptr(),
+                        chunk_bytes,
+                    )
+                },
+                "q4_jepa_pp_mid_d2h",
+            )?;
+            for (si, &(slo, shi)) in spans.iter().enumerate() {
+                let ov_lo = slo.max(c_lo);
+                let ov_hi = shi.min(c_hi);
+                if ov_lo >= ov_hi { continue; }
+                for t in ov_lo..ov_hi {
+                    let base = (t - c_lo) * d * 2;
+                    let sm = &mut sums_mid[si];
+                    for j in 0..d {
+                        let bm = u16::from_le_bytes([raw_mid[base + 2 * j], raw_mid[base + 2 * j + 1]]);
+                        sm[j] += crate::safetensors::bf16_u16_to_f32(bm) as f64;
+                    }
+                    cnt_mid[si] += 1;
+                }
+            }
+        }
+        if is_last {
+            check(
+                unsafe {
+                    breadgin_kernels::breadgin_memcpy_d2h(
+                        raw_fin.as_mut_ptr() as *mut c_void,
+                        st.scratch.normed.as_ptr(),
+                        chunk_bytes,
+                    )
+                },
+                "q4_jepa_pp_fin_d2h",
+            )?;
+            for (si, &(slo, shi)) in spans.iter().enumerate() {
+                let ov_lo = slo.max(c_lo);
+                let ov_hi = shi.min(c_hi);
+                if ov_lo >= ov_hi { continue; }
+                for t in ov_lo..ov_hi {
+                    let base = (t - c_lo) * d * 2;
+                    let sf = &mut sums_fin[si];
+                    for j in 0..d {
+                        let bf = u16::from_le_bytes([raw_fin[base + 2 * j], raw_fin[base + 2 * j + 1]]);
+                        sf[j] += crate::safetensors::bf16_u16_to_f32(bf) as f64;
+                    }
+                    cnt_fin[si] += 1;
+                }
+            }
+        }
+
+        pos = c_hi;
+        chunk_idx += 1;
+        step_id += 1;
+    }
+
+    Ok(Qwen4JepaStageOut {
+        out_streams,
+        mid_sums: if has_tap { Some((sums_mid, cnt_mid)) } else { None },
+        fin_sums: if is_last { Some((sums_fin, cnt_fin)) } else { None },
+    })
 }
 
 /// Convenience wrapper over `extract_qwen4_jepa_spans_on_stage` for direct `BreadginEngine` callers.

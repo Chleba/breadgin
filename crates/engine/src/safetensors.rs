@@ -97,7 +97,11 @@ impl ModelShards {
         for (k, shard) in &index.weight_map {
             if include_embed && k == "model.language_model.embed_tokens.weight" {
                 needed.insert(shard.clone());
-            } else if include_head && (k == "model.language_model.norm.weight" || k == "lm_head.weight") {
+            } else if include_head
+                && (k == "model.language_model.norm.weight"
+                    || k == "lm_head.weight"
+                    || k.starts_with("model.language_model.hyper_connection_mixer."))
+            {
                 needed.insert(shard.clone());
             } else if let Some(rest) = k.strip_prefix("model.language_model.layers.") {
                 if let Some(dot) = rest.find('.') {
@@ -110,6 +114,10 @@ impl ModelShards {
             }
         }
         Self::open(model_dir, Some(&needed))
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.index.weight_map.contains_key(name)
     }
 
     pub fn get_bytes(&self, name: &str) -> Result<(&[u8], &TensorMeta), String> {

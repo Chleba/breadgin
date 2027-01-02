@@ -45,6 +45,9 @@ pub enum Qwen4ParallelTopology {
     Dp1,
     Dp2,
     Dp4,
+    Pp2,
+    Dp2Pp2,
+    Pp4,
 }
 
 impl Qwen4ParallelTopology {
@@ -53,8 +56,11 @@ impl Qwen4ParallelTopology {
             "dp1" | "1" | "single" | "1x1" => Ok(Self::Dp1),
             "dp2" | "2" | "2xdp1" => Ok(Self::Dp2),
             "dp4" | "4" | "4xdp1" => Ok(Self::Dp4),
+            "pp2" | "1xpp2" | "2gpu" => Ok(Self::Pp2),
+            "dp2_pp2" | "dp2-pp2" | "2xpp2" | "pp2x2" => Ok(Self::Dp2Pp2),
+            "pp4" | "4gpu" | "1xpp4" => Ok(Self::Pp4),
             other => Err(format!(
-                "unsupported Qwen4 --parallel '{}' (expected auto, dp1, dp2, or dp4)",
+                "unsupported Qwen4/Agnes --parallel '{}' (expected auto, dp1, dp2, dp4, pp2, dp2_pp2, or pp4)",
                 other
             )),
         }
@@ -65,14 +71,17 @@ impl Qwen4ParallelTopology {
             Self::Dp1 => "dp1",
             Self::Dp2 => "dp2",
             Self::Dp4 => "dp4",
+            Self::Pp2 => "pp2",
+            Self::Dp2Pp2 => "dp2_pp2",
+            Self::Pp4 => "pp4",
         }
     }
 
     pub fn devices(self) -> Vec<i32> {
         match self {
             Self::Dp1 => vec![0],
-            Self::Dp2 => vec![0, 1],
-            Self::Dp4 => vec![0, 1, 2, 3],
+            Self::Dp2 | Self::Pp2 => vec![0, 1],
+            Self::Dp4 | Self::Pp4 | Self::Dp2Pp2 => vec![0, 1, 2, 3],
         }
     }
 }
@@ -183,12 +192,29 @@ impl Qwen4ReplicaPool {
         jepa_mode: Option<JepaMode>,
     ) -> Result<Self, String> {
         let t0 = Instant::now();
-        let (topology, replica_devs) = Self::resolve_topology(parallel)?;
-        let n_rep = replica_devs.len();
+        let is_agnes_bf16 = std::fs::read_to_string(model_dir.join("config.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v.get("model_type").and_then(|m| m.as_str()).map(|s| s.eq_ignore_ascii_case("agnes_moe")))
+            .unwrap_or(false);
+        let n_dev_avail = device_count().unwrap_or(1) as usize;
+        let eff_parallel = match parallel {
+            Some(s) if !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("auto") => Some(s),
+            _ if is_agnes_bf16 && crate::model::agnes_int8_master() && n_dev_avail >= 4 => Some("dp2_pp2"),
+            _ if is_agnes_bf16 && crate::model::agnes_int8_master() && n_dev_avail >= 2 => Some("pp2"),
+            _ if is_agnes_bf16 => Some("pp4"),
+            other => other,
+        };
+        let (topology, replica_devs) = Self::resolve_topology(eff_parallel)?;
+        let n_rep = match topology {
+            Qwen4ParallelTopology::Pp4 | Qwen4ParallelTopology::Pp2 => 1,
+            Qwen4ParallelTopology::Dp2Pp2 => 2,
+            _ => replica_devs.len(),
+        };
         let slots_per_replica = total_slots.max(n_rep).div_ceil(n_rep).max(1);
 
         eprintln!(
-            "[qwen4-pool] Launching topology={} ({} independent 1-GPU replica(s), GPUs {:?}, {} slot(s)/replica = {} total)",
+            "[qwen4-pool] Launching topology={} ({} replica(s), GPUs {:?}, {} slot(s)/replica = {} total)",
             topology.label(),
             n_rep,
             replica_devs,
@@ -200,6 +226,79 @@ impl Qwen4ReplicaPool {
         let mut eff_max_seq = usize::MAX;
         let mut ple_in_vram = false;
 
+        if matches!(topology, Qwen4ParallelTopology::Pp2 | Qwen4ParallelTopology::Dp2Pp2) {
+            let pairs: Vec<[i32; 2]> = if topology == Qwen4ParallelTopology::Dp2Pp2 {
+                vec![[0, 1], [2, 3]]
+            } else {
+                vec![[0, 1]]
+            };
+            for (ri, pair) in pairs.into_iter().enumerate() {
+                let mut engine = BreadginEngine::load_2gpu_agnes_with_options(
+                    model_dir,
+                    dflash2_dir,
+                    enable_vision,
+                    max_chunk_tokens,
+                    max_seq_len,
+                    pair,
+                )?;
+                if engine.family.id() != "qwen4" {
+                    return Err(format!(
+                        "Qwen4ReplicaPool expected family 'qwen4', found '{}'",
+                        engine.family.id()
+                    ));
+                }
+                if ri == 0 {
+                    ple_in_vram = engine.stages[0]
+                        .layers
+                        .iter()
+                        .find(|lw| lw.layer_idx == crate::models::qwen4::PLE_LAYER_IDX)
+                        .and_then(|lw| lw.qwen4_ple.as_ref())
+                        .map(|p| p.ngram_table.is_vram())
+                        .unwrap_or(false);
+                }
+                let (rep_max_seq, _tot_kv) =
+                    engine.compute_auto_kv_capacity(gpu_memory_utilization, slots_per_replica, max_seq_len)?;
+                eff_max_seq = eff_max_seq.min(rep_max_seq);
+                if use_mtp {
+                    engine.load_mtp_drafter(model_dir, rep_max_seq)?;
+                }
+                let mut pipe = PipelineEngine::from_engine(engine, slots_per_replica, rep_max_seq)?;
+                pipe.has_mtp = use_mtp;
+                pipe.mtp_k = mtp_k.max(1);
+                replicas.push(Arc::new(pipe));
+            }
+        } else if topology == Qwen4ParallelTopology::Pp4 {
+            let mut engine = BreadginEngine::load_4gpu_with_options(
+                model_dir,
+                dflash2_dir,
+                enable_vision,
+                max_chunk_tokens,
+                max_seq_len,
+            )?;
+            if engine.family.id() != "qwen4" {
+                return Err(format!(
+                    "Qwen4ReplicaPool expected family 'qwen4', found '{}'",
+                    engine.family.id()
+                ));
+            }
+            ple_in_vram = engine.stages[0]
+                .layers
+                .iter()
+                .find(|lw| lw.layer_idx == crate::models::qwen4::PLE_LAYER_IDX)
+                .and_then(|lw| lw.qwen4_ple.as_ref())
+                .map(|p| p.ngram_table.is_vram())
+                .unwrap_or(false);
+            let (rep_max_seq, _tot_kv) =
+                engine.compute_auto_kv_capacity(gpu_memory_utilization, slots_per_replica, max_seq_len)?;
+            eff_max_seq = rep_max_seq;
+            if use_mtp {
+                engine.load_mtp_drafter(model_dir, rep_max_seq)?;
+            }
+            let mut pipe = PipelineEngine::from_engine(engine, slots_per_replica, rep_max_seq)?;
+            pipe.has_mtp = use_mtp;
+            pipe.mtp_k = mtp_k.max(1);
+            replicas.push(Arc::new(pipe));
+        } else {
         for (ri, &dev) in replica_devs.iter().enumerate() {
             let mut engine = BreadginEngine::load_1gpu_on_device_with_options(
                 model_dir,
@@ -233,6 +332,7 @@ impl Qwen4ReplicaPool {
             pipe.has_mtp = use_mtp;
             pipe.mtp_k = mtp_k.max(1);
             replicas.push(Arc::new(pipe));
+        }
         }
 
         let resolved_jepa_dir = match jepa_dir {

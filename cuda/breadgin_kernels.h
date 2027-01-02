@@ -909,6 +909,50 @@ int breadgin_qple_hash_gather(
     const void* table_fp8, const void* weight_scale_bf16,
     void* out_bf16, int S, int heads, int heads_per_block, int row_dim);
 
+// Agnes-3.1-Flash BF16 PLE hash + gather (raw BF16 table, no weight_scale).
+int breadgin_qple_hash_gather_bf16(
+    const int* tok_cur, const int* tok_prev1, const int* tok_prev2,
+    const unsigned long long* multipliers,
+    const unsigned long long* head_sizes, const unsigned long long* head_offsets,
+    const void* table_bf16, void* out_bf16, int S, int heads, int heads_per_block, int row_dim);
+
+// Agnes-3.1-Flash per-row INT8 PLE hash + gather (19.07 GiB INT8 + BF16 row scales).
+int breadgin_qple_hash_gather_i8(
+    const int* tok_cur, const int* tok_prev1, const int* tok_prev2,
+    const unsigned long long* multipliers,
+    const unsigned long long* head_sizes, const unsigned long long* head_offsets,
+    const void* table_i8, const void* row_scales_bf16,
+    void* out_bf16, int S, int heads, int heads_per_block, int row_dim);
+
+// Agnes-3.1-Flash BF16 fused 3D MoE routed experts (deterministic, zero atomicAdd).
+int breadgin_agnes_moe_bf16_gemv(
+    const void* X_bf16,
+    const int32_t* d_topk_idx,
+    const float* d_topk_w,
+    const void* gate_up_bf16,
+    const void* down_bf16,
+    void* scratch_inter_bf16,
+    float* Y_acc_f32,
+    int S, int topk, int hidden_size, int moe_inter_size);
+
+// Agnes-3.1-Flash W8A16 Group-128 INT8 fused 3D MoE routed experts (deterministic, zero atomicAdd).
+int breadgin_agnes_moe_i8_gemv(
+    const void* X_bf16,
+    const int32_t* d_topk_idx,
+    const float* d_topk_w,
+    const void* gate_up_i8,
+    const void* gate_up_s,
+    const void* down_i8,
+    const void* down_s,
+    void* scratch_inter_bf16,
+    float* Y_acc_f32,
+    int S, int topk, int hidden_size, int moe_inter_size);
+
+// Zero-sync on-GPU QSA RoPE cos/sin generator (reads d_past[0], graph-safe).
+int breadgin_qsa_rope_tables_gpu(const int* d_past, float* cos_out, float* sin_out, int S, double theta);
+// Zero-sync by-value PLE token writer for S <= 8 (n = 3*S <= 24).
+int breadgin_write_ple_toks_small(int32_t* dst, int n, const int32_t* host_src);
+
 // PLE gate: gate[b] = sum_d key_n*query_n / sqrt(H); gate = sign*sqrt(max(|g|,1e-6));
 // gated[s,b,d] = sigmoid(gate[b]) * value[s,d]. key_n/query_n/gated [S,HC*H],
 // value [S,H].

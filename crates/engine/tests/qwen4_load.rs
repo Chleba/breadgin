@@ -159,7 +159,7 @@ fn qwen4_synth_loads_and_forward_runs() {
     let ple = st.layers[1].qwen4_ple.as_ref().unwrap();
     assert_eq!(ple.ngram_rows, 65536);
     assert_eq!(ple.row_dim, 128, "head_dim_per_ngram = 2048/16");
-    assert_eq!(ple.weight_scale.bytes, 2, "weight_scale BF16 [1]");
+    assert_eq!(ple.weight_scale.as_ref().unwrap().bytes, 2, "weight_scale BF16 [1]");
     // Qwen4 top-level extras (hyper_connection_mixer) loaded on stage 0; the
     // hc_norm extra IS the final-norm-role tensor.
     assert_eq!(st.top_level_extras.len(), 3);

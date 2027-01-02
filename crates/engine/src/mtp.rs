@@ -306,7 +306,7 @@ impl MtpScratch {
             topk_idx: DeviceBuf::alloc(dev, t * TOPK * 4)?,
             topk_w: DeviceBuf::alloc(dev, t * TOPK * 4)?,
             gu_out: DeviceBuf::alloc(dev, bf(2 * INTER))?,
-            inter: DeviceBuf::alloc(dev, bf(INTER))?,
+            inter: DeviceBuf::alloc(dev, bf(t * TOPK * INTER))?,
             down_all: DeviceBuf::alloc(dev, t * TOPK * D * 4)?,
             routed_f32: DeviceBuf::alloc(dev, t * D * 4)?,
             shared_gu: DeviceBuf::alloc(dev, bf(t * 2 * INTER))?,
@@ -360,6 +360,7 @@ pub struct MtpDrafter {
     w: MtpWeights,
     max_seq: usize,
     sc: MtpScratch,
+    _owned_embed: Option<DeviceBuf>,
     embed_ptr: *const c_void,
     lm_head_ptr: *const c_void,
     vocab: usize,
@@ -442,6 +443,33 @@ impl MtpDrafter {
         MtpDrafter::with_pointers(dev, w, tc, max_seq, embed_ptr, lm_head_ptr)
     }
 
+    /// Multi-stage PP2/PP4 constructor (Agnes-3.1-Flash): runs on `last_st.dev`,
+    /// borrows `lm_head` from the last stage, and loads its own local copy of `embed_tokens` (~600 MB).
+    pub fn load_owned_embed(
+        model_dir: &Path,
+        dev: i32,
+        tc: &TextConfig,
+        max_seq: usize,
+        lm_head: &DeviceBuf,
+    ) -> Result<Self, String> {
+        set_device(dev)?;
+        let w = MtpWeights::load(model_dir, dev)?;
+        let shards = ModelShards::open(model_dir, None)?;
+        let (emb_raw, emb_meta) = shards.get_bytes("model.language_model.embed_tokens.weight")?;
+        if emb_meta.shape != [tc.vocab_size, D] {
+            return Err(format!(
+                "mtp: embed shape {:?} != [{}, {}]",
+                emb_meta.shape, tc.vocab_size, D
+            ));
+        }
+        let owned_embed = DeviceBuf::from_bytes(dev, emb_raw)?;
+        let embed_ptr = owned_embed.as_ptr();
+        let lm_head_ptr = lm_head.as_ptr();
+        let mut d = MtpDrafter::with_pointers(dev, w, tc, max_seq, embed_ptr, lm_head_ptr)?;
+        d._owned_embed = Some(owned_embed);
+        Ok(d)
+    }
+
     fn with_pointers(
         dev: i32,
         w: MtpWeights,
@@ -461,6 +489,7 @@ impl MtpDrafter {
             w,
             max_seq,
             sc: MtpScratch::new(dev, 2, vocab)?,
+            _owned_embed: None,
             embed_ptr,
             lm_head_ptr,
             vocab,
@@ -1481,7 +1510,7 @@ impl MtpDrafter {
         let w = &self.w;
         let s_i = s as i32;
         let prof = mtp_prof_on();
-        let mut syncs = 0usize;
+        let syncs = 0usize;
 
         // Router logits (FP32) + softmax-top8-renorm.
         let t_router = std::time::Instant::now();
@@ -1512,69 +1541,28 @@ impl MtpDrafter {
             },
             "mtp_router_topk",
         )?;
-        sync_device()?;
-        let mut idx_b = vec![0u8; s * TOPK * 4];
-        sc.topk_idx.copy_to_host(&mut idx_b)?;
-        syncs += 1;
-        // topk_w stays on device — the scatter-add kernel consumes it there.
         if prof { sync_device()?; }
         let router_ms = t_router.elapsed().as_secs_f64() * 1e3;
-        let idx: Vec<i32> = idx_b
-            .chunks_exact(4)
-            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect();
 
-        // Routed experts: per-assignment GEMV chain, GPU f32 accumulation.
+        // Zero-sync GPU-side fused BF16 MoE (eliminates host readback + 24 cuBLAS launches!).
         let t_routed = std::time::Instant::now();
-        for t in 0..s {
-            let x_t = unsafe { (sc.hc_mixed.as_ptr() as *const u8).add(t * D * 2) } as *const c_void;
-            for k in 0..TOPK {
-                let e = idx[t * TOPK + k] as usize;
-                let gu_e = unsafe { (w.experts_gate_up.as_ptr() as *const u8).add(e * 2 * INTER * D * 2) } as *const c_void;
-                let dn_e = unsafe { (w.experts_down.as_ptr() as *const u8).add(e * D * INTER * 2) } as *const c_void;
-                check(
-                    unsafe {
-                        breadgin_kernels::breadgin_linear_bf16(
-                            self.cublas.raw, x_t, gu_e,
-                            sc.gu_out.as_mut_ptr(), 1, (2 * INTER) as i32, D as i32,
-                        )
-                    },
-                    "mtp_expert_gu",
-                )?;
-                check(
-                    unsafe {
-                        breadgin_kernels::breadgin_clamped_swiglu_fused_bf16(
-                            sc.gu_out.as_ptr(), sc.inter.as_mut_ptr(), 1, INTER as i32, 0.0,
-                        )
-                    },
-                    "mtp_expert_swiglu",
-                )?;
-                // Down GEMV -> per-assignment row of down_all [s*TOPK, D].
-                check(
-                    unsafe {
-                        breadgin_kernels::breadgin_linear_bf16_to_f32(
-                            self.cublas.raw, sc.inter.as_ptr(), dn_e,
-                            sc.down_all.as_f32_mut_ptr().add((t * TOPK + k) * D), 1, D as i32, INTER as i32,
-                        )
-                    },
-                    "mtp_expert_down",
-                )?;
-            }
-        }
-        // Weighted routed sum on GPU: routed_f32[t] = sum_k w[t,k]*down_all[t*TOPK+k]
-        // (k-ascending f32 order — bitwise identical to the old host loop).
         check(
             unsafe {
-                breadgin_kernels::breadgin_qwen4_moe_scatter_add(
-                    sc.down_all.as_f32_ptr(),
+                breadgin_kernels::breadgin_agnes_moe_bf16_gemv(
+                    sc.hc_mixed.as_ptr(),
+                    sc.topk_idx.as_i32_ptr(),
                     sc.topk_w.as_f32_ptr(),
+                    w.experts_gate_up.as_ptr(),
+                    w.experts_down.as_ptr(),
+                    sc.inter.as_mut_ptr(),
                     sc.routed_f32.as_f32_mut_ptr(),
                     s_i,
                     TOPK as i32,
                     D as i32,
+                    INTER as i32,
                 )
             },
-            "mtp_moe_scatter",
+            "mtp_agnes_moe_bf16",
         )?;
         if prof { sync_device()?; }
         let routed_ms = t_routed.elapsed().as_secs_f64() * 1e3;

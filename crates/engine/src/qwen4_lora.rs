@@ -54,9 +54,25 @@ pub enum Qwen4LoraTarget {
     SharedGate(usize),
     SharedUp(usize),
     SharedDown(usize),
+    GdnInProjQkv(usize),
+    GdnOutProj(usize),
 }
 
 impl Qwen4LoraTarget {
+    pub fn layer_idx(self) -> usize {
+        match self {
+            Self::QsaQ(l)
+            | Self::QsaK(l)
+            | Self::QsaV(l)
+            | Self::QsaO(l)
+            | Self::SharedGate(l)
+            | Self::SharedUp(l)
+            | Self::SharedDown(l)
+            | Self::GdnInProjQkv(l)
+            | Self::GdnOutProj(l) => l,
+        }
+    }
+
     pub fn parse_module(mod_name: &str) -> Result<Self, String> {
         let mut s = mod_name;
         for pref in [
@@ -92,8 +108,10 @@ impl Qwen4LoraTarget {
             "mlp.shared_expert.gate_proj" => Ok(Self::SharedGate(layer_idx)),
             "mlp.shared_expert.up_proj" => Ok(Self::SharedUp(layer_idx)),
             "mlp.shared_expert.down_proj" => Ok(Self::SharedDown(layer_idx)),
+            "linear_attn.in_proj_qkv" => Ok(Self::GdnInProjQkv(layer_idx)),
+            "linear_attn.out_proj" => Ok(Self::GdnOutProj(layer_idx)),
             _ => Err(format!(
-                "unsupported Qwen4 LoRA target '{}' (only BF16 QSA self_attn.* and mlp.shared_expert.* supported)",
+                "unsupported Qwen4/Agnes LoRA target '{}' (supported: self_attn.{{q,k,v,o}}_proj, mlp.shared_expert.{{gate,up,down}}_proj, linear_attn.{{in_proj_qkv,out_proj}})",
                 mod_name
             )),
         }
@@ -337,21 +355,11 @@ pub fn load_peft_adapter(adapter_dir: &Path) -> Result<ParsedQwen4Adapter, Strin
 fn target_gpu_slice<'a>(
     st: &'a StageRunner,
     target: Qwen4LoraTarget,
-) -> Result<(&'a breadgin_kernels::DeviceBuf, usize, usize), String> {
-    let layer_idx = match target {
-        Qwen4LoraTarget::QsaQ(l)
-        | Qwen4LoraTarget::QsaK(l)
-        | Qwen4LoraTarget::QsaV(l)
-        | Qwen4LoraTarget::QsaO(l)
-        | Qwen4LoraTarget::SharedGate(l)
-        | Qwen4LoraTarget::SharedUp(l)
-        | Qwen4LoraTarget::SharedDown(l) => l,
+) -> Result<Option<(&'a breadgin_kernels::DeviceBuf, usize, usize)>, String> {
+    let layer_idx = target.layer_idx();
+    let Some(lw) = st.layers.iter().find(|lw| lw.layer_idx == layer_idx) else {
+        return Ok(None);
     };
-    let lw = st
-        .layers
-        .iter()
-        .find(|lw| lw.layer_idx == layer_idx)
-        .ok_or_else(|| format!("layer {} not resident on GPU {}", layer_idx, st.dev))?;
 
     match target {
         Qwen4LoraTarget::QsaQ(_) | Qwen4LoraTarget::QsaK(_) | Qwen4LoraTarget::QsaV(_) | Qwen4LoraTarget::QsaO(_) => {
@@ -366,7 +374,19 @@ fn target_gpu_slice<'a>(
                 Qwen4LoraTarget::QsaO(_) => &qsa.o_proj,
                 _ => unreachable!(),
             };
-            Ok((buf, 0, buf.bytes))
+            Ok(Some((buf, 0, buf.bytes)))
+        }
+        Qwen4LoraTarget::GdnInProjQkv(_) | Qwen4LoraTarget::GdnOutProj(_) => {
+            let gdn = match &lw.attn {
+                AttnWeights::Gdn(g) => g,
+                _ => return Err(format!("layer {} is not GDN linear attention", layer_idx)),
+            };
+            let buf = match target {
+                Qwen4LoraTarget::GdnInProjQkv(_) => &gdn.in_proj_qkv,
+                Qwen4LoraTarget::GdnOutProj(_) => &gdn.out_proj,
+                _ => unreachable!(),
+            };
+            Ok(Some((buf, 0, buf.bytes)))
         }
         Qwen4LoraTarget::SharedGate(_) | Qwen4LoraTarget::SharedUp(_) | Qwen4LoraTarget::SharedDown(_) => {
             let shared = match &lw.mlp {
@@ -374,12 +394,12 @@ fn target_gpu_slice<'a>(
                 MlpWeights::Dense(d) => d,
             };
             match target {
-                Qwen4LoraTarget::SharedGate(_) => Ok((&shared.gate_up_proj, 0, shared.gate_up_proj.bytes / 2)),
+                Qwen4LoraTarget::SharedGate(_) => Ok(Some((&shared.gate_up_proj, 0, shared.gate_up_proj.bytes / 2))),
                 Qwen4LoraTarget::SharedUp(_) => {
                     let half = shared.gate_up_proj.bytes / 2;
-                    Ok((&shared.gate_up_proj, half, half))
+                    Ok(Some((&shared.gate_up_proj, half, half)))
                 }
-                Qwen4LoraTarget::SharedDown(_) => Ok((&shared.down_proj, 0, shared.down_proj.bytes)),
+                Qwen4LoraTarget::SharedDown(_) => Ok(Some((&shared.down_proj, 0, shared.down_proj.bytes))),
                 _ => unreachable!(),
             }
         }
@@ -410,6 +430,58 @@ fn upload_bf16_slice(buf: &breadgin_kernels::DeviceBuf, byte_off: usize, vals: &
     buf.copy_from_host_at(byte_off, raw)
 }
 
+fn refresh_gdn_int8_if_needed(st: &StageRunner, target: Qwen4LoraTarget) -> Result<(), String> {
+    let layer_idx = target.layer_idx();
+    let Some(lw) = st.layers.iter().find(|l| l.layer_idx == layer_idx) else {
+        return Ok(());
+    };
+    let AttnWeights::Gdn(g) = &lw.attn else {
+        return Ok(());
+    };
+    let Some(q8) = &g.int8 else {
+        return Ok(());
+    };
+    match target {
+        Qwen4LoraTarget::GdnInProjQkv(_) => {
+            let n = q8.qkv.bytes / (g.in_proj_qkv.bytes / q8.qkv.bytes).max(1);
+            let _ = n;
+            // in_proj_qkv is [n_qkv, hidden], qkv_s is [n_qkv, hidden/128] bf16
+            let k = (q8.qkv.bytes / (q8.qkv_s.bytes / 2)) * 128;
+            let n_rows = q8.qkv.bytes / k;
+            check(
+                unsafe {
+                    breadgin_kernels::breadgin_qgdn_quant_i8(
+                        g.in_proj_qkv.as_ptr(),
+                        q8.qkv.as_mut_ptr(),
+                        q8.qkv_s.as_mut_ptr(),
+                        n_rows as i32,
+                        k as i32,
+                    )
+                },
+                "q4_lora_requant_gdn_qkv",
+            )?;
+        }
+        Qwen4LoraTarget::GdnOutProj(_) => {
+            let k = (q8.out.bytes / (q8.out_s.bytes / 2)) * 128;
+            let n_rows = q8.out.bytes / k;
+            check(
+                unsafe {
+                    breadgin_kernels::breadgin_qgdn_quant_i8(
+                        g.out_proj.as_ptr(),
+                        q8.out.as_mut_ptr(),
+                        q8.out_s.as_mut_ptr(),
+                        n_rows as i32,
+                        k as i32,
+                    )
+                },
+                "q4_lora_requant_gdn_out",
+            )?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Manages reversible in-place BF16 LoRA patching on a single Qwen4 `StageRunner` (1 GPU replica).
 pub struct Qwen4LoraState {
     backups: HashMap<Qwen4LoraTarget, Vec<u16>>,
@@ -430,11 +502,14 @@ impl Qwen4LoraState {
     pub fn unload(&mut self, st: &StageRunner) -> Result<(), String> {
         set_device(st.dev)?;
         for (&target, base_u16) in &self.backups {
-            let (buf, off, n_bytes) = target_gpu_slice(st, target)?;
+            let Some((buf, off, n_bytes)) = target_gpu_slice(st, target)? else {
+                continue;
+            };
             if base_u16.len() * 2 != n_bytes {
                 return Err(format!("backup size mismatch for {:?}", target));
             }
             upload_bf16_slice(buf, off, base_u16)?;
+            refresh_gdn_int8_if_needed(st, target)?;
         }
         sync_device()?;
         self.status = Qwen4LoraStatus::default();
@@ -442,18 +517,22 @@ impl Qwen4LoraState {
     }
 
     /// Apply a parsed PEFT adapter in-place (automatically restoring any previous adapter first).
+    /// On multi-stage PP4 pipelines, silently skips targets whose layer lives on another stage.
     pub fn apply(&mut self, st: &StageRunner, adapter: &ParsedQwen4Adapter) -> Result<Qwen4LoraStatus, String> {
         let t0 = Instant::now();
         if self.status.loaded {
             self.unload(st)?;
         }
         set_device(st.dev)?;
+        let mut applied_here = 0usize;
         for (&target, delta) in &adapter.targets {
-            let (buf, off, n_bytes) = target_gpu_slice(st, target)?;
+            let Some((buf, off, n_bytes)) = target_gpu_slice(st, target)? else {
+                continue;
+            };
             let expected_bytes = delta.rows * delta.cols * 2;
             if n_bytes != expected_bytes {
                 return Err(format!(
-                    "Qwen4 LoRA shape mismatch for {:?}: adapter [{}x{}] ({} B) != GPU slice {} B",
+                    "Qwen4/Agnes LoRA shape mismatch for {:?}: adapter [{}x{}] ({} B) != GPU slice {} B",
                     target, delta.rows, delta.cols, expected_bytes, n_bytes
                 ));
             }
@@ -464,8 +543,11 @@ impl Qwen4LoraState {
             let base_u16 = self.backups.get(&target).unwrap();
             let merged_u16 = delta.apply_to_bf16(base_u16);
             upload_bf16_slice(buf, off, &merged_u16)?;
+            refresh_gdn_int8_if_needed(st, target)?;
+            applied_here += 1;
         }
         sync_device()?;
+        let _ = applied_here;
         self.status = Qwen4LoraStatus {
             loaded: true,
             adapter_dir: Some(adapter.adapter_dir.display().to_string()),

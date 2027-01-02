@@ -247,26 +247,38 @@ impl ModelFamily for Qwen4Family {
     }
 
     fn display_name(&self) -> &'static str {
-        "Qwen4-35B-A3B"
+        "Qwen4 / Agnes-3.1-Flash"
     }
 
     fn matches(&self, config: &RootConfig) -> bool {
-        config.model_type == "qwen4_moe"
+        config.model_type == "qwen4_moe" || config.model_type == "agnes_moe"
     }
 
     fn validate_config(&self, config: &RootConfig) -> Result<(), String> {
         let qc = self.config(config)?;
-        if qc.num_hidden_layers != N_LAYERS {
-            return Err(format!("qwen4: expected {} layers, got {}", N_LAYERS, qc.num_hidden_layers));
+        if qc.num_hidden_layers == 0 || qc.num_hidden_layers % FULL_ATTN_INTERVAL != 0 {
+            return Err(format!(
+                "qwen4/agnes: expected num_hidden_layers multiple of {}, got {}",
+                FULL_ATTN_INTERVAL, qc.num_hidden_layers
+            ));
         }
-        if qc.layer_types.len() != N_LAYERS {
-            return Err(format!("qwen4: layer_types len {} != {}", qc.layer_types.len(), N_LAYERS));
+        if qc.layer_types.len() != qc.num_hidden_layers {
+            return Err(format!(
+                "qwen4/agnes: layer_types len {} != {}",
+                qc.layer_types.len(),
+                qc.num_hidden_layers
+            ));
         }
-        // 3x linear_attention + 1x full_attention repeating pattern.
+        // 3x linear/delta attention + 1x full/global attention repeating pattern.
         for (i, lt) in qc.layer_types.iter().enumerate() {
-            let expected = if (i + 1) % FULL_ATTN_INTERVAL == 0 { "full_attention" } else { "linear_attention" };
-            if lt != expected {
-                return Err(format!("qwen4: layer {} type {}, expected {}", i, lt, expected));
+            let want_full = (i + 1) % FULL_ATTN_INTERVAL == 0;
+            let is_full = lt == "full_attention" || lt == "agnes_global_attention";
+            let is_lin = lt == "linear_attention" || lt == "agnes_delta_attention";
+            if want_full && !is_full {
+                return Err(format!("qwen4/agnes: layer {} type {}, expected full/agnes_global_attention", i, lt));
+            }
+            if !want_full && !is_lin {
+                return Err(format!("qwen4/agnes: layer {} type {}, expected linear/agnes_delta_attention", i, lt));
             }
         }
         if qc.num_experts != N_EXPERTS {
@@ -340,9 +352,9 @@ impl ModelFamily for Qwen4Family {
         let mut plan = Vec::with_capacity(qc.num_hidden_layers);
         for lt in &qc.layer_types {
             let attn = match lt.as_str() {
-                "linear_attention" => AttnKind::Gdn,
-                "full_attention" => AttnKind::Qsa,
-                other => return Err(format!("qwen4: unknown layer_types entry '{}'", other)),
+                "linear_attention" | "agnes_delta_attention" => AttnKind::Gdn,
+                "full_attention" | "agnes_global_attention" => AttnKind::Qsa,
+                other => return Err(format!("qwen4/agnes: unknown layer_types entry '{}'", other)),
             };
             // ALL qwen4 layers are MoE (no dense layers, no mlp_layer_types field).
             plan.push(LayerPlan { attn, mlp: MlpKind::Moe });

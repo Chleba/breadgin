@@ -29,7 +29,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 
-/// Detect a Qwen4-35B-A3B checkpoint directory from `config.json`.
+/// Detect a Qwen4-35B-A3B or Agnes-3.1-Flash checkpoint directory from `config.json`.
 pub fn is_qwen4_model_dir(model_dir: &Path) -> bool {
     let cfg_path = model_dir.join("config.json");
     let Ok(raw) = std::fs::read_to_string(&cfg_path) else {
@@ -38,17 +38,17 @@ pub fn is_qwen4_model_dir(model_dir: &Path) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return false;
     };
-    if v.get("model_type")
-        .and_then(|x| x.as_str())
-        .map(|s| s.eq_ignore_ascii_case("qwen4_moe") || s.to_ascii_lowercase().starts_with("qwen4"))
-        .unwrap_or(false)
-    {
+    let is_match = |s: &str| {
+        let lo = s.to_ascii_lowercase();
+        lo == "qwen4_moe" || lo.starts_with("qwen4") || lo == "agnes_moe" || lo.starts_with("agnes")
+    };
+    if v.get("model_type").and_then(|x| x.as_str()).map(is_match).unwrap_or(false) {
         return true;
     }
     if v.get("text_config")
         .and_then(|t| t.get("model_type"))
         .and_then(|x| x.as_str())
-        .map(|s| s.eq_ignore_ascii_case("qwen4_moe") || s.to_ascii_lowercase().starts_with("qwen4"))
+        .map(is_match)
         .unwrap_or(false)
     {
         return true;
@@ -58,7 +58,10 @@ pub fn is_qwen4_model_dir(model_dir: &Path) -> bool {
         .map(|arr| {
             arr.iter().any(|x| {
                 x.as_str()
-                    .map(|s| s.to_ascii_lowercase().contains("qwen4"))
+                    .map(|s| {
+                        let lo = s.to_ascii_lowercase();
+                        lo.contains("qwen4") || lo.contains("agnes")
+                    })
                     .unwrap_or(false)
             })
         })
@@ -972,17 +975,28 @@ pub async fn run_qwen4_server(
     }
 
     let served_model_name = if served_model_name.is_empty() {
-        let is_breadwen = model_dir
+        let is_agnes = std::fs::read_to_string(model_dir.join("config.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v.get("model_type").and_then(|m| m.as_str()).map(|s| s.eq_ignore_ascii_case("agnes_moe")))
+            .unwrap_or(false);
+        let dir_lo = model_dir
             .file_name()
             .and_then(|n| n.to_str())
-            .map(|n| n.to_ascii_lowercase().contains("breadwen"))
-            .unwrap_or(false)
-            || lora_dir
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                .map(|n| n.to_ascii_lowercase().contains("breadwen"))
-                .unwrap_or(false);
-        if is_breadwen {
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let lora_lo = lora_dir
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if is_agnes {
+            if dir_lo.contains("breadagnes") || lora_lo.contains("breadagnes") {
+                "breadagnes-3.1-flash".to_string()
+            } else {
+                "agnes-3.1-flash".to_string()
+            }
+        } else if dir_lo.contains("breadwen") || lora_lo.contains("breadwen") {
             "breadwen-35b-a3b".to_string()
         } else {
             "qwen4-35b-a3b".to_string()
