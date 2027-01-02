@@ -2337,6 +2337,11 @@ impl PipelineEngine {
             Some(c) if c + 16 < max_new => (true, Some(c)),
             _ => (false, None),
         };
+        let end_think_id: i32 = if self.family_id == "qwen4" {
+            crate::nemochonk::jepa::QWEN4_THINK_END_ID
+        } else {
+            END_THINK_TOKEN_ID
+        };
         let mut in_think = in_think_init;
         let mut forced_close_think = false;
         // BREADGIN_SPEC_PROFILE: per-phase wall-time lines for the spec-decode step
@@ -2361,7 +2366,7 @@ impl PipelineEngine {
             if is_eos(first_tok) {
                 finish_reason = "stop";
             } else {
-                if first_tok == END_THINK_TOKEN_ID {
+                if first_tok == end_think_id {
                     in_think = false;
                 }
                 gen_ids.push(first_tok);
@@ -2530,7 +2535,7 @@ impl PipelineEngine {
                                 hit_stop = true;
                                 break;
                             }
-                            if t == END_THINK_TOKEN_ID {
+                            if t == end_think_id {
                                 in_think = false;
                             }
                             gen_ids.push(t);
@@ -2724,7 +2729,7 @@ impl PipelineEngine {
                                 hit_stop = true;
                                 break;
                             }
-                            if t == END_THINK_TOKEN_ID {
+                            if t == end_think_id {
                                 in_think = false;
                             }
                             gen_ids.push(t);
@@ -2791,7 +2796,7 @@ impl PipelineEngine {
                     finish_reason = "stop";
                     break;
                 }
-                if next_tok == END_THINK_TOKEN_ID {
+                if next_tok == end_think_id {
                     in_think = false;
                 }
                 gen_ids.push(next_tok);
@@ -2860,7 +2865,7 @@ impl PipelineEngine {
                     finish_reason = "stop";
                     break;
                 }
-                if next_tok == END_THINK_TOKEN_ID {
+                if next_tok == end_think_id {
                     in_think = false;
                 }
                 gen_ids.push(next_tok);
@@ -2914,7 +2919,7 @@ impl PipelineEngine {
                     finish_reason = "stop";
                     break;
                 }
-                if next_tok == END_THINK_TOKEN_ID {
+                if next_tok == end_think_id {
                     in_think = false;
                 }
                 gen_ids.push(next_tok);
@@ -2964,10 +2969,83 @@ impl PipelineEngine {
             if already_fed < gen_ids.len() {
                 bridge_tokens.extend_from_slice(&gen_ids[already_fed..]);
             }
-            bridge_tokens.push(END_THINK_TOKEN_ID);
-            gen_ids.push(END_THINK_TOKEN_ID);
+            if self.family_id == "qwen4" {
+                // Agnes / Qwen4 native closure sequence: `\n` (198) + `</think>` (248069) + `\n\n` (271)
+                bridge_tokens.push(198);
+                bridge_tokens.push(end_think_id);
+                gen_ids.push(198);
+                gen_ids.push(end_think_id);
+                self.telemetry.total_generated_tokens.fetch_add(2, Ordering::Relaxed);
+                let _cont = on_new_tokens(&[198, end_think_id]);
+                if _cont && lease.meta.seq_len + bridge_tokens.len() < lease.meta.max_seq {
+                    let final_head = if greedy_no_rep {
+                        HeadMode::Argmax(1)
+                    } else {
+                        HeadMode::FullLogitsLast
+                    };
+                    let br_rep = self.forward_prefill_segment(
+                        &mut lease.meta,
+                        &bridge_tokens,
+                        None,
+                        use_dflash,
+                        final_head,
+                    )?;
+                    let (br_argmax, br_logits) = match br_rep {
+                        ForwardReply::Argmax(v) => (Some(v[0]), None),
+                        ForwardReply::Logits(v) => {
+                            let mut bi = 0usize;
+                            let mut bv = f32::NEG_INFINITY;
+                            for (i, &x) in v.iter().enumerate() {
+                                if x > bv {
+                                    bv = x;
+                                    bi = i;
+                                }
+                            }
+                            (Some(bi as i32), Some(Arc::new(v)))
+                        }
+                        _ => return Err("unexpected think-bridge reply".to_string()),
+                    };
+                    let mut full_prefix = Vec::with_capacity(prompt_ids.len() + gen_ids.len());
+                    full_prefix.extend_from_slice(prompt_ids);
+                    full_prefix.extend_from_slice(&gen_ids);
+                    let bridge_pre = PrefillReady {
+                        first_argmax: br_argmax,
+                        first_logits: br_logits,
+                        prefill_ms: pre.prefill_ms,
+                        cached_tokens: pre.cached_tokens,
+                        has_images,
+                        has_dflash: use_dflash,
+                        mtp_prime_row: bridge_tokens.len() - 1,
+                    };
+                    let mut params2 = *params;
+                    params2.think_budget = None;
+                    let rem_max = max_new.saturating_sub(gen_ids.len());
+                    drop(_slot_guard);
+                    let out2 = self.decode_from_prefilled(
+                        lease,
+                        &full_prefix,
+                        &bridge_pre,
+                        rem_max,
+                        &params2,
+                        is_eos,
+                        on_new_tokens,
+                    )?;
+                    gen_ids.extend_from_slice(&out2.gen_ids);
+                    return Ok(GenerateOutput {
+                        gen_ids,
+                        finish_reason: out2.finish_reason,
+                        prefill_ms: pre.prefill_ms,
+                        spec_steps: spec_steps + out2.spec_steps,
+                        accepted_drafts: total_accepted_drafts + out2.accepted_drafts,
+                        cached_tokens: pre.cached_tokens,
+                        jepa_label: None,
+                    });
+                }
+            } else {
+            bridge_tokens.push(end_think_id);
+            gen_ids.push(end_think_id);
             self.telemetry.total_generated_tokens.fetch_add(1, Ordering::Relaxed);
-            if on_new_tokens(&[END_THINK_TOKEN_ID]) && lease.meta.seq_len + bridge_tokens.len() < lease.meta.max_seq {
+            if on_new_tokens(&[end_think_id]) && lease.meta.seq_len + bridge_tokens.len() < lease.meta.max_seq {
                 let final_head = if greedy_no_rep {
                     HeadMode::Argmax(1)
                 } else {
@@ -3031,6 +3109,7 @@ impl PipelineEngine {
                     cached_tokens: pre.cached_tokens,
                     jepa_label: None,
                 });
+            }
             }
         }
 

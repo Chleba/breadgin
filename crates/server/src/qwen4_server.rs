@@ -137,13 +137,18 @@ struct Q4ChatReq {
     chat_template_kwargs: Option<serde_json::Value>,
     #[serde(default)]
     jepa_mode: Option<String>,
+    #[serde(default)]
+    think_budget: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Q4CompletionReq {
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
     prompt: String,
+    #[serde(default)]
+    prompt_token_ids: Option<Vec<i32>>,
     #[serde(default = "default_max_tokens")]
     max_tokens: usize,
     #[serde(default = "default_temp")]
@@ -158,6 +163,8 @@ struct Q4CompletionReq {
     repetition_penalty: Option<f32>,
     #[serde(default)]
     seed: Option<u64>,
+    #[serde(default)]
+    think_budget: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -558,7 +565,7 @@ async fn q4_chat_completions_handler(
         top_k: req.top_k.unwrap_or(0),
         repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
         seed: req.seed,
-        think_budget: None,
+        think_budget: req.think_budget,
     };
     let want_dflash = sampling.is_greedy() && (sampling.repetition_penalty - 1.0).abs() <= 1e-4;
 
@@ -852,9 +859,13 @@ async fn q4_completions_handler(
     State(st): State<Q4ServerState>,
     Json(req): Json<Q4CompletionReq>,
 ) -> Response {
-    let prompt_ids = match st.tokenizer.encode(&req.prompt) {
-        Ok(ids) => ids,
-        Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
+    let prompt_ids = if let Some(ids) = req.prompt_token_ids {
+        ids
+    } else {
+        match st.tokenizer.encode(&req.prompt) {
+            Ok(ids) => ids,
+            Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
+        }
     };
     let max_new = req.max_tokens.max(1);
     let sampling = SamplingParams {
@@ -866,7 +877,7 @@ async fn q4_completions_handler(
         top_k: req.top_k.unwrap_or(0),
         repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
         seed: req.seed,
-        think_budget: None,
+        think_budget: req.think_budget,
     };
     let want_dflash = sampling.is_greedy() && (sampling.repetition_penalty - 1.0).abs() <= 1e-4;
     let model_name = req.model.unwrap_or_else(|| st.served_model_name.clone());
